@@ -6,6 +6,9 @@ to fix later. Each says where it is, what Laravel needs it for, and how it was w
 Checked against: ceesafec 0.95.100 (CeeSafe/CeeSafe f709f87), httpserver c101425, CeeSafe.Web 63dbf26,
 CeeSafeLibs json 01b4db6.
 
+Status 2026-12-16: the gaps marked **Fixed** are fixed in ceesafec 0.95.102 (CeeSafe main a5b3d2e) and regex is in
+CeeSafeLibs main (b4bd46d). This package still builds with 0.95.100 until it moves to 0.95.102.
+
 Kinds: **blocker** (a Laravel feature can't be ported until it's fixed), **workaround** (ported another way, worse
 than it should be), **papercut** (small friction), **docs** (the repo says something that isn't so).
 
@@ -14,22 +17,22 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | Gap | Kind | Laravel needs it for | Here |
 |---|---|---|---|
 | No macros or custom attributes (ADR 0087; attributes are closed, N0290). | workaround | `#[laravel::test]`, `#[derive(Model)]`, `json!`, `migrations!`, `schema!`, the 58 proc macros. | By design. The plan's answer is a generator, `laravel-gen`, that writes the code in the open. |
-| No re-exports (`pub use`). A package can't hand on a dependency's types. | workaround | `laravel::prelude::*`: one import gives an app everything. | The skeleton lists httpserver, web_http and json itself, and imports `Handler`, `Context`, `Reply` from them. |
+| **Fixed in 0.95.102** (ADR 0364, `public import`). No re-exports (`pub use`). A package can't hand on a dependency's types. | workaround | `laravel::prelude::*`: one import gives an app everything. | The skeleton lists httpserver, web_http and json itself, and imports `Handler`, `Context`, `Reply` from them. |
 | No stored async closures (async closures are only arguments to spawn/race/all/shield; owning closures are `Box<dyn fn>`, sync). | workaround | `route.get("/version", async \|\| Json(...))`: most routes are closures. | Each route is a struct with an `impl Handler<AppState>`. Five lines become fifteen. |
 | No blanket impls and no variadic generics. | blocker | axum-style extractors: a handler is any `async fn(A, B, ...) -> impl IntoResponse` whose arguments are pulled from the request. | Not ported. Handlers take `(ctx, request, exchange)`. The generator could write adapters. |
-| No `TypeId` or `Any`. | blocker | The service container (`app.part::<T>()`, `app.make::<T>()`), keyed by type. | Not ported yet (Milestone 3). |
-| No task-local storage. | blocker | Laravel's ambient context (the current request, auth user, DB transaction) reached without passing it. | Not ported yet. |
-| `expr ?? { return ...; };` can't stand as a statement (N0225), and there's no `let ... else`. | papercut | Unwrapping a result whose error is dropped. | A `match`, or a helper fn that uses `?`. |
-| `borrow web_http.Request` isn't `Share`, so `Async.blocking` can't read it on a worker thread (N0334). An async fn can't do file I/O itself (N0295). | workaround | Every handler that reads a file: Inertia's root view, the Vite manifest. | `Inertia.render` copies what it needs from the request (the `X-Inertia` headers, the URL), then reads the files in `Async.blocking`. An async file API, or a `Share` view of a request, would remove the copying. |
+| **Fixed in 0.95.102** (ADR 0362, `typeId<T>()`, `Any`, `Downcast`). No `TypeId` or `Any`. | blocker | The service container (`app.part::<T>()`, `app.make::<T>()`), keyed by type. | Not ported yet (Milestone 3). |
+| **Fixed in 0.95.102** (ADR 0366, `TaskLocal<T>`). No task-local storage. | blocker | Laravel's ambient context (the current request, auth user, DB transaction) reached without passing it. | Not ported yet. |
+| **Fixed in 0.95.102** (ADR 0363). `expr ?? { return ...; };` can't stand as a statement (N0225), and there's no `let ... else`. | papercut | Unwrapping a result whose error is dropped. | A `match`, or a helper fn that uses `?`. |
+| **Async file I/O fixed in 0.95.102** (ADR 0365, `AsyncFiles`). `borrow web_http.Request` isn't `Share`, so `Async.blocking` can't read it on a worker thread (N0334). An async fn can't do file I/O itself (N0295). | workaround | Every handler that reads a file: Inertia's root view, the Vite manifest. | `Inertia.render` copies what it needs from the request (the `X-Inertia` headers, the URL), then reads the files in `Async.blocking`. An async file API, or a `Share` view of a request, would remove the copying. |
 | A function with two or more reference parameters can't return a `StringView` of one of them without a borrow list, and `borrow(x) StringView` is a reference to a reference. | papercut | Small text helpers ("the `file` of this chunk of this manifest"). | Helpers take one reference and return an index or a copy. |
-| `import` and `internal` are reserved words, so they can't name a variable (`for (import in chunk.imports)`). | papercut | Vite's manifest has a field called `imports`. | Named `imported`. |
-| A whitespace-only line in a raw `"""` literal comes out empty. | papercut | Expected HTML in tests, where a template line rendered to spaces. | The test builds that line by hand. |
-| No interpolation in `AsyncConsole.writeLine` holes for a computed value; `{e.message()}` must go into a local first. | papercut | Log lines. | A local. |
-| `Environment` can read one variable but can't list them, and can't set one. | workaround | Laravel's `Env` holds the whole process environment, and `Application::run` exports `.env` into it so libraries that read the environment directly see those variables. | `Env` asks the process for each name as it's read. `.env` stays inside `Env` (`env.dotEnv()` lists it); libraries that call `Environment.variable` themselves don't see it. |
-| `Environment.variable(name)`'s result is tied to `name`'s region, though the text is static. | papercut | Returning a variable's value from a method that also takes `this`. | `Environment.variableOs(...)` (whose result is static), then `toUtf8()`. |
-| No Unicode character classes (letters, digits, `is_alphanumeric`). | papercut | dotenvy ends a `$NAME` at the first character that isn't alphanumeric in Unicode's sense. | ASCII letters and digits count, and so does any character beyond ASCII that isn't whitespace. Whitespace has its own small table. |
-| An `async fn` test can't read a file (N0295); a plain `@test fn` can. | docs | `.env` tests. | Plain `@test fn`. |
-| The generated C gets `-Wmissing-braces` warnings from gcc (12 in this package's test build, more in httpserver's hello), though the README calls the C warning-clean. | docs | | None needed: the build succeeds. |
+| **Fixed in 0.95.102** (ADR 0370, they are contextual now). `import` and `internal` are reserved words, so they can't name a variable (`for (import in chunk.imports)`). | papercut | Vite's manifest has a field called `imports`. | Named `imported`. |
+| **Not a bug:** the specification says so. A whitespace-only line in a raw `"""` literal comes out empty. | papercut | Expected HTML in tests, where a template line rendered to spaces. | The test builds that line by hand. |
+| **By design:** a hole names a value or a field. 0.95.102 adds `AsyncConsole.writeErrorLine` (ADR 0365). No interpolation in `AsyncConsole.writeLine` holes for a computed value; `{e.message()}` must go into a local first. | papercut | Log lines. | A local. |
+| **Fixed in 0.95.102** (ADR 0367). `Environment` can read one variable but can't list them, and can't set one. | workaround | Laravel's `Env` holds the whole process environment, and `Application::run` exports `.env` into it so libraries that read the environment directly see those variables. | `Env` asks the process for each name as it's read. `.env` stays inside `Env` (`env.dotEnv()` lists it); libraries that call `Environment.variable` themselves don't see it. |
+| **Fixed in 0.95.102** (ADR 0367, `variable` is static). `Environment.variable(name)`'s result is tied to `name`'s region, though the text is static. | papercut | Returning a variable's value from a method that also takes `this`. | `Environment.variableOs(...)` (whose result is static), then `toUtf8()`. |
+| **Fixed in 0.95.102** (ADR 0368, Unicode 17). No Unicode character classes (letters, digits, `is_alphanumeric`). | papercut | dotenvy ends a `$NAME` at the first character that isn't alphanumeric in Unicode's sense. | ASCII letters and digits count, and so does any character beyond ASCII that isn't whitespace. Whitespace has its own small table. |
+| **Fixed in 0.95.102** (ADR 0365, and a note in the guide's testing page). An `async fn` test can't read a file (N0295); a plain `@test fn` can. | docs | `.env` tests. | Plain `@test fn`. |
+| **Fixed in 0.95.102.** The generated C gets `-Wmissing-braces` warnings from gcc (12 in this package's test build, more in httpserver's hello), though the README calls the C warning-clean. | docs | | None needed: the build succeeds. |
 
 ## httpserver (CeeSafe/httpserver)
 
@@ -65,7 +68,7 @@ Each is a blocker for the Laravel feature named.
 | SES client | mail through SES |
 | Template engine | views and mail templates. This package has a small step for the root view (`{{ }}` holes, `~`, calls, comments); MiniJinja's statements (`{% if %}`, `{% for %}`), filters and inheritance aren't there. |
 | Server-side rendering for Inertia | `INERTIA_SSR` (needs a Node process to render React) |
-| Regex | validation rules (`regex`), routing constraints |
+| **Done:** `regex` in CeeSafeLibs (ADR 0369). Regex | validation rules (`regex`), routing constraints |
 | Time zone database | `Carbon`-style dates in a zone, the scheduler's zones |
 | Command-line parser | `artisan`-style commands (`serve`, `migrate`, `make:*`) |
 | Validation | `validate!` and form requests |

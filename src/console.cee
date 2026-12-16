@@ -1,0 +1,928 @@
+// The `laravel` command line: the output a command writes, the arguments it is given, the commands an application
+// has, and the built-in ones. Laravel for Rust's `laravel::console`, with each command's arguments declared by a
+// signature, as Laravel's `$signature` is: `route:list {--json : Print the routes as JSON.} {--path= : ...}`.
+import json;
+import httpserver.RouteError;
+
+/// Where a command writes: lines and tables to stdout, messages to stderr. In a test (`Application.command`) both
+/// are kept for the test to read. Laravel for Rust's `Console`.
+public struct Output {
+    captured: bool;
+    out: String;
+    err: String;
+    marks: bool;
+
+    /// Output to the program's stdout and stderr. Messages are marked (● info, ◆ success, ▲ warning, ■ error) when
+    /// stderr is a terminal.
+    public fn terminal() -> Output => Output {
+        captured: false,
+        out: String.create(),
+        err: String.create(),
+        marks: Console.isTerminal(ConsoleStream.Error),
+    };
+
+    /// Output kept for a test to read, with plain messages.
+    public fn capturing() -> Output =>
+        Output { captured: true, out: String.create(), err: String.create(), marks: false };
+
+    /// Whether the output is kept rather than written: a test's.
+    public fn isCaptured(borrow this) -> bool => this.captured;
+
+    /// What was written to stdout, when captured.
+    public fn output(borrow this) -> StringView => this.out.view();
+
+    /// What was written to stderr, when captured.
+    public fn errorOutput(borrow this) -> StringView => this.err.view();
+
+    /// Writes a line to stdout, as given.
+    public fn line(borrow mut this, text: StringView) {
+        if (this.captured) {
+            let _ = this.out.append(text);
+            let _ = this.out.append("\n");
+        } else {
+            Console.writeLine(text);
+        }
+    }
+
+    /// Writes an empty line to stdout.
+    public fn newLine(borrow mut this) => this.line("");
+
+    /// An informational message on stderr.
+    public fn info(borrow mut this, text: StringView) => this.message("●", text);
+
+    /// A success message on stderr.
+    public fn success(borrow mut this, text: StringView) => this.message("◆", text);
+
+    /// A warning on stderr.
+    public fn warn(borrow mut this, text: StringView) => this.message("▲", text);
+
+    /// An error on stderr. Writing one doesn't fail the command: its exit code does.
+    public fn error(borrow mut this, text: StringView) => this.message("■", text);
+
+    /// Rows under headers, in columns two spaces apart, with no borders: what `route:list` prints.
+    public fn table(borrow mut this, headers: Slice<StringView>, rows: borrow Vector<Vector<String>>) {
+        var widths = Vector<usize>.create();
+        for (h in headers) {
+            if (widths.push(width(h)).isErr()) {
+                return;
+            }
+        }
+        for (r in 0..rows.length) {
+            let row = borrow rows[r];
+            for (c in 0..row.length) {
+                if (c < widths.length && width(row[c].view()) > widths[c]) {
+                    widths[c] = width(row[c].view());
+                }
+            }
+        }
+        var text = String.create();
+        if (tableRow(mut text, headers, widths.view()).isErr()) {
+            return;
+        }
+        this.line(text.view());
+        for (r in 0..rows.length) {
+            var cells = Vector<StringView>.create();
+            for (c in 0..rows[r].length) {
+                if (cells.push(rows[r][c].view()).isErr()) {
+                    return;
+                }
+            }
+            text.clear();
+            if (tableRow(mut text, cells.view(), widths.view()).isErr()) {
+                return;
+            }
+            this.line(text.view());
+        }
+    }
+
+    /// Writes buffered output to the terminal.
+    public fn flush(borrow mut this) {
+        if (!this.captured) {
+            Console.flush();
+        }
+    }
+
+    fn message(borrow mut this, marker: StringView, text: StringView) {
+        var line = String.create();
+        if (this.marks) {
+            if (line.append(marker).isErr()) {
+                return;
+            }
+            if (text.length > 0 && line.append(" ").isErr()) {
+                return;
+            }
+        }
+        if (line.append(text).isErr()) {
+            return;
+        }
+        if (this.captured) {
+            let _ = this.err.append(line.view());
+            let _ = this.err.append("\n");
+        } else {
+            Console.writeErrorLine(line.view());
+        }
+    }
+}
+
+/// How many characters `text` shows: its code points, which is right for the text a table holds.
+fn width(text: StringView) -> usize {
+    var n: usize = 0;
+    for (b in text.bytes()) {
+        if ((b & 0xC0) != 0x80) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn tableRow(text: borrow mut String, cells: Slice<StringView>, widths: Slice<usize>) -> Result<void, AllocError> {
+    for (c in 0..cells.length) {
+        text.append(cells[c])?;
+        if (c + 1 < cells.length && c < widths.length) {
+            var pad = widths[c] - width(cells[c]) + 2;
+            while (pad > 0) {
+                text.append(" ")?;
+                pad -= 1;
+            }
+        }
+    }
+    return Ok();
+}
+
+// ---- Signatures and input
+
+/// One argument or option a signature declares.
+struct Parameter {
+    name: String;
+    option: bool;
+    takesValue: bool;
+    required: bool;
+    fallback: String?;
+    description: String;
+}
+
+/// A command's name and parameters, read from its signature: `name {arg} {arg?} {arg=default} {--flag}
+/// {--option=} {--option=default}`, each optionally followed by ` : description`.
+public struct Signature {
+    command: String;
+    parameters: Vector<Parameter>;
+
+    /// The signature `text` declares.
+    public fn parse(text: StringView) -> Result<Signature, AllocError> {
+        let trimmed = text.trim();
+        var end: usize = 0;
+        let bytes = trimmed.bytes();
+        while (end < bytes.length && bytes[end] != 32 && bytes[end] != 123 && bytes[end] != 10 && bytes[end] != 9) {
+            end += 1;
+        }
+        var signature = Signature { command: String.from(trimmed[..end])?, parameters: Vector<Parameter>.create() };
+        var at = end;
+        while (at < bytes.length) {
+            if (bytes[at] != 123) {
+                at += 1;
+                continue;
+            }
+            var close = at + 1;
+            while (close < bytes.length && bytes[close] != 125) {
+                close += 1;
+            }
+            signature.parameters.push(parameterOf(trimmed[at + 1..close])?)?;
+            at = close + 1;
+        }
+        return Ok(signature);
+    }
+
+    /// The command's name: `route:list`.
+    public fn name(borrow this) -> StringView => this.command.view();
+}
+
+fn parameterOf(text: StringView) -> Result<Parameter, AllocError> {
+    var spec = text;
+    var description = "";
+    match (text.indexOf(" : ")) {
+        Some(i) => {
+            spec = text[..i];
+            description = text[i + 3..].trim();
+        }
+        null => {}
+    }
+    spec = spec.trim();
+    var option = false;
+    if (spec.startsWith("--")) {
+        option = true;
+        spec = spec[2..];
+    }
+    var takesValue = false;
+    var required = !option;
+    var fallback: String? = null;
+    match (spec.indexOf("=")) {
+        Some(i) => {
+            takesValue = true;
+            required = false;
+            let value = spec[i + 1..];
+            if (value.length > 0) {
+                fallback = Some(String.from(value)?);
+            }
+            spec = spec[..i];
+        }
+        null => {}
+    }
+    if (!option && spec.endsWith("?")) {
+        required = false;
+        spec = spec[..spec.length - 1];
+    }
+    if (!option) {
+        takesValue = true;
+    }
+    return Ok(Parameter {
+        name: String.from(spec.trim())?,
+        option: option,
+        takesValue: takesValue,
+        required: required,
+        fallback: fallback,
+        description: String.from(description)?,
+    });
+}
+
+/// One value the command was given.
+struct Given {
+    name: String;
+    value: String?;
+}
+
+/// What a command was given, by its signature's names: `input.argument("id")`, `input.option("path")`,
+/// `input.flag("json")`.
+public struct Input {
+    given: Vector<Given>;
+
+    /// An argument's value, or its default; null when an optional one was not given.
+    public fn argument(borrow this, name: StringView) -> StringView? => this.valueOf(name);
+
+    /// An option's value, or its default; null when it was not given and has none.
+    public fn option(borrow this, name: StringView) -> StringView? => this.valueOf(name);
+
+    /// Whether a flag (an option without a value) was given.
+    public fn flag(borrow this, name: StringView) -> bool {
+        for (i in 0..this.given.length) {
+            if (this.given[i].name.view() == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn valueOf(borrow this, name: StringView) -> StringView? {
+        for (i in 0..this.given.length) {
+            if (this.given[i].name.view() == name) {
+                match (borrow this.given[i].value) {
+                    Some(v) => { return Some(v.view()); }
+                    null => { return null; }
+                }
+            }
+        }
+        return null;
+    }
+}
+
+/// Why a command's arguments were refused: the message says what to change.
+public struct InputError {
+    text: String;
+
+    /// What was wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+}
+
+fn refusal(parts: Slice<StringView>) -> Result<Result<Input, InputError>, AllocError> {
+    var m = String.create();
+    for (p in parts) {
+        m.append(p)?;
+    }
+    return Ok(Err(InputError { text: m }));
+}
+
+/// `words` read against `signature`. `--help` is answered by the caller before this.
+fn inputOf(signature: borrow Signature, words: Slice<StringView>) -> Result<Result<Input, InputError>, AllocError> {
+    var input = Input { given: Vector<Given>.create() };
+    var positional: usize = 0;
+    var i: usize = 0;
+    while (i < words.length) {
+        let word = words[i];
+        if (word.startsWith("--") && word.length > 2) {
+            var name = word[2..];
+            var inline: StringView? = null;
+            match (name.indexOf("=")) {
+                Some(e) => {
+                    inline = Some(name[e + 1..]);
+                    name = name[..e];
+                }
+                null => {}
+            }
+            let p = optionNamed(signature, name) ?? {
+                return refusal(["the option `--", name, "` isn't accepted"][..]);
+            };
+            let parameter = borrow signature.parameters[p];
+            if (!parameter.takesValue) {
+                if (inline.isSome()) {
+                    return refusal(["the option `--", name, "` takes no value"][..]);
+                }
+                input.given.push(Given { name: String.from(name)?, value: null })?;
+            } else {
+                var value = "";
+                match (inline) {
+                    Some(v) => { value = v; }
+                    null => {
+                        if (i + 1 >= words.length || words[i + 1].startsWith("--")) {
+                            return refusal(["the option `--", name, "` needs a value"][..]);
+                        }
+                        i += 1;
+                        value = words[i];
+                    }
+                }
+                input.given.push(Given { name: String.from(name)?, value: Some(String.from(value)?) })?;
+            }
+        } else {
+            let p = argumentAt(signature, positional) ?? { return refusal(["unexpected argument `", word, "`"][..]); };
+            input.given.push(Given {
+                name: String.from(signature.parameters[p].name.view())?,
+                value: Some(String.from(word)?),
+            })?;
+            positional += 1;
+        }
+        i += 1;
+    }
+    for (p in 0..signature.parameters.length) {
+        let parameter = borrow signature.parameters[p];
+        if (input.flag(parameter.name.view())) {
+            continue;
+        }
+        if (parameter.required) {
+            return refusal(["the argument `", parameter.name.view(), "` is required"][..]);
+        }
+        match (borrow parameter.fallback) {
+            Some(v) => {
+                input.given.push(
+                    Given { name: String.from(parameter.name.view())?, value: Some(String.from(v.view())?) },
+                )?;
+            }
+            null => {}
+        }
+    }
+    return Ok(Ok(input));
+}
+
+fn optionNamed(signature: borrow Signature, name: StringView) -> usize? {
+    for (p in 0..signature.parameters.length) {
+        if (signature.parameters[p].option && signature.parameters[p].name.view() == name) {
+            return Some(p);
+        }
+    }
+    return null;
+}
+
+fn argumentAt(signature: borrow Signature, position: usize) -> usize? {
+    var n: usize = 0;
+    for (p in 0..signature.parameters.length) {
+        if (!signature.parameters[p].option) {
+            if (n == position) {
+                return Some(p);
+            }
+            n += 1;
+        }
+    }
+    return null;
+}
+
+/// `line` split into words at spaces and tabs; a word in double quotes keeps its spaces.
+public fn commandWords(line: StringView) -> Result<Vector<String>, AllocError> {
+    var words = Vector<String>.create();
+    var word = String.create();
+    var inWord = false;
+    var quoted = false;
+    for (b in line.bytes()) {
+        if (b == 34) {
+            quoted = !quoted;
+            inWord = true;
+        } else if (!quoted && (b == 32 || b == 9)) {
+            if (inWord) {
+                words.push(word)?;
+                word = String.create();
+                inWord = false;
+            }
+        } else {
+            word.appendUtf8([b][..])?;
+            inWord = true;
+        }
+    }
+    if (inWord) {
+        words.push(word)?;
+    }
+    return Ok(words);
+}
+
+// ---- Commands
+
+/// A command of the `laravel` program. Its signature names it and declares its arguments; `handle` does the work
+/// and returns the exit code: 0 for success. Laravel for Rust's `#[command]`.
+///
+/// ```
+/// struct Inspire {}
+///
+/// impl Command for Inspire {
+///     fn signature(borrow this) -> StringView => "inspire";
+///     fn description(borrow this) -> StringView => "Display an inspiring quote.";
+///     fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+///         out.line(Inspiring.quote());
+///         return 0;
+///     }
+/// }
+/// ```
+public interface Command {
+    fn signature(borrow this) -> StringView;
+    fn description(borrow this) -> StringView;
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32;
+}
+
+/// One registered command, with its signature read.
+struct Registered {
+    signature: Signature;
+    description: String;
+    command: Box<dyn Command>;
+}
+
+/// The commands an application has: `ApplicationBuilder.withCommands((commands) => { commands.add(Inspire {}); })`.
+public struct Commands {
+    list: Vector<Registered>;
+    failed: bool;
+
+    fn create() -> Commands => Commands { list: Vector<Registered>.create(), failed: false };
+
+    /// Adds `command`. A command named like an earlier one replaces it.
+    public fn add<C: Command>(borrow mut this, command: C) {
+        if (this.adding(command).isErr()) {
+            this.failed = true;
+        }
+    }
+
+    fn adding<C: Command>(borrow mut this, command: C) -> Result<void, AllocError> {
+        let signature = Signature.parse(command.signature())?;
+        let description = String.from(command.description())?;
+        let boxed: Box<dyn Command> = Box.create(command)?;
+        let entry = Registered { signature: signature, description: description, command: boxed };
+        for (i in 0..this.list.length) {
+            if (this.list[i].signature.command.view() == entry.signature.command.view()) {
+                this.list[i] = entry;
+                return Ok();
+            }
+        }
+        this.list.push(entry)?;
+        return Ok();
+    }
+
+    /// The number of commands.
+    public fn count(borrow this) -> usize => this.list.length;
+
+    /// Whether a command is named `name`.
+    public fn has(borrow this, name: StringView) -> bool => this.find(name).isSome();
+
+    fn find(borrow this, name: StringView) -> usize? {
+        for (i in 0..this.list.length) {
+            if (this.list[i].signature.command.view() == name) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+}
+
+/// What a command run in a test gave: its exit code and what it wrote. Laravel for Rust's `CommandResult`.
+public struct CommandResult {
+    public exitCode: i32;
+    public output: String;
+    public errorOutput: String;
+}
+
+/// The commands every application has, besides `serve`, which `Application.run` runs itself.
+fn builtIn(commands: borrow mut Commands) {
+    commands.add(ListCommand {});
+    commands.add(HelpCommand {});
+    commands.add(RouteListCommand {});
+    commands.add(ServeCommand {});
+}
+
+/// `serve`'s signature, so `list` and `help` show it, and its arguments are checked as any command's. In a test it
+/// answers as Laravel for Rust's does: serving needs the program.
+struct ServeCommand {}
+
+impl Command for ServeCommand {
+    fn signature(borrow this) -> StringView =>
+        "serve {--host= : The address to listen on, instead of the server configuration's.} {--port= : The port to listen on, instead of the server configuration's.}";
+
+    fn description(borrow this) -> StringView => "Serve the application.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        out.error(
+            "the `serve` command requires the application's binary; use HTTP requests to test the application in-process",
+        );
+        return 1;
+    }
+}
+
+struct ListCommand {}
+
+impl Command for ListCommand {
+    fn signature(borrow this) -> StringView => "list";
+
+    fn description(borrow this) -> StringView => "List the available commands.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        match (listing(app.commandList())) {
+            Ok(text) => { out.line(text.view()); }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+        return 0;
+    }
+}
+
+struct HelpCommand {}
+
+impl Command for HelpCommand {
+    fn signature(borrow this) -> StringView =>
+        "help {command? : The command to describe; omit it to list all commands.}";
+
+    fn description(borrow this) -> StringView => "Display help for a command.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let commands = app.commandList();
+        let name = input.argument("command") ?? {
+            match (listing(commands)) {
+                Ok(text) => { out.line(text.view()); }
+                Err(_) => {
+                    out.error("out of memory");
+                    return 1;
+                }
+            }
+            return 0;
+        };
+        let index = commands.find(name) ?? {
+            match (String.format($"unknown command `{name}`")) {
+                Ok(m) => { out.error(m.view()); }
+                Err(_) => { out.error("unknown command"); }
+            }
+            return 2;
+        };
+        match (commandHelp(borrow commands.list[index])) {
+            Ok(text) => { out.line(text.view()); }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+        return 0;
+    }
+}
+
+/// The text `list` prints: the version, the usage, and each command with its description, those with a
+/// namespace (`route:list`) under it, as Laravel's `list` does.
+fn listing(commands: borrow Commands) -> Result<String, AllocError> {
+    var order = Vector<usize>.create();
+    var widest: usize = 0;
+    for (i in 0..commands.list.length) {
+        order.push(i)?;
+        let w = width(commands.list[i].signature.command.view());
+        if (w > widest) {
+            widest = w;
+        }
+    }
+    order.sortStableBy(
+        (a, b) => compareNames(commands.list[*a].signature.command.view(), commands.list[*b].signature.command.view()),
+    );
+    var text = String.create();
+    text.append("Laravel Framework ")?;
+    text.append(VERSION)?;
+    text.append("\n\nUsage:\n  command [options] [arguments]\n\nAvailable commands:")?;
+    var current = "";
+    for (k in 0..order.length) {
+        let entry = borrow commands.list[order[k]];
+        let name = entry.signature.command.view();
+        let space = namespaceOf(name);
+        if (space != current) {
+            current = space;
+            text.append("\n ")?;
+            text.append(space)?;
+        }
+        text.append("\n  ")?;
+        text.append(name)?;
+        var pad = widest - width(name) + 2;
+        while (pad > 0) {
+            text.append(" ")?;
+            pad -= 1;
+        }
+        text.append(entry.description.view())?;
+    }
+    return Ok(text);
+}
+
+/// Commands without a namespace come first, then each namespace in order: `list` before `route:list`.
+fn compareNames(a: StringView, b: StringView) -> i32 {
+    let sa = namespaceOf(a);
+    let sb = namespaceOf(b);
+    if (sa.length == 0 && sb.length > 0) {
+        return -1;
+    }
+    if (sb.length == 0 && sa.length > 0) {
+        return 1;
+    }
+    return compareText(a, b);
+}
+
+fn compareText(a: StringView, b: StringView) -> i32 {
+    let x = a.bytes();
+    let y = b.bytes();
+    var i: usize = 0;
+    while (i < x.length && i < y.length) {
+        if (x[i] != y[i]) {
+            return if (x[i] < y[i]) -1 else 1;
+        }
+        i += 1;
+    }
+    if (x.length == y.length) {
+        return 0;
+    }
+    return if (x.length < y.length) -1 else 1;
+}
+
+fn namespaceOf(name: StringView) -> StringView {
+    match (name.indexOf(":")) {
+        Some(i) => { return name[..i]; }
+        null => { return ""; }
+    }
+}
+
+/// The text `help <command>` and `<command> --help` print.
+fn commandHelp(entry: borrow Registered) -> Result<String, AllocError> {
+    let s = borrow entry.signature;
+    var text = String.create();
+    text.append("Description:\n  ")?;
+    text.append(entry.description.view())?;
+    text.append("\n\nUsage:\n  ")?;
+    text.append(s.command.view())?;
+    var hasOptions = false;
+    var hasArguments = false;
+    var widest: usize = 10;
+    for (i in 0..s.parameters.length) {
+        let p = borrow s.parameters[i];
+        if (p.option) {
+            hasOptions = true;
+        } else {
+            hasArguments = true;
+        }
+        let w = labelWidth(p);
+        if (w > widest) {
+            widest = w;
+        }
+    }
+    text.append(" [options]")?;
+    for (i in 0..s.parameters.length) {
+        let p = borrow s.parameters[i];
+        if (!p.option) {
+            text.append(if (p.required) " <" else " [<")?;
+            text.append(p.name.view())?;
+            text.append(if (p.required) ">" else ">]")?;
+        }
+    }
+    if (hasArguments) {
+        text.append("\n\nArguments:")?;
+        for (i in 0..s.parameters.length) {
+            let p = borrow s.parameters[i];
+            if (!p.option) {
+                helpLine(mut text, p, widest)?;
+            }
+        }
+    }
+    text.append("\n\nOptions:")?;
+    if (hasOptions) {
+        for (i in 0..s.parameters.length) {
+            let p = borrow s.parameters[i];
+            if (p.option) {
+                helpLine(mut text, p, widest)?;
+            }
+        }
+    }
+    text.append("\n  -h, --help")?;
+    var pad = widest - 10 + 2;
+    while (pad > 0) {
+        text.append(" ")?;
+        pad -= 1;
+    }
+    text.append("Display help for the command.")?;
+    return Ok(text);
+}
+
+fn labelWidth(p: borrow Parameter) -> usize {
+    var w = width(p.name.view());
+    if (p.option) {
+        w += 6;
+        if (p.takesValue) {
+            w += 1 + width(p.name.view());
+        }
+    }
+    return w;
+}
+
+fn helpLine(text: borrow mut String, p: borrow Parameter, widest: usize) -> Result<void, AllocError> {
+    text.append("\n  ")?;
+    if (p.option) {
+        text.append("    --")?;
+        text.append(p.name.view())?;
+        if (p.takesValue) {
+            text.append("=")?;
+            for (b in p.name.view().bytes()) {
+                let upper = if (b >= 97 && b <= 122) b - 32 else if (b == 45) 95 else b;
+                text.appendUtf8([upper][..])?;
+            }
+        }
+    } else {
+        text.append(p.name.view())?;
+    }
+    var pad = widest - labelWidth(p) + 2;
+    while (pad > 0) {
+        text.append(" ")?;
+        pad -= 1;
+    }
+    text.append(p.description.view())?;
+    match (borrow p.fallback) {
+        Some(v) => {
+            text.append(" [default: \"")?;
+            text.append(v.view())?;
+            text.append("\"]")?;
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+// ---- route:list
+
+/// A route as `route:list` shows it. Laravel for Rust's `RouteInfo`.
+public struct RouteInfo {
+    /// The methods it answers, `HEAD` beside `GET`.
+    public methods: Vector<String>;
+    /// The URI pattern: `/api/version`.
+    public uri: String;
+    /// What handles it, as far as it is known: an Inertia page's component, the health page. A handler's type name
+    /// isn't available to the program (CEESAFE_GAPS.md), so other routes show `-`.
+    public handler: String;
+}
+
+struct RouteListCommand {}
+
+impl Command for RouteListCommand {
+    fn signature(borrow this) -> StringView =>
+        "route:list {--json : Print the routes as JSON.} {--handler= : Only include handlers containing this text.} {--path= : Only include URIs containing this text.} {--method= : Only include routes that answer this method.}";
+
+    fn description(borrow this) -> StringView => "List registered routes.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        match (routeList(app.routes(), input, out)) {
+            Ok() => { return 0; }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+    }
+}
+
+fn routeList(routes: Slice<RouteInfo>, input: borrow Input, out: borrow mut Output) -> Result<void, AllocError> {
+    var shown = Vector<usize>.create();
+    for (i in 0..routes.length) {
+        let route = borrow routes[i];
+        match (input.option("handler")) {
+            Some(text) => {
+                if (!route.handler.view().contains(text)) {
+                    continue;
+                }
+            }
+            null => {}
+        }
+        match (input.option("path")) {
+            Some(text) => {
+                if (!route.uri.view().contains(text)) {
+                    continue;
+                }
+            }
+            null => {}
+        }
+        match (input.option("method")) {
+            Some(method) => {
+                var answers = false;
+                for (m in 0..route.methods.length) {
+                    let candidate = route.methods[m].view();
+                    if (candidate.equalsIgnoreAsciiCase("ANY") || candidate.equalsIgnoreAsciiCase(method)) {
+                        answers = true;
+                    }
+                }
+                if (!answers) {
+                    continue;
+                }
+            }
+            null => {}
+        }
+        shown.push(i)?;
+    }
+    if (input.flag("json")) {
+        let json = routesJson(routes, shown.view()).ok() ?? { return Err(AllocError.OutOfMemory); };
+        out.line(StringView.fromUtf8(json.view()) ?? "[]");
+        return Ok();
+    }
+    if (shown.length == 0) {
+        out.info("No routes found.");
+        return Ok();
+    }
+    var rows = Vector<Vector<String>>.create();
+    for (k in 0..shown.length) {
+        let route = borrow routes[shown[k]];
+        var methods = String.create();
+        for (m in 0..route.methods.length) {
+            if (m > 0) {
+                methods.append("|")?;
+            }
+            methods.append(route.methods[m].view())?;
+        }
+        var row = Vector<String>.create();
+        row.push(methods)?;
+        row.push(String.from(route.uri.view())?)?;
+        row.push(String.from(route.handler.view())?)?;
+        rows.push(row)?;
+    }
+    out.table(["Method", "URI", "Handler"][..], rows);
+    return Ok();
+}
+
+fn routesJson(routes: Slice<RouteInfo>, shown: Slice<usize>) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.compact();
+    w.beginArray()?;
+    for (k in shown) {
+        let route = borrow routes[k];
+        w.beginObject()?;
+        w.key("methods")?;
+        w.beginArray()?;
+        for (m in 0..route.methods.length) {
+            w.string(route.methods[m].view())?;
+        }
+        w.endArray()?;
+        w.key("uri")?;
+        w.string(route.uri.view())?;
+        w.key("domain")?;
+        w.nullValue()?;
+        w.key("handler")?;
+        w.string(route.handler.view())?;
+        w.key("middleware")?;
+        w.beginArray()?;
+        w.endArray()?;
+        w.endObject()?;
+    }
+    w.endArray()?;
+    return w.finish();
+}
+
+// ---- Inspiring
+
+/// Inspiring quotes, each written as "The quote. - Its author": Laravel for Rust's `Inspiring`, which the
+/// skeleton's `inspire` command prints.
+public struct Inspiring {
+    /// A quote chosen at random.
+    public fn quote() -> StringView {
+        let i = Random.below(QUOTES.length as u64).ok() ?? 0;
+        return QUOTES[truncate<usize>(i)];
+    }
+
+    /// Every quote.
+    public fn quotes() -> Slice<static, StringView> => QUOTES[..];
+}
+
+static QUOTES: [StringView; 20] = [
+    "Act only according to that maxim whereby you can, at the same time, will that it should become a universal law. - Immanuel Kant",
+    "An unexamined life is not worth living. - Socrates",
+    "Be present above all else. - Naval Ravikant",
+    "Do what you can, with what you have, where you are. - Theodore Roosevelt",
+    "He who is contented is rich. - Laozi",
+    "I have not failed. I've just found 10,000 ways that won't work. - Thomas Edison",
+    "It always seems impossible until it is done. - Nelson Mandela",
+    "It is never too late to be what you might have been. - George Eliot",
+    "Knowing is not enough; we must apply. Being willing is not enough; we must do. - Leonardo da Vinci",
+    "Live as if you were to die tomorrow. Learn as if you were to live forever. - Mahatma Gandhi",
+    "Make it work, make it right, make it fast. - Kent Beck",
+    "No surplus words or unnecessary actions. - Marcus Aurelius",
+    "Nothing worth having comes easy. - Theodore Roosevelt",
+    "Simplicity is the ultimate sophistication. - Leonardo da Vinci",
+    "Smile, breathe, and go slowly. - Thich Nhat Hanh",
+    "The best way to predict the future is to invent it. - Alan Kay",
+    "The only way to do great work is to love what you do. - Steve Jobs",
+    "Very little is needed to make a happy life. - Marcus Aurelius",
+    "Waste no more time arguing what a good man should be, be one. - Marcus Aurelius",
+    "Well begun is half done. - Aristotle",
+];
