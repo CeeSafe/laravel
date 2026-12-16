@@ -25,6 +25,10 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | `import` and `internal` are reserved words, so they can't name a variable (`for (import in chunk.imports)`). | papercut | Vite's manifest has a field called `imports`. | Named `imported`. |
 | A whitespace-only line in a raw `"""` literal comes out empty. | papercut | Expected HTML in tests, where a template line rendered to spaces. | The test builds that line by hand. |
 | No interpolation in `AsyncConsole.writeLine` holes for a computed value; `{e.message()}` must go into a local first. | papercut | Log lines. | A local. |
+| `Environment` can read one variable but can't list them, and can't set one. | workaround | Laravel's `Env` holds the whole process environment, and `Application::run` exports `.env` into it so libraries that read the environment directly see those variables. | `Env` asks the process for each name as it's read. `.env` stays inside `Env` (`env.dotEnv()` lists it); libraries that call `Environment.variable` themselves don't see it. |
+| `Environment.variable(name)`'s result is tied to `name`'s region, though the text is static. | papercut | Returning a variable's value from a method that also takes `this`. | `Environment.variableOs(...)` (whose result is static), then `toUtf8()`. |
+| No Unicode character classes (letters, digits, `is_alphanumeric`). | papercut | dotenvy ends a `$NAME` at the first character that isn't alphanumeric in Unicode's sense. | ASCII letters and digits count, and so does any character beyond ASCII that isn't whitespace. Whitespace has its own small table. |
+| An `async fn` test can't read a file (N0295); a plain `@test fn` can. | docs | `.env` tests. | Plain `@test fn`. |
 | The generated C gets `-Wmissing-braces` warnings from gcc (12 in this package's test build, more in httpserver's hello), though the README calls the C warning-clean. | docs | | None needed: the build succeeds. |
 
 ## httpserver (CeeSafe/httpserver)
