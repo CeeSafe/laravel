@@ -1,0 +1,1741 @@
+// The scheduler: the tasks an application schedules, when each is due, and the `schedule:list`, `schedule:run` and
+// `schedule:work` commands. Laravel for Rust's `laravel::schedule` (crates/schedule/src/schedule).
+//
+// A task's frequency is a five-field cron expression, read with httpserver's `Cron`. As in Laravel for Rust, when
+// both day fields are restricted a day that fits either runs the task, and the day-of-month field may be `L`, the
+// last day of the month.
+//
+// Tasks run one after another in the program's process. Not ported: scheduled jobs (queues), `exec` and `shell`
+// tasks (the process module), the `before`, `after`, `onSuccess` and `onFailure` hooks and the scheduler's events,
+// `useCache`, `schedule:clear-cache` and `schedule:interrupt`. `withoutOverlapping` and `onOneServer` need cache
+// locks, so a task that asks for them stops the application from starting.
+import json;
+import httpserver.Cron;
+import httpserver.Zone;
+
+// ---- Time
+
+/// The parts of a civil time: the date and the time of day, in the proleptic Gregorian calendar.
+struct CivilTime {
+    year: i64;
+    month: u32;
+    day: u32;
+    weekday: u32;
+    hour: u32;
+    minute: u32;
+    second: u32;
+}
+
+/// The civil time `local` seconds after 1970-01-01T00:00 (Howard Hinnant's days-to-civil).
+fn civilOf(local: i64) -> CivilTime {
+    var days = local / 86400;
+    var second = local % 86400;
+    if (second < 0) {
+        second += 86400;
+        days -= 1;
+    }
+    let z = days + 719468;
+    let era = (if (z >= 0) z else z - 146096) / 146097;
+    let dayOfEra = z - era * 146097;
+    let yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365;
+    let dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
+    let marchMonth = (5 * dayOfYear + 2) / 153;
+    let day = dayOfYear - (153 * marchMonth + 2) / 5 + 1;
+    let month = if (marchMonth < 10) marchMonth + 3 else marchMonth - 9;
+    let year = yearOfEra + era * 400 + (if (month <= 2) 1 else 0);
+    var weekday = (days + 4) % 7; // 1970-01-01 was a Thursday
+    if (weekday < 0) {
+        weekday += 7;
+    }
+    return CivilTime {
+        year: year,
+        month: truncate<u32>(month),
+        day: truncate<u32>(day),
+        weekday: truncate<u32>(weekday),
+        hour: truncate<u32>(second / 3600),
+        minute: truncate<u32>(second % 3600 / 60),
+        second: truncate<u32>(second % 60),
+    };
+}
+
+/// The days from 1970-01-01 to `year`-`month`-`day` (Howard Hinnant's days-from-civil).
+fn daysFromCivil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if (month <= 2) year - 1 else year;
+    let era = (if (y >= 0) y else y - 399) / 400;
+    let yearOfEra = y - era * 400;
+    let m = month as i64;
+    let dayOfYear = (153 * (if (m > 2) m - 3 else m + 9) + 2) / 5 + (day as i64) - 1;
+    let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+    return era * 146097 + dayOfEra - 719468;
+}
+
+fn isLeapYear(year: i64) -> bool => year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+
+fn daysInMonth(year: i64, month: u32) -> u32 {
+    if (month == 2) {
+        return if (isLeapYear(year)) 29 else 28;
+    }
+    if (month == 4 || month == 6 || month == 9 || month == 11) {
+        return 30;
+    }
+    return 31;
+}
+
+/// The seconds to add to UTC at `t` in `zone`, as httpserver's `Cron` reads it.
+fn offsetOf(zone: Zone, t: i64) -> i64 => match (zone) {
+    Zone.Utc => 0,
+    Zone.Local => Clock.localOffset(UnixTime { seconds: t, nanoseconds: 0 }) as i64,
+    Zone.Fixed(seconds) => seconds as i64,
+};
+
+/// The digits of `text` as a number, or null if it is empty, has anything else, or is over `max`.
+fn digitsOf(text: StringView, max: u32) -> u32? {
+    if (text.length == 0 || text.length > 9) {
+        return null;
+    }
+    var n: u32 = 0;
+    for (b in text.bytes()) {
+        if (b < 48 || b > 57) {
+            return null;
+        }
+        n = n * 10 + (b - 48) as u32;
+    }
+    if (n > max) {
+        return null;
+    }
+    return Some(n);
+}
+
+/// The time an RFC 3339 timestamp names: `2026-10-05T09:05:47Z`, with optional fractions of a second and a `Z` or
+/// `+HH:MM` offset. Null if `text` is not one. Laravel for Rust's `"...".parse::<Timestamp>()`, for
+/// `app.travelTo(...)`.
+public fn timestamp(text: StringView) -> UnixTime? {
+    let b = text.bytes();
+    if (b.length < 20 || b[4] != 45 || b[7] != 45 || (b[10] != 84 && b[10] != 116 && b[10] != 32)) {
+        return null;
+    }
+    if (b[13] != 58 || b[16] != 58) {
+        return null;
+    }
+    let year = digitsOf(text[0..4], 9999) ?? { return null; };
+    let month = digitsOf(text[5..7], 12) ?? { return null; };
+    let day = digitsOf(text[8..10], 31) ?? { return null; };
+    let hour = digitsOf(text[11..13], 23) ?? { return null; };
+    let minute = digitsOf(text[14..16], 59) ?? { return null; };
+    let second = digitsOf(text[17..19], 59) ?? { return null; };
+    if (month == 0 || day == 0 || day > daysInMonth(year as i64, month)) {
+        return null;
+    }
+    var at: usize = 19;
+    var nanos: u32 = 0;
+    if (b[at] == 46) {
+        at += 1;
+        var digits: u32 = 0;
+        while (at < b.length && b[at] >= 48 && b[at] <= 57) {
+            if (digits < 9) {
+                nanos = nanos * 10 + (b[at] - 48) as u32;
+                digits += 1;
+            }
+            at += 1;
+        }
+        if (digits == 0) {
+            return null;
+        }
+        while (digits < 9) {
+            nanos *= 10;
+            digits += 1;
+        }
+    }
+    var offset: i64 = 0;
+    if (at < b.length && (b[at] == 90 || b[at] == 122)) {
+        at += 1;
+    } else if (at + 6 == b.length && (b[at] == 43 || b[at] == 45) && b[at + 3] == 58) {
+        let hours = digitsOf(text[at + 1..at + 3], 23) ?? { return null; };
+        let minutes = digitsOf(text[at + 4..at + 6], 59) ?? { return null; };
+        offset = (hours as i64) * 3600 + (minutes as i64) * 60;
+        if (b[at] == 45) {
+            offset = -offset;
+        }
+        at += 6;
+    } else {
+        return null;
+    }
+    if (at != b.length) {
+        return null;
+    }
+    let days = daysFromCivil(year as i64, month, day);
+    let seconds = days * 86400 + (hour as i64) * 3600 + (minute as i64) * 60 + (second as i64) - offset;
+    return Some(UnixTime { seconds: seconds, nanoseconds: nanos });
+}
+
+/// `t` in UTC as `2026-10-05 08:01:00`, as `schedule:list` shows it.
+fn dateTimeText(text: borrow mut String, t: i64) -> Result<void, AllocError> {
+    let c = civilOf(t);
+    let year = c.year;
+    let month = c.month;
+    let day = c.day;
+    let hour = c.hour;
+    let minute = c.minute;
+    let second = c.second;
+    text.append(String.format($"{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")?.view())?;
+    return Ok();
+}
+
+/// How long `nanos` took, as Laravel for Rust's console shows it: `0.4ms`, `1.25s`, `2m 5s`.
+fn elapsedText(text: borrow mut String, nanos: u64) -> Result<void, AllocError> {
+    let tenths = (nanos + 50000) / 100000;
+    if (tenths < 10000) {
+        let whole = tenths / 10;
+        let tenth = tenths % 10;
+        text.append(String.format($"{whole}.{tenth}ms")?.view())?;
+        return Ok();
+    }
+    let hundredths = (nanos + 5000000) / 10000000;
+    if (hundredths < 6000) {
+        let whole = hundredths / 100;
+        let part = hundredths % 100;
+        text.append(String.format($"{whole}.{part:02}s")?.view())?;
+        return Ok();
+    }
+    var seconds = nanos / 1000000000;
+    if (seconds < 60) {
+        seconds = 60;
+    }
+    let counts = [seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60, seconds % 60];
+    let units = ["d", "h", "m", "s"];
+    var largest: usize = 0;
+    while (largest < 3 && counts[largest] == 0) {
+        largest += 1;
+    }
+    let count = counts[largest];
+    let unit = units[largest];
+    text.append(String.format($"{count}{unit}")?.view())?;
+    if (largest < 3 && counts[largest + 1] > 0) {
+        let next = counts[largest + 1];
+        let nextUnit = units[largest + 1];
+        text.append(String.format($" {next}{nextUnit}")?.view())?;
+    }
+    return Ok();
+}
+
+// ---- Cron expressions
+
+/// One cron expression, and whether its day of the month is `L`.
+struct CronPart {
+    cron: Cron;
+    lastDay: bool;
+}
+
+/// A task's five fields as one or two cron expressions: two when both day fields are restricted, so that a day
+/// that fits either runs the task, as Laravel for Rust reads them. httpserver's `Cron` takes the union only when
+/// neither field starts with `*` (`*/2` and `MON` would need both), and has no `L`.
+struct Expression {
+    first: CronPart;
+    second: CronPart?;
+}
+
+fn cronPart(fields: Slice<String>, dayOfMonth: StringView, dayOfWeek: StringView) -> Result<CronPart?, AllocError> {
+    let lastDay = dayOfMonth == "L";
+    var text = String.create();
+    text.append(fields[0].view())?;
+    text.append(" ")?;
+    text.append(fields[1].view())?;
+    text.append(" ")?;
+    text.append(if (lastDay) "28-31" else dayOfMonth)?;
+    text.append(" ")?;
+    text.append(fields[3].view())?;
+    text.append(" ")?;
+    text.append(dayOfWeek)?;
+    let cron = Cron.parse(text.view()) ?? { return Ok(null); };
+    return Ok(Some(CronPart { cron: cron, lastDay: lastDay }));
+}
+
+/// The expression `fields` are, or null if they are not one: each field one word, with no `@` aliases.
+fn expressionOf(fields: Slice<String>) -> Result<Expression?, AllocError> {
+    for (f in fields) {
+        let v = f.view();
+        if (v.length == 0 || v.contains(" ") || v.contains("\t") || v.startsWith("@")) {
+            return Ok(null);
+        }
+    }
+    let dayOfMonth = fields[2].view();
+    let dayOfWeek = fields[4].view();
+    if (dayOfMonth != "*" && dayOfWeek != "*") {
+        let first = cronPart(fields, dayOfMonth, "*")? ?? { return Ok(null); };
+        let second = cronPart(fields, "*", dayOfWeek)? ?? { return Ok(null); };
+        return Ok(Some(Expression { first: first, second: Some(second) }));
+    }
+    let only = cronPart(fields, dayOfMonth, dayOfWeek)? ?? { return Ok(null); };
+    return Ok(Some(Expression { first: only, second: null }));
+}
+
+/// Whether `t`'s day on `zone`'s clock is the last of its month.
+fn onLastDay(t: i64, zone: Zone) -> bool {
+    let c = civilOf(t + offsetOf(zone, t));
+    return c.day == daysInMonth(c.year, c.month);
+}
+
+/// Whether `part` is due in the minute of `t`.
+fn partDue(part: borrow CronPart, t: i64, zone: Zone) -> bool =>
+    part.cron.due(t, zone) && (!part.lastDay || onLastDay(t, zone));
+
+/// The first minute after `after` in which `part` is due, within four years.
+fn partNext(part: borrow CronPart, after: i64, zone: Zone) -> i64? {
+    let limit = after + 4 * 366 * 86400;
+    var from = after;
+    loop {
+        let t = part.cron.next(from, zone) ?? { return null; };
+        if (t > limit) {
+            return null;
+        }
+        if (!part.lastDay || onLastDay(t, zone)) {
+            return Some(t);
+        }
+        // The rest of that day: the next minute it allows is on a later day.
+        let local = t + offsetOf(zone, t);
+        var second = local % 86400;
+        if (second < 0) {
+            second += 86400;
+        }
+        from = t - second + 86400 - 60;
+    }
+}
+
+impl Expression {
+    fn due(borrow this, t: i64, zone: Zone) -> bool {
+        if (partDue(borrow this.first, t, zone)) {
+            return true;
+        }
+        match (borrow this.second) {
+            Some(p) => { return partDue(p, t, zone); }
+            null => { return false; }
+        }
+    }
+
+    fn next(borrow this, after: i64, zone: Zone) -> i64? {
+        let first = partNext(borrow this.first, after, zone);
+        match (borrow this.second) {
+            Some(p) => {
+                match (partNext(p, after, zone)) {
+                    Some(s) => {
+                        match (first) {
+                            Some(f) => { return Some(if (f < s) f else s); }
+                            null => { return Some(s); }
+                        }
+                    }
+                    null => { return first; }
+                }
+            }
+            null => { return first; }
+        }
+    }
+}
+
+// ---- Tasks
+
+/// The day of the week, for `weeklyOn` and `days`. Laravel for Rust's `Weekday`.
+public enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+/// The day's number in a cron expression: Sunday is 0.
+fn sundayZeroOffset(day: Weekday) -> u32 => match (day) {
+    Weekday.Sunday => 0,
+    Weekday.Monday => 1,
+    Weekday.Tuesday => 2,
+    Weekday.Wednesday => 3,
+    Weekday.Thursday => 4,
+    Weekday.Friday => 5,
+    Weekday.Saturday => 6,
+};
+
+/// Why a scheduled callback failed: its message is shown under the task's name.
+public struct TaskError {
+    text: String;
+
+    /// A failure that says `message`.
+    public fn create(message: StringView) -> TaskError =>
+        TaskError { text: String.from(message).ok() ?? String.create() };
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+}
+
+/// What a task runs.
+enum Action {
+    /// A registered command, by its name; its arguments are the task's.
+    Command(String),
+    /// A function of the application.
+    Call(fn(borrow Application, borrow mut Output) -> Result<void, TaskError>),
+}
+
+/// A time window for `between` and `unlessBetween`: minutes after midnight, both ends included.
+struct Window {
+    start: u32;
+    end: u32;
+    inside: bool;
+}
+
+/// Where a command task's output goes.
+struct OutputFile {
+    path: String;
+    append: bool;
+}
+
+const MINUTE: usize = 0;
+const HOUR: usize = 1;
+const DAY_OF_MONTH: usize = 2;
+const MONTH: usize = 3;
+const DAY_OF_WEEK: usize = 4;
+
+/// One scheduled command or function. `Schedule.command` and `Schedule.call` return it, and its methods return it
+/// again, so the frequency and constraints chain: `schedule.command("inspire").hourly()`. A new task runs every
+/// minute until its frequency is set. Laravel for Rust's `Task`.
+///
+/// An invalid task (an unknown command, a time such as `25:00`, a cron expression that isn't one) stops the
+/// application from starting: `Application.run` reports it, and `invalidSchedule` returns it.
+public struct Task {
+    label: String;
+    given: String?;
+    fields: Vector<String>;
+    invalid: String?;
+    repeat: u32;
+    action: Action;
+    arguments: Vector<String>;
+    environmentNames: Vector<String>;
+    windows: Vector<Window>;
+    filters: Vector<fn(borrow Application) -> bool>;
+    skips: Vector<fn(borrow Application) -> bool>;
+    zone: Zone;
+    output: OutputFile?;
+    outOfMemory: bool;
+
+    fn create(description: String, action: Action) -> Result<Task, AllocError> {
+        var fields = Vector<String>.create();
+        for (k in 0..5) {
+            fields.push(String.from("*")?)?;
+        }
+        return Ok(Task {
+            label: description,
+            given: null,
+            fields: fields,
+            invalid: null,
+            repeat: 0,
+            action: action,
+            arguments: Vector<String>.create(),
+            environmentNames: Vector<String>.create(),
+            windows: Vector<Window>.create(),
+            filters: Vector<fn(borrow Application) -> bool>.create(),
+            skips: Vector<fn(borrow Application) -> bool>.create(),
+            zone: Zone.Utc,
+            output: null,
+            outOfMemory: false,
+        });
+    }
+
+    /// What `schedule:list` and `schedule:run` call the task: its name, else its command line, else `Closure`.
+    public fn description(borrow this) -> StringView => this.label.view();
+
+    /// The task's five-field cron expression: `0 * * * *`.
+    public fn expression(borrow this) -> Result<String, AllocError> {
+        var text = String.create();
+        for (i in 0..this.fields.length) {
+            if (i > 0) {
+                text.append(" ")?;
+            }
+            text.append(this.fields[i].view())?;
+        }
+        return Ok(text);
+    }
+
+    /// The seconds between the repeats of a sub-minute task (`everyTenSeconds`), or 0.
+    public fn repeatSeconds(borrow this) -> u32 => this.repeat;
+
+    /// Whether the task's frequency is due in the minute of `at`, on the task's clock. `schedule:run` also checks
+    /// its environments, and its `between`, `when` and `skip` constraints.
+    public fn isDue(borrow this, at: UnixTime) -> bool {
+        match (expressionOf(this.fields.view())) {
+            Ok(Some(e)) => { return e.due(at.seconds, this.zone); }
+            _ => { return false; }
+        }
+    }
+
+    /// When the task runs next after `at`: the start of the next minute it is due, or for a sub-minute task in a
+    /// minute it is due, its next repeat. Null if it has no occurrence within four years. Laravel for Rust's
+    /// `next_run`, which `schedule:list` shows.
+    public fn nextDue(borrow this, at: UnixTime) -> UnixTime? {
+        let e = match (expressionOf(this.fields.view())) {
+            Ok(Some(x)) => x,
+            _ => { return null; },
+        };
+        if (this.repeat > 0 && e.due(at.seconds, this.zone)) {
+            let seconds = this.repeat as i64;
+            var whole = at.seconds / seconds;
+            if (at.seconds % seconds < 0) {
+                whole -= 1;
+            }
+            return Some(UnixTime { seconds: (whole + 1) * seconds, nanoseconds: 0 });
+        }
+        let next = e.next(at.seconds, this.zone) ?? { return null; };
+        return Some(UnixTime { seconds: next, nanoseconds: 0 });
+    }
+
+    /// Name the task for `schedule:list` and `schedule:run`.
+    public fn name(borrow mut this, name: StringView) -> borrow mut(this) Task {
+        match (String.from(name)) {
+            Ok(n) => {
+                match (String.from(name)) {
+                    Ok(d) => {
+                        this.label = d;
+                        this.given = Some(n);
+                    }
+                    Err(_) => { this.outOfMemory = true; }
+                }
+            }
+            Err(_) => { this.outOfMemory = true; }
+        }
+        return this;
+    }
+
+    /// Add arguments to a command, passed exactly as given, after those of its command line. Arguments on a
+    /// callback stop the application from starting.
+    public fn args(borrow mut this, arguments: Slice<StringView>) -> borrow mut(this) Task {
+        for (a in arguments) {
+            match (String.from(a)) {
+                Ok(s) => {
+                    if (this.arguments.push(s).isErr()) {
+                        this.outOfMemory = true;
+                    }
+                }
+                Err(_) => { this.outOfMemory = true; }
+            }
+        }
+        return this;
+    }
+
+    /// Run only in these application environments (`APP_ENV`), such as `["production"]`. An empty list, the
+    /// default, runs the task in every environment.
+    public fn environments(borrow mut this, names: Slice<StringView>) -> borrow mut(this) Task {
+        this.environmentNames.clear();
+        for (n in names) {
+            match (String.from(n)) {
+                Ok(s) => {
+                    if (this.environmentNames.push(s).isErr()) {
+                        this.outOfMemory = true;
+                    }
+                }
+                Err(_) => { this.outOfMemory = true; }
+            }
+        }
+        return this;
+    }
+
+    /// Read the task's fields and times on `zone`'s clock instead of UTC's. Laravel for Rust reads every task in
+    /// UTC and has no such method; it stands for Laravel's `timezone(...)`, with httpserver's zones (UTC, the
+    /// system's, or a fixed offset), as there is no time zone database yet.
+    public fn timezone(borrow mut this, zone: Zone) -> borrow mut(this) Task {
+        this.zone = zone;
+        return this;
+    }
+
+    /// Finish this task before starting the tasks scheduled after it. Tasks here run one after another, so every
+    /// task blocks; the method is kept so that Laravel for Rust's schedules read the same.
+    public fn blocking(borrow mut this) -> borrow mut(this) Task => this;
+
+    /// Run only between two `HH:MM` times, both included. A window may cross midnight: `between("22:00",
+    /// "02:00")`. An invalid time stops the application from starting.
+    public fn between(borrow mut this, start: StringView, end: StringView) -> borrow mut(this) Task =>
+        this.window(start, end, true);
+
+    /// Skip runs between two `HH:MM` times, both included.
+    public fn unlessBetween(borrow mut this, start: StringView, end: StringView) -> borrow mut(this) Task =>
+        this.window(start, end, false);
+
+    fn window(borrow mut this, start: StringView, end: StringView, inside: bool) -> borrow mut(this) Task {
+        match (parseTime(start)) {
+            Ok(Ok(s)) => {
+                match (parseTime(end)) {
+                    Ok(Ok(e)) => {
+                        if (this.windows.push(Window { start: s, end: e, inside: inside }).isErr()) {
+                            this.outOfMemory = true;
+                        }
+                    }
+                    Ok(Err(message)) => { this.invalid = Some(message); }
+                    Err(_) => { this.outOfMemory = true; }
+                }
+            }
+            Ok(Err(message)) => { this.invalid = Some(message); }
+            Err(_) => { this.outOfMemory = true; }
+        }
+        return this;
+    }
+
+    /// Run the task only when `filter` returns true. Every `when` filter must pass.
+    public fn when(borrow mut this, filter: fn(borrow Application) -> bool) -> borrow mut(this) Task {
+        if (this.filters.push(filter).isErr()) {
+            this.outOfMemory = true;
+        }
+        return this;
+    }
+
+    /// Skip the task when `filter` returns true. `skip` filters are checked after every `when` filter.
+    public fn skip(borrow mut this, filter: fn(borrow Application) -> bool) -> borrow mut(this) Task {
+        if (this.skips.push(filter).isErr()) {
+            this.outOfMemory = true;
+        }
+        return this;
+    }
+
+    /// Write a command's output to a file (relative to the base path), replacing what it held. A callback has no
+    /// output of its own, so an output file on one stops the application from starting.
+    public fn sendOutputTo(borrow mut this, path: StringView) -> borrow mut(this) Task => this.outputTo(path, false);
+
+    /// Append a command's output to a file (relative to the base path).
+    public fn appendOutputTo(borrow mut this, path: StringView) -> borrow mut(this) Task => this.outputTo(path, true);
+
+    fn outputTo(borrow mut this, path: StringView, append: bool) -> borrow mut(this) Task {
+        match (String.from(path)) {
+            Ok(p) => { this.output = Some(OutputFile { path: p, append: append }); }
+            Err(_) => { this.outOfMemory = true; }
+        }
+        return this;
+    }
+
+    /// Laravel for Rust's `without_overlapping`: refused here, as it needs a cache store's locks, which this port
+    /// doesn't have yet. The application doesn't start.
+    public fn withoutOverlapping(borrow mut this) -> borrow mut(this) Task =>
+        this.refuse("`withoutOverlapping` needs a cache store's locks, which this port doesn't have yet");
+
+    /// Laravel for Rust's `on_one_runner` (Laravel's `onOneServer`): refused here, as it needs a shared cache
+    /// store. The application doesn't start.
+    public fn onOneServer(borrow mut this) -> borrow mut(this) Task =>
+        this.refuse("`onOneServer` needs a shared cache store, which this port doesn't have yet");
+
+    fn refuse(borrow mut this, reason: StringView) -> borrow mut(this) Task {
+        match (String.from(reason)) {
+            Ok(r) => { this.invalid = Some(r); }
+            Err(_) => { this.outOfMemory = true; }
+        }
+        return this;
+    }
+
+    // ---- Frequencies (frequencies.rs)
+
+    /// Replace the task's schedule with a five-field cron expression. When both the day-of-month and day-of-week
+    /// fields are restricted, a day that fits either runs the task. Fields take lists, ranges, steps, month and
+    /// weekday names, and `L` (alone) for the day of the month, but not `W`, `#` or aliases such as `@daily`.
+    public fn cron(borrow mut this, expression: StringView) -> borrow mut(this) Task {
+        var words = Vector<StringView>.create();
+        var at: usize = 0;
+        let b = expression.bytes();
+        while (at < b.length) {
+            while (at < b.length && isWordBreak(b[at])) {
+                at += 1;
+            }
+            var end = at;
+            while (end < b.length && !isWordBreak(b[end])) {
+                end += 1;
+            }
+            if (end > at && words.push(expression[at..end]).isErr()) {
+                this.outOfMemory = true;
+                return this;
+            }
+            at = end;
+        }
+        if (words.length != 5) {
+            return this.refuse("cron expressions must contain exactly five fields");
+        }
+        for (i in 0..5) {
+            this.setField(i, words[i]);
+        }
+        return this;
+    }
+
+    /// Run every minute.
+    public fn everyMinute(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "*");
+
+    /// Repeat every second within each minute the task is due.
+    public fn everySecond(borrow mut this) -> borrow mut(this) Task => this.repeatEvery(1);
+
+    /// Repeat every two seconds within each minute the task is due.
+    public fn everyTwoSeconds(borrow mut this) -> borrow mut(this) Task => this.repeatEvery(2);
+
+    /// Repeat every five seconds within each minute the task is due.
+    public fn everyFiveSeconds(borrow mut this) -> borrow mut(this) Task => this.repeatEvery(5);
+
+    /// Repeat every ten seconds within each minute the task is due.
+    public fn everyTenSeconds(borrow mut this) -> borrow mut(this) Task => this.repeatEvery(10);
+
+    /// Repeat every fifteen seconds within each minute the task is due.
+    public fn everyFifteenSeconds(borrow mut this) -> borrow mut(this) Task => this.repeatEvery(15);
+
+    /// Repeat every twenty seconds within each minute the task is due.
+    public fn everyTwentySeconds(borrow mut this) -> borrow mut(this) Task => this.repeatEvery(20);
+
+    /// Repeat every thirty seconds within each minute the task is due.
+    public fn everyThirtySeconds(borrow mut this) -> borrow mut(this) Task => this.repeatEvery(30);
+
+    fn repeatEvery(borrow mut this, seconds: u32) -> borrow mut(this) Task {
+        this.repeat = seconds;
+        return this.everyMinute();
+    }
+
+    /// Run every two minutes, starting at minute zero.
+    public fn everyTwoMinutes(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "*/2");
+
+    /// Run every three minutes, starting at minute zero.
+    public fn everyThreeMinutes(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "*/3");
+
+    /// Run every four minutes, starting at minute zero.
+    public fn everyFourMinutes(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "*/4");
+
+    /// Run every five minutes, starting at minute zero.
+    public fn everyFiveMinutes(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "*/5");
+
+    /// Run every ten minutes, starting at minute zero.
+    public fn everyTenMinutes(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "*/10");
+
+    /// Run every fifteen minutes, starting at minute zero.
+    public fn everyFifteenMinutes(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "*/15");
+
+    /// Run every thirty minutes, starting at minute zero.
+    public fn everyThirtyMinutes(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "*/30");
+
+    /// Restrict the day-of-week field to Monday through Friday.
+    public fn weekdays(borrow mut this) -> borrow mut(this) Task => this.field(DAY_OF_WEEK, "1-5");
+
+    /// Restrict the day-of-week field to Saturday and Sunday.
+    public fn weekends(borrow mut this) -> borrow mut(this) Task => this.field(DAY_OF_WEEK, "0,6");
+
+    /// Restrict the day-of-week field to Sunday.
+    public fn sundays(borrow mut this) -> borrow mut(this) Task => this.field(DAY_OF_WEEK, "0");
+
+    /// Restrict the day-of-week field to Monday.
+    public fn mondays(borrow mut this) -> borrow mut(this) Task => this.field(DAY_OF_WEEK, "1");
+
+    /// Restrict the day-of-week field to Tuesday.
+    public fn tuesdays(borrow mut this) -> borrow mut(this) Task => this.field(DAY_OF_WEEK, "2");
+
+    /// Restrict the day-of-week field to Wednesday.
+    public fn wednesdays(borrow mut this) -> borrow mut(this) Task => this.field(DAY_OF_WEEK, "3");
+
+    /// Restrict the day-of-week field to Thursday.
+    public fn thursdays(borrow mut this) -> borrow mut(this) Task => this.field(DAY_OF_WEEK, "4");
+
+    /// Restrict the day-of-week field to Friday.
+    public fn fridays(borrow mut this) -> borrow mut(this) Task => this.field(DAY_OF_WEEK, "5");
+
+    /// Restrict the day-of-week field to Saturday.
+    public fn saturdays(borrow mut this) -> borrow mut(this) Task => this.field(DAY_OF_WEEK, "6");
+
+    /// Run at the start of every hour.
+    public fn hourly(borrow mut this) -> borrow mut(this) Task => this.hourlyAt(0);
+
+    /// Run every hour at this minute, from 0 to 59.
+    public fn hourlyAt(borrow mut this, minute: u32) -> borrow mut(this) Task {
+        this.numberField(MINUTE, minute);
+        return this.field(HOUR, "*");
+    }
+
+    /// Run every two hours, at minute zero.
+    public fn everyTwoHours(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "0").field(HOUR, "*/2");
+
+    /// Run every three hours, at minute zero.
+    public fn everyThreeHours(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "0").field(HOUR, "*/3");
+
+    /// Run every four hours, at minute zero.
+    public fn everyFourHours(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "0").field(HOUR, "*/4");
+
+    /// Run every six hours, at minute zero.
+    public fn everySixHours(borrow mut this) -> borrow mut(this) Task => this.field(MINUTE, "0").field(HOUR, "*/6");
+
+    /// Run every day at midnight.
+    public fn daily(borrow mut this) -> borrow mut(this) Task => this.dailyAt("00:00");
+
+    /// Run every day at an `HH:MM` time.
+    public fn dailyAt(borrow mut this, time: StringView) -> borrow mut(this) Task => this.at(time);
+
+    /// Run at an `HH:MM` time, keeping the expression's day and month fields. An invalid time stops the application
+    /// from starting.
+    public fn at(borrow mut this, time: StringView) -> borrow mut(this) Task {
+        match (parseTime(time)) {
+            Ok(Ok(minutes)) => {
+                this.numberField(MINUTE, minutes % 60);
+                this.numberField(HOUR, minutes / 60);
+            }
+            Ok(Err(message)) => { this.invalid = Some(message); }
+            Err(_) => { this.outOfMemory = true; }
+        }
+        return this;
+    }
+
+    /// Run at two hours each day, from 0 to 23, at minute zero.
+    public fn twiceDaily(borrow mut this, first: u32, second: u32) -> borrow mut(this) Task =>
+        this.twiceDailyAt(first, second, 0);
+
+    /// Run at two hours each day, from 0 to 23, at the given minute, from 0 to 59.
+    public fn twiceDailyAt(borrow mut this, first: u32, second: u32, minute: u32) -> borrow mut(this) Task {
+        this.numberField(MINUTE, minute);
+        match (String.format($"{first},{second}")) {
+            Ok(text) => { this.setField(HOUR, text.view()); }
+            Err(_) => { this.outOfMemory = true; }
+        }
+        return this;
+    }
+
+    /// Run every Sunday at midnight.
+    public fn weekly(borrow mut this) -> borrow mut(this) Task => this.daily().sundays();
+
+    /// Run weekly on `day`, at an `HH:MM` time: `weeklyOn(Weekday.Monday, "08:00")`.
+    public fn weeklyOn(borrow mut this, day: Weekday, time: StringView) -> borrow mut(this) Task =>
+        this.days([day][..]).at(time);
+
+    /// Replace the day-of-week field with `days`: `days([Weekday.Sunday, Weekday.Wednesday][..])`.
+    public fn days(borrow mut this, days: Slice<Weekday>) -> borrow mut(this) Task {
+        var text = String.create();
+        for (i in 0..days.length) {
+            let n = sundayZeroOffset(days[i]);
+            if (i > 0 && text.append(",").isErr()) {
+                this.outOfMemory = true;
+            }
+            match (String.format($"{n}")) {
+                Ok(t) => {
+                    if (text.append(t.view()).isErr()) {
+                        this.outOfMemory = true;
+                    }
+                }
+                Err(_) => { this.outOfMemory = true; }
+            }
+        }
+        this.setField(DAY_OF_WEEK, text.view());
+        return this;
+    }
+
+    /// Run on the first day of each month at midnight.
+    public fn monthly(borrow mut this) -> borrow mut(this) Task => this.monthlyOn(1, "00:00");
+
+    /// Run monthly on a day from 1 to 31, at an `HH:MM` time.
+    public fn monthlyOn(borrow mut this, day: u32, time: StringView) -> borrow mut(this) Task {
+        this.numberField(DAY_OF_MONTH, day);
+        return this.at(time);
+    }
+
+    /// Run at midnight on the given days of each month, from 1 to 31. Chain `at` for another time.
+    public fn daysOfMonth(borrow mut this, days: Slice<u32>) -> borrow mut(this) Task {
+        this.daily();
+        var text = String.create();
+        for (i in 0..days.length) {
+            let n = days[i];
+            if (i > 0 && text.append(",").isErr()) {
+                this.outOfMemory = true;
+            }
+            match (String.format($"{n}")) {
+                Ok(t) => {
+                    if (text.append(t.view()).isErr()) {
+                        this.outOfMemory = true;
+                    }
+                }
+                Err(_) => { this.outOfMemory = true; }
+            }
+        }
+        this.setField(DAY_OF_MONTH, text.view());
+        return this;
+    }
+
+    /// Run on two days of each month, at an `HH:MM` time.
+    public fn twiceMonthly(borrow mut this, first: u32, second: u32, time: StringView) -> borrow mut(this) Task =>
+        this.daysOfMonth([first, second][..]).at(time);
+
+    /// Run on the last day of each month, at an `HH:MM` time.
+    public fn lastDayOfMonth(borrow mut this, time: StringView) -> borrow mut(this) Task =>
+        this.field(DAY_OF_MONTH, "L").at(time);
+
+    /// Run on the first day of January, April, July and October, at midnight.
+    public fn quarterly(borrow mut this) -> borrow mut(this) Task => this.quarterlyOn(1, "00:00");
+
+    /// Run on a day of January, April, July and October, at an `HH:MM` time.
+    public fn quarterlyOn(borrow mut this, day: u32, time: StringView) -> borrow mut(this) Task =>
+        this.monthlyOn(day, time).field(MONTH, "1,4,7,10");
+
+    /// Run on January 1st at midnight.
+    public fn yearly(borrow mut this) -> borrow mut(this) Task => this.yearlyOn(1, 1, "00:00");
+
+    /// Run yearly on a month from 1 to 12 and a day from 1 to 31, at an `HH:MM` time.
+    public fn yearlyOn(borrow mut this, month: u32, day: u32, time: StringView) -> borrow mut(this) Task {
+        this.monthlyOn(day, time);
+        this.numberField(MONTH, month);
+        return this;
+    }
+
+    fn field(borrow mut this, index: usize, value: StringView) -> borrow mut(this) Task {
+        this.setField(index, value);
+        return this;
+    }
+
+    fn setField(borrow mut this, index: usize, value: StringView) {
+        match (String.from(value)) {
+            Ok(v) => { this.fields[index] = v; }
+            Err(_) => { this.outOfMemory = true; }
+        }
+    }
+
+    fn numberField(borrow mut this, index: usize, value: u32) {
+        match (String.format($"{value}")) {
+            Ok(v) => { this.fields[index] = v; }
+            Err(_) => { this.outOfMemory = true; }
+        }
+    }
+
+    // ---- Running
+
+    /// Whether the task runs in the environment `env` (`APP_ENV`).
+    fn runsIn(borrow this, env: StringView) -> bool {
+        if (this.environmentNames.length == 0) {
+            return true;
+        }
+        for (i in 0..this.environmentNames.length) {
+            if (this.environmentNames[i].view() == env) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether the task's windows and filters let it run in the minute of `minute`.
+    fn filtersPass(borrow this, app: borrow Application, minute: i64) -> bool {
+        let local = minute + offsetOf(this.zone, minute);
+        let c = civilOf(local);
+        let time = c.hour * 60 + c.minute;
+        for (i in 0..this.windows.length) {
+            let w = borrow this.windows[i];
+            let within = if (w.start <= w.end) w.start <= time && time <= w.end else time >= w.start || time <= w.end;
+            if (within != w.inside) {
+                return false;
+            }
+        }
+        for (i in 0..this.filters.length) {
+            let f = this.filters[i];
+            if (!f(app)) {
+                return false;
+            }
+        }
+        for (i in 0..this.skips.length) {
+            let f = this.skips[i];
+            if (f(app)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// The command line `schedule:list --json` shows: `app inspire 'arg'`, or null for a callback.
+    fn commandLine(borrow this) -> Result<String?, AllocError> {
+        let name = match (borrow this.action) {
+            Action.Command(n) => n.view(),
+            Action.Call(_) => { return Ok(null); },
+        };
+        var text = String.from("app ")?;
+        text.append(name)?;
+        for (i in 0..this.arguments.length) {
+            text.append(" '")?;
+            for (b in this.arguments[i].view().bytes()) {
+                if (b == 39) {
+                    text.append("'\\''")?;
+                } else {
+                    text.appendUtf8([b][..])?;
+                }
+            }
+            text.append("'")?;
+        }
+        return Ok(Some(text));
+    }
+
+    /// Why the task can't run, or null: what `create` reports for it.
+    fn problem(borrow this, commands: borrow Commands) -> Result<String?, AllocError> {
+        if (this.outOfMemory) {
+            return Err(AllocError.OutOfMemory);
+        }
+        match (borrow this.invalid) {
+            Some(m) => { return Ok(Some(String.from(m.view())?)); }
+            null => {}
+        }
+        match (borrow this.action) {
+            Action.Call(_) => {
+                if (this.arguments.length > 0) {
+                    return Ok(Some(String.from("`args` is only supported for application commands")?));
+                }
+                if (this.output.isSome()) {
+                    return Ok(Some(
+                        String.from(
+                            "output files are only supported for commands; callbacks write to the scheduler's output",
+                        )?,
+                    ));
+                }
+            }
+            Action.Command(name) => {
+                let n = name.view();
+                if (!commands.has(n)) {
+                    return Ok(Some(String.format($"application command `{n}` isn't registered")?));
+                }
+                if (n == "schedule:run" ||
+                    n == "schedule:work" || n == "schedule:list" || n == "schedule:clear-cache" ||
+                    n == "schedule:interrupt") {
+                    return Ok(Some(String.from("scheduler commands can't schedule themselves")?));
+                }
+            }
+        }
+        match (expressionOf(this.fields.view())?) {
+            Some(_) => {}
+            null => {
+                let e = this.expression()?;
+                let shown = e.view();
+                return Ok(Some(String.format($"`{shown}` isn't a valid cron expression")?));
+            }
+        }
+        return Ok(null);
+    }
+}
+
+fn isWordBreak(b: u8) -> bool => b == 32 || b == 9 || b == 10 || b == 13;
+
+/// The minutes after midnight an `HH:MM` time names, or why it doesn't name one.
+fn parseTime(value: StringView) -> Result<Result<u32, String>, AllocError> {
+    let colon = value.indexOf(":") ?? {
+        return Ok(Err(String.format($"invalid time `{value}`; expected `HH:MM`")?));
+    };
+    let hour = digitsOf(value[..colon], 99) ?? { return Ok(Err(String.format($"invalid hour in `{value}`")?)); };
+    let minute = digitsOf(value[colon + 1..], 99) ?? {
+        return Ok(Err(String.format($"invalid minute in `{value}`")?));
+    };
+    if (hour > 23) {
+        return Ok(Err(String.format($"invalid time `{value}`: the hour must be from 0 to 23")?));
+    }
+    if (minute > 59) {
+        return Ok(Err(String.format($"invalid time `{value}`: the minute must be from 0 to 59")?));
+    }
+    return Ok(Ok(hour * 60 + minute));
+}
+
+/// `line` split into words as a POSIX shell splits them, without expansions: single quotes keep everything,
+/// double quotes keep everything but `\` before `$`, `` ` ``, `"`, `\` and a newline, `\` outside quotes keeps the
+/// next character, and a word that starts with `#` starts a comment. Null for an unmatched quote or escape. The
+/// `shlex` crate's `split`, which Laravel for Rust uses.
+fn shellWords(line: StringView) -> Result<Vector<String>?, AllocError> {
+    var words = Vector<String>.create();
+    var word = String.create();
+    var inWord = false;
+    let b = line.bytes();
+    var i: usize = 0;
+    while (i < b.length) {
+        let c = b[i];
+        if (isWordBreak(c)) {
+            if (inWord) {
+                words.push(word)?;
+                word = String.create();
+                inWord = false;
+            }
+            i += 1;
+        } else if (c == 35 && !inWord) {
+            while (i < b.length && b[i] != 10) {
+                i += 1;
+            }
+        } else if (c == 92) {
+            if (i + 1 >= b.length) {
+                return Ok(null);
+            }
+            if (b[i + 1] != 10) {
+                word.appendUtf8(b[i + 1..i + 2])?;
+                inWord = true;
+            }
+            i += 2;
+        } else if (c == 39) {
+            i += 1;
+            while (i < b.length && b[i] != 39) {
+                word.appendUtf8(b[i..i + 1])?;
+                i += 1;
+            }
+            if (i >= b.length) {
+                return Ok(null);
+            }
+            inWord = true;
+            i += 1;
+        } else if (c == 34) {
+            i += 1;
+            while (i < b.length && b[i] != 34) {
+                if (b[i] == 92) {
+                    if (i + 1 >= b.length) {
+                        return Ok(null);
+                    }
+                    let n = b[i + 1];
+                    if (n == 36 || n == 96 || n == 34 || n == 92) {
+                        word.appendUtf8(b[i + 1..i + 2])?;
+                    } else if (n != 10) {
+                        word.appendUtf8(b[i..i + 2])?;
+                    }
+                    i += 2;
+                } else {
+                    word.appendUtf8(b[i..i + 1])?;
+                    i += 1;
+                }
+            }
+            if (i >= b.length) {
+                return Ok(null);
+            }
+            inWord = true;
+            i += 1;
+        } else {
+            word.appendUtf8(b[i..i + 1])?;
+            inWord = true;
+            i += 1;
+        }
+    }
+    if (inWord) {
+        words.push(word)?;
+    }
+    return Ok(Some(words));
+}
+
+// ---- Schedule
+
+/// The tasks an application schedules, in the order it schedules them: `ApplicationBuilder.withSchedule((schedule)
+/// => { schedule.command("inspire").hourly(); })`. Each call adds a new task, so the same command may be scheduled
+/// twice with different options. A new task runs every minute until its frequency is set. Laravel for Rust's
+/// `Schedule`.
+///
+/// In production, run the program's `schedule:run` every minute (a cron entry `* * * * * app schedule:run`), or
+/// `schedule:work`, which runs it every minute itself.
+public struct Schedule {
+    list: Vector<Task>;
+    /// What a task added when memory ran out is: the methods still have a task to chain on.
+    spare: Task;
+    failed: bool;
+
+    fn create() -> Result<Schedule, AllocError> => Ok(Schedule {
+        list: Vector<Task>.create(),
+        spare: Task.create(String.create(), Action.Command(String.create()))?,
+        failed: false,
+    });
+
+    /// Schedule one of the application's registered commands by its command line: `schedule.command("emails:send
+    /// Taylor --force")`. The line is split into words as a POSIX shell splits them; the first names the command
+    /// and the rest are its arguments, before any `args`. The task's description is the line, trimmed.
+    ///
+    /// `schedule:run` runs the command in the program's own process, as Laravel for Rust's tests do (it starts a
+    /// new process of the program otherwise). Its output is discarded unless `sendOutputTo` or `appendOutputTo`
+    /// keeps it; in a terminal, what it writes to stderr is shown. The application doesn't start
+    /// if the line is empty, has an unmatched quote or escape, names an unregistered command, or names one of the
+    /// scheduler's own `schedule:*` commands.
+    public fn command(borrow mut this, line: StringView) -> borrow mut(this) Task {
+        match (this.adding(line)) {
+            Ok(i) => { return borrow mut this.list[i]; }
+            Err(_) => {
+                this.failed = true;
+                return borrow mut this.spare;
+            }
+        }
+    }
+
+    fn adding(borrow mut this, line: StringView) -> Result<usize, AllocError> {
+        let trimmed = line.trim();
+        let words = shellWords(trimmed)?;
+        var name = String.create();
+        var arguments = Vector<String>.create();
+        var invalid: String? = null;
+        match (words) {
+            Some(list) => {
+                if (list.length == 0) {
+                    invalid = Some(String.from("the command line is empty")?);
+                }
+                var first = true;
+                var owned = list;
+                for (w in owned.drain()) {
+                    if (first) {
+                        name = w;
+                        first = false;
+                    } else {
+                        arguments.push(w)?;
+                    }
+                }
+            }
+            null => { invalid = Some(String.from("the command line has an unmatched quote or escape")?); }
+        }
+        var task = Task.create(String.from(trimmed)?, Action.Command(name))?;
+        task.arguments = arguments;
+        task.invalid = invalid;
+        this.list.push(task)?;
+        return Ok(this.list.length - 1);
+    }
+
+    /// Schedule a function of the application. It writes to `schedule:run`'s output, and returns an error to fail
+    /// the task. `schedule:list` shows it as `Closure`, so name it: `schedule.call(prune).name("prune").daily()`.
+    ///
+    /// Laravel for Rust's `call` takes an async closure that may take injected services; this takes a function
+    /// that runs to the end (a named function or a closure that captures nothing).
+    public fn call(
+        borrow mut this,
+        callback: fn(borrow Application, borrow mut Output) -> Result<void, TaskError>,
+    ) -> borrow mut(this) Task {
+        match (this.addingCall(callback)) {
+            Ok(i) => { return borrow mut this.list[i]; }
+            Err(_) => {
+                this.failed = true;
+                return borrow mut this.spare;
+            }
+        }
+    }
+
+    fn addingCall(
+        borrow mut this,
+        callback: fn(borrow Application, borrow mut Output) -> Result<void, TaskError>,
+    ) -> Result<usize, AllocError> {
+        this.list.push(Task.create(String.from("Closure")?, Action.Call(callback))?)?;
+        return Ok(this.list.length - 1);
+    }
+
+    /// The tasks, in the order they were scheduled.
+    public fn tasks(borrow this) -> Slice<Task> => this.list.view();
+
+    /// The first problem with a task, as `the application's schedule is invalid: scheduled task `x`: ...`, or
+    /// null.
+    fn problem(borrow this, commands: borrow Commands) -> Result<String?, AllocError> {
+        if (this.failed) {
+            return Err(AllocError.OutOfMemory);
+        }
+        for (i in 0..this.list.length) {
+            let task = borrow this.list[i];
+            match (task.problem(commands)?) {
+                Some(p) => {
+                    let d = task.label.view();
+                    let why = p.view();
+                    return Ok(
+                        Some(String.format($"the application's schedule is invalid: scheduled task `{d}`: {why}")?),
+                    );
+                }
+                null => {}
+            }
+        }
+        return Ok(null);
+    }
+}
+
+// ---- Commands (commands.rs)
+
+/// The scheduler's commands.
+fn scheduleCommands(commands: borrow mut Commands) {
+    commands.add(ScheduleRunCommand {});
+    commands.add(ScheduleListCommand {});
+    commands.add(ScheduleWorkCommand {});
+}
+
+/// When the schedule is invalid, says so and returns true: the application would not have started.
+fn refusedSchedule(app: borrow Application, out: borrow mut Output) -> bool {
+    match (app.invalidSchedule()) {
+        Some(m) => {
+            out.error(m);
+            return true;
+        }
+        null => { return false; }
+    }
+}
+
+struct ScheduleRunCommand {}
+
+impl Command for ScheduleRunCommand {
+    fn signature(borrow this) -> StringView =>
+        "schedule:run {--silent-when-idle : Say nothing when no task is due, as `schedule:work` runs it every minute.}";
+
+    fn description(borrow this) -> StringView => "Run due scheduled tasks.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedSchedule(app, out)) {
+            return 1;
+        }
+        match (runSchedule(app, input.flag("silent-when-idle"), out)) {
+            Ok(failed) => { return if (failed) 1 else 0; }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+    }
+}
+
+/// `schedule:run`: starts every task due in the current minute, in order, then the repeats of the sub-minute ones
+/// until the minute ends. Whether a task failed.
+fn runSchedule(app: borrow Application, silent: bool, out: borrow mut Output) -> Result<bool, AllocError> {
+    let tasks = app.schedule().tasks();
+    let started = app.now();
+    let minute = started.seconds;
+    let env = app.config().app.envName.view();
+    var due = Vector<usize>.create();
+    var hasRepeats = false;
+    for (i in 0..tasks.length) {
+        if (tasks[i].runsIn(env) && tasks[i].isDue(started)) {
+            due.push(i)?;
+            if (tasks[i].repeat > 0) {
+                hasRepeats = true;
+            }
+        }
+    }
+    if (due.length == 0 && !silent) {
+        out.info("No scheduled tasks are due.");
+    }
+    // Nanoseconds from the start of the run: the end of the minute, and each repeat's next time, counted from
+    // when the task was last started.
+    let clock = RunClock.start(app);
+    let deadline = truncate<u64>(60 - minute % 60) * 1000000000 - started.nanoseconds as u64;
+    var next = Vector<u64>.create();
+    var failed = false;
+    for (k in 0..due.length) {
+        let task = borrow tasks[due[k]];
+        next.push(clock.elapsed(app) + task.repeat as u64 * 1000000000)?;
+        if (attempt(app, task, minute, out)?) {
+            failed = true;
+        }
+    }
+    if (!hasRepeats) {
+        return Ok(failed);
+    }
+    loop {
+        var soonest = deadline;
+        for (k in 0..due.length) {
+            if (tasks[due[k]].repeat > 0 && next[k] < soonest) {
+                soonest = next[k];
+            }
+        }
+        // No repeat starts at or after the end of the minute, but the run lasts until then.
+        clock.waitUntil(app, soonest);
+        if (clock.elapsed(app) >= deadline) {
+            return Ok(failed);
+        }
+        for (k in 0..due.length) {
+            let task = borrow tasks[due[k]];
+            let checked = clock.elapsed(app);
+            if (checked >= deadline) {
+                break;
+            }
+            if (task.repeat == 0 || next[k] > checked) {
+                continue;
+            }
+            next[k] = checked + task.repeat as u64 * 1000000000;
+            if (attempt(app, task, minute, out)?) {
+                failed = true;
+            }
+        }
+    }
+}
+
+/// How `schedule:run` measures and waits within its minute: on the monotonic clock, or, while the application's
+/// time is frozen with `travelTo` (a test's), by moving the frozen time on instead of sleeping, as a test's paused
+/// clock does in Laravel for Rust.
+struct RunClock {
+    frozen: bool;
+    origin: u64;
+}
+
+impl RunClock {
+    fn start(app: borrow Application) -> RunClock {
+        if (app.isTimeFrozen()) {
+            return RunClock { frozen: true, origin: app.frozenNanos() };
+        }
+        return RunClock { frozen: false, origin: Clock.monotonicNanos() };
+    }
+
+    fn elapsed(borrow this, app: borrow Application) -> u64 {
+        if (this.frozen) {
+            return app.frozenNanos() - this.origin;
+        }
+        return Clock.monotonicNanos() - this.origin;
+    }
+
+    fn waitUntil(borrow this, app: borrow Application, at: u64) {
+        let now = this.elapsed(app);
+        if (now >= at) {
+            return;
+        }
+        if (this.frozen) {
+            app.advanceFrozen(at - now);
+        } else {
+            Thread.sleep((at - now + 999999) / 1000000);
+        }
+    }
+}
+
+/// Runs `task` if its constraints pass, and writes its line: its name and how long it took, or that it failed and
+/// why. Whether it failed.
+fn attempt(
+    app: borrow Application,
+    task: borrow Task,
+    minute: i64,
+    out: borrow mut Output,
+) -> Result<bool, AllocError> {
+    if (!task.filtersPass(app, minute - minute % 60)) {
+        return Ok(false);
+    }
+    let began = Clock.monotonicNanos();
+    var error: String? = null;
+    match (borrow task.action) {
+        Action.Call(callback) => {
+            let f = *callback;
+            match (f(app, out)) {
+                Ok() => {}
+                Err(e) => { error = Some(String.from(e.message())?); }
+            }
+        }
+        Action.Command(name) => {
+            var words = Vector<StringView>.create();
+            words.push(name.view())?;
+            for (i in 0..task.arguments.length) {
+                words.push(task.arguments[i].view())?;
+            }
+            var captured = Output.capturing();
+            let code = app.execute(words.view(), mut captured);
+            match (borrow task.output) {
+                Some(file) => {
+                    match (writeOutput(app, file, captured.output(), captured.errorOutput())?) {
+                        Some(e) => { error = Some(e); }
+                        null => {}
+                    }
+                }
+                null => {
+                    if (!out.isCaptured()) {
+                        out.passErrors(captured.errorOutput());
+                    }
+                }
+            }
+            if (code != 0 && error.isNull()) {
+                error = Some(String.format($"the process exited with status {code}")?);
+            }
+        }
+    }
+    let took = Clock.monotonicNanos() - began;
+    var line = String.from(task.label.view())?;
+    match (error) {
+        Some(e) => {
+            line.append(" failed  ")?;
+            elapsedText(mut line, took)?;
+            line.append("\n")?;
+            line.append(withoutEscapes(e.view())?.view())?;
+            out.error(line.view());
+            return Ok(true);
+        }
+        null => {
+            line.append("  ")?;
+            elapsedText(mut line, took)?;
+            out.success(line.view());
+            return Ok(false);
+        }
+    }
+}
+
+/// `text` without terminal escape sequences, so that a task's error can't change the terminal.
+fn withoutEscapes(text: StringView) -> Result<String, AllocError> {
+    var clean = String.create();
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i < b.length) {
+        if (b[i] == 27) {
+            i += 1;
+            if (i < b.length && b[i] == 93) {
+                // An OSC sequence runs to BEL or ESC \.
+                while (i < b.length && b[i] != 7 && b[i] != 27) {
+                    i += 1;
+                }
+                if (i < b.length && b[i] == 27) {
+                    i += 1;
+                }
+                i += 1;
+            } else if (i < b.length && b[i] == 91) {
+                i += 1;
+                while (i < b.length && (b[i] < 64 || b[i] > 126)) {
+                    i += 1;
+                }
+                i += 1;
+            } else {
+                i += 1;
+            }
+        } else if (b[i] < 32 && b[i] != 10 && b[i] != 9) {
+            i += 1;
+        } else {
+            clean.appendUtf8(b[i..i + 1])?;
+            i += 1;
+        }
+    }
+    return Ok(clean);
+}
+
+/// Writes a command's output to its file; the error, if the file couldn't be written.
+fn writeOutput(
+    app: borrow Application,
+    file: borrow OutputFile,
+    output: StringView,
+    errorOutput: StringView,
+) -> Result<String?, AllocError> {
+    var path = String.create();
+    if (!file.path.view().startsWith("/")) {
+        path.append(app.basePath())?;
+        path.append("/")?;
+    }
+    path.append(file.path.view())?;
+    let opened = if (file.append) File.openAppend(path.view()) else File.create(path.view());
+    let shown = path.view();
+    match (opened) {
+        Ok(f) => {
+            var handle = f;
+            if (handle.write(output.bytes()).isErr() || handle.write(errorOutput.bytes()).isErr()) {
+                return Ok(Some(String.format($"can't write the output file `{shown}`")?));
+            }
+            return Ok(null);
+        }
+        Err(_) => { return Ok(Some(String.format($"can't open the output file `{shown}`")?)); }
+    }
+}
+
+struct ScheduleListCommand {}
+
+impl Command for ScheduleListCommand {
+    fn signature(borrow this) -> StringView => "schedule:list {--json : Print the tasks as JSON.}";
+
+    fn description(borrow this) -> StringView => "List scheduled tasks.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedSchedule(app, out)) {
+            return 1;
+        }
+        match (listSchedule(app, input.flag("json"), out)) {
+            Ok(code) => { return code; }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+    }
+}
+
+fn listSchedule(app: borrow Application, json: bool, out: borrow mut Output) -> Result<i32, AllocError> {
+    let tasks = app.schedule().tasks();
+    let now = app.now();
+    if (json) {
+        match (scheduleJson(tasks, now)?) {
+            Ok(text) => {
+                out.line(text.view());
+                return Ok(0);
+            }
+            Err(message) => {
+                out.error(message.view());
+                return Ok(1);
+            }
+        }
+    }
+    if (tasks.length == 0) {
+        out.info("No scheduled tasks found.");
+        return Ok(0);
+    }
+    var repeats = false;
+    for (t in tasks) {
+        if (t.repeat > 0) {
+            repeats = true;
+        }
+    }
+    var headers = Vector<StringView>.create();
+    headers.push("Task")?;
+    headers.push("Schedule")?;
+    if (repeats) {
+        headers.push("Repeat")?;
+    }
+    headers.push("Next run (UTC)")?;
+    var rows = Vector<Vector<String>>.create();
+    for (t in tasks) {
+        var row = Vector<String>.create();
+        row.push(String.from(t.label.view())?)?;
+        row.push(t.expression()?)?;
+        if (repeats) {
+            if (t.repeat > 0) {
+                let s = t.repeat;
+                row.push(String.format($"{s}s")?)?;
+            } else {
+                row.push(String.create())?;
+            }
+        }
+        match (t.nextDue(now)) {
+            Some(next) => {
+                var text = String.create();
+                dateTimeText(mut text, next.seconds)?;
+                row.push(text)?;
+            }
+            null => { row.push(String.from("No occurrence within four years")?)?; }
+        }
+        rows.push(row)?;
+    }
+    out.table(headers.view(), rows);
+    return Ok(0);
+}
+
+/// `x minutes from now`, as Laravel for Rust's `schedule:list --json` says it.
+fn fromNow(text: borrow mut String, now: UnixTime, next: i64) -> Result<void, AllocError> {
+    let current = civilOf(now.seconds);
+    let later = civilOf(next);
+    // The next time has no fraction of a second, so only the current one's counts.
+    let earlierInMonth = later.day < current.day ||
+        later.day == current.day &&
+            (later.hour < current.hour ||
+                later.hour == current.hour &&
+                    (later.minute < current.minute ||
+                        later.minute == current.minute &&
+                            (later.second < current.second || later.second == current.second && now.nanoseconds > 0)));
+    let months = (later.year - current.year) * 12 + (later.month as i64) - (current.month as i64) -
+        (if (earlierInMonth) 1 else 0);
+    var seconds = next - now.seconds;
+    if (now.nanoseconds > 0) {
+        seconds -= 1;
+    }
+    let counts = [months / 12, months, seconds / (7 * 86400), seconds / 86400, seconds / 3600, seconds / 60, seconds];
+    let units = ["year", "month", "week", "day", "hour", "minute", "second"];
+    var count: i64 = 0;
+    var unit = "second";
+    for (i in 0..7) {
+        if (counts[i] > 0) {
+            count = counts[i];
+            unit = units[i];
+            break;
+        }
+    }
+    let plural = if (count == 1) "" else "s";
+    text.append(String.format($"{count} {unit}{plural} from now")?.view())?;
+    return Ok();
+}
+
+fn zoneName(zone: Zone) -> Result<String, AllocError> {
+    match (zone) {
+        Zone.Utc => { return String.from("UTC"); }
+        Zone.Local => { return String.from("Local"); }
+        Zone.Fixed(seconds) => {
+            let sign = if (seconds < 0) "-" else "+";
+            let total = if (seconds < 0) -(seconds as i64) else seconds as i64;
+            let hours = total / 3600;
+            let minutes = total % 3600 / 60;
+            return String.format($"{sign}{hours:02}:{minutes:02}");
+        }
+    }
+}
+
+/// `schedule:list --json`: the tasks, or the message for one with no occurrence within four years.
+fn scheduleJson(tasks: Slice<Task>, now: UnixTime) -> Result<Result<String, String>, AllocError> {
+    var w = JsonWriter.compact();
+    match (writeTasks(mut w, tasks, now)?) {
+        Ok() => {}
+        Err(message) => { return Ok(Err(message)); }
+    }
+    let bytes = w.finish().ok() ?? { return Err(AllocError.OutOfMemory); };
+    return Ok(Ok(String.from(StringView.fromUtf8(bytes.view()) ?? "[]")?));
+}
+
+fn writeTasks(w: borrow mut JsonWriter, tasks: Slice<Task>, now: UnixTime) -> Result<Result<void, String>, AllocError> {
+    match (writingTasks(w, tasks, now)) {
+        Ok(r) => { return Ok(r); }
+        Err(_) => { return Err(AllocError.OutOfMemory); }
+    }
+}
+
+fn writingTasks(
+    w: borrow mut JsonWriter,
+    tasks: Slice<Task>,
+    now: UnixTime,
+) -> Result<Result<void, String>, JsonWriteError> {
+    w.beginArray()?;
+    for (t in tasks) {
+        let next = t.nextDue(now) ?? {
+            let d = t.label.view();
+            let m = String.format($"scheduled task `{d}` has no occurrence within four years").ok() ?? String.create();
+            return Ok(Err(m));
+        };
+        w.beginObject()?;
+        w.key("expression")?;
+        let e = t.expression().ok() ?? String.create();
+        w.string(e.view())?;
+        w.key("command")?;
+        match (t.commandLine().ok() ?? null) {
+            Some(c) => { w.string(c.view())?; }
+            null => { w.string(t.label.view())?; }
+        }
+        w.key("description")?;
+        match (borrow t.given) {
+            Some(n) => { w.string(n.view())?; }
+            null => { w.nullValue()?; }
+        }
+        var due = String.create();
+        let _ = dateTimeText(mut due, next.seconds);
+        let _ = due.append(" +00:00");
+        w.key("next_due_date")?;
+        w.string(due.view())?;
+        var human = String.create();
+        let _ = fromNow(mut human, now, next.seconds);
+        w.key("next_due_date_human")?;
+        w.string(human.view())?;
+        w.key("timezone")?;
+        let zone = zoneName(t.zone).ok() ?? String.create();
+        w.string(zone.view())?;
+        w.key("has_mutex")?;
+        w.bool(false)?;
+        w.key("repeat_seconds")?;
+        if (t.repeat > 0) {
+            w.u64(t.repeat as u64)?;
+        } else {
+            w.nullValue()?;
+        }
+        w.key("environments")?;
+        w.beginArray()?;
+        for (i in 0..t.environmentNames.length) {
+            w.string(t.environmentNames[i].view())?;
+        }
+        w.endArray()?;
+        w.key("on_one_server")?;
+        w.bool(false)?;
+        w.endObject()?;
+    }
+    w.endArray()?;
+    return Ok(Ok());
+}
+
+struct ScheduleWorkCommand {}
+
+impl Command for ScheduleWorkCommand {
+    fn signature(borrow this) -> StringView => "schedule:work";
+
+    fn description(borrow this) -> StringView => "Run the scheduler every minute.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (out.isCaptured()) {
+            out.error(
+                "the `schedule:work` command requires the application's binary; use `schedule:run` to test scheduled tasks in-process",
+            );
+            return 1;
+        }
+        if (refusedSchedule(app, out)) {
+            return 1;
+        }
+        out.info("Running scheduled tasks every minute. Press Ctrl+C to stop.");
+        out.flush();
+        var last: i64 = -1;
+        loop {
+            let now = Clock.now();
+            let wait = truncate<u64>(60 - now.seconds % 60) * 1000 - (now.nanoseconds / 1000000) as u64;
+            Thread.sleep(wait);
+            let minute = Clock.now().seconds / 60;
+            if (minute != last) {
+                last = minute;
+                match (runSchedule(app, true, out)) {
+                    Ok(_) => {}
+                    Err(_) => { out.error("out of memory"); }
+                }
+                out.flush();
+            }
+        }
+    }
+}

@@ -22,12 +22,18 @@ for the rest is in the porting plan doc.
   - `Vite`: the tags for entry points from the build manifest (or from the dev server while `public/hot` exists),
     the React refresh preamble, and the manifest hash as Inertia's asset version. Laravel for Rust's
     `laravel-vite-rust`.
+  - `Schedule`: `.withSchedule((schedule) => { schedule.command("inspire").hourly(); })`, Laravel for Rust's
+    frequencies (`everyMinute` to `yearlyOn`, `weekdays`, `mondays`, `cron(...)`, the sub-minute `everySecond` to
+    `everyThirtySeconds`), `between`, `unlessBetween`, `environments`, `when`, `skip`, `name`, `args`,
+    `sendOutputTo`, and `schedule.call(f)` for a function; the `schedule:list [--json]`, `schedule:run` and
+    `schedule:work` commands; `app.travelTo(timestamp("..."))` to test them at a given time.
   - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
   - Files under `public/` for any GET no route matches.
 - `tests/`: the package's tests.
 - `skeleton/`: laravel/rust's application skeleton, file for file where it can be: `src/app.cee`,
-  `src/routes/web.cee`, `src/routes/api.cee`, `src/http/handlers/welcome.cee`,
-  `src/http/middleware/handle_inertia_requests.cee`, and its tests, `tests/api.cee` and `tests/welcome.cee`. Its
+  `src/routes/web.cee`, `src/routes/api.cee`, `src/console/inspire.cee`, `src/console/mod.cee` (the schedule),
+  `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, and its tests, `tests/api.cee`,
+  `tests/console.cee` and `tests/welcome.cee`. Its
   frontend (`resources/`, `public/`, `package.json`, `vite.config.ts`) is laravel/rust's, MIT licensed
   (`LICENSE.laravel-rust.md`), with the `cargo` scripts changed to `ceesafec`.
 - `CEESAFE_GAPS.md`: what the CeeSafe repos are missing for the rest of the port.
@@ -75,3 +81,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   props, no `<head>` beyond the title, no server-side rendering. The version check runs in `render`, not as
   middleware, and the manifest is read on each request.
 - The root view's template step has no `{% %}` statements or filters.
+- The scheduler runs its tasks one after another in the program's process, and has no scheduled jobs, `exec` or
+  `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (which need cache locks: a task that asks for
+  them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
+  offset or the system's (`timezone(...)`); there is no time zone database.
