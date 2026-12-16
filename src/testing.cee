@@ -1,0 +1,417 @@
+// Testing an application as Laravel does: `app.get("/api/version")` serves the request in-process, and the
+// `TestResponse` it returns has Laravel's assertions (`assertOk`, `assertSee`, `assertJson`, ...).
+import web_core;
+import web_transport;
+import web_http;
+import web_http1;
+import json;
+
+/// One header of a `TestResponse`, as it was written.
+public struct TestHeader {
+    public name: String;
+    public value: String;
+}
+
+/// A response to a request made with `Application.get`. Laravel for Rust's `TestResponse`.
+public struct TestResponse {
+    code: u16;
+    fields: Vector<TestHeader>;
+    content: Vector<u8>;
+
+    /// The status code.
+    public fn status(borrow this) -> u16 => this.code;
+
+    /// The body, as received.
+    public fn body(borrow this) -> Slice<u8> => this.content.view();
+
+    /// The value of the header `name` (any case), or null.
+    public fn header(borrow this, name: StringView) -> StringView? {
+        for (h in this.fields) {
+            if (sameIgnoringCase(h.name.view().bytes(), name.bytes())) {
+                return h.value.view();
+            }
+        }
+        return null;
+    }
+
+    /// The body parsed as JSON.
+    public fn json(borrow this) -> Result<JsonValue, TestFailure> {
+        match (Json.parse(this.content.view())) {
+            Ok(v) => { return Ok(v); }
+            Err(e) => {
+                var m = Message.create();
+                m.text("the response is not JSON: ");
+                m.text(e.message());
+                return Err(m.failure());
+            }
+        }
+    }
+
+    /// Fails unless the status is `expected`.
+    public fn assertStatus(borrow this, expected: u16) -> Result<void, TestFailure> {
+        if (this.code == expected) {
+            return Ok();
+        }
+        var m = Message.create();
+        m.text("expected response status code [");
+        m.number(expected as u64);
+        m.text("] but received ");
+        m.number(this.code as u64);
+        m.text(".");
+        return Err(m.failure());
+    }
+
+    /// Fails unless the status is 200.
+    public fn assertOk(borrow this) -> Result<void, TestFailure> => this.assertStatus(200);
+
+    /// Fails unless the status is 201.
+    public fn assertCreated(borrow this) -> Result<void, TestFailure> => this.assertStatus(201);
+
+    /// Fails unless the status is 204.
+    public fn assertNoContent(borrow this) -> Result<void, TestFailure> => this.assertStatus(204);
+
+    /// Fails unless the status is 404.
+    public fn assertNotFound(borrow this) -> Result<void, TestFailure> => this.assertStatus(404);
+
+    /// Fails unless the status is 2xx.
+    public fn assertSuccessful(borrow this) -> Result<void, TestFailure> {
+        if (this.code >= 200 && this.code < 300) {
+            return Ok();
+        }
+        var m = Message.create();
+        m.text("expected a successful status code but received ");
+        m.number(this.code as u64);
+        m.text(".");
+        return Err(m.failure());
+    }
+
+    /// Fails unless the header `name` is present with exactly `value`.
+    public fn assertHeader(borrow this, name: StringView, value: StringView) -> Result<void, TestFailure> {
+        match (this.header(name)) {
+            Some(got) => {
+                if (got == value) {
+                    return Ok();
+                }
+                var m = Message.create();
+                m.text("header [");
+                m.text(name);
+                m.text("] was found, but its value [");
+                m.text(got);
+                m.text("] does not match [");
+                m.text(value);
+                m.text("].");
+                return Err(m.failure());
+            }
+            null => {
+                var m = Message.create();
+                m.text("header [");
+                m.text(name);
+                m.text("] not present on response.");
+                return Err(m.failure());
+            }
+        }
+    }
+
+    /// Fails unless the body contains `text`.
+    public fn assertSee(borrow this, text: StringView) -> Result<void, TestFailure> {
+        if (contains(this.content.view(), text.bytes())) {
+            return Ok();
+        }
+        var m = Message.create();
+        m.text("the response does not contain [");
+        m.text(text);
+        m.text("].");
+        return Err(m.failure());
+    }
+
+    /// Fails if the body contains `text`.
+    public fn assertDontSee(borrow this, text: StringView) -> Result<void, TestFailure> {
+        if (!contains(this.content.view(), text.bytes())) {
+            return Ok();
+        }
+        var m = Message.create();
+        m.text("the response contains [");
+        m.text(text);
+        m.text("].");
+        return Err(m.failure());
+    }
+
+    /// Fails unless the body is JSON containing `expected`, as Laravel's `assertJson` checks: every key of an
+    /// expected object is present and contains its value, every element of an expected array contains its
+    /// counterpart at the same index, and other values are equal.
+    public fn assertJson(borrow this, expected: borrow JsonValue) -> Result<void, TestFailure> {
+        let got = this.json()?;
+        var path = Vector<u8>.create();
+        match (jsonContains(got, expected, mut path)) {
+            Ok() => { return Ok(); }
+            Err(at) => {
+                var m = Message.create();
+                m.text("the JSON response does not contain the expected value at [");
+                m.bytes(at.view());
+                m.text("]: ");
+                m.bytes(this.content.view());
+                return Err(m.failure());
+            }
+        }
+    }
+
+    /// Fails unless the body is JSON equal to `expected`.
+    public fn assertExactJson(borrow this, expected: borrow JsonValue) -> Result<void, TestFailure> {
+        let got = this.json()?;
+        if (got.equals(expected)) {
+            return Ok();
+        }
+        var m = Message.create();
+        m.text("the JSON response is not the expected JSON: ");
+        m.bytes(this.content.view());
+        return Err(m.failure());
+    }
+}
+
+/// Whether `got` contains `expected`. On a mismatch, the path to it (`$.a.0.b`).
+fn jsonContains(
+    got: borrow JsonValue,
+    expected: borrow JsonValue,
+    path: borrow mut Vector<u8>,
+) -> Result<void, Vector<u8>> {
+    if (path.length == 0) {
+        pushAll(mut path, "$".bytes());
+    }
+    match (expected.asObject()) {
+        Some(want) => {
+            let have = got.asObject() ?? { return Err(copyOf(path.view())); };
+            var i: usize = 0;
+            while (i < want.length()) {
+                let key = want.keyAt(i);
+                let theirs = have.get(key) ?? {
+                    let mark = path.length;
+                    pushAll(mut path, ".".bytes());
+                    pushAll(mut path, key.bytes());
+                    let at = copyOf(path.view());
+                    path.truncate(mark);
+                    return Err(at);
+                };
+                let mark = path.length;
+                pushAll(mut path, ".".bytes());
+                pushAll(mut path, key.bytes());
+                jsonContains(theirs, want.valueAt(i), mut path)?;
+                path.truncate(mark);
+                i += 1;
+            }
+            return Ok();
+        }
+        null => {}
+    }
+    match (expected.asArray()) {
+        Some(want) => {
+            let have = got.asArray() ?? { return Err(copyOf(path.view())); };
+            var i: usize = 0;
+            while (i < want.length) {
+                let mark = path.length;
+                pushAll(mut path, ".".bytes());
+                pushDecimal(mut path, i as u64);
+                if (i >= have.length) {
+                    let at = copyOf(path.view());
+                    path.truncate(mark);
+                    return Err(at);
+                }
+                jsonContains(have[i], want[i], mut path)?;
+                path.truncate(mark);
+                i += 1;
+            }
+            return Ok();
+        }
+        null => {}
+    }
+    if (got.equals(expected)) {
+        return Ok();
+    }
+    return Err(copyOf(path.view()));
+}
+
+impl Application {
+    /// Makes a GET request for `path` to the application, in-process, and returns its response. Laravel for Rust's
+    /// `app.get(path).await`.
+    public async fn get(borrow this, path: StringView) -> Result<TestResponse, TestFailure> =>
+        await this.call("GET", path, "".bytes());
+
+    /// Makes a `method` request for `path` with `body` to the application, in-process, and returns its response.
+    public async fn call(
+        borrow this,
+        method: StringView,
+        path: StringView,
+        body: Slice<u8>,
+    ) -> Result<TestResponse, TestFailure> {
+        var text = Vector<u8>.create();
+        pushAll(mut text, method.bytes());
+        pushAll(mut text, " ".bytes());
+        pushAll(mut text, path.bytes());
+        pushAll(mut text, " HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n".bytes());
+        if (body.length > 0) {
+            pushAll(mut text, "content-length: ".bytes());
+            pushDecimal(mut text, body.length as u64);
+            pushAll(mut text, "\r\n".bytes());
+        }
+        pushAll(mut text, "\r\n".bytes());
+        pushAll(mut text, body);
+        var conn = match (MockTransport.create(text.view())) {
+            Ok(m) => m,
+            Err(_) => { return Err(TestFailure.create("out of memory")); },
+        };
+        let drain = match (Drain.create()) {
+            Ok(d) => d,
+            Err(_) => { return Err(TestFailure.create("out of memory")); },
+        };
+        let ctx = ConnectionContext.acceptedNow(1, drain);
+        match (await web_http1.serve(mut conn, ctx, this.app, this.app.limits())) {
+            Ok() => {}
+            Err(e) => { return Err(TestFailure.create(NetErrors.describe(e))); }
+        }
+        var out = Vector<u8>.create();
+        for (b in conn.written()) {
+            pushAll(mut out, [b][..]);
+        }
+        return parseResponse(out.view());
+    }
+}
+
+/// The first response in `bytes`: its status line, its headers and its body (by `content-length`, else the rest).
+fn parseResponse(bytes: Slice<u8>) -> Result<TestResponse, TestFailure> {
+    let end = find(bytes, "\r\n\r\n".bytes()) ?? { return Err(TestFailure.create("no response head")); };
+    let head = bytes[..end];
+    let lineEnd = find(head, "\r\n".bytes()) ?? head.length;
+    let statusLine = head[..lineEnd];
+    // "HTTP/1.1 200 OK"
+    if (statusLine.length < 12) {
+        return Err(TestFailure.create("a short status line"));
+    }
+    var code: u16 = 0;
+    for (b in statusLine[9..12]) {
+        if (b < 48 || b > 57) {
+            return Err(TestFailure.create("a status line without a code"));
+        }
+        code = code * 10 + (b - 48) as u16;
+    }
+    var fields = Vector<TestHeader>.create();
+    var at = lineEnd + 2;
+    var length: usize? = null;
+    while (at < head.length) {
+        let rest = head[at..];
+        let n = find(rest, "\r\n".bytes()) ?? rest.length;
+        let line = rest[..n];
+        let colon = find(line, ":".bytes()) ?? { return Err(TestFailure.create("a header without a colon")); };
+        let name = trim(line[..colon]);
+        let value = trim(line[colon + 1..]);
+        if (sameIgnoringCase(name, "content-length".bytes())) {
+            var v: usize = 0;
+            for (b in value) {
+                v = v * 10 + (b - 48) as usize;
+            }
+            length = v;
+        }
+        let header = TestHeader { name: textOf(name)?, value: textOf(value)? };
+        match (fields.push(header)) {
+            Ok() => {}
+            Err(_) => { return Err(TestFailure.create("out of memory")); }
+        }
+        at += n + 2;
+    }
+    let rest = bytes[end + 4..];
+    let take = match (length) {
+        Some(n) => if (n < rest.length) { n } else { rest.length },
+        null => rest.length,
+    };
+    return Ok(TestResponse { code: code, fields: fields, content: copyOf(rest[..take]) });
+}
+
+fn textOf(bytes: Slice<u8>) -> Result<String, TestFailure> {
+    match (String.fromUtf8(copyOf(bytes))) {
+        Ok(s) => { return Ok(s); }
+        Err(_) => { return Err(TestFailure.create("a header that is not UTF-8")); }
+    }
+}
+
+fn trim(bytes: Slice<u8>) -> Slice<u8> {
+    var a: usize = 0;
+    var b = bytes.length;
+    while (a < b && (bytes[a] == 32 || bytes[a] == 9)) {
+        a += 1;
+    }
+    while (b > a && (bytes[b - 1] == 32 || bytes[b - 1] == 9)) {
+        b -= 1;
+    }
+    return bytes[a..b];
+}
+
+fn find(haystack: Slice<u8>, needle: Slice<u8>) -> usize? {
+    if (needle.length == 0) {
+        return 0;
+    }
+    if (needle.length > haystack.length) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i + needle.length <= haystack.length) {
+        if (haystack[i..i + needle.length] == needle) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn contains(haystack: Slice<u8>, needle: Slice<u8>) -> bool => find(haystack, needle) != null;
+
+fn lower(b: u8) -> u8 => if (b >= 65 && b <= 90) { b + 32 } else { b };
+
+fn sameIgnoringCase(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.length) {
+        if (lower(a[i]) != lower(b[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Appends `bytes`. Running out of memory in a test fails the test elsewhere; here it truncates.
+fn pushAll(out: borrow mut Vector<u8>, bytes: Slice<u8>) {
+    for (b in bytes) {
+        match (out.push(b)) {
+            Ok() => {}
+            Err(_) => { return; }
+        }
+    }
+}
+
+fn pushDecimal(out: borrow mut Vector<u8>, n: u64) {
+    var buffer = [0u8; 24];
+    var w = TextWriter.create(mut buffer[..]);
+    w.decimal(n);
+    pushAll(out, w.written());
+}
+
+fn copyOf(bytes: Slice<u8>) -> Vector<u8> {
+    var v = Vector<u8>.create();
+    pushAll(mut v, bytes);
+    return v;
+}
+
+/// A failure message, built in pieces.
+struct Message {
+    out: Vector<u8>;
+
+    fn create() -> Message => Message { out: Vector<u8>.create() };
+
+    fn text(borrow mut this, s: StringView) => pushAll(mut this.out, s.bytes());
+
+    fn bytes(borrow mut this, b: Slice<u8>) => pushAll(mut this.out, b);
+
+    fn number(borrow mut this, n: u64) => pushDecimal(mut this.out, n);
+
+    fn failure(this) -> TestFailure => TestFailure { message: this.out };
+}
