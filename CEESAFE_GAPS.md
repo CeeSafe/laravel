@@ -20,13 +20,20 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | No `TypeId` or `Any`. | blocker | The service container (`app.part::<T>()`, `app.make::<T>()`), keyed by type. | Not ported yet (Milestone 3). |
 | No task-local storage. | blocker | Laravel's ambient context (the current request, auth user, DB transaction) reached without passing it. | Not ported yet. |
 | `expr ?? { return ...; };` can't stand as a statement (N0225), and there's no `let ... else`. | papercut | Unwrapping a result whose error is dropped. | A `match`, or a helper fn that uses `?`. |
+| `borrow web_http.Request` isn't `Share`, so `Async.blocking` can't read it on a worker thread (N0334). An async fn can't do file I/O itself (N0295). | workaround | Every handler that reads a file: Inertia's root view, the Vite manifest. | `Inertia.render` copies what it needs from the request (the `X-Inertia` headers, the URL), then reads the files in `Async.blocking`. An async file API, or a `Share` view of a request, would remove the copying. |
+| A function with two or more reference parameters can't return a `StringView` of one of them without a borrow list, and `borrow(x) StringView` is a reference to a reference. | papercut | Small text helpers ("the `file` of this chunk of this manifest"). | Helpers take one reference and return an index or a copy. |
+| `import` and `internal` are reserved words, so they can't name a variable (`for (import in chunk.imports)`). | papercut | Vite's manifest has a field called `imports`. | Named `imported`. |
+| A whitespace-only line in a raw `"""` literal comes out empty. | papercut | Expected HTML in tests, where a template line rendered to spaces. | The test builds that line by hand. |
+| No interpolation in `AsyncConsole.writeLine` holes for a computed value; `{e.message()}` must go into a local first. | papercut | Log lines. | A local. |
 | The generated C gets `-Wmissing-braces` warnings from gcc (12 in this package's test build, more in httpserver's hello), though the README calls the C warning-clean. | docs | | None needed: the build succeeds. |
 
 ## httpserver (CeeSafe/httpserver)
 
 | Gap | Kind | Laravel needs it for | Here |
 |---|---|---|---|
-| No fallback route. A `{*rest}` catch-all per method would answer 404 where 405 is right. | workaround | `route.fallback(...)` in the skeleton's web routes, and custom 404 pages. | An unknown path gets httpserver's own 404. `Router.fallback` isn't offered. |
+| No fallback route. A `{*rest}` catch-all per method would answer 404 where 405 is right. | workaround | `route.fallback(...)` in the skeleton's web routes, custom 404 pages, and serving `public/` for what no route matches. | `httpserver_static`'s `Files` is mounted at `GET /{*path}` on `public/`, so unmatched GETs are files or 404. `Router.fallback` isn't offered. |
+| No error hook: a handler's `HandlerError` becomes httpserver's own 500 page. | blocker | Inertia's error page (`error_page() -> "Error"`): a failing Inertia visit renders the `Error` component. | Not ported. |
+| `httpserver_vite` serves a single-page app and proxies Vite's dev server, but has no helper for Laravel's manifest tags (`@vite(...)`). | workaround | The root view's `vite(...)` call. | Ported Laravel for Rust's `laravel-vite-rust` crate as `Vite` in this package. |
 | It names its types `Router` and `Health`, which are also Laravel's names. | papercut | | Selective imports (`import httpserver.App;`). |
 
 ## CeeSafe.Web (CeeSafe/CeeSafe.Web)
@@ -52,8 +59,8 @@ Each is a blocker for the Laravel feature named.
 | S3 client | `storage` on S3 |
 | SQS client | queues on SQS |
 | SES client | mail through SES |
-| Template engine | views, mail templates |
-| Inertia adapter and a Vite manifest helper | the skeleton's welcome page (Milestone 2) |
+| Template engine | views and mail templates. This package has a small step for the root view (`{{ }}` holes, `~`, calls, comments); MiniJinja's statements (`{% if %}`, `{% for %}`), filters and inheritance aren't there. |
+| Server-side rendering for Inertia | `INERTIA_SSR` (needs a Node process to render React) |
 | Regex | validation rules (`regex`), routing constraints |
 | Time zone database | `Carbon`-style dates in a zone, the scheduler's zones |
 | Command-line parser | `artisan`-style commands (`serve`, `migrate`, `make:*`) |

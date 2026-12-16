@@ -1,0 +1,414 @@
+// Views: HTML templates with `{{ ... }}` holes, as Laravel for Rust renders `resources/views/*.html` with
+// MiniJinja. This is the part of MiniJinja that the skeleton's `app.html` uses: names (`inertia`), attributes
+// (`page.component`), string literals, `~` to join text, calls of the functions the caller offers (`vite(...)`),
+// `{# comments #}`, and `-` to trim whitespace (`{{- x -}}`). Text is HTML-escaped unless it is markup the
+// caller gave as such. Statements (`{% if %}`, `{% for %}`, `{% extends %}`) and filters are not here yet.
+import json;
+
+/// Why a view did not render.
+public enum ViewError {
+    OutOfMemory,
+    /// The template is not well formed, such as a `{{` without its `}}`.
+    Syntax,
+    /// A name, or an attribute of one, that the view's data does not have.
+    UnknownName,
+    /// A call of a function the view does not offer.
+    UnknownFunction,
+    /// A value that is not text, a number or a boolean, such as an object, written into the page.
+    NotText,
+    /// Something MiniJinja has and this port does not yet, such as `{% if %}`.
+    Unsupported,
+    /// The view's file could not be read.
+    NotFound,
+}
+
+impl ViewError {
+    /// What went wrong, in a sentence.
+    public fn message(this) -> StringView => match (this) {
+        ViewError.OutOfMemory => "out of memory",
+        ViewError.Syntax => "the template is not well formed",
+        ViewError.UnknownName => "the template names a value the view does not have",
+        ViewError.UnknownFunction => "the template calls a function the view does not have",
+        ViewError.NotText => "the template writes a value that is not text",
+        ViewError.Unsupported => "the template uses a statement or filter that is not supported yet",
+        ViewError.NotFound => "the view's file could not be read",
+    };
+}
+
+/// A value a view writes as markup, unescaped.
+struct ViewHtml {
+    name: String;
+    markup: Vector<u8>;
+}
+
+/// The values a view reads by name: JSON values, escaped when written, and markup, written as it is.
+public struct ViewData {
+    values: JsonValue;
+    html: Vector<ViewHtml>;
+
+    /// No values.
+    public fn create() -> ViewData => ViewData { values: JsonValue.object(), html: Vector<ViewHtml>.create() };
+
+    /// `name` reads `value`; its attributes are the object's members (`page.component`).
+    public fn insert(borrow mut this, name: StringView, value: JsonValue) -> Result<void, AllocError> =>
+        this.values.insert(name, value);
+
+    /// `name` writes `markup` as it is, as Laravel for Rust's `View::with_html`.
+    public fn insertHtml(borrow mut this, name: StringView, markup: Slice<u8>) -> Result<void, AllocError> {
+        var copy = Vector<u8>.create();
+        copy.extend(markup)?;
+        this.html.push(ViewHtml { name: String.from(name)?, markup: copy })?;
+        return Ok();
+    }
+}
+
+/// The functions a view may call, such as `vite(...)` and `vite_react_refresh()`.
+public interface ViewFunctions {
+    /// Writes the markup of `name(arguments)` to `out`. False for a function it does not have.
+    fn call(
+        borrow this,
+        name: StringView,
+        arguments: Slice<String>,
+        out: borrow mut Vector<u8>,
+    ) -> Result<bool, ViewError>;
+}
+
+/// A view with no functions.
+public struct NoViewFunctions {}
+
+impl ViewFunctions for NoViewFunctions {
+    fn call(
+        borrow this,
+        name: StringView,
+        arguments: Slice<String>,
+        out: borrow mut Vector<u8>,
+    ) -> Result<bool, ViewError> =>
+        Ok(false);
+}
+
+/// Rendering views.
+public struct View {
+    /// Renders `template` with `data` and `functions`, appending the page to `out`.
+    public fn render<F: ViewFunctions>(
+        source: Slice<u8>,
+        data: borrow ViewData,
+        functions: borrow F,
+        out: borrow mut Vector<u8>,
+    ) -> Result<void, ViewError> {
+        // MiniJinja drops one newline at the end of a template.
+        var template = source;
+        if (template.length > 0 && template[template.length - 1] == '\n') {
+            template = template[..template.length - 1];
+            if (template.length > 0 && template[template.length - 1] == '\r') {
+                template = template[..template.length - 1];
+            }
+        }
+        var at: usize = 0;
+        var trimNext = false;
+        while (at < template.length) {
+            let open = nextTag(template, at);
+            var text = template[at..open];
+            if (trimNext) {
+                text = trimStartOf(text);
+            }
+            trimNext = false;
+            if (open == template.length) {
+                memory(out.extend(text))?;
+                break;
+            }
+            let kind = template[open + 1];
+            var start = open + 2;
+            if (start < template.length && template[start] == '-') {
+                text = trimEndOf(text);
+                start += 1;
+            }
+            memory(out.extend(text))?;
+            if (kind == '%') {
+                return Err(ViewError.Unsupported);
+            }
+            let close: Slice<u8> = if (kind == '#') "#}".bytes() else "}}".bytes();
+            var end = findFrom(template, close, start) ?? { return Err(ViewError.Syntax); };
+            at = end + 2;
+            var inner = template[start..end];
+            if (inner.length > 0 && inner[inner.length - 1] == '-') {
+                inner = inner[..inner.length - 1];
+                trimNext = true;
+            }
+            if (kind == '#') {
+                continue;
+            }
+            var parser = Parser { src: inner, at: 0 };
+            let value = parser.expression(data, functions)?;
+            parser.skipSpace();
+            if (parser.at != inner.length) {
+                return Err(ViewError.Syntax);
+            }
+            if (value.safe) {
+                memory(out.extend(value.text.view()))?;
+            } else {
+                escapeHtml(out, value.text.view())?;
+            }
+        }
+        return Ok();
+    }
+
+    /// Renders the view file at `path`, as `render` does.
+    public fn renderFile<F: ViewFunctions>(
+        path: StringView,
+        data: borrow ViewData,
+        functions: borrow F,
+        out: borrow mut Vector<u8>,
+    ) -> Result<void, ViewError> {
+        let template = match (readFile(path)) {
+            Ok(t) => t,
+            Err(IoError.OutOfMemory) => { return Err(ViewError.OutOfMemory); },
+            Err(_) => { return Err(ViewError.NotFound); },
+        };
+        return View.render(template.view(), data, functions, out);
+    }
+}
+
+/// A value while a hole is evaluated: its text, and whether that text is markup.
+struct Piece {
+    text: Vector<u8>;
+    safe: bool;
+}
+
+/// A hole's expression: `term (~ term)*`, where a term is a string literal, a name with attributes, or a call.
+struct Parser<region r> {
+    src: Slice<r, u8>;
+    at: usize;
+
+    fn expression<F: ViewFunctions>(
+        borrow mut this,
+        data: borrow ViewData,
+        functions: borrow F,
+    ) -> Result<Piece, ViewError> {
+        var value = this.term(data, functions)?;
+        loop {
+            this.skipSpace();
+            if (this.at >= this.src.length || this.src[this.at] != '~') {
+                return Ok(value);
+            }
+            this.at += 1;
+            let next = this.term(data, functions)?;
+            memory(value.text.extend(next.text.view()))?;
+            value.safe = value.safe && next.safe;
+        }
+    }
+
+    fn term<F: ViewFunctions>(borrow mut this, data: borrow ViewData, functions: borrow F) -> Result<Piece, ViewError> {
+        this.skipSpace();
+        if (this.at >= this.src.length) {
+            return Err(ViewError.Syntax);
+        }
+        let first = this.src[this.at];
+        if (first == '"' || first == '\'') {
+            return this.literal(first);
+        }
+        if (first == '(') {
+            this.at += 1;
+            let inner = this.expression(data, functions)?;
+            this.skipSpace();
+            if (!this.eat(')')) {
+                return Err(ViewError.Syntax);
+            }
+            return Ok(inner);
+        }
+        let name = this.identifier() ?? { return Err(ViewError.Syntax); };
+        this.skipSpace();
+        if (this.at < this.src.length && this.src[this.at] == '(') {
+            this.at += 1;
+            var arguments = Vector<String>.create();
+            this.skipSpace();
+            if (!this.eat(')')) {
+                loop {
+                    let argument = this.expression(data, functions)?;
+                    let text = StringView.fromUtf8(argument.text.view()) ?? { return Err(ViewError.Syntax); };
+                    let owned = match (String.from(text)) {
+                        Ok(o) => o,
+                        Err(_) => { return Err(ViewError.OutOfMemory); },
+                    };
+                    memory(arguments.push(owned))?;
+                    this.skipSpace();
+                    if (this.eat(')')) {
+                        break;
+                    }
+                    if (!this.eat(',')) {
+                        return Err(ViewError.Syntax);
+                    }
+                }
+            }
+            var markup = Vector<u8>.create();
+            if (!functions.call(name, arguments.view(), mut markup)?) {
+                return Err(ViewError.UnknownFunction);
+            }
+            return Ok(Piece { text: markup, safe: true });
+        }
+        if (this.at >= this.src.length || this.src[this.at] != '.') {
+            for (h in data.html) {
+                if (h.name.view() == name) {
+                    var markup = Vector<u8>.create();
+                    memory(markup.extend(h.markup.view()))?;
+                    return Ok(Piece { text: markup, safe: true });
+                }
+            }
+        }
+        var path = Vector<StringView<r>>.create();
+        memory(path.push(name))?;
+        while (this.eat('.')) {
+            let attribute = this.identifier() ?? { return Err(ViewError.Syntax); };
+            memory(path.push(attribute))?;
+        }
+        var text = Vector<u8>.create();
+        writeValue(borrow data.values, path.view(), mut text)?;
+        return Ok(Piece { text: text, safe: false });
+    }
+
+    fn literal(borrow mut this, quote: u8) -> Result<Piece, ViewError> {
+        this.at += 1;
+        var text = Vector<u8>.create();
+        while (this.at < this.src.length) {
+            let b = this.src[this.at];
+            this.at += 1;
+            if (b == quote) {
+                return Ok(Piece { text: text, safe: false });
+            }
+            if (b == '\\' && this.at < this.src.length) {
+                let e = this.src[this.at];
+                this.at += 1;
+                let c: u8 = match (e) {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    _ => e,
+                };
+                memory(text.push(c))?;
+                continue;
+            }
+            memory(text.push(b))?;
+        }
+        return Err(ViewError.Syntax);
+    }
+
+    fn identifier(borrow mut this) -> StringView<r>? {
+        let start = this.at;
+        while (this.at < this.src.length) {
+            let b = this.src[this.at];
+            let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+            let digit = b >= '0' && b <= '9';
+            if (!(letter || (digit && this.at > start))) {
+                break;
+            }
+            this.at += 1;
+        }
+        if (this.at == start) {
+            return null;
+        }
+        return StringView.fromUtf8(this.src[start..this.at]);
+    }
+
+    fn eat(borrow mut this, b: u8) -> bool {
+        if (this.at < this.src.length && this.src[this.at] == b) {
+            this.at += 1;
+            return true;
+        }
+        return false;
+    }
+
+    fn skipSpace(borrow mut this) {
+        while (this.at < this.src.length && isSpace(this.src[this.at])) {
+            this.at += 1;
+        }
+    }
+}
+
+/// The text of the value at `path` under `value`.
+fn writeValue(value: borrow JsonValue, path: Slice<StringView>, out: borrow mut Vector<u8>) -> Result<void, ViewError> {
+    if (path.length > 0) {
+        let member = value.get(path[0]) ?? { return Err(ViewError.UnknownName); };
+        return writeValue(member, path[1..], out);
+    }
+    match (value) {
+        JsonValue.String(s) => { return memory(out.extend(s.view().bytes())); }
+        JsonValue.Bool(b) => { return memory(out.extend(if (b) "true".bytes() else "false".bytes())); }
+        JsonValue.Null => { return memory(out.extend("none".bytes())); }
+        JsonValue.Number(_) => {
+            var w = JsonWriter.compact();
+            match (w.json(value)) {
+                Ok() => {}
+                Err(_) => { return Err(ViewError.OutOfMemory); }
+            }
+            let written = match (w.finish()) {
+                Ok(bytes) => bytes,
+                Err(_) => { return Err(ViewError.OutOfMemory); },
+            };
+            return memory(out.extend(written.view()));
+        }
+        _ => { return Err(ViewError.NotText); }
+    }
+}
+
+/// Where the next `{{`, `{%` or `{#` starts, or the template's length.
+fn nextTag(template: Slice<u8>, from: usize) -> usize {
+    var i = from;
+    while (i + 1 < template.length) {
+        if (template[i] == '{') {
+            let b = template[i + 1];
+            if (b == '{' || b == '%' || b == '#') {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return template.length;
+}
+
+fn findFrom(haystack: Slice<u8>, needle: Slice<u8>, from: usize) -> usize? {
+    var i = from;
+    while (i + needle.length <= haystack.length) {
+        if (haystack[i..i + needle.length] == needle) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn trimStartOf(text: Slice<u8>) -> Slice<u8> {
+    var i: usize = 0;
+    while (i < text.length && isSpace(text[i])) {
+        i += 1;
+    }
+    return text[i..];
+}
+
+fn trimEndOf(text: Slice<u8>) -> Slice<u8> {
+    var n = text.length;
+    while (n > 0 && isSpace(text[n - 1])) {
+        n -= 1;
+    }
+    return text[..n];
+}
+
+/// `text` as HTML, as MiniJinja escapes it: `&`, `<`, `>`, `"`, `'` and `/`.
+fn escapeHtml(out: borrow mut Vector<u8>, text: Slice<u8>) -> Result<void, ViewError> {
+    for (b in text) {
+        let done = match (b) {
+            '&' => out.extend("&amp;".bytes()),
+            '<' => out.extend("&lt;".bytes()),
+            '>' => out.extend("&gt;".bytes()),
+            '"' => out.extend("&quot;".bytes()),
+            '\'' => out.extend("&#x27;".bytes()),
+            '/' => out.extend("&#x2f;".bytes()),
+            _ => out.push(b),
+        };
+        memory(done)?;
+    }
+    return Ok();
+}
+
+fn memory(r: Result<void, AllocError>) -> Result<void, ViewError> => match (r) {
+    Ok() => Ok(),
+    Err(_) => Err(ViewError.OutOfMemory),
+};

@@ -3,8 +3,9 @@
 A port of [Laravel for Rust](https://github.com/laravel/rust) (`laravel-rust` 0.3.0) to CeeSafe. It keeps Laravel's
 names and behaviour, and checks itself against what Laravel for Rust's own tests expect.
 
-This is Milestone 1: an application with web routes, API routes under `/api`, Laravel's health route, `serve`, and
-Laravel's HTTP test helpers. The plan for the rest is in the porting plan doc.
+Milestones 1 and 2: an application with web routes, API routes under `/api`, Laravel's health route, `serve`,
+Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. The plan
+for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -13,10 +14,22 @@ Laravel's HTTP test helpers. The plan for the rest is in the porting plan doc.
   - `Router` (`get`, `post`, `put`, `patch`, `delete`) and `Routing` (`web`, `api`, `health`).
   - `Application.run()`: `serve [--port N]`, on 127.0.0.1:8000 by default.
   - `app.get(path)` and `TestResponse`, with `assertOk`, `assertStatus`, `assertNotFound`, `assertSee`,
-    `assertHeader`, `assertJson` (Laravel's "contains" match) and `assertExactJson`.
+    `assertHeader`, `assertJson` (Laravel's "contains" match) and `assertExactJson`; `app.getWith(path, headers)`;
+    and Inertia's `assertInertia(component)` and `assertInertiaProps(props)`.
+  - `Inertia.render(ctx, request, exchange, "Welcome", props)`, `route.inertia("/about", "About")` and
+    `.withInertia(middleware)` for shared props: Inertia's protocol 3, the HTML document and the JSON page, and the
+    409 that tells an outdated client to reload.
+  - `Vite`: the tags for entry points from the build manifest (or from the dev server while `public/hot` exists),
+    the React refresh preamble, and the manifest hash as Inertia's asset version. Laravel for Rust's
+    `laravel-vite-rust`.
+  - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
+  - Files under `public/` for any GET no route matches.
 - `tests/`: the package's tests.
 - `skeleton/`: laravel/rust's application skeleton, file for file where it can be: `src/app.cee`,
-  `src/routes/web.cee`, `src/routes/api.cee`, and its tests, `tests/api.cee` and `tests/welcome.cee`.
+  `src/routes/web.cee`, `src/routes/api.cee`, `src/http/handlers/welcome.cee`,
+  `src/http/middleware/handle_inertia_requests.cee`, and its tests, `tests/api.cee` and `tests/welcome.cee`. Its
+  frontend (`resources/`, `public/`, `package.json`, `vite.config.ts`) is laravel/rust's, MIT licensed
+  (`LICENSE.laravel-rust.md`), with the `cargo` scripts changed to `ceesafec`.
 - `CEESAFE_GAPS.md`: what the CeeSafe repos are missing for the rest of the port.
 
 ## Use it
@@ -27,6 +40,7 @@ Needs ceesafec 0.95.100 or later.
 ceesafec test                          # the package's tests
 cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust's included
 ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
+npm install && npm run build           # in skeleton/: the React welcome page, then reload http://127.0.0.1:8000
 ```
 
 A route file:
@@ -55,6 +69,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 
 - Handlers are structs with an `impl Handler<AppState>`, not closures, and take httpserver's `(ctx, request,
   exchange)`, not extractors. See `CEESAFE_GAPS.md`.
-- No `route.fallback`: an unknown path gets httpserver's 404.
+- No `route.fallback`: an unknown path is a file under `public/` or httpserver's 404.
 - The health route always reports the application up.
-- The welcome page is plain HTML. Inertia and Vite come in Milestone 2.
+- Inertia: no error page, no session `status`, no partial reloads or deferred, merge and once props, no dot-key
+  props, no `<head>` beyond the title, no server-side rendering. The version check runs in `render`, not as
+  middleware, and the manifest is read on each request.
+- The root view's template step has no `{% %}` statements or filters.

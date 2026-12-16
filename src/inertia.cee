@@ -1,0 +1,303 @@
+// Inertia: pages rendered by a JavaScript app from a page object the server sends. Laravel for Rust's
+// `laravel::inertia` and its `inertia-laravel-rust` crate (protocol 3): the page object is JSON (`component`,
+// `props`, `url`, `version`, `sharedProps`). A first visit gets the HTML document of the root view
+// (`resources/views/app.html`) with the page in a `<script data-page="app">`; a visit by Inertia's client
+// (`X-Inertia: true`) gets the page as JSON. A client whose asset version is out of date gets `409 Conflict` with
+// `X-Inertia-Location`, so that it reloads the page.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import json;
+
+/// What an application shares with every page: Laravel for Rust's `inertia::Middleware`, such as the skeleton's
+/// `HandleInertiaRequests`. Give it to `ApplicationBuilder.withInertia`.
+public interface InertiaMiddleware {
+    /// Adds the props every page gets to `props`, as the middleware's `share`. It runs while the request is served:
+    /// it may allocate, but not block or do I/O.
+    @effects(alloc)
+    fn share(
+        borrow this,
+        app: borrow AppState,
+        request: borrow Request,
+        props: borrow mut JsonObject,
+    ) -> Result<void, AllocError>;
+}
+
+/// Rendering Inertia pages. Laravel for Rust's `inertia::render`.
+public struct Inertia {
+    /// Responds with the page `component` and its `props`: the root view's HTML on a first visit, the page as JSON
+    /// to Inertia's client. Shared props come first: `errors` (empty until validation comes), what the application's
+    /// `InertiaMiddleware` shares, then `head`, the page's `<title>`. A page prop of the same name replaces a shared
+    /// one.
+    public async fn render(
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        component: StringView,
+        props: JsonObject,
+    ) -> Result<void, HandlerError> {
+        let state = ctx.state();
+        var shared = JsonObject.create();
+        if (shared.insert("errors", JsonValue.object()).isErr() || state.share(request, mut shared).isErr()) {
+            return Err(HandlerError.Internal);
+        }
+        let visit = Visit {
+            fromClient: request.headers().getNamed("x-inertia").isSome(),
+            get: request.method() == Method.Get,
+        };
+        let theirVersion = request.headers().getNamed("x-inertia-version") ?? "".bytes();
+        let target = request.target();
+        var location = Vector<u8>.create();
+        if (fullUrl(request, mut location).isErr()) {
+            return Err(HandlerError.Internal);
+        }
+        let reload = location.view();
+        // The manifest, the hot file and the root view are files: read them on a worker thread.
+        let prepared = await Async.blocking(
+            () =>
+                prepare(state, visit, theirVersion, target, reload, component, borrow shared, borrow props),
+        );
+        let page = match (prepared) {
+            Ok(p) => p,
+            Err(e) => {
+                let why = e.message();
+                let _ = await AsyncConsole.writeLine("An Inertia page did not render:");
+                let _ = await AsyncConsole.writeLine(why);
+                return Err(HandlerError.Internal);
+            },
+        };
+        exchange.header("vary", "X-Inertia".bytes())?;
+        match (page.kind) {
+            PreparedKind.Reload => {
+                exchange.header("x-inertia-location", page.body.view())?;
+                exchange.header("x-inertia-version", page.version.view().bytes())?;
+                let conflict = StatusCode.of(409) ?? { return Err(HandlerError.Internal); };
+                return await exchange.send(conflict, "".bytes());
+            }
+            PreparedKind.Json => {
+                exchange.header("x-inertia", "true".bytes())?;
+                return await Reply.json(exchange, Status.ok(), page.body.view());
+            }
+            PreparedKind.Document => { return await Reply.html(exchange, Status.ok(), page.body.view()); }
+        }
+    }
+}
+
+/// What `Inertia.render` sends.
+enum PreparedKind {
+    /// 409 Conflict: the client's assets are out of date. The body is the URL to reload.
+    Reload,
+    /// The page object, to Inertia's client.
+    Json,
+    /// The root view's document, on a first visit.
+    Document,
+}
+
+struct Prepared {
+    kind: PreparedKind;
+    body: Vector<u8>;
+    version: String;
+}
+
+/// What kind of visit a request is.
+struct Visit {
+    /// By Inertia's client: `X-Inertia` is there.
+    fromClient: bool;
+    get: bool;
+}
+
+/// The response to a page render, with the files it needs read. `theirVersion` is the client's asset version,
+/// `target` the page's URL, `reload` the full URL to reload, and `shared` the shared props, `errors` first.
+fn prepare(
+    state: borrow AppState,
+    visit: Visit,
+    theirVersion: Slice<u8>,
+    target: StringView,
+    reload: Slice<u8>,
+    component: StringView,
+    shared: borrow JsonObject,
+    props: borrow JsonObject,
+) -> Result<Prepared, ViewError> {
+    let publicPath = memoryOr(state.publicPath())?;
+    let vite = memoryOr(Vite.withPublicDir(publicPath.view()))?;
+    let version = match (memoryOr(vite.manifestHash())?) {
+        Some(v) => v,
+        null => String.create(),
+    };
+    let fromClient = visit.fromClient;
+    if (fromClient && visit.get && theirVersion != version.view().bytes()) {
+        var location = Vector<u8>.create();
+        memory(location.extend(reload))?;
+        return Ok(Prepared { kind: PreparedKind.Reload, body: location, version: version });
+    }
+
+    let page = memoryOr(pageObject(state.name(), target, component, shared, props, version.view()))?;
+    var writer = JsonWriter.compact();
+    match (writer.json(borrow page)) {
+        Ok() => {}
+        Err(_) => { return Err(ViewError.OutOfMemory); }
+    }
+    let pageJson = match (writer.finish()) {
+        Ok(bytes) => bytes,
+        Err(_) => { return Err(ViewError.OutOfMemory); },
+    };
+    if (fromClient) {
+        return Ok(Prepared { kind: PreparedKind.Json, body: pageJson, version: version });
+    }
+
+    var body = Vector<u8>.create();
+    memory(body.extend("<script data-page=\"app\" type=\"application/json\">".bytes()))?;
+    memory(htmlSafeJson(mut body, pageJson.view()))?;
+    memory(body.extend("</script><div id=\"app\"></div>".bytes()))?;
+    var head = Vector<u8>.create();
+    memory(titleTag(mut head, state.name()))?;
+
+    var data = ViewData.create();
+    memory(data.insert("page", page))?;
+    memory(data.insertHtml("inertia", body.view()))?;
+    memory(data.insertHtml("inertia_head", head.view()))?;
+    let functions = AppViewFunctions { vite: vite };
+    let path = memoryOr(state.path("resources/views/app.html"))?;
+    var html = Vector<u8>.create();
+    View.renderFile(path.view(), borrow data, borrow functions, mut html)?;
+    return Ok(Prepared { kind: PreparedKind.Document, body: html, version: version });
+}
+
+fn memoryOr<T>(r: Result<T, AllocError>) -> Result<T, ViewError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(ViewError.OutOfMemory),
+};
+
+/// The page object: the component, the props (shared first), the URL, the asset version and the shared props' keys.
+fn pageObject(
+    appName: StringView,
+    target: StringView,
+    component: StringView,
+    sharedProps: borrow JsonObject,
+    props: borrow JsonObject,
+    version: StringView,
+) -> Result<JsonValue, AllocError> {
+    var shared = JsonObject.create();
+    for (i in 0..sharedProps.length()) {
+        let _ = shared.insert(sharedProps.keyAt(i), sharedProps.valueAt(i).clone()?)?;
+    }
+    var head = JsonValue.array();
+    var title = Vector<u8>.create();
+    titleTag(mut title, appName)?;
+    head.push(JsonValue.string(StringView.fromUtf8(title.view()) ?? "")?)?;
+    let _ = shared.insert("head", head)?;
+
+    var sharedKeys = JsonValue.array();
+    for (i in 0..shared.length()) {
+        let key = shared.keyAt(i);
+        let top = match (key.indexOf(".")) {
+            Some(dot) => key[..dot],
+            null => key,
+        };
+        if (!holdsText(borrow sharedKeys, top)) {
+            sharedKeys.push(JsonValue.string(top)?)?;
+        }
+    }
+
+    var all = JsonValue.Object(shared);
+    for (i in 0..props.length()) {
+        all.insert(props.keyAt(i), props.valueAt(i).clone()?)?;
+    }
+
+    var page = JsonValue.object();
+    page.insert("component", JsonValue.string(component)?)?;
+    page.insert("props", all)?;
+    page.insert("url", JsonValue.string(target)?)?;
+    page.insert("version", JsonValue.string(version)?)?;
+    page.insert("sharedProps", sharedKeys)?;
+    return Ok(page);
+}
+
+fn holdsText(array: borrow JsonValue, text: StringView) -> bool {
+    for (item in array.asArray() ?? { return false; }) {
+        if ((item.asStr() ?? "") == text && item.isString()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The head's one keyed tag for now: the title, which is the application's name on a page that sets none.
+fn titleTag(out: borrow mut Vector<u8>, name: StringView) -> Result<void, AllocError> {
+    out.extend("<title data-inertia=\"title\">".bytes())?;
+    attribute(out, name.bytes())?;
+    out.extend("</title>".bytes())?;
+    return Ok();
+}
+
+/// `scheme://host/target`, as Inertia's `Request::full_url`: the scheme from `X-Forwarded-Proto`, else `http`.
+fn fullUrl(request: borrow Request, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    out.extend(request.headers().getNamed("x-forwarded-proto") ?? "http".bytes())?;
+    out.extend("://".bytes())?;
+    out.extend(request.headers().get(HeaderName.Host) ?? "localhost".bytes())?;
+    out.extend(request.target().bytes())?;
+    return Ok();
+}
+
+/// JSON that is safe inside an HTML `<script>`: `/`, `<`, `>`, `&`, U+2028 and U+2029 escaped, as Inertia's
+/// `html_safe_json`. `json` is compact JSON whose strings escape nothing of these.
+fn htmlSafeJson(out: borrow mut Vector<u8>, json: Slice<u8>) -> Result<void, AllocError> {
+    var i: usize = 0;
+    while (i < json.length) {
+        let b = json[i];
+        if (b == 0xE2 && i + 2 < json.length && json[i + 1] == 0x80 && (json[i + 2] == 0xA8 || json[i + 2] == 0xA9)) {
+            out.extend(if (json[i + 2] == 0xA8) "\\u2028".bytes() else "\\u2029".bytes())?;
+            i += 3;
+            continue;
+        }
+        match (b) {
+            '/' => { out.extend("\\/".bytes())?; }
+            '<' => { out.extend("\\u003c".bytes())?; }
+            '>' => { out.extend("\\u003e".bytes())?; }
+            '&' => { out.extend("\\u0026".bytes())?; }
+            _ => { out.push(b)?; }
+        }
+        i += 1;
+    }
+    return Ok();
+}
+
+/// The functions an application's views call: `vite(...)` and `vite_react_refresh()`.
+struct AppViewFunctions {
+    vite: Vite;
+}
+
+impl ViewFunctions for AppViewFunctions {
+    fn call(
+        borrow this,
+        name: StringView,
+        arguments: Slice<String>,
+        out: borrow mut Vector<u8>,
+    ) -> Result<bool, ViewError> {
+        if (name == "vite") {
+            memory(this.vite.tags(arguments, out))?;
+            return Ok(true);
+        }
+        if (name == "vite_react_refresh") {
+            memory(this.vite.reactRefresh(out))?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+}
+
+/// A route that renders an Inertia page with only the shared props: `route.inertia("/about", "About")`.
+struct InertiaPage {
+    component: String;
+}
+
+impl Handler<AppState> for InertiaPage {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> =>
+        await Inertia.render(ctx, request, exchange, this.component.view(), JsonObject.create());
+}

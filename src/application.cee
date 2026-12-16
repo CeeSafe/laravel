@@ -2,15 +2,48 @@
 import web_core;
 import web_transport;
 import web_http;
+import json;
 import httpserver.App;
 import httpserver.Handler;
 import httpserver.Context;
 import httpserver.Reply;
 import httpserver.RouteError;
+import httpserver_static.Files;
+import httpserver_static.FilesOptions;
 
-/// What every request can reach through `ctx.state()`. Empty for now: configuration, the database and the cache
-/// come with later milestones.
-public struct AppState {}
+/// What every request can reach through `ctx.state()`: the application's name and directory, and its Inertia
+/// middleware. Configuration, the database and the cache come with later milestones.
+public struct AppState {
+    appName: String;
+    base: String;
+    inertia: Box<dyn InertiaMiddleware + Send + Share>?;
+
+    /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
+    public fn name(borrow this) -> StringView => this.appName.view();
+
+    /// The directory that holds `resources/` and `public/`: the current directory unless
+    /// `ApplicationBuilder.withBasePath` set one.
+    public fn basePath(borrow this) -> StringView => this.base.view();
+
+    /// `relative` under the base path.
+    public fn path(borrow this, relative: StringView) -> Result<String, AllocError> {
+        var p = String.from(this.base.view())?;
+        p.append("/")?;
+        p.append(relative)?;
+        return Ok(p);
+    }
+
+    /// The public directory, which Vite builds into.
+    public fn publicPath(borrow this) -> Result<String, AllocError> => this.path("public");
+
+    /// Adds what the application's Inertia middleware shares with every page to `props`.
+    fn share(borrow this, request: borrow Request, props: borrow mut JsonObject) -> Result<void, AllocError> {
+        match (borrow this.inertia) {
+            Some(m) => { return m.share(this, request, props); }
+            null => { return Ok(); }
+        }
+    }
+}
 
 /// A Laravel application: its routes on httpserver's `App`. Laravel for Rust's `Application`.
 public struct Application {
@@ -19,6 +52,9 @@ public struct Application {
     /// Starts building an application: `Application.configure().withRouting(...).create()`.
     public fn configure() -> ApplicationBuilder => ApplicationBuilder {
         routing: Routing.create(),
+        base: null,
+        inertia: null,
+        outOfMemory: false,
     };
 
     /// The underlying httpserver application, for what this package does not wrap yet.
@@ -96,6 +132,30 @@ fn parsePort(text: StringView) -> u16? {
 /// Builds an `Application`. The first error a step meets is kept, and `create` returns it.
 public struct ApplicationBuilder {
     routing: Routing;
+    base: String?;
+    inertia: Box<dyn InertiaMiddleware + Send + Share>?;
+    outOfMemory: bool;
+
+    /// Where `resources/` and `public/` are, when not the current directory.
+    public fn withBasePath(this, path: StringView) -> ApplicationBuilder {
+        var b = this;
+        match (String.from(path)) {
+            Ok(p) => { b.base = Some(p); }
+            Err(_) => { b.outOfMemory = true; }
+        }
+        return b;
+    }
+
+    /// The middleware that shares props with every Inertia page: Laravel for Rust's
+    /// `web.append(inertia::middleware(HandleInertiaRequests))`.
+    public fn withInertia<M: InertiaMiddleware + Send + Share>(this, middleware: M) -> ApplicationBuilder {
+        var b = this;
+        match (Box.create(middleware)) {
+            Ok(m) => { b.inertia = Some(m); }
+            Err(_) => { b.outOfMemory = true; }
+        }
+        return b;
+    }
 
     /// Declares the routes: `.withRouting((routing) => { routing.web(web); routing.api(api); routing.health("/up"); })`.
     public fn withRouting(this, declare: borrow @effects(alloc) fn(borrow mut Routing)) -> ApplicationBuilder {
@@ -111,7 +171,30 @@ public struct ApplicationBuilder {
             Some(e) => { return Err(e); }
             null => {}
         }
-        var app = App<AppState>.create(AppState {}, Limits.defaults())?;
+        if (this.outOfMemory) {
+            return Err(RouteError.OutOfMemory);
+        }
+        let name = match (Environment.variable("APP_NAME")) {
+            Some(n) => n,
+            null => "Laravel",
+        };
+        let appName = match (String.from(name)) {
+            Ok(n) => n,
+            Err(_) => { return Err(RouteError.OutOfMemory); },
+        };
+        let base = match (this.base) {
+            Some(b) => b,
+            null => match (String.from(".")) {
+                Ok(b) => b,
+                Err(_) => { return Err(RouteError.OutOfMemory); },
+            },
+        };
+        var publicDir = String.create();
+        if (publicDir.append(base.view()).isErr() || publicDir.append("/public").isErr()) {
+            return Err(RouteError.OutOfMemory);
+        }
+        let state = AppState { appName: appName, base: base, inertia: this.inertia };
+        var app = App<AppState>.create(state, Limits.defaults())?;
         for (r in routing.webRoutes.routes.drain()) {
             app.route(r.method, r.pattern.view(), r.handler)?;
         }
@@ -131,6 +214,17 @@ public struct ApplicationBuilder {
             }
             null => {}
         }
+        // What no route matches is a file under public/, as Laravel for Rust serves its public directory: the Vite
+        // build, favicon.ico, robots.txt. A path that names no file is still 404.
+        let files = match (Files<AppState>.create(publicDir.view(), FilesOptions.defaults())) {
+            Ok(f) => f,
+            Err(_) => { return Err(RouteError.OutOfMemory); },
+        };
+        let publicFiles: Box<dyn Handler<AppState> + Send + Share> = match (Box.create(files)) {
+            Ok(b) => b,
+            Err(_) => { return Err(RouteError.OutOfMemory); },
+        };
+        app.get("/{*path}", publicFiles)?;
         return Ok(Application { app: app });
     }
 }
