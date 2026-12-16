@@ -11,15 +11,18 @@ import httpserver.RouteError;
 import httpserver_static.Files;
 import httpserver_static.FilesOptions;
 
-/// What every request can reach through `ctx.state()`: the application's name and directory, and its Inertia
-/// middleware. Configuration, the database and the cache come with later milestones.
+/// What every request can reach through `ctx.state()`: the application's configuration and directory, and its
+/// Inertia middleware. The database and the cache come with later milestones.
 public struct AppState {
-    appName: String;
+    settings: Config;
     base: String;
     inertia: Box<dyn InertiaMiddleware + Send + Share>?;
 
     /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
-    public fn name(borrow this) -> StringView => this.appName.view();
+    public fn name(borrow this) -> StringView => this.settings.app.name.view();
+
+    /// The application's configuration: Laravel for Rust's `config()`.
+    public fn config(borrow this) -> borrow(this) Config => borrow this.settings;
 
     /// The directory that holds `resources/` and `public/`: the current directory unless
     /// `ApplicationBuilder.withBasePath` set one.
@@ -48,51 +51,104 @@ public struct AppState {
 /// A Laravel application: its routes on httpserver's `App`. Laravel for Rust's `Application`.
 public struct Application {
     app: App<AppState>;
+    /// What was wrong with the environment the configuration was read from: `run` reports it and stops.
+    invalid: InvalidEnv?;
 
     /// Starts building an application: `Application.configure().withRouting(...).create()`.
     public fn configure() -> ApplicationBuilder => ApplicationBuilder {
         routing: Routing.create(),
         base: null,
         inertia: null,
+        env: null,
+        settings: null,
         outOfMemory: false,
     };
+
+    /// The application's configuration.
+    public fn config(borrow this) -> borrow(this) Config => this.app.state().config();
+
+    /// Whether every variable the configuration read was valid. When not, the problems, which `run` prints.
+    public fn invalidEnv(borrow this) -> borrow(this) InvalidEnv? {
+        match (borrow this.invalid) {
+            Some(i) => { return Some(i); }
+            null => { return null; }
+        }
+    }
 
     /// The underlying httpserver application, for what this package does not wrap yet.
     public fn http(borrow mut this) -> borrow mut(this) App<AppState> => borrow mut this.app;
 
     /// Runs the command the program was given, as Laravel for Rust's `run()` does. `serve` (also with no command)
-    /// serves on 127.0.0.1:8000, or on the port after `--port`. Returns the exit code.
+    /// serves at the server section's host and port, which `--host` and `--port` change. An invalid environment
+    /// is reported first, and stops the program. Returns the exit code.
     public fn run(this) -> i32 {
+        match (borrow this.invalid) {
+            Some(invalid) => {
+                match (invalid.message()) {
+                    Ok(m) => { Console.writeLine(m.view()); }
+                    Err(_) => { Console.writeLine("the environment is invalid"); }
+                }
+                return 1;
+            }
+            null => {}
+        }
         let command = Process.argument(1) ?? "serve";
         if (command != "serve") {
-            Console.writeLine("Unknown command. Available: serve [--port N]");
+            Console.writeLine("Unknown command. Available: serve [--host HOST] [--port N]");
             return 2;
         }
-        var port: u16 = 8000;
-        if (Process.argumentCount() > 3 && (Process.argument(2) ?? "") == "--port") {
-            port = parsePort(Process.argument(3) ?? "") ?? {
-                Console.writeLine("--port needs a number from 1 to 65535");
+        let server = borrow this.config().server;
+        var host = server.host.view();
+        var port = server.port;
+        var i: usize = 2;
+        while (i < Process.argumentCount()) {
+            let option = Process.argument(i) ?? "";
+            let value = Process.argument(i + 1);
+            if (option == "--port") {
+                port = parsePort(value ?? "") ?? {
+                    Console.writeLine("--port needs a number from 1 to 65535");
+                    return 2;
+                };
+            } else if (option == "--host") {
+                host = value ?? {
+                    Console.writeLine("--host needs an address, such as 0.0.0.0");
+                    return 2;
+                };
+            } else {
+                Console.writeLine("Unknown option. Available: serve [--host HOST] [--port N]");
                 return 2;
-            };
+            }
+            i += 2;
         }
-        return this.serve(port);
+        let address = addressOf(host, port) ?? {
+            Console.writeLine($"The host `{host}` isn't an IP address, such as 127.0.0.1 or ::.");
+            return 2;
+        };
+        var hostText = String.create();
+        if (hostText.append(host).isErr()) {
+            return 1;
+        }
+        return this.serveAt(address, hostText.view(), port);
     }
 
     /// Serves HTTP/1.1 and HTTP/2 on 127.0.0.1 at `port` until the process ends. Returns the exit code.
-    public fn serve(this, port: u16) -> i32 {
+    public fn serve(this, port: u16) -> i32 => this.serveAt(SocketAddresses.v4Loopback(port), "127.0.0.1", port);
+
+    fn serveAt(this, address: SocketAddress, host: StringView, port: u16) -> i32 {
         let options = ListenOptions { backlog: 0, reuseAddress: true, reusePort: false, v6Only: false };
-        let listener = match (Listener.bindWith(SocketAddresses.v4Loopback(port), options)) {
+        let listener = match (Listener.bindWith(address, options)) {
             Ok(l) => l,
             Err(e) => {
                 Console.writeLine(NetErrors.describe(e));
                 return 1;
             },
         };
-        Console.write("Server running at `http://127.0.0.1:");
-        Console.write(port);
-        Console.writeLine("`. Press Ctrl+C to stop.");
+        let limits = connectionLimits(borrow this.config().server);
+        let shown = if (host.contains(":")) "[" else "";
+        let closing = if (host.contains(":")) "]" else "";
+        Console.writeLine($"Server running at `http://{shown}{host}{closing}:{port}`. Press Ctrl+C to stop.");
         Console.flush();
-        match (Async.run(serveOn(this.app, listener))) {
+        match (Async.run(serveOn(this.app, listener, limits))) {
             Ok(_) => { return 0; }
             Err(e) => {
                 Console.writeLine(NetErrors.describe(e));
@@ -102,9 +158,38 @@ public struct Application {
     }
 }
 
-async fn serveOn(app: App<AppState>, listener: borrow Listener) -> Result<ServerReport, NetError> {
+/// `host` and `port` as an address: an IP address, or `localhost`.
+fn addressOf(host: StringView, port: u16) -> SocketAddress? {
+    if (host == "localhost") {
+        return Some(SocketAddresses.v4Loopback(port));
+    }
+    return SocketAddresses.parseIp(host, port);
+}
+
+/// The server section's limits as the transport's: connections at once, how long an idle connection stays open,
+/// and how long requests in flight may finish when the server stops.
+fn connectionLimits(server: borrow ServerConfig) -> ConnectionLimits {
+    var limits = ConnectionLimits.defaults();
+    if (server.maxConnections > 0) {
+        limits.workers = saturatingTruncate<u32>(server.maxConnections);
+    } else {
+        limits.workers = 4294967295;
+    }
+    if (server.idleTimeoutSeconds > 0) {
+        limits.idleMs = server.idleTimeoutSeconds * 1000;
+    } else {
+        limits.idleMs = 18446744073709551615;
+    }
+    limits.graceMs = server.shutdownTimeoutSeconds * 1000;
+    return limits;
+}
+
+async fn serveOn(
+    app: App<AppState>,
+    listener: borrow Listener,
+    limits: ConnectionLimits,
+) -> Result<ServerReport, NetError> {
     let drain = Drain.create()?;
-    let limits = ConnectionLimits.defaults();
     let acceptor: Box<dyn Acceptor + Send + Share> = match (Box.create(PlainAcceptor {})) {
         Ok(b) => b,
         Err(_) => { return Err(NetError.OutOfMemory); },
@@ -134,7 +219,68 @@ public struct ApplicationBuilder {
     routing: Routing;
     base: String?;
     inertia: Box<dyn InertiaMiddleware + Send + Share>?;
+    env: Env?;
+    settings: Config?;
     outOfMemory: bool;
+
+    /// The environment the configuration is read from, in place of the process's and its `.env` file: for tests,
+    /// and for programs that read their settings elsewhere.
+    public fn withEnv(this, env: Env) -> ApplicationBuilder {
+        var b = this;
+        b.env = Some(env);
+        return b;
+    }
+
+    /// Reads the `.env` file in the base path (the working directory unless `withBasePath` set one) under the
+    /// process's variables, as Laravel for Rust does when it starts: the program's `main` calls it, before
+    /// `withConfig`. Without it, the configuration comes from the process's variables alone, which is what an async
+    /// test can build. A file that cannot be read or has a mistake is reported by `run`.
+    public fn withDotEnv(this) -> ApplicationBuilder {
+        var b = this;
+        match (borrow b.base) {
+            Some(dir) => { b.env = Some(Env.fromProcessIn(dir.view())); }
+            null => { b.env = Some(Env.fromProcess()); }
+        }
+        return b;
+    }
+
+    /// Changes the configuration read from the environment: Laravel for Rust's config files.
+    /// `.withConfig((config) => { config.server.port = 9000; })`.
+    public fn withConfig(this, adjust: borrow @effects(alloc) fn(borrow mut Config)) -> ApplicationBuilder {
+        var b = this;
+        if (!b.load()) {
+            return b;
+        }
+        match (borrow mut b.settings) {
+            Some(c) => { adjust(mut c); }
+            null => {}
+        }
+        return b;
+    }
+
+    /// Reads the configuration, when it has not been read: from `withEnv`'s or `withDotEnv`'s environment, else
+    /// from the process's variables. False when memory ran out.
+    fn load(borrow mut this) -> bool {
+        if (this.settings.isSome()) {
+            return true;
+        }
+        if (this.env.isNull()) {
+            this.env = Some(Env.fromProcessOnly());
+        }
+        match (borrow mut this.env) {
+            Some(env) => {
+                match (Config.fromEnv(mut env)) {
+                    Ok(c) => { this.settings = Some(c); }
+                    Err(_) => {
+                        this.outOfMemory = true;
+                        return false;
+                    }
+                }
+            }
+            null => {}
+        }
+        return true;
+    }
 
     /// Where `resources/` and `public/` are, when not the current directory.
     public fn withBasePath(this, path: StringView) -> ApplicationBuilder {
@@ -166,25 +312,30 @@ public struct ApplicationBuilder {
 
     /// The application, with every route declared so far, or the first error a declaration met.
     public fn create(this) -> Result<Application, RouteError> {
-        var routing = this.routing;
+        var builder = this;
+        let loaded = builder.load();
+        var routing = builder.routing;
         match (routing.failed) {
             Some(e) => { return Err(e); }
             null => {}
         }
-        if (this.outOfMemory) {
+        if (!loaded || builder.outOfMemory) {
             return Err(RouteError.OutOfMemory);
         }
-        let name = match (Environment.variable("APP_NAME")) {
-            Some(n) => n,
-            null => "Laravel",
-        };
-        let appName = match (String.from(name)) {
-            Ok(n) => n,
-            Err(_) => { return Err(RouteError.OutOfMemory); },
-        };
-        let base = match (this.base) {
+        let settings = builder.settings ?? { return Err(RouteError.OutOfMemory); };
+        var invalid: InvalidEnv? = null;
+        match (borrow builder.env) {
+            Some(env) => {
+                match (env.validate()) {
+                    Ok() => {}
+                    Err(e) => { invalid = Some(e); }
+                }
+            }
+            null => {}
+        }
+        let base = match (builder.base) {
             Some(b) => b,
-            null => match (String.from(".")) {
+            null => match (String.from(settings.app.basePath.view())) {
                 Ok(b) => b,
                 Err(_) => { return Err(RouteError.OutOfMemory); },
             },
@@ -193,7 +344,7 @@ public struct ApplicationBuilder {
         if (publicDir.append(base.view()).isErr() || publicDir.append("/public").isErr()) {
             return Err(RouteError.OutOfMemory);
         }
-        let state = AppState { appName: appName, base: base, inertia: this.inertia };
+        let state = AppState { settings: settings, base: base, inertia: builder.inertia };
         var app = App<AppState>.create(state, Limits.defaults())?;
         for (r in routing.webRoutes.routes.drain()) {
             app.route(r.method, r.pattern.view(), r.handler)?;
@@ -225,7 +376,7 @@ public struct ApplicationBuilder {
             Err(_) => { return Err(RouteError.OutOfMemory); },
         };
         app.get("/{*path}", publicFiles)?;
-        return Ok(Application { app: app });
+        return Ok(Application { app: app, invalid: invalid });
     }
 }
 
