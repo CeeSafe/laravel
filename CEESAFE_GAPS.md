@@ -9,6 +9,27 @@ CeeSafeLibs json 01b4db6.
 Status 2026-12-16: the gaps marked **Fixed** are fixed in ceesafec 0.95.102 (CeeSafe main a5b3d2e) and regex is in
 CeeSafeLibs main (b4bd46d). This package still builds with 0.95.100 until it moves to 0.95.102.
 
+Status 2026-12-17: most of the remaining gaps have fixes on branches that aren't merged or released yet. None of
+those fixes is used here yet, and this package still builds with 0.95.102. To be taken up after a release:
+
+| Repo, branch | What it settles |
+|---|---|
+| CeeSafe/CeeSafe `claude/laravel-gaps-language-adrs` (ADRs 0377–0388) | a source list on a view result (`-> borrow(a, b) StringView`); `drop`, `using`, `own` and `where` as names; one-line raw literals; `Async.blocking(move () => …)` and `o.take()`; a block closure's result type; a scope for a package's tests; `<` on text; `i64.fromValue(v)`; a slice of a literal of constants is static; method bounds that name the struct's parameters, and generic wrappers around boxed handlers (N0343); assigning through a call's reference (`guard.data().bytes = x`). Refused by ADR 0381: the console and effect-less `dyn` methods stay blocking in async code; ADR 0386: no type aliases; ADR 0376: extractors stay a generator's job |
+| CeeSafe/CeeSafe `claude/laravel-gaps-adr-0375` | stored and owning async closures (`async fn` values, `Box<dyn async fn>`) |
+| CeeSafe/CeeSafe `claude/laravel-gaps-adr-0389` | caller locations and function names (`@tracksCaller`, `Location`, `functionName`) |
+| CeeSafe/CeeSafe `claude/laravel-gaps-std-adrs` (ADRs 0390–0393) | civil dates, times, zones, RFC 3339 and formatting in lib/std; `toString` on integers, `f64.isFinite` and the other float classes, `String.appendAscii`; `patches = true`, so a dependency's `[patch]` is taken; `parse --dump-ast=json` with doc comments |
+| CeeSafe/CeeSafe `claude/laravel-gaps-compiler-bugs` | `impl I for A?`'s C name, N0266's count of a cycle, `String.format` in a closure, `--interp`, slow gcc builds; ADR 0372 (`void?`, so `TaskLocal.with` takes an `f` that returns nothing) is accepted and in progress, and so is the double free of a by-value `this` |
+| CeeSafe/CeeSafe.Web `claude/laravel-gaps` (Web ADRs 0033, 0034) | a response head that grows to 16 KiB; `Exchange.restart` for error replies |
+| CeeSafe/httpserver `claude/laravel-gaps` (its ADRs 0001–0005) | fallback routes, an error hook, cron unions and `L`/`W`/`#`, named zones, `ViteAssets` (needs a compiler with ADR 0390) |
+| CeeSafe/sqlite `claude/laravel-gaps` | the pragma's schema argument, shared in-memory databases, an async layer, interrupts |
+| CeeSafe/PostgresClient `claude/laravel-gaps` | git dependencies (no `[patch]` needed), `connectReporting` with the server's SQLSTATE |
+| CeeSafe/CeeSafeLibs `claude/laravel-gaps` | bcrypt 0.2.0 (`$2y$`, strict verify), json 0.2.0 (`Json.literal`) |
+| CeeSafe/CeeSafeLibs `claude/laravel-new-libs` | new packages: pool, inflect, jinja, mime, smtp, args, fake, sigv4, idna, url, validate, time, tzdata |
+
+Not settled anywhere yet: macros (by design), blanket impls and variadic generics, operator overloading (by design),
+type aliases (ADR 0386), Inertia's server-side rendering, and the MySQL, Redis and AWS clients, whose repositories don't exist
+yet.
+
 Kinds: **blocker** (a Laravel feature can't be ported until it's fixed), **workaround** (ported another way, worse
 than it should be), **papercut** (small friction), **docs** (the repo says something that isn't so).
 
@@ -60,6 +81,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | A package's test program is one C file (660,000 lines here) that gcc compiles at `-O2` in over 10 minutes (one run went past 30 and was stopped). | papercut | Running the tests after each change. | `ceesafec test --cflag -O0`, about 3.5 minutes; `--cc clang --cflag -O0 --jobs 4` builds and runs the suite in about 80 seconds. |
 | **Compiler bug**, in 0.95.102: a method of an interface that takes `this` by value, implemented for `String` (or `Vector<u8>`), doesn't move its receiver: the caller frees it again after the call, a double free (`interface I { fn into(this) -> String; } impl I for String { fn into(this) -> String => this; }`, then `let t = String.from("…")!; let u = t.into();` aborts; the C drops `v_text` after passing it). Generic callers (`fn take<V: I>(v: V) => v.into()`) do the same; a struct of the program's own is moved correctly, and a static `fn into(value: Self)` called as `V.into(value)` works. The interpreter faults on the same program ("access out of bounds of local"). | workaround | `session.put("name", text)` with a `String`, and so `regenerateToken`; `col("name").eq(text)`. | `SessionValue.intoJson` is static (`V.intoJson(value)`), and there is no `IntoExpr for String`: a `String` goes in as `text.view()`. |
 | A raw `"""` literal can't be on one line: its opening `"""` must end its line (N0011). | papercut | Short JSON in tests, `"""{"email": "a@b.co"}"""`. | Three lines each, or an escaped string. |
+| A string literal can't meet an interface bound (N0267): with `fn with<V: IntoJson>(key, value: V)`, `.with("k", "lit")` is refused, so a literal has to become a `String` or a `JsonValue` first. | papercut | `json!`-style objects built by chaining (`Json.object().with("name", "Taylor")`). | Found while writing json 0.2.0; that package takes literals through `Json.literal`. |
 | Under `ceesafec test --interp` the web tests end with exit status 70 and no message. | papercut | Running a test without the C build. | Native builds only. |
 
 ## httpserver (CeeSafe/httpserver)
