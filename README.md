@@ -7,7 +7,7 @@ Milestones 1 and 2: an application with web routes, API routes under `/api`, Lar
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
 migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
-sessions and CSRF protection. The plan for the rest is in the porting plan doc.
+sessions, CSRF protection and logging in. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -84,6 +84,13 @@ sessions and CSRF protection. The plan for the rest is in the porting plan doc.
     `.withRequestForgery(PreventRequestForgery.create().except(["webhooks/*"]))` changes it, with `allowSameSite()`
     and `originOnly()` too. Views have `csrf_token()` and `csrf_field()`. The test client's requests send
     `Sec-Fetch-Site: same-origin` unless a test gives another.
+  - Logging in, Laravel for Rust's session guard: a model with `impl Authenticatable` (`authId`, `authPassword`,
+    `authRememberToken`, and `loginField`, `email` by default) logs in through `Auth<User>.current(ctx.state())?`, with
+    `attempt(email, password, remember)`, `validate`, `login(user, remember)`, `user()`, `id()`, `check()`,
+    `logout()`, `checkPassword` and `updatePassword`. The session keeps the user's ID and a fingerprint of their
+    password hash under `_auth.web`, and "remember me" is the `remember_web` cookie, as Laravel for Rust's, so the two
+    read each other's. A changed password logs the user's other sessions and remember cookies out; logging out gives
+    them a new remember token. A hash with too few rounds is replaced when they log in.
   - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
     `get`, `text`, `has`, `all` and `bytes`. CSRF protection may read a form or JSON body first, so a web route's handler
     reads it this way, not from the exchange.
@@ -154,7 +161,12 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 
 ## Not yet
 
-- Phase 4, the web stack, has encryption, cookies, sessions and CSRF protection: no auth, validation or error pages yet.
+- Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection and logging in: no validation, redirects,
+  route model binding or error pages yet. A failed `attempt` is `AuthError.InvalidCredentials`, which a handler answers
+  (`httpError()` is a `422`), where Laravel for Rust's is a validation error that redirects back to the form. There
+  is no `Authenticate` or `RedirectIfAuthenticated` middleware, no auth pages (`#[auth::page(login)]`) or
+  `Redirect::intended`, no request guards, policies, email verification or password resets, and user IDs are
+  `u64`. The skeleton's `User` doesn't implement `Authenticatable` yet.
   A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. The check reads
   bodies up to 2 MB, with no per-route `LimitBody`, and its `403` is a plain page until error pages are ported. A form's
   fields are texts, the last of a name that repeats: no `name[]` arrays yet.

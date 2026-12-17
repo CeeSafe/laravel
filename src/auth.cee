@@ -1,0 +1,405 @@
+// Logging users in with the session: Laravel for Rust's session guard, `laravel::auth::Auth`, with its `model::Users`
+// provider. The session keeps the user's ID and a fingerprint of their password hash under `_auth.web`; a "remember
+// me" cookie, `remember_web`, keeps the ID, a remember token and the fingerprint. Both are Laravel for Rust's, so it
+// and this package read each other's sessions and cookies with the same key.
+import web_http;
+import json;
+
+/// The session key of the logged-in user.
+const AUTH_SESSION_KEY: StringView = "_auth.web";
+
+/// The session guard's remember cookie.
+const REMEMBER_COOKIE: StringView = "remember_web";
+
+/// The length of the remember tokens the guard makes.
+const REMEMBER_TOKEN_LENGTH: usize = 60;
+
+/// What a failed `attempt` says, on the user type's login field.
+const FAILED_LOGIN: StringView = "These credentials do not match our records.";
+
+/// A model whose users log in: Laravel for Rust's `#[derive(Authenticatable)]`. Its table has the columns `id`,
+/// `password` and `remember_token`, and the login field, `email` unless `loginField` names another.
+///
+/// ```ceesafe
+/// impl Authenticatable for User {
+///     fn authId(borrow this) -> u64 => this.id;
+///     fn authPassword(borrow this) -> StringView? => Some(this.password.asText());
+///     fn authRememberToken(borrow this) -> StringView? => match (borrow this.rememberToken) { ... };
+/// }
+/// ```
+public interface Authenticatable: ModelRow {
+    /// The user's ID.
+    fn authId(borrow this) -> u64;
+
+    /// The user's password hash; null for a user without a password, who can't log in with one.
+    fn authPassword(borrow this) -> StringView?;
+
+    /// The user's remember token, if they have one.
+    fn authRememberToken(borrow this) -> StringView?;
+
+    /// The column users log in with. Laravel for Rust's `#[auth(username)]`.
+    @effects() fn loginField() -> StringView => "email";
+}
+
+/// Why logging in or out failed.
+public enum AuthError {
+    /// The login and password match no user: Laravel's "These credentials do not match our records." on the login field.
+    InvalidCredentials,
+    /// The route has no session, as an API route doesn't.
+    NoSession,
+    /// The application has no usable `APP_KEY`.
+    NoKey,
+    /// Only a logged-in user may do this.
+    Unauthenticated,
+    Database(DbError),
+    Session(SessionError),
+    OutOfMemory,
+}
+
+impl AuthError {
+    /// What went wrong, in a sentence.
+    public fn message(borrow this) -> StringView => match (this) {
+        AuthError.InvalidCredentials => FAILED_LOGIN,
+        AuthError.NoSession => "can't authenticate the user: this route has no session; move it to the `web` group",
+        AuthError.NoKey => "the application has no usable encryption key; run `key:generate` to create one",
+        AuthError.Unauthenticated => "Unauthenticated.",
+        AuthError.Database(e) => e.message(),
+        AuthError.Session(e) => e.message(),
+        AuthError.OutOfMemory => "out of memory",
+    };
+
+    /// The HTTP error a handler answers with: 401 for a guest, 500 otherwise. A failed login is a validation error
+    /// once validation is ported; until then, 422.
+    public fn httpError(borrow this) -> HandlerError => match (this) {
+        AuthError.Unauthenticated => statusError(401),
+        AuthError.InvalidCredentials => statusError(422),
+        _ => HandlerError.Internal,
+    };
+}
+
+fn statusError(code: u16) -> HandlerError => match (StatusCode.of(code)) {
+    Some(status) => HandlerError.Status(status),
+    null => HandlerError.Internal,
+};
+
+fn authMemory(e: AllocError) -> AuthError => AuthError.OutOfMemory;
+
+fn authDb(e: DbError) -> AuthError => AuthError.Database(e);
+
+fn authSession(e: SessionError) -> AuthError => AuthError.Session(e);
+
+/// The users of the request a `web` route serves: `var auth = Auth<User>.current(ctx.state())?;`, then
+/// `await auth.attempt(email, password, remember)`, `await auth.user()`, `await auth.logout()`. Laravel for Rust's
+/// `Auth<User>`.
+public struct Auth<U: Authenticatable + Send> {
+    session: Session;
+    jar: CookieJar;
+    encrypter: Encrypter;
+    database: DatabaseManager;
+    hasher: Hasher;
+    /// The user this request has found: null before it looks, then the ID, or 0 for a guest.
+    known: u64?;
+    /// The remember token this request set or logged in with, for a new remember cookie.
+    rememberToken: String?;
+
+    /// The request's users. Fails outside a `web` route, or without `APP_KEY`.
+    public fn current(state: borrow AppState) -> Result<Auth<U>, AuthError> {
+        let session = Session.current() ?? { return Err(AuthError.NoSession); };
+        let jar = CookieJar.current() ?? { return Err(AuthError.NoSession); };
+        let encrypter = state.encrypter().ok() ?? { return Err(AuthError.NoKey); };
+        var database = DatabaseManager.create(borrow state.settings.database, state.base.view()).mapErr(authMemory)?;
+        database.hasher = state.hasher();
+        let clock = state.web.get().clock.get();
+        if (clock.isFrozen()) {
+            database.frozenAt = Some(clock.now());
+        }
+        return Ok(Auth<U> {
+            session: session,
+            jar: jar,
+            encrypter: encrypter,
+            database: database,
+            hasher: state.hasher(),
+            known: null,
+            rememberToken: null,
+        });
+    }
+
+    /// The logged-in user, or null for a guest. The session holds their ID, or a remember cookie logs them in. A
+    /// session or cookie whose password fingerprint is stale, because the password changed, logs nobody in.
+    public async fn user(borrow mut this) -> Result<U?, AuthError> {
+        match (this.known) {
+            Some(0) => { return Ok(null); }
+            Some(id) => { return await this.find(id); }
+            null => {}
+        }
+        let found = await this.load()?;
+        this.known = Some(match (borrow found) {
+            Some(user) => user.authId(),
+            null => 0,
+        });
+        return Ok(found);
+    }
+
+    /// The logged-in user's ID, or null for a guest.
+    public async fn id(borrow mut this) -> Result<u64?, AuthError> {
+        let user = await this.user()?;
+        return Ok(match (borrow user) {
+            Some(u) => Some(u.authId()),
+            null => null,
+        });
+    }
+
+    /// Whether a user is logged in.
+    public async fn check(borrow mut this) -> Result<bool, AuthError> => Ok((await this.user()?).isSome());
+
+    /// The user whose login and password these are, without logging them in; null when none matches. A failed check
+    /// takes as long whether or not the user exists. A hash that needs more rounds is replaced.
+    public async fn validate(borrow mut this, login: StringView, password: StringView) -> Result<U?, AuthError> {
+        let user = await this.findForLogin(login)?;
+        let hash = match (borrow user) {
+            Some(u) => u.authPassword(),
+            null => null,
+        };
+        var matches = false;
+        match (hash) {
+            Some(h) => {
+                let stored = PasswordHash.fromHash(String.from(h).mapErr(authMemory)?);
+                matches = await this.hasher.check(password, borrow stored);
+                if (matches && this.hasher.needsRehash(borrow stored) && password.length <= 72) {
+                    let rehashed = (await this.hasher.make(password)).mapErr((e) => AuthError.OutOfMemory)?;
+                    let id = match (borrow user) {
+                        Some(u) => u.authId(),
+                        null => 0,
+                    };
+                    await this.updateColumn(id, "password", rehashed.asText())?;
+                    return await this.find(id);
+                }
+            }
+            null => {
+                // As long as checking a hash takes.
+                let _ = await this.hasher.make(password);
+            }
+        }
+        if (!matches) {
+            return Ok(null);
+        }
+        return Ok(user);
+    }
+
+    /// Checks the login and password as `validate` does, and logs the user in. `remember` keeps them logged in with
+    /// a cookie. `AuthError.InvalidCredentials` when none matches.
+    public async fn attempt(
+        borrow mut this,
+        login: StringView,
+        password: StringView,
+        remember: bool,
+    ) -> Result<U, AuthError> {
+        let user = await this.validate(login, password)? ?? { return Err(AuthError.InvalidCredentials); };
+        await this.login(borrow user, remember)?;
+        return Ok(user);
+    }
+
+    /// Logs `user` in: the session gets a new ID, against session fixation, and holds the user. With `remember`, a
+    /// cookie keeps them logged in, with their remember token or a new one.
+    public async fn login(borrow mut this, user: borrow U, remember: bool) -> Result<void, AuthError> {
+        this.startSession(user)?;
+        if (remember) {
+            var token = String.create();
+            match (user.authRememberToken()) {
+                Some(t) => { token = String.from(t).mapErr(authMemory)?; }
+                null => {}
+            }
+            if (token.length == 0) {
+                token = randomText(REMEMBER_TOKEN_LENGTH).mapErr(authSession)?;
+                await this.updateColumn(user.authId(), "remember_token", token.view())?;
+            }
+            this.rememberCookie(user, token)?;
+        }
+        this.known = Some(user.authId());
+        return Ok();
+    }
+
+    /// Logs the user out: they get a new remember token, which ends their remember cookies on every device, the
+    /// remember cookie goes, and the session forgets everything and gets a new ID and CSRF token.
+    public async fn logout(borrow mut this) -> Result<void, AuthError> {
+        match (await this.id()?) {
+            Some(id) => {
+                let token = randomText(REMEMBER_TOKEN_LENGTH).mapErr(authSession)?;
+                await this.updateColumn(id, "remember_token", token.view())?;
+            }
+            null => {}
+        }
+        this.forgetRememberCookie();
+        this.session.invalidate().mapErr(authSession)?;
+        this.known = Some(0);
+        this.rememberToken = null;
+        return Ok();
+    }
+
+    /// Whether `password` is the logged-in user's: false for a guest or a user without one.
+    public async fn checkPassword(borrow mut this, password: StringView) -> Result<bool, AuthError> {
+        let user = await this.user()? ?? { return Ok(false); };
+        let hash = user.authPassword() ?? { return Ok(false); };
+        let stored = PasswordHash.fromHash(String.from(hash).mapErr(authMemory)?);
+        return Ok(await this.hasher.check(password, borrow stored));
+    }
+
+    /// Gives the logged-in user a new password. Their sessions and remember cookies on other devices stop working, and
+    /// this session goes on with a new ID; the `database` and `memory` session drivers delete the others.
+    public async fn updatePassword(borrow mut this, password: StringView) -> Result<void, AuthError> {
+        let user = await this.user()? ?? { return Err(AuthError.Unauthenticated); };
+        let id = user.authId();
+        let hash = (await this.hasher.make(password)).mapErr((e) => AuthError.OutOfMemory)?;
+        await this.updateColumn(id, "password", hash.asText())?;
+        let updated = await this.find(id)? ?? { return await this.logout(); };
+        this.startSession(borrow updated)?;
+        this.session.destroyOtherSessions(JsonValue.fromU64(id));
+        match (this.reusableToken(borrow updated)?) {
+            Some(token) => { this.rememberCookie(borrow updated, token)?; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    // ---- The session and the cookie
+
+    /// The user the session or the remember cookie holds.
+    async fn load(borrow mut this) -> Result<U?, AuthError> {
+        match (this.session.get<JsonValue>(AUTH_SESSION_KEY)) {
+            Some(stored) => {
+                let id = idIn(borrow stored);
+                let fingerprint = String.from(textIn(borrow stored, "fingerprint")).mapErr(authMemory)?;
+                let user = if (id > 0) await this.find(id)? else null;
+                match (user) {
+                    Some(u) => {
+                        if (this.fingerprintMatches(borrow u, fingerprint.view())) {
+                            return Ok(Some(u));
+                        }
+                    }
+                    null => {}
+                }
+                this.session.invalidate().mapErr(authSession)?;
+                this.forgetRememberCookie();
+                return Ok(null);
+            }
+            null => {}
+        }
+        let cookie = this.jar.get(REMEMBER_COOKIE) ?? { return Ok(null); };
+        let remembered = Json.parse(cookie.view().bytes()).ok() ?? {
+            this.forgetRememberCookie();
+            return Ok(null);
+        };
+        let id = idIn(borrow remembered);
+        let token = String.from(textIn(borrow remembered, "token")).mapErr(authMemory)?;
+        let fingerprint = String.from(textIn(borrow remembered, "fingerprint")).mapErr(authMemory)?;
+        let user = if (id > 0) await this.find(id)? else null;
+        match (user) {
+            Some(u) => {
+                let theirs = u.authRememberToken() ?? "";
+                if (theirs.length > 0 && sameSecret(theirs.bytes(), token.view().bytes()) &&
+                    this.fingerprintMatches(borrow u, fingerprint.view())) {
+                    this.startSession(borrow u)?;
+                    this.rememberToken = Some(token);
+                    return Ok(Some(u));
+                }
+            }
+            null => {}
+        }
+        this.forgetRememberCookie();
+        return Ok(null);
+    }
+
+    /// A new session ID, holding `user` and their password's fingerprint.
+    fn startSession(borrow mut this, user: borrow U) -> Result<void, AuthError> {
+        this.session.regenerate().mapErr(authSession)?;
+        var stored = JsonObject.create();
+        let _ = stored.insert("id", JsonValue.fromU64(user.authId())).mapErr(authMemory)?;
+        let fingerprint = this.fingerprint(user)?;
+        let _ = stored.insert("fingerprint", JsonValue.String(fingerprint)).mapErr(authMemory)?;
+        this.session.put(AUTH_SESSION_KEY, JsonValue.Object(stored));
+        return Ok();
+    }
+
+    /// The remember token a new cookie reuses: the one this request set or logged in with, else the one in the cookie
+    /// the browser sent for this user.
+    fn reusableToken(borrow this, user: borrow U) -> Result<String?, AuthError> {
+        match (borrow this.rememberToken) {
+            Some(token) => { return Ok(Some(String.from(token.view()).mapErr(authMemory)?)); }
+            null => {}
+        }
+        let cookie = this.jar.get(REMEMBER_COOKIE) ?? { return Ok(null); };
+        let remembered = Json.parse(cookie.view().bytes()).ok() ?? { return Ok(null); };
+        let token = textIn(borrow remembered, "token");
+        if (idIn(borrow remembered) == user.authId() && token.length > 0 && user.authRememberToken() == Some(token)) {
+            return Ok(Some(String.from(token).mapErr(authMemory)?));
+        }
+        return Ok(null);
+    }
+
+    /// Sets the remember cookie, `{"id":..,"token":..,"fingerprint":..}`, for five years.
+    fn rememberCookie(borrow mut this, user: borrow U, token: String) -> Result<void, AuthError> {
+        var value = JsonObject.create();
+        let _ = value.insert("id", JsonValue.fromU64(user.authId())).mapErr(authMemory)?;
+        let _ = value.insert("token", JsonValue.String(String.from(token.view()).mapErr(authMemory)?))
+            .mapErr(authMemory)?;
+        let _ = value.insert("fingerprint", JsonValue.String(this.fingerprint(user)?)).mapErr(authMemory)?;
+        let text = sessionJson(borrow value).mapErr(authSession)?;
+        this.jar.set(Cookie.create(REMEMBER_COOKIE, text.view()).forever());
+        this.rememberToken = Some(token);
+        return Ok();
+    }
+
+    /// Removes the remember cookie, when the browser sent one or this request set one.
+    fn forgetRememberCookie(borrow this) {
+        if (this.rememberToken.isSome() || this.jar.get(REMEMBER_COOKIE).isSome()) {
+            this.jar.forget(REMEMBER_COOKIE);
+        }
+    }
+
+    /// The keyed hash of `user`'s password hash, which changes whenever their password does.
+    fn fingerprint(borrow this, user: borrow U) -> Result<String, AuthError> =>
+        this.encrypter.sign((user.authPassword() ?? "").bytes()).mapErr(authMemory);
+
+    fn fingerprintMatches(borrow this, user: borrow U, fingerprint: StringView) -> bool =>
+        this.encrypter.signed((user.authPassword() ?? "").bytes(), fingerprint);
+
+    // ---- The users table
+
+    async fn find(borrow this, id: u64) -> Result<U?, AuthError> {
+        let key = checkedTruncate<i64>(id) ?? { return Ok(null); };
+        var db = (await this.database.defaultConnection()).mapErr(authDb)?;
+        let found = await ModelQuery<U>.create().filter(col("id").eq(key)).first(mut db);
+        let _ = await db.close();
+        return found.mapErr(authDb);
+    }
+
+    async fn findForLogin(borrow this, login: StringView) -> Result<U?, AuthError> {
+        var db = (await this.database.defaultConnection()).mapErr(authDb)?;
+        let found = await ModelQuery<U>.create().filter(col(U.loginField()).eq(login)).first(mut db);
+        let _ = await db.close();
+        return found.mapErr(authDb);
+    }
+
+    async fn updateColumn(borrow this, id: u64, column: StringView, value: StringView) -> Result<void, AuthError> {
+        let key = checkedTruncate<i64>(id) ?? { return Ok(); };
+        var db = (await this.database.defaultConnection()).mapErr(authDb)?;
+        let updated = await ModelQuery<U>.create()
+            .filter(col("id").eq(key))
+            .updateValues(mut db, Values.create().set(column, value));
+        let _ = await db.close();
+        let _ = updated.mapErr(authDb)?;
+        return Ok();
+    }
+}
+
+/// The `id` member of `value`, a positive whole number; 0 when there is none.
+fn idIn(value: borrow JsonValue) -> u64 => match (value.get("id")) {
+    Some(id) => id.asU64() ?? 0,
+    null => 0,
+};
+
+/// The text member `name` of `value`; "" when there is none.
+fn textIn<region r>(value: borrow(r) JsonValue, name: StringView) -> StringView<r> => match (value.get(name)) {
+    Some(member) => member.asStr() ?? "",
+    null => "",
+};

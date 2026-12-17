@@ -1,0 +1,360 @@
+// Logging in with the session guard, against Laravel for Rust's tests/authentication.rs.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+/// A user who logs in, written by hand as `laravel-gen` would write it.
+struct Member {
+    id: u64;
+    email: String;
+    password: PasswordHash;
+    rememberToken: RememberToken?;
+}
+
+impl Model for Member {
+    @effects() fn table() -> StringView => "members";
+}
+
+static MEMBER_COLUMNS: [StringView; 4] = ["id", "email", "password", "remember_token"];
+
+impl ModelRow for Member {
+    @effects() fn columns() -> Slice<static, StringView> => MEMBER_COLUMNS[..];
+
+    @effects(alloc) fn fromRow(rows: borrow Rows, row: usize) -> Result<Member, DbError> =>
+        Ok(Member {
+            id: ModelField.read<u64>(rows, row, "id")?,
+            email: ModelField.read<String>(rows, row, "email")?,
+            password: ModelField.read<PasswordHash>(rows, row, "password")?,
+            rememberToken: ModelField.readOptional<RememberToken>(rows, row, "remember_token")?,
+        });
+
+    @effects(alloc) fn values(borrow this) -> Result<ModelValues, DbError> =>
+        Ok(
+            ModelValues.create()
+                .with("id", this.id.toValue())
+                .with("email", this.email.toValue())
+                .with("password", this.password.toValue())
+                .with("remember_token", ModelField.optionalValue<RememberToken>(borrow this.rememberToken)),
+        );
+
+    @effects() fn modelName() -> StringView => "Member";
+
+    @effects() fn isRequired(column: StringView) -> bool => column == "email" || column == "password";
+}
+
+impl Authenticatable for Member {
+    fn authId(borrow this) -> u64 => this.id;
+
+    fn authPassword(borrow this) -> StringView? => Some(this.password.asText());
+
+    fn authRememberToken(borrow this) -> StringView? => match (borrow this.rememberToken) {
+        Some(token) => Some(token.asText()),
+        null => null,
+    };
+}
+
+struct CreateMembers {}
+
+impl Migration for CreateMembers {
+    @effects() fn name(borrow this) -> StringView => "0001_01_01_000000_create_members_table";
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.create(db, "members", (table) => {
+            table.id();
+            table.string("email").unique();
+            table.string("password");
+            table.rememberToken();
+        });
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.dropIfExists(db, "members");
+}
+
+enum Authing {
+    /// Logs in with the form's `email` and `password`, remembered when it has `remember`; answers the ID.
+    Login,
+    /// Answers the user's email, or `guest`.
+    Me,
+    Logout,
+    /// Changes the password to the form's `password`.
+    Password,
+    /// Answers whether the form's `password` is the user's.
+    CheckPassword,
+}
+
+struct Auths {
+    does: Authing;
+}
+
+fn authFailed(e: AuthError) -> HandlerError => e.httpError();
+
+impl Handler<AppState> for Auths {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let input = await RequestInput.load(request, exchange)?;
+        var auth = Auth<Member>.current(ctx.state()).mapErr(authFailed)?;
+        var text = String.create();
+        match (this.does) {
+            Authing.Login => {
+                let email = input.text("email") ?? "";
+                let password = input.text("password") ?? "";
+                match (await auth.attempt(email, password, input.has("remember"))) {
+                    Ok(member) => { text = String.format($"{member.id}").mapErr((e) => HandlerError.Internal)?; }
+                    Err(AuthError.InvalidCredentials) => {
+                        let unprocessable = StatusCode.of(422) ?? { return Err(HandlerError.Internal); };
+                        return await Reply.text(exchange, unprocessable, AuthError.InvalidCredentials.message());
+                    }
+                    Err(e) => { return Err(e.httpError()); }
+                }
+            }
+            Authing.Me => {
+                match ((await auth.user()).mapErr(authFailed)?) {
+                    Some(member) => { text = member.email; }
+                    null => { text = String.from("guest").mapErr((e) => HandlerError.Internal)?; }
+                }
+            }
+            Authing.Logout => { (await auth.logout()).mapErr(authFailed)?; }
+            Authing.Password => { (await auth.updatePassword(input.text("password") ?? "")).mapErr(authFailed)?; }
+            Authing.CheckPassword => {
+                let matches = (await auth.checkPassword(input.text("password") ?? "")).mapErr(authFailed)?;
+                text = String.from(if (matches) "yes" else "no").mapErr((e) => HandlerError.Internal)?;
+            }
+        }
+        return await Reply.text(exchange, Status.ok(), text.view());
+    }
+}
+
+fn authRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/login", Auths { does: Authing.Login })?;
+    route.get("/me", Auths { does: Authing.Me })?;
+    route.post("/logout", Auths { does: Authing.Logout })?;
+    route.post("/password", Auths { does: Authing.Password })?;
+    route.post("/check-password", Auths { does: Authing.CheckPassword })?;
+    return Ok();
+}
+
+fn apiAuthRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/me", Auths { does: Authing.Me })?;
+    return Ok();
+}
+
+/// An application whose members are in a SQLite database at `url`, with Taylor (`taylor@example.com`, `secret`).
+fn members(url: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("APP_KEY", SEVENS).isOk() && env.set("SESSION_DRIVER", "memory").isOk() &&
+        env.set("BCRYPT_ROUNDS", "4").isOk() && env.set("DB_CONNECTION", "primary").isOk() &&
+        env.set("DATABASE_URL", url).isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withMigrations((migrations) => { migrations.add(CreateMembers {}); })
+        .withRouting((routing) => {
+            routing.web(authRoutes);
+            routing.api(apiAuthRoutes);
+        })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"))?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    Async.run(addMember(app, "taylor@example.com", "secret")).mapErr(dbFailed)?;
+    return Ok(app);
+}
+
+async fn addMember(app: borrow Application, email: StringView, password: StringView) -> Result<void, DbError> {
+    let hash = (await app.hasher().make(password)).mapErr((e) => DbError.outOfMemory())?;
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    var params = Vector<Value>.create();
+    params.push(Value.text(email).mapErr((e) => DbError.outOfMemory())?).mapErr((e) => DbError.outOfMemory())?;
+    params.push(Value.text(hash.asText()).mapErr((e) => DbError.outOfMemory())?).mapErr((e) => DbError.outOfMemory())?;
+    let result = await db.statement("insert into members (email, password) values (?, ?)", params.view());
+    let _ = await db.close();
+    let _ = result?;
+    return Ok();
+}
+
+const FORM_FIELDS: StringView = "content-type: application/x-www-form-urlencoded";
+
+fn bodyText(response: borrow TestResponse) -> StringView => StringView.fromUtf8(response.body()) ?? "";
+
+/// Posts `form` to `path` from the browser that got `after`.
+async fn postForm(
+    app: borrow Application,
+    path: StringView,
+    after: borrow TestResponse,
+    form: StringView,
+) -> Result<TestResponse, TestFailure> {
+    let cookies = after.cookieHeader()?;
+    let headers = String.format($"{cookies}\n{FORM_FIELDS}").mapErr((e) => testFailure("out of memory"))?;
+    return await app.callWith("POST", path, headers.view(), form.bytes());
+}
+
+/// Who `/me` says is logged in for the browser that got `after`.
+async fn whoAfter(app: borrow Application, after: borrow TestResponse) -> Result<String, TestFailure> {
+    let cookies = after.cookieHeader()?;
+    let me = await app.getWith("/me", cookies.view())?;
+    me.assertOk()?;
+    return String.from(bodyText(me)).mapErr((e) => testFailure("out of memory"));
+}
+
+fn nobody() -> TestResponse =>
+    TestResponse { code: 200, fields: Vector<TestHeader>.create(), content: Vector<u8>.create() };
+
+/// Runs `body` with an application whose database is new.
+fn onMembers(body: fn(borrow Application) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = match (members(url.view())) {
+        Ok(app) => body(app),
+        Err(e) => Err(e),
+    };
+    temp.remove();
+    return result;
+}
+
+@test
+fn aMemberLogsInWithTheirPassword() -> Result<void, TestFailure> => onMembers((app) => Async.run(logsIn(app)));
+
+async fn logsIn(app: borrow Application) -> Result<void, TestFailure> {
+    Check.equalText("guest", (await whoAfter(app, nobody()))?.view())?;
+    let page = await app.get("/me")?;
+    let login = await postForm(app, "/login", page, "email=taylor%40example.com&password=secret")?;
+    login.assertOk()?;
+    Check.equalText("1", bodyText(login))?;
+    Check.equalText("taylor@example.com", (await whoAfter(app, login))?.view())?;
+    // Logging in gives the session a new ID, so the one from before is of no use.
+    let before = page.cookie("laravel_session") ?? { return Check.fail("no session cookie"); };
+    let after = login.cookie("laravel_session") ?? { return Check.fail("no session cookie"); };
+    Check.isTrue(before.view() != after.view(), "a new session cookie")?;
+    Check.equalText("guest", (await whoAfter(app, page))?.view())?;
+    // No remember cookie unless asked for.
+    return Check.isTrue(login.cookie("remember_web").isNull(), "no remember cookie");
+}
+
+@test
+fn wrongCredentialsLogNobodyIn() -> Result<void, TestFailure> => onMembers((app) => Async.run(refusesWrongCredentials(app)));
+
+async fn refusesWrongCredentials(app: borrow Application) -> Result<void, TestFailure> {
+    for (form in ["email=taylor%40example.com&password=wrong", "email=nobody%40example.com&password=secret", "email=&password="]) {
+        let refused = await postForm(app, "/login", nobody(), form)?;
+        refused.assertStatus(422)?;
+        refused.assertSee("These credentials do not match our records.")?;
+        Check.equalText("guest", (await whoAfter(app, refused))?.view())?;
+    }
+    return Ok();
+}
+
+@test
+fn loggingOutForgetsTheMember() -> Result<void, TestFailure> => onMembers((app) => Async.run(logsOut(app)));
+
+async fn logsOut(app: borrow Application) -> Result<void, TestFailure> {
+    let login = await postForm(app, "/login", nobody(), "email=taylor%40example.com&password=secret")?;
+    let logout = await postForm(app, "/logout", login, "")?;
+    logout.assertOk()?;
+    Check.equalText("guest", (await whoAfter(app, logout))?.view())?;
+    // The session from before the logout is gone too.
+    return Check.equalText("guest", (await whoAfter(app, login))?.view());
+}
+
+/// Only the `remember_web` cookie `response` sets, as a `Cookie` header.
+fn rememberCookieOf(response: borrow TestResponse) -> Result<String, TestFailure> {
+    for (i in 0..response.fields.length) {
+        let value = response.fields[i].value.view();
+        if (response.fields[i].name.view() == "set-cookie" && value.startsWith("remember_web=")) {
+            let pair = value[..value.indexOf(";") ?? value.length];
+            return String.format($"cookie: {pair}").mapErr((e) => testFailure("out of memory"));
+        }
+    }
+    return Err(testFailure("no remember_web cookie"));
+}
+
+@test
+fn aRememberCookieLogsTheMemberInWithoutTheSession() -> Result<void, TestFailure> =>
+    onMembers((app) => Async.run(remembers(app)));
+
+async fn remembers(app: borrow Application) -> Result<void, TestFailure> {
+    let login = await postForm(app, "/login", nobody(), "email=taylor%40example.com&password=secret&remember=on")?;
+    login.assertOk()?;
+    let cookie = rememberCookieOf(login)?;
+    Check.isTrue(!cookie.view().contains("taylor"), "it is encrypted")?;
+    let me = await app.getWith("/me", cookie.view())?;
+    Check.equalText("taylor@example.com", bodyText(me))?;
+    // Logging in with it starts a session.
+    Check.isTrue(me.cookie("laravel_session").isSome(), "a session")?;
+    Check.equalText("taylor@example.com", (await whoAfter(app, me))?.view())?;
+    // Logging out gives the member a new remember token, so the cookie no longer logs them in, and removes it.
+    // The browser still has the remember cookie, beside the session's.
+    let session = me.cookieHeader()?;
+    let pair = cookie.view()["cookie: ".length..];
+    let headers = String.format($"{session}; {pair}\n{FORM_FIELDS}").mapErr((e) => testFailure("out of memory"))?;
+    let logout = await app.callWith("POST", "/logout", headers.view(), "".bytes())?;
+    logout.assertOk()?;
+    var removed = false;
+    for (i in 0..logout.fields.length) {
+        let value = logout.fields[i].value.view();
+        if (logout.fields[i].name.view() == "set-cookie" && value.startsWith("remember_web=")) {
+            removed = value.contains("; Max-Age=0; Expires=");
+        }
+    }
+    Check.isTrue(removed, "the remember cookie is removed")?;
+    let stale = await app.getWith("/me", cookie.view())?;
+    return Check.equalText("guest", bodyText(stale));
+}
+
+@test
+fn changingThePasswordLogsOutOtherDevices() -> Result<void, TestFailure> =>
+    onMembers((app) => Async.run(changesPassword(app)));
+
+async fn changesPassword(app: borrow Application) -> Result<void, TestFailure> {
+    let laptop = await postForm(app, "/login", nobody(), "email=taylor%40example.com&password=secret&remember=on")?;
+    let phone = await postForm(app, "/login", nobody(), "email=taylor%40example.com&password=secret&remember=on")?;
+    let phoneCookie = rememberCookieOf(phone)?;
+    let check = await postForm(app, "/check-password", laptop, "password=secret")?;
+    Check.equalText("yes", bodyText(check))?;
+    Check.equalText("no", bodyText(await postForm(app, "/check-password", laptop, "password=wrong")?))?;
+    let changed = await postForm(app, "/password", laptop, "password=new-secret")?;
+    changed.assertOk()?;
+    Check.equalText("taylor@example.com", (await whoAfter(app, changed))?.view())?;
+    // The phone's session and remember cookie hold the old password's fingerprint.
+    Check.equalText("guest", (await whoAfter(app, phone))?.view())?;
+    Check.equalText("guest", bodyText(await app.getWith("/me", phoneCookie.view())?))?;
+    Check.equalText("no", bodyText(await postForm(app, "/check-password", changed, "password=secret")?))?;
+    let again = await postForm(app, "/login", nobody(), "email=taylor%40example.com&password=new-secret")?;
+    return again.assertOk();
+}
+
+@test
+fn apiRoutesHaveNoSessionGuard() -> Result<void, TestFailure> => onMembers((app) => Async.run(noGuardOnApi(app)));
+
+async fn noGuardOnApi(app: borrow Application) -> Result<void, TestFailure> {
+    return (await app.get("/api/me")?).assertStatus(500);
+}
+
+/// The fingerprint is Laravel for Rust's `hmac::sign`: HMAC-SHA256 in lowercase hexadecimal (RFC 4231, case 2).
+@test
+fn fingerprintsAreHmacSha256() -> Result<void, TestFailure> {
+    let signature = signedWith("Jefe".bytes(), "what do ya want for nothing?".bytes())
+        .mapErr((e) => testFailure("out of memory"))?;
+    Check.equalText("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", signature.view())?;
+    var env = Env.create();
+    Check.isTrue(env.set("APP_KEY", SEVENS).isOk(), "the key")?;
+    let app = Application.configure().withEnv(env).create().mapErr((e) => testFailure("no application"))?;
+    let encrypter = app.encrypter().mapErr((e) => testFailure("no key"))?;
+    let signed = encrypter.sign("$2y$04$hash".bytes()).mapErr((e) => testFailure("out of memory"))?;
+    Check.isTrue(encrypter.signed("$2y$04$hash".bytes(), signed.view()), "its own signature")?;
+    var upper = String.create();
+    for (b in signed.view().bytes()) {
+        let c = [if (b >= 97 && b <= 102) b - 32 else b];
+        upper.append(StringView.fromUtf8(c[..]) ?? "").mapErr((e) => testFailure("out of memory"))?;
+    }
+    Check.isTrue(encrypter.signed("$2y$04$hash".bytes(), upper.view()), "in capitals")?;
+    Check.isTrue(!encrypter.signed("$2y$04$other".bytes(), signed.view()), "another hash")?;
+    return Check.isTrue(!encrypter.signed("$2y$04$hash".bytes(), signed.view()[..62]), "cut short");
+}
