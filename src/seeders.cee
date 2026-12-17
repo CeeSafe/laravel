@@ -1,0 +1,312 @@
+// Seeders, which fill a database with rows, and the `db:seed` command. Laravel for Rust's
+// crates/database/src/db/seeders.rs and src/db/seed.rs. A seeding run calls one seeder in a transaction; each seeder that
+// it calls runs at most once in the run, and a failure rolls back the whole run.
+
+/// Something that fills a database with rows. Laravel for Rust's `#[seeder]`.
+///
+/// ```
+/// struct DatabaseSeeder {}
+///
+/// impl Seeder for DatabaseSeeder {
+///     @effects() fn name(borrow this) -> StringView => "database";
+///
+///     async fn run(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+///         let _ = await User.factory().count(10).create(db)?;
+///         return await Seeders.call(db, PostsSeeder {});
+///     }
+/// }
+/// ```
+public interface Seeder {
+    /// The name by which `db:seed` runs it.
+    @effects() fn name(borrow this) -> StringView;
+    async fn run(borrow this, db: borrow mut Connection) -> Result<void, DbError>;
+}
+
+struct RegisteredSeeder {
+    seeder: Box<dyn Seeder>;
+    isDefault: bool;
+}
+
+/// The seeders that `db:seed` and `migrate --seed` can run:
+/// `.withSeeders((seeders) => { seeders.addDefault(DatabaseSeeder {}); })`. Laravel for Rust's `Seeders`.
+public struct Seeders {
+    list: Vector<RegisteredSeeder>;
+    failed: bool;
+
+    /// No seeders.
+    public fn create() -> Seeders => Seeders { list: Vector<RegisteredSeeder>.create(), failed: false };
+
+    /// Adds `seeder`, which runs by its name.
+    public fn add<S: Seeder>(borrow mut this, seeder: S) {
+        this.register(seeder, false);
+    }
+
+    /// Adds the seeder that runs when none is named. Laravel for Rust's `#[seeder(default)]`.
+    public fn addDefault<S: Seeder>(borrow mut this, seeder: S) {
+        this.register(seeder, true);
+    }
+
+    fn register<S: Seeder>(borrow mut this, seeder: S, isDefault: bool) {
+        match (Box.create(seeder)) {
+            Ok(boxed) => {
+                let entry: Box<dyn Seeder> = boxed;
+                if (this.list.push(RegisteredSeeder { seeder: entry, isDefault: isDefault }).isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    /// Runs `seeder` from another one, unless it already ran in this seeding run. Outside a run it always runs.
+    public async fn call<S: Seeder>(db: borrow mut Connection, seeder: S) -> Result<void, DbError> {
+        if (!startSeeder(db, seeder.name())?) {
+            return Ok();
+        }
+        let began = Clock.monotonicNanos();
+        let result = await seeder.run(db);
+        return finishSeeder(db, seeder.name(), began, result);
+    }
+
+    fn outOfMemory(borrow this) -> bool => this.failed;
+
+    /// The seeders' indexes, in name order.
+    fn ordered(borrow this) -> Result<Vector<usize>, AllocError> {
+        var order = Vector<usize>.create();
+        for (i in 0..this.list.length) {
+            order.push(i)?;
+        }
+        order.sortStableBy((a, b) => this.list[*a].seeder.name().compare(this.list[*b].seeder.name()));
+        return Ok(order);
+    }
+
+    /// When two seeders share a name, or more than one is the default, what is wrong. Laravel for Rust's `validate`.
+    fn problem(borrow this) -> Result<String?, AllocError> {
+        let order = this.ordered()?;
+        for (k in 1..order.length) {
+            let name = this.list[order[k]].seeder.name();
+            if (name == this.list[order[k - 1]].seeder.name()) {
+                return Ok(Some(String.format($"seeder `{name}` is defined more than once")?));
+            }
+        }
+        var defaults = String.create();
+        var count = 0;
+        for (i in order) {
+            if (this.list[i].isDefault) {
+                count += 1;
+                defaults.append(if (count > 1) " and `" else "`")?;
+                defaults.append(this.list[i].seeder.name())?;
+                defaults.append("`")?;
+            }
+        }
+        if (count > 1) {
+            return Ok(Some(String.format($"only one seeder may be the default, but {defaults} are")?));
+        }
+        return Ok(null);
+    }
+
+    /// The index of the seeder `name`, or of the default one; or why there is none.
+    fn find(borrow this, name: StringView?) -> Result<usize, DbError> {
+        if (this.list.length == 0) {
+            return Err(DbError.create("there are no seeders; add one with `withSeeders`"));
+        }
+        for (i in 0..this.list.length) {
+            let isIt = match (name) {
+                Some(n) => this.list[i].seeder.name() == n,
+                null => this.list[i].isDefault,
+            };
+            if (isIt) {
+                return Ok(i);
+            }
+        }
+        let wanted = name ?? {
+            return Err(DbError.create("there's no default seeder; add one with `addDefault`"));
+        };
+        var names = String.create();
+        let order = this.ordered().mapErr(allocFailed)?;
+        for (i in order) {
+            names.append(if (names.length > 0) ", `" else "`").mapErr(allocFailed)?;
+            names.append(this.list[i].seeder.name()).mapErr(allocFailed)?;
+            names.append("`").mapErr(allocFailed)?;
+        }
+        return Err(errorOf(String.format($"seeder `{wanted}` isn't defined; the seeders are {names}")));
+    }
+}
+
+/// One seeding run, which its connection holds: the seeders that ran, and what to show of each.
+struct SeedRun {
+    ran: Vector<String>;
+    finished: Vector<FinishedSeeder>;
+    /// Whether a seeder failed: those that called it fail with it, and only the first error is shown.
+    failed: bool;
+
+    fn create() -> SeedRun =>
+        SeedRun { ran: Vector<String>.create(), finished: Vector<FinishedSeeder>.create(), failed: false };
+}
+
+struct FinishedSeeder {
+    name: String;
+    nanos: u64;
+    failed: bool;
+    error: String?;
+}
+
+/// Whether the seeder `name` should run now: not when it already did in this run.
+fn startSeeder(db: borrow mut Connection, name: StringView) -> Result<bool, DbError> {
+    match (borrow mut db.seeding) {
+        Some(run) => {
+            for (i in 0..run.ran.length) {
+                if (run.ran[i].view() == name) {
+                    return Ok(false);
+                }
+            }
+            run.ran.push(String.from(name).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        }
+        null => {}
+    }
+    return Ok(true);
+}
+
+/// Records that the seeder `name` finished with `result`.
+fn finishSeeder(
+    db: borrow mut Connection,
+    name: StringView,
+    began: u64,
+    result: Result<void, DbError>,
+) -> Result<void, DbError> {
+    let nanos = Clock.monotonicNanos() - began;
+    match (borrow mut db.seeding) {
+        Some(run) => {
+            let isFirst = result.isErr() && !run.failed;
+            var error: String? = null;
+            if (isFirst) {
+                run.failed = true;
+                match (borrow result) {
+                    Err(e) => { error = Some(String.from(e.message()).mapErr(allocFailed)?); }
+                    Ok() => {}
+                }
+            }
+            let finished = FinishedSeeder {
+                name: String.from(name).mapErr(allocFailed)?,
+                nanos: nanos,
+                failed: result.isErr(),
+                error: error,
+            };
+            run.finished.push(finished).mapErr(allocFailed)?;
+            if (!isFirst) {
+                return result;
+            }
+        }
+        null => { return result; }
+    }
+    return match (result) {
+        Ok() => Ok(),
+        Err(e) => Err(e.within((String.format($"seeder `{name}` failed").ok() ?? String.create()).view())),
+    };
+}
+
+/// Runs `seeder`, and the seeders it calls, in one transaction, then writes a line for each that finished and whether
+/// the run succeeded. Returns false when a seeder failed, which its line says.
+async fn seed(
+    db: borrow mut Connection,
+    seeder: borrow Box<dyn Seeder>,
+    out: borrow mut Output,
+) -> Result<bool, DbError> {
+    db.seeding = Some(SeedRun.create());
+    await db.beginTransaction()?;
+    let _ = startSeeder(db, seeder.name())?;
+    let began = Clock.monotonicNanos();
+    let body = await seeder.run(db);
+    let result = finishSeeder(db, seeder.name(), began, body);
+    let ended = if (result.isOk()) await db.commit() else await db.rollBack();
+    var run = SeedRun.create();
+    match (borrow mut db.seeding) {
+        Some(r) => {
+            for (f in r.finished.drain()) {
+                run.finished.push(f).mapErr(allocFailed)?;
+            }
+        }
+        null => {}
+    }
+    db.seeding = null;
+    let shown = await Async.blocking(() => showFinished(borrow run, out));
+    shown.mapErr(allocFailed)?;
+    ended?;
+    if (result.isErr()) {
+        return Ok(false);
+    }
+    await say(out, "◆", "Database seeded.");
+    return Ok(true);
+}
+
+fn showFinished(run: borrow SeedRun, out: borrow mut Output) -> Result<void, AllocError> {
+    for (i in 0..run.finished.length) {
+        let f = borrow run.finished[i];
+        var line = String.from(f.name.view())?;
+        line.append(if (f.failed) " failed  " else "  ")?;
+        elapsedText(mut line, f.nanos)?;
+        if (!f.failed) {
+            out.success(line.view());
+            continue;
+        }
+        match (borrow f.error) {
+            Some(e) => {
+                line.append("\n")?;
+                line.append(withoutEscapes(e.view())?.view())?;
+            }
+            null => {}
+        }
+        out.error(line.view());
+    }
+    return Ok();
+}
+
+/// The seeder that `--seed` or `--seeder=` asks for, found before anything connects so that a misspelled name fails
+/// first: its index, null when neither is given. `Err` after writing why it can't run.
+fn seederAfter(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<usize?, i32> {
+    let name = input.option("seeder");
+    if (name.isNull() && !input.flag("seed")) {
+        return Ok(null);
+    }
+    return match (seederNamed(app, name, out)) {
+        Ok(i) => Ok(Some(i)),
+        Err(code) => Err(code),
+    };
+}
+
+fn seederNamed(app: borrow Application, name: StringView?, out: borrow mut Output) -> Result<usize, i32> {
+    match (app.invalidSeeders()) {
+        Some(m) => {
+            out.error(m);
+            return Err(1);
+        }
+        null => {}
+    }
+    match (app.seeders().find(name)) {
+        Ok(i) => { return Ok(i); }
+        Err(e) => {
+            out.error(e.message());
+            return Err(1);
+        }
+    }
+}
+
+struct SeedCommand {}
+
+impl Command for SeedCommand {
+    fn signature(borrow this) -> StringView =>
+        "db:seed {seeder? : The seeder to run, instead of the default.} {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.}";
+
+    fn description(borrow this) -> StringView => "Seed the database.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let seeder = match (seederNamed(app, input.argument("seeder"), out)) {
+            Ok(i) => i,
+            Err(code) => { return code; },
+        };
+        if (!confirmToProceed(app, input, out)) {
+            return 1;
+        }
+        return runWork(app, input, out, Work.Seed, Some(seeder));
+    }
+}

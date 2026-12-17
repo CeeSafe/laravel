@@ -357,6 +357,7 @@ fn migrationCommands(commands: borrow mut Commands) {
     commands.add(MigrateRollbackCommand {});
     commands.add(MigrateResetCommand {});
     commands.add(MigrateRefreshCommand {});
+    commands.add(SeedCommand {});
 }
 
 /// What a migration command does once it has a connection.
@@ -367,6 +368,8 @@ enum Work {
     Rollback(usize),
     Reset,
     Refresh(usize),
+    /// Only the seeder.
+    Seed,
 }
 
 /// Asks before a destructive command runs in production, unless `--force` was given: Laravel for Rust's
@@ -401,9 +404,15 @@ fn stepsOf(input: borrow Input, out: borrow mut Output) -> usize? {
     return Some(n);
 }
 
-/// Runs `work` on the `--database` connection, or the default one, and returns the exit code: 1, with the error
-/// written, when it fails.
-fn runWork(app: borrow Application, input: borrow Input, out: borrow mut Output, work: Work) -> i32 {
+/// Runs `work` on the `--database` connection, or the default one, then the seeder whose index is `seeder`, and returns
+/// the exit code: 1, with the error written, when it fails.
+fn runWork(
+    app: borrow Application,
+    input: borrow Input,
+    out: borrow mut Output,
+    work: Work,
+    seeder: usize?,
+) -> i32 {
     match (app.invalidMigrations()) {
         Some(m) => {
             out.error(m);
@@ -418,8 +427,8 @@ fn runWork(app: borrow Application, input: borrow Input, out: borrow mut Output,
             return 1;
         },
     };
-    match (Async.run(onConnection(borrow manager, input.option("database"), app.migrations(), out, work))) {
-        Ok() => { return 0; }
+    match (Async.run(onConnection(borrow manager, input.option("database"), app, out, work, seeder))) {
+        Ok(succeeded) => { return if (succeeded) 0 else 1; }
         Err(e) => {
             out.error(e.message());
             return 1;
@@ -430,18 +439,34 @@ fn runWork(app: borrow Application, input: borrow Input, out: borrow mut Output,
 async fn onConnection(
     manager: borrow DatabaseManager,
     database: StringView?,
-    migrations: borrow Migrations,
+    app: borrow Application,
     out: borrow mut Output,
     work: Work,
-) -> Result<void, DbError> {
+    seeder: usize?,
+) -> Result<bool, DbError> {
     var db = match (database) {
         Some(name) => await manager.connection(name)?,
         null => await manager.defaultConnection()?,
     };
-    let result = await perform(mut db, migrations, out, work);
+    let result = await performAndSeed(mut db, app, out, work, seeder);
     let closed = await db.close();
-    result?;
-    return closed;
+    let succeeded = result?;
+    closed?;
+    return Ok(succeeded);
+}
+
+/// Whether the seeder succeeded, if there is one; when it didn't, its error is written.
+async fn performAndSeed(
+    db: borrow mut Connection,
+    app: borrow Application,
+    out: borrow mut Output,
+    work: Work,
+    seeder: usize?,
+) -> Result<bool, DbError> {
+    await perform(db, app.migrations(), out, work)?;
+    let index = seeder ?? { return Ok(true); };
+    let seeders = app.seeders();
+    return await seed(db, borrow seeders.list[index].seeder, out);
 }
 
 async fn perform(
@@ -464,6 +489,7 @@ async fn perform(
             await rollBack(db, migrations, out, steps, steps == 0)?;
             return await migrate(db, migrations, out);
         }
+        Work.Seed => { return Ok(); }
     }
 }
 
@@ -575,15 +601,19 @@ struct MigrateCommand {}
 
 impl Command for MigrateCommand {
     fn signature(borrow this) -> StringView =>
-        "migrate {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.}";
+        "migrate {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--seed : Run the default seeder after migrating.} {--seeder= : Run this seeder after migrating, instead of the default.}";
 
     fn description(borrow this) -> StringView => "Run the database migrations.";
 
     fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let seeder = match (seederAfter(app, input, out)) {
+            Ok(i) => i,
+            Err(code) => { return code; },
+        };
         if (!confirmToProceed(app, input, out)) {
             return 1;
         }
-        return runWork(app, input, out, Work.Migrate);
+        return runWork(app, input, out, Work.Migrate, seeder);
     }
 }
 
@@ -591,15 +621,19 @@ struct MigrateFreshCommand {}
 
 impl Command for MigrateFreshCommand {
     fn signature(borrow this) -> StringView =>
-        "migrate:fresh {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.}";
+        "migrate:fresh {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--seed : Run the default seeder after migrating.} {--seeder= : Run this seeder after migrating, instead of the default.}";
 
     fn description(borrow this) -> StringView => "Drop all tables and run every migration.";
 
     fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let seeder = match (seederAfter(app, input, out)) {
+            Ok(i) => i,
+            Err(code) => { return code; },
+        };
         if (!confirmToProceed(app, input, out)) {
             return 1;
         }
-        return runWork(app, input, out, Work.Fresh);
+        return runWork(app, input, out, Work.Fresh, seeder);
     }
 }
 
@@ -611,7 +645,7 @@ impl Command for MigrateStatusCommand {
     fn description(borrow this) -> StringView => "List migrations and their status.";
 
     fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 =>
-        runWork(app, input, out, Work.Status);
+        runWork(app, input, out, Work.Status, null);
 }
 
 struct MigrateRollbackCommand {}
@@ -627,7 +661,7 @@ impl Command for MigrateRollbackCommand {
         if (!confirmToProceed(app, input, out)) {
             return 1;
         }
-        return runWork(app, input, out, Work.Rollback(steps));
+        return runWork(app, input, out, Work.Rollback(steps), null);
     }
 }
 
@@ -643,7 +677,7 @@ impl Command for MigrateResetCommand {
         if (!confirmToProceed(app, input, out)) {
             return 1;
         }
-        return runWork(app, input, out, Work.Reset);
+        return runWork(app, input, out, Work.Reset, null);
     }
 }
 
@@ -651,15 +685,19 @@ struct MigrateRefreshCommand {}
 
 impl Command for MigrateRefreshCommand {
     fn signature(borrow this) -> StringView =>
-        "migrate:refresh {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--step= : The number of migrations to roll back before migrating, instead of all.}";
+        "migrate:refresh {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--step= : The number of migrations to roll back before migrating, instead of all.} {--seed : Run the default seeder after migrating.} {--seeder= : Run this seeder after migrating, instead of the default.}";
 
     fn description(borrow this) -> StringView => "Roll back every database migration and run them again.";
 
     fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
         let steps = stepsOf(input, out) ?? { return 2; };
+        let seeder = match (seederAfter(app, input, out)) {
+            Ok(i) => i,
+            Err(code) => { return code; },
+        };
         if (!confirmToProceed(app, input, out)) {
             return 1;
         }
-        return runWork(app, input, out, Work.Refresh(steps));
+        return runWork(app, input, out, Work.Refresh(steps), seeder);
     }
 }

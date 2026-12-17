@@ -52,6 +52,8 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | No type aliases. | papercut | `withDatabase(section)`, whose function type (`@effects(alloc) fn(borrow mut DatabaseConfig, borrow mut Env) -> Result<void, AllocError>`) is a field, a parameter and an optional. | Written out each time. |
 | A `[patch]` applies only in the package being built, not in a package that depends on the one that has it. | workaround | The skeleton depends on `laravel`, which needs a patch for `postgres` (below). | The skeleton's `ceesafe.toml` repeats `laravel`'s `[patch]`. |
 | **Compiler limit**, in 0.95.102: an instantiation is refused (N0266, "made of more than 1048576 types and members") for ordinary mutually recursive types, with no polymorphic recursion. `typeWeight` (`src/check/lazy_instances.cee`) counts a member each time it occurs, and doesn't keep a count that met a type inside itself (`weightCuts`), so types in a cycle are counted again along every path. The count also depends on which type is reached first, so an unrelated change, or an app that uses the package, can bring the error. Counting each distinct type once, or keeping one count for a whole cycle, would avoid it. | workaround | The query builder: a `Select` holds expressions and conditions, and both can hold a `Select`. Generic code over it, such as `ModelQuery<M>`, reached the limit. | A nested select is a `Box<dyn NestedSelect>` (`src/query.cee`), which ends the cycle; it costs a virtual call. |
+| A value of a type parameter `R` that a stored `fn(borrow mut Faker) -> R` returns counts as borrowing the argument, so the next call with the same `borrow mut` is N0241. The bound `R: Send` ends that, but the message doesn't say so. | papercut | A factory's definition and states, called in turn with one `Faker`. | `Factory<M, R: ModelRowValues + Send>`. |
+| Stored closures capture nothing (a capturing one is a `Box<dyn fn>`). | papercut | `.state(move \|user, _\| user.name(name))`. | A factory's states capture nothing; a value from outside goes in with `with(User.row()...)`. |
 | A generic method's bound can't name its struct's own type parameter: `R: RowOf<M>` in `ModelQuery<M>` is N0204. | workaround | `User::query().update(...)` taking only a `User`'s columns, checked at compile time. | `ModelQuery.update` takes any `ModelRowValues`, and another model's row is an error when it runs. |
 
 ## httpserver (CeeSafe/httpserver)
@@ -126,7 +128,7 @@ Each is a blocker for the Laravel feature named.
 | Time zone database | `Carbon`-style dates in a zone, the scheduler's zones |
 | Command-line parser | `artisan`-style commands (`serve`, `migrate`, `make:*`) |
 | Validation | `validate!` and form requests |
-| Fake data | model factories |
+| Fake data | model factories. `src/faker.cee` has its own generator and short lists of names, words and places, where Laravel for Rust uses the crate `fake`; a CeeSafeLibs package could hold them. |
 | Pluralizer | `Str::plural`, table names from model names |
 
 ## Environment

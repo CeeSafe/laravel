@@ -65,6 +65,15 @@ migrations, the query builder and models, on SQLite and PostgreSQL). The plan fo
     written, and `passwordHash(hash)` takes one that is hashed already. `app.hasher()` has `make`, `check` and
     `needsRehash`, with `BCRYPT_ROUNDS` rounds (12 by default). The hashes are Laravel's `$2y$`, and those of Laravel
     for Rust and PHP verify. The one difference from Laravel for Rust found: it accepts a cost written `+4`.
+  - Factories: a model's file with `impl UserFactory { public fn definition(fake: borrow mut Faker) -> UserRow … }` gets
+    `User.factory()` from `laravel-gen`, with `state`, `with(User.row().name("Taylor"))` for Laravel for Rust's
+    `create!(User::factory() { .. })`, `count(3)`, `sequence`, `create` and `insert`. The application's own states,
+    such as the skeleton's `unverified`, are functions beside the definition. `Faker` has names, addresses, words,
+    numbers, times and more, `fake.unique()` gives values that don't repeat, and `db.seedFaker(42)` makes them the same
+    every time. Users that factories make with the same password share its hash. The generator belongs to the connection.
+  - Seeders: a struct with `impl Seeder`, registered with `.withSeeders((seeders) => { seeders.addDefault(DatabaseSeeder
+    {}); })`. `db:seed`, `db:seed <name>`, and `--seed` and `--seeder=` on `migrate`, `migrate:fresh` and
+    `migrate:refresh` run one in a transaction; `await Seeders.call(db, AdminsSeeder {})` runs another from it, once a run.
   - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
   - Files under `public/` for any GET no route matches.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
@@ -75,8 +84,9 @@ migrations, the query builder and models, on SQLite and PostgreSQL). The plan fo
 - `skeleton/`: laravel/rust's application skeleton, file for file where it can be: `src/app.cee`,
   `src/routes/web.cee`, `src/routes/api.cee`, `src/console/inspire.cee`, `src/console/mod.cee` (the schedule),
   `src/models/user.cee`, `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, `src/config/database.cee`,
-  the four migrations in `src/database/migrations/` (users, sessions, cache, jobs), and its tests, `tests/api.cee`,
-  `tests/console.cee`, `tests/database.cee`, `tests/models.cee` and `tests/welcome.cee`. Its default database is SQLite, in
+  the four migrations in `src/database/migrations/` (users, sessions, cache, jobs), the seeder in
+  `src/database/seeders/mod.cee`, and its tests, `tests/api.cee`, `tests/console.cee`, `tests/database.cee`,
+  `tests/models.cee`, `tests/seeders.cee` and `tests/welcome.cee`. Its default database is SQLite, in
   `database/database.sqlite`, which `migrate` creates. Its
   frontend (`resources/`, `public/`, `package.json`, `vite.config.ts`) is laravel/rust's, MIT licensed
   (`LICENSE.laravel-rust.md`), with the `cargo` scripts changed to `ceesafec`.
@@ -90,7 +100,7 @@ Needs ceesafec 0.95.102 or later.
 ceesafec test                          # the package's tests
 cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust's included
 ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
-out/app migrate && out/app migrate:status   # in skeleton/, with APP_ENV=local in .env
+out/app migrate --seed && out/app migrate:status   # in skeleton/, with APP_ENV=local in .env
 LARAVEL_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:54329/laravel_test ceesafec test   # PostgreSQL too
 (cd gen/fixture && ceesafec test)      # models' queries; with LARAVEL_TEST_POSTGRES_URL, PostgreSQL too
 (cd gen && ceesafec build) && gen/out/laravel_gen skeleton   # after changing a model; --check only checks
@@ -138,8 +148,11 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   a model says its table's name, where Laravel for Rust makes the plural of the struct's. There is no `Password` type for a form's
   field yet, as there are no forms. `laravel-gen` writes only models so far, not handlers' adapters,
   validators or registries.
-- The database layer has no factories, seeders, schema dumps (`--schema-path`,
-  `--schema-only`), `--seed`, `make:migration`, MySQL or MariaDB, and no transactions API beyond what migrations
+- Factories have no `has`, `for_`, `recycle` or `after_creating`, as models have no relations and CeeSafe can't store an
+  async closure; their closures capture nothing, so a value from outside goes in with `with`. `Faker` has lists of its
+  own, so a seed gives other values than Laravel for Rust's, and no decimals, dates or ULIDs. Seeders' lines are
+  written when the run ends, not as each finishes. Tests have no `seed`, `seed_once` or `refresh_database`.
+- The database layer has no schema dumps (`--schema-path`, `--schema-only`), `make:migration`, MySQL or MariaDB, and no transactions API beyond what migrations
   use. Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, and
   `sqlite::memory:` lasts one connection. SQLite changes that rebuild a table (changing a column, dropping a primary
   key or foreign key) aren't ported. `migrate` doesn't create a missing PostgreSQL database. Laravel for Rust's

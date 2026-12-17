@@ -1,0 +1,197 @@
+// Model factories, which make a model's default rows for tests and seeders. Laravel for Rust's
+// crates/database/src/model/factory.rs, without what needs relations (`has`, `for_`, `recycle`) and `after_creating`.
+
+/// What the factories of a connection share. Laravel for Rust keeps it for the application.
+struct FactoryState {
+    faker: Faker;
+    /// The hashes of the passwords that factories wrote, so that many users need only one.
+    hashes: Vector<SharedHash>;
+
+    fn create() -> FactoryState => FactoryState { faker: Faker.create(null), hashes: Vector<SharedHash>.create() };
+}
+
+struct SharedHash {
+    plain: String;
+    hash: String;
+}
+
+/// A change to each row, in the order the code added it.
+enum FactoryStep<R> {
+    State(@effects(alloc) fn(R, borrow mut Faker) -> R),
+    Sequence(@effects(alloc) fn(R, borrow mut Faker, usize) -> R),
+}
+
+/// The rows of a model that a factory makes. `laravel-gen` wraps one in the application's own, such as `UserFactory`,
+/// which has the application's states too. Laravel for Rust's `Factory`.
+public struct Factory<M: ModelRow + Send, R: ModelRowValues + Send> {
+    definition: @effects(alloc) fn(borrow mut Faker) -> R;
+    steps: Vector<FactoryStep<R>>;
+    overrides: ModelValues;
+    failed: bool;
+    marker: M?;
+
+    /// A factory of the rows that `definition` gives.
+    public fn of(definition: @effects(alloc) fn(borrow mut Faker) -> R) -> Factory<M, R> =>
+        Factory<M, R> {
+            definition: definition,
+            steps: Vector<FactoryStep<R>>.create(),
+            overrides: ModelValues.create(),
+            failed: false,
+            marker: null,
+        };
+
+    /// Changes each row after the definition and the earlier states: `.state((user, fake) =>
+    /// user.emailVerifiedAt(null))`. The closure captures nothing; `with` sets values from outside it.
+    public fn state(this, change: @effects(alloc) fn(R, borrow mut Faker) -> R) -> Factory<M, R> =>
+        this.then(FactoryStep.State(change));
+
+    /// Sets the columns of `row` on each row, after every state. Laravel for Rust's `create!(User::factory() { .. })`.
+    public fn with(this, row: R) -> Factory<M, R> {
+        var me = this;
+        match (merge(me.overrides, row.intoModelValues())) {
+            Ok(all) => { me.overrides = all; }
+            Err(_) => {
+                me.overrides = ModelValues.create();
+                me.failed = true;
+            }
+        }
+        return me;
+    }
+
+    fn then(this, step: FactoryStep<R>) -> Factory<M, R> {
+        var me = this;
+        if (me.steps.push(step).isErr()) {
+            me.failed = true;
+        }
+        return me;
+    }
+
+    /// `count` rows, which are made together.
+    public fn count(this, count: usize) -> FactoryRows<M, R> => FactoryRows<M, R> { factory: this, count: count };
+
+    /// Creates one row and returns its model.
+    public async fn create(this, db: borrow mut Connection) -> Result<M, DbError> => await this.createAt(db, 0);
+
+    async fn createAt(borrow this, db: borrow mut Connection, index: usize) -> Result<M, DbError> {
+        let row = await this.rowAt(db, index)?;
+        return await ModelWriter.insertOne<M>(db, row);
+    }
+
+    /// The columns of the row at `index`, with its passwords hashed.
+    async fn rowAt(borrow this, db: borrow mut Connection, index: usize) -> Result<ModelValues, DbError> {
+        if (this.failed) {
+            return Err(DbError.outOfMemory());
+        }
+        db.factories.faker.time = db.now();
+        var row = checkedValues(this.build(mut db.factories.faker, index)?)?;
+        if (db.factories.faker.failed) {
+            db.factories.faker.failed = false;
+            return Err(DbError.outOfMemory());
+        }
+        await row.hashShared(db)?;
+        return Ok(row);
+    }
+
+    fn build(borrow this, fake: borrow mut Faker, index: usize) -> Result<ModelValues, DbError> {
+        let definition = this.definition;
+        var row = definition(fake);
+        for (i in 0..this.steps.length) {
+            match (borrow this.steps[i]) {
+                FactoryStep.State(change) => {
+                    let f = *change;
+                    row = f(row, fake);
+                }
+                FactoryStep.Sequence(change) => {
+                    let f = *change;
+                    row = f(row, fake, index);
+                }
+            }
+        }
+        return merge(checkedValues(row.intoModelValues())?, this.overrides.copied()?);
+    }
+}
+
+/// Several rows of a factory, which `count` gives. The application's own states come before `count`. Laravel for Rust's
+/// `Many`.
+public struct FactoryRows<M: ModelRow + Send, R: ModelRowValues + Send> {
+    factory: Factory<M, R>;
+    count: usize;
+
+    /// Changes each row, as the factory's `state` does.
+    public fn state(this, change: @effects(alloc) fn(R, borrow mut Faker) -> R) -> FactoryRows<M, R> =>
+        FactoryRows<M, R> { factory: this.factory.state(change), count: this.count };
+
+    /// Changes each row by its position, counting from 0.
+    public fn sequence(this, change: @effects(alloc) fn(R, borrow mut Faker, usize) -> R) -> FactoryRows<M, R> =>
+        FactoryRows<M, R> { factory: this.factory.then(FactoryStep.Sequence(change)), count: this.count };
+
+    /// Sets the columns of `row` on each row, after every state.
+    public fn with(this, row: R) -> FactoryRows<M, R> =>
+        FactoryRows<M, R> { factory: this.factory.with(row), count: this.count };
+
+    /// Creates the rows in one transaction and returns their models, in order.
+    public async fn create(this, db: borrow mut Connection) -> Result<Vector<M>, DbError> {
+        await db.beginTransaction()?;
+        let created = await this.createAll(db);
+        match (created) {
+            Ok(models) => {
+                await db.commit()?;
+                return Ok(models);
+            }
+            Err(e) => {
+                let _ = await db.rollBack();
+                return Err(e);
+            }
+        }
+    }
+
+    async fn createAll(borrow this, db: borrow mut Connection) -> Result<Vector<M>, DbError> {
+        var models = Vector<M>.create();
+        for (i in 0..this.count) {
+            models.push(await this.factory.createAt(db, i)?).mapErr(allocFailed)?;
+        }
+        return Ok(models);
+    }
+
+    /// Inserts the rows without reading them back, all or none, in as few statements as the databases' limit on
+    /// parameters allows, and returns how many.
+    public async fn insert(this, db: borrow mut Connection) -> Result<u64, DbError> {
+        await db.beginTransaction()?;
+        let inserted = await this.insertChunks(db);
+        match (inserted) {
+            Ok(count) => {
+                await db.commit()?;
+                return Ok(count);
+            }
+            Err(e) => {
+                let _ = await db.rollBack();
+                return Err(e);
+            }
+        }
+    }
+
+    async fn insertChunks(borrow this, db: borrow mut Connection) -> Result<u64, DbError> {
+        var inserted: u64 = 0;
+        var rows = Vector<ModelValues>.create();
+        var bound: usize = 0;
+        for (i in 0..this.count) {
+            let row = await this.factory.rowAt(db, i)?;
+            // Both timestamps may be added.
+            let more = row.cells.length + 2;
+            if (bound + more > MOST_PARAMETERS) {
+                inserted += await ModelWriter.insertAll<M>(db, rows)?;
+                rows = Vector<ModelValues>.create();
+                bound = 0;
+            }
+            bound += more;
+            rows.push(row).mapErr(allocFailed)?;
+        }
+        if (rows.length > 0) {
+            inserted += await ModelWriter.insertAll<M>(db, rows)?;
+        }
+        return Ok(inserted);
+    }
+}
+
+/// The most values one insert binds: SQLite allows 32,766 and PostgreSQL 65,535.
+const MOST_PARAMETERS: usize = 30000;
