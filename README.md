@@ -7,7 +7,7 @@ Milestones 1 and 2: an application with web routes, API routes under `/api`, Lar
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
 migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
-sessions, CSRF protection, logging in, validation, redirects and route model binding. The plan for the rest is in the porting plan doc.
+sessions, CSRF protection, logging in, validation, redirects, route model binding and error pages. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -122,6 +122,13 @@ sessions, CSRF protection, logging in, validation, redirects and route model bin
     `resources/views/errors/404.html`, then `errors/4xx.html` or `5xx.html` (with `status` and `message`), else the
     built-in page. A page shows the status's reason, a `403` its message; a `5xx` says "Server Error". A handler
     answers with its own message through `ErrorPage.send(ctx, request, exchange, status, message, false)`.
+  - What the Inertia middleware does to every `web` response, as Laravel for Rust's does: `Vary: X-Inertia`, and
+    `303 See Other` in place of a `302` after Inertia's client sends a `PUT`, `PATCH` or `DELETE`. An Inertia error
+    page's title is the status's reason before the name, "Not Found · Laravel". `Inertia.prop(borrow post)` and
+    `Inertia.propList(posts.view())` make props of models, as `props! { post }` does.
+  - `Url.to(request, "/posts/1")`, Laravel for Rust's `url::to`, with the request's scheme and host: redirect to it
+    for `redirect!(posts::show, &post)`. `ctx.state().database()` gives a handler the database connections, Laravel
+    for Rust's `db::default_connection()`.
   - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
     `get`, `text`, `has`, `all` and `bytes`. CSRF protection may read a form or JSON body first, so a web route's handler
     reads it this way, not from the exchange.
@@ -141,6 +148,10 @@ sessions, CSRF protection, logging in, validation, redirects and route model bin
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
   `gen/fixture/` is a small package of models that tests the generated code on a database.
 - `tests/`: the package's tests.
+- `differential/posts/`: the posts handlers of Laravel for Rust's handlers and models guides (list, show, store,
+  update, destroy, with route model binding, validation, redirects and error pages) twice, on Laravel for Rust 0.3.0
+  (`rust/`) and on this package (`ceesafe/`), and `compare.py`, which serves both, sends them the same 28 requests over
+  HTTP and compares status, headers, cookie names and bodies. All match but one, listed in the script with why.
 - `skeleton/`: laravel/rust's application skeleton, file for file where it can be: `src/app.cee`,
   `src/routes/web.cee`, `src/routes/api.cee`, `src/console/inspire.cee`, `src/console/mod.cee` (the schedule),
   `src/models/user.cee`, `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, `src/config/database.cee`,
@@ -166,6 +177,8 @@ out/app migrate --seed && out/app migrate:status   # in skeleton/, with APP_ENV=
 LARAVEL_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:54329/laravel_test ceesafec test   # PostgreSQL too
 (cd gen/fixture && ceesafec test)      # models' queries; with LARAVEL_TEST_POSTGRES_URL, PostgreSQL too
 (cd gen && ceesafec build) && gen/out/laravel_gen skeleton   # after changing a model; --check only checks
+(cd differential/posts/rust && cargo build --release) && (cd differential/posts/ceesafe && ceesafec build --cc clang) \
+  && python3 differential/posts/compare.py   # the posts example on both, compared; Rust 1.99 or later
 npm install && npm run build           # in skeleton/: the React welcome page, then reload http://127.0.0.1:8000
 ```
 
@@ -194,7 +207,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 ## Not yet
 
 - Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in, validation, redirects,
-  route model binding and error pages. Error pages have no debug page (`APP_DEBUG`), reporters, renderers or
+  route model binding and error pages, and the posts example behaves as on Laravel for Rust (`differential/posts/`). Error pages have no debug page (`APP_DEBUG`), reporters, renderers or
   responders (`with_errors`), `abort!`/`abort_with` (a handler fails with `HandlerError.Status`, or calls
   `ErrorPage.send` for a message), and a failure's message is always "Server Error". Route model binding is a call, not a handler argument, and has no scoped bindings
   (`/users/{user}/blog/{post:slug}` finds the post by its slug alone, where Laravel for Rust scopes it to the user
