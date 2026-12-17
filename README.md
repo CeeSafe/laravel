@@ -61,6 +61,10 @@ migrations, the query builder and models, on SQLite and PostgreSQL). The plan fo
     `fresh`, `refresh`, `replicate` and `isSame`; and `User.query()`, the query builder's clauses with rows that are
     models. `User.row()` stands in for Laravel for Rust's `create!`, `row!` and `update!`: a function for each column.
     An update writes only the columns that changed. Writes set `created_at` and `updated_at`.
+  - Password hashing, with CeeSafeLibs' `bcrypt`: `User.row().password("secret")` hashes the password when the row is
+    written, and `passwordHash(hash)` takes one that is hashed already. `app.hasher()` has `make`, `check` and
+    `needsRehash`, with `BCRYPT_ROUNDS` rounds (12 by default). The hashes are Laravel's `$2y$`, and those of Laravel
+    for Rust and PHP verify. The one difference from Laravel for Rust found: it accepts a cost written `+4`.
   - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
   - Files under `public/` for any GET no route matches.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
@@ -131,8 +135,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   offset or the system's (`timezone(...)`); there is no time zone database.
 - Models have no relations, hooks, events, casts or `FromJson`; a create that lacks a required column is an error when
   it runs, not when it compiles; their columns are named by text (`col("votes")`), not by typed constants; and
-  a model says its table's name, where Laravel for Rust makes the plural of the struct's. Passwords can't be hashed or
-  checked yet: `PasswordHash` only holds a hash. `laravel-gen` writes only models so far, not handlers' adapters,
+  a model says its table's name, where Laravel for Rust makes the plural of the struct's. There is no `Password` type for a form's
+  field yet, as there are no forms. `laravel-gen` writes only models so far, not handlers' adapters,
   validators or registries.
 - The database layer has no factories, seeders, schema dumps (`--schema-path`,
   `--schema-only`), `--seed`, `make:migration`, MySQL or MariaDB, and no transactions API beyond what migrations

@@ -4,6 +4,8 @@
 struct ModelValue {
     column: String;
     value: Value;
+    /// Whether the value is a password as plain text, which is hashed before it is written.
+    isPlain: bool;
 }
 
 /// Columns of a model with the values to write. The `UserRow` that `User.row()` gives wraps one. Laravel for Rust's
@@ -33,15 +35,68 @@ public struct ModelValues {
         return me;
     }
 
+    /// The column `column` with the hash of `password`, which the write makes; null when there is none.
+    public fn withPassword(this, column: StringView, password: StringView?) -> ModelValues {
+        let plain = password ?? { return this.with(column, Ok(Value.Null)); };
+        var me = this.with(column, ModelField.textValue(plain));
+        for (i in 0..me.cells.length) {
+            if (me.cells[i].column.view() == column) {
+                me.cells[i].isPlain = true;
+            }
+        }
+        return me;
+    }
+
     fn put(borrow mut this, column: StringView, value: Value) -> Result<void, DbError> {
         for (i in 0..this.cells.length) {
             if (this.cells[i].column.view() == column) {
                 this.cells[i].value = value;
+                this.cells[i].isPlain = false;
                 return Ok();
             }
         }
         let name = String.from(column).mapErr(allocFailed)?;
-        return this.cells.push(ModelValue { column: name, value: value }).mapErr(allocFailed);
+        return this.cells.push(ModelValue { column: name, value: value, isPlain: false }).mapErr(allocFailed);
+    }
+
+    /// `put` for a value of another row, which may be a password to hash.
+    fn putCell(borrow mut this, cell: ModelValue) -> Result<void, DbError> {
+        let isPlain = cell.isPlain;
+        let name = String.from(cell.column.view()).mapErr(allocFailed)?;
+        this.put(name.view(), cell.value)?;
+        for (i in 0..this.cells.length) {
+            if (this.cells[i].column.view() == name.view()) {
+                this.cells[i].isPlain = isPlain;
+            }
+        }
+        return Ok();
+    }
+
+    /// Hashes the passwords that are plain text. Every write does this before its query.
+    async fn hashPasswords(borrow mut this, hasher: Hasher) -> Result<void, DbError> {
+        for (i in 0..this.cells.length) {
+            if (!this.cells[i].isPlain) {
+                continue;
+            }
+            let hashed = match (borrow this.cells[i].value) {
+                Value.Text(plain) => await hasher.make(plain.view()),
+                _ => { continue; },
+            };
+            match (hashed) {
+                Ok(h) => {
+                    this.cells[i].value = h.toValue()?;
+                    this.cells[i].isPlain = false;
+                }
+                Err(e) => {
+                    var error = DbError.create(e.message());
+                    if (e == HashError.TooLong) {
+                        error.kind = DbErrorKind.PasswordTooLong;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        return Ok();
     }
 
     /// `put`, unless the column has a value.
@@ -82,7 +137,13 @@ public struct ModelValues {
     fn copied(borrow this) -> Result<ModelValues, DbError> {
         var copy = ModelValues.create();
         for (i in 0..this.cells.length) {
-            copy.put(this.cells[i].column.view(), copyOfValue(borrow this.cells[i].value).mapErr(allocFailed)?)?;
+            copy.putCell(
+                ModelValue {
+                    column: String.from(this.cells[i].column.view()).mapErr(allocFailed)?,
+                    value: copyOfValue(borrow this.cells[i].value).mapErr(allocFailed)?,
+                    isPlain: this.cells[i].isPlain,
+                },
+            )?;
         }
         return Ok(copy);
     }
@@ -92,6 +153,10 @@ public struct ModelValues {
         var me = checkedValues(this)?;
         var values = Values.create();
         for (cell in me.cells.drain()) {
+            if (cell.isPlain) {
+                let column = cell.column.view();
+                return Err(errorOf(String.format($"the password in `{column}` isn't hashed")));
+            }
             values = values.set(cell.column.view(), cell.value);
         }
         return Ok(values);
@@ -394,7 +459,9 @@ public struct ModelQuery<M: ModelRow + Send> {
         if (of != name) {
             return Err(errorOf(String.format($"a row of `{of}` can't update a `{name}`")));
         }
-        return await this.updateValues(db, row.intoModelValues().intoValues()?);
+        var cells = checkedValues(row.intoModelValues())?;
+        await cells.hashPasswords(db.hasher)?;
+        return await this.updateValues(db, cells.intoValues()?);
     }
 
     /// `update` with the query builder's values, which may be expressions. Laravel for Rust's `update_values`.
@@ -600,7 +667,8 @@ fn modelFrom<M: ModelRow + Send>(values: ModelValues) -> Result<M, DbError> {
 public struct ModelWriter {
     /// Inserts `row` and returns the model as the database stored it. Laravel for Rust's `create!`.
     public async fn insertOne<M: ModelRow + Send>(db: borrow mut Connection, row: ModelValues) -> Result<M, DbError> {
-        let values = completed<M>(row, db.now())?;
+        var values = completed<M>(row, db.now())?;
+        await values.hashPasswords(db.hasher)?;
         let rows = oneRow(values.intoValues()?)?;
         let target = DB.table(M.table());
         var compiler = Compiler.create(db.driver());
@@ -680,6 +748,7 @@ public struct ModelWriter {
         row: ModelValues,
     ) -> Result<void, DbError> {
         var wanted = checkedValues(row)?;
+        await wanted.hashPasswords(db.hasher)?;
         var next = model.values()?;
         let key = keyOf<M>(borrow next)?;
         var changes = ModelValues.create();
@@ -794,7 +863,7 @@ fn merge(first: ModelValues, second: ModelValues) -> Result<ModelValues, DbError
     var all = first;
     var more = second;
     for (cell in more.cells.drain()) {
-        all.put(cell.column.view(), cell.value)?;
+        all.putCell(cell)?;
     }
     return Ok(all);
 }
@@ -870,7 +939,8 @@ async fn writeRuns<M: ModelRow + Send>(
     var runs = Vector<Vector<Values>>.create();
     var last: ModelValues? = null;
     for (row in all.drain()) {
-        let values = completed<M>(row, now)?;
+        var values = completed<M>(row, now)?;
+        await values.hashPasswords(db.hasher)?;
         let continues = match (borrow last) {
             Some(l) => l.sameColumns(borrow values),
             null => false,

@@ -80,6 +80,15 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 |---|---|---|---|
 | No literal for a JSON value (`json!`). An object of one key is four lines and two error checks. | workaround | Every `assert_json(json!({...}))` in Laravel's tests, and many handlers. | Built by hand with `JsonValue.object()` and `insert`. The generator could turn a JSON literal into this code. |
 
+## bcrypt (CeeSafe/CeeSafeLibs)
+
+Checked against b4bd46d, with Laravel for Rust's `bcrypt` crate 0.19.3: the same hashes for the same salts.
+
+| Gap | Kind | Laravel needs it for | Here |
+|---|---|---|---|
+| `Bcrypt.hash` writes only `$2b$`, with no choice of version. | papercut | Laravel stores `$2y$`, and `needsRehash` is true for any other version. | `Hasher.make` replaces the prefix; the versions hash passwords of up to 72 bytes alike. |
+| `Bcrypt.verify` ignores the unused low bits of the salt's and the digest's last characters, so 16 spellings of a salt and 4 of a digest match; the Rust crate refuses all but one. | papercut | Accepting the same hashes as Laravel for Rust. | `Hasher.check` refuses them first. |
+
 ## sqlite (CeeSafe/sqlite)
 
 Checked against e13adbf.

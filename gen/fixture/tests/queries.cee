@@ -9,6 +9,8 @@ import laravel.DatabaseManager;
 import laravel.DbError;
 import laravel.Driver;
 import laravel.Env;
+import laravel.Hasher;
+import laravel.PasswordHash;
 import laravel.Value;
 import laravel.Values;
 import laravel.col;
@@ -102,6 +104,7 @@ async fn run(db: borrow mut Connection, sql: StringView) -> Result<void, DbError
 async fn dropTables(db: borrow mut Connection) -> Result<void, DbError> {
     await run(db, "drop table if exists fixture_members")?;
     await run(db, "drop table if exists fixture_posts")?;
+    await run(db, "drop table if exists fixture_accounts")?;
     return await run(db, "drop table if exists fixture_badges");
 }
 
@@ -120,6 +123,12 @@ async fn freshTables(db: borrow mut Connection) -> Result<void, DbError> {
         String.format($"create table fixture_posts (id {id}, member_id bigint not null, title varchar(255) not null)"),
     )?;
     await run(db, posts.view())?;
+    let accounts = textOf(
+        String.format(
+            $"create table fixture_accounts (id {id}, name varchar(255) not null unique, password varchar(255) not null, pin varchar(255))",
+        ),
+    )?;
+    await run(db, accounts.view())?;
     return await run(db, "create table fixture_badges (id varchar(255) primary key, label varchar(255) not null)");
 }
 
@@ -402,6 +411,55 @@ async fn joinsAndReplicates(db: borrow mut Connection) -> Result<void, DbError> 
     return sameTime("a replica's created_at", "2026-11-04T09:00:00Z", copy.createdAt);
 }
 
+async fn isPassword(step: StringView, password: StringView, hash: borrow PasswordHash) -> Result<void, DbError> =>
+    isSo(step, hash.asText().startsWith("$2y$") && await Hasher.create(4).check(password, hash));
+
+/// The password that the row has in the database, whatever a model holds.
+async fn storedPassword(db: borrow mut Connection, name: StringView) -> Result<PasswordHash, DbError> {
+    let account = await Account.query().filter(col("name").eq(name)).sole(db)?;
+    return Ok(account.password);
+}
+
+/// Every write that takes a password stores its hash, and one that is a hash already as it is.
+async fn hashesPasswords(db: borrow mut Connection) -> Result<void, DbError> {
+    await freshTables(db)?;
+    var taylor = await Account.create(db, Account.row().name("Taylor").password("secret").pin(null))?;
+    await isPassword("create", "secret", borrow taylor.password)?;
+    isSo("no pin", taylor.pin.isNull())?;
+    await taylor.update(db, Account.row().password("new-secret").pin("1234"))?;
+    await isPassword("update", "new-secret", borrow taylor.password)?;
+    await isPassword("updated row", "new-secret", borrow await storedPassword(db, "Taylor")?)?;
+    match (borrow taylor.pin) {
+        Some(p) => { await isPassword("optional", "1234", p)?; }
+        null => { return Err(failed("optional", "no pin")); }
+    }
+    let _ = await Account.query().filter(col("id").eq(taylor.id)).update(db, Account.row().password("by-query"))?;
+    await isPassword("query update", "by-query", borrow await storedPassword(db, "Taylor")?)?;
+    var rows = Vector<AccountRow>.create();
+    rows.push(Account.row().name("Jess").password("inserted")).mapErr((e) => DbError.outOfMemory())?;
+    let _ = await Account.insert(db, rows)?;
+    await isPassword("insert", "inserted", borrow await storedPassword(db, "Jess")?)?;
+    var conflicting = Vector<AccountRow>.create();
+    conflicting.push(Account.row().name("Jess").password("upserted")).mapErr((e) => DbError.outOfMemory())?;
+    let _ = await Account.upsert(db, conflicting, ["name"][..], ["password"][..])?;
+    await isPassword("upsert", "upserted", borrow await storedPassword(db, "Jess")?)?;
+    let james = await Account.firstOrCreate(db, col("name").eq("James"), Account.row().password("first"))?;
+    await isPassword("firstOrCreate", "first", borrow james.model.password)?;
+    let again = await Account.updateOrCreate(db, col("name").eq("James"), Account.row().password("second"))?;
+    isSo("updated", !again.wasCreated)?;
+    await isPassword("updateOrCreate", "second", borrow await storedPassword(db, "James")?)?;
+
+    let hash = PasswordHash.fromHash(textOf(String.from(again.model.password.asText()))?);
+    let copied = await Account.create(db, Account.row().name("Copy").passwordHash(hash))?;
+    same("a hash is stored as it is", again.model.password.asText(), copied.password.asText())?;
+
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let refused = await Account.create(db, Account.row().name("Long").password(long));
+    let e = expectError("73 bytes", "The password may not be longer than 72 bytes.", refused)?;
+    isSo("a 422", e.isPasswordTooLong())?;
+    return isSo("nothing was stored", !(await Account.query().filter(col("name").eq("Long")).exists(db)?));
+}
+
 async fn connect(url: StringView) -> Result<Connection, DbError> {
     var config = DatabaseConfig.defaults().mapErr((e) => DbError.outOfMemory())?;
     let settings = ConnectionConfig.create(url).mapErr((e) => DbError.outOfMemory())?;
@@ -421,6 +479,7 @@ async fn runsOn(url: StringView) -> Result<void, DbError> {
     await insertsMany(mut db)?;
     await queryWrites(mut db)?;
     await joinsAndReplicates(mut db)?;
+    await hashesPasswords(mut db)?;
     await dropTables(mut db)?;
     return await db.close();
 }
