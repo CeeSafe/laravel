@@ -1,0 +1,274 @@
+// Error pages: how a request that failed is answered, as Laravel for Rust's error handler renders an error. A client
+// that expects JSON, and every route of the `api` group, gets `{"message": …}`. Any other request gets a page: the
+// Inertia middleware's `errorPage` component, else the view `resources/views/errors/{code}.html`, else
+// `errors/4xx.html` or `errors/5xx.html`, else the built-in page. A page shows the status's reason, such as "Not
+// Found", except that a `403` shows its message. A failure (`5xx`) shows "Server Error", never its own message.
+import web_http;
+import httpserver.Context;
+import httpserver.Handler;
+import httpserver.Reply;
+import httpserver.percentDecode;
+import httpserver_static.Files;
+import json;
+
+/// Answering a request with an error: Laravel for Rust's error handler.
+public struct ErrorPage {
+    /// Answers with `status` and `message`: JSON when `json` is set (an `api` route) or the client expects it, else an
+    /// error page. A `5xx` status's message is "Server Error" whatever `message` is.
+    public async fn send(
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        status: StatusCode,
+        message: StringView,
+        json: bool,
+    ) -> Result<void, HandlerError> {
+        let code = status.code();
+        let said = if (code >= 500) "Server Error" else message;
+        if (json || expectsJson(request)) {
+            var writer = JsonWriter.compact();
+            let written = writer.beginObject().isOk() && writer.key("message").isOk() && writer.string(said).isOk() &&
+                writer.endObject().isOk();
+            if (!written) {
+                return Err(HandlerError.Internal);
+            }
+            let bytes = writer.finish().mapErr((e) => HandlerError.Internal)?;
+            return await Reply.json(exchange, status, bytes.view());
+        }
+        let shown = if (code == 403) said else reasonOf(status);
+        // Only a `web` route has a session, and so the Inertia middleware.
+        if (Session.current().isSome()) {
+            match (ctx.state().errorComponent()) {
+                Some(component) => {
+                    let props = errorProps(code, shown).mapErr((e) => HandlerError.Internal)?;
+                    return await Inertia.renderWith(ctx, request, exchange, component, props, status);
+                }
+                null => {}
+            }
+        }
+        let state = ctx.state();
+        let rendered = await Async.blocking(() => errorView(state, code, shown));
+        let page = match (rendered) {
+            Ok(Some(p)) => p,
+            Ok(null) => builtInPage(code, reasonOf(status), shown).mapErr((e) => HandlerError.Internal)?,
+            Err(e) => {
+                let _ = await AsyncConsole.writeLine("An error page did not render:");
+                let _ = await AsyncConsole.writeLine(e.message());
+                builtInPage(code, reasonOf(status), shown).mapErr((oom) => HandlerError.Internal)?
+            },
+        };
+        return await Reply.html(exchange, status, page.view());
+    }
+
+    /// `send` for what a handler failed with: `Status` with its reason as the message, `Internal` as `500`.
+    public async fn failed(
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        error: HandlerError,
+        json: bool,
+    ) -> Result<void, HandlerError> {
+        let status = match (error) {
+            HandlerError.Status(s) => s,
+            HandlerError.Internal => StatusCode.of(500) ?? { return Err(HandlerError.Internal); },
+            HandlerError.Io(e) => { return Err(HandlerError.Io(e)); },
+        };
+        return await ErrorPage.send(ctx, request, exchange, status, reasonOf(status), json);
+    }
+}
+
+/// The reason an error page shows for `status`: Laravel for Rust's `reason`, whose `500` is "Server Error".
+fn reasonOf(status: StatusCode) -> StringView => match (status.code()) {
+    402 => "Payment Required",
+    406 => "Not Acceptable",
+    407 => "Proxy Authentication Required",
+    410 => "Gone",
+    413 => "Content Too Large",
+    418 => "I'm a teapot",
+    421 => "Misdirected Request",
+    422 => "Unprocessable Content",
+    423 => "Locked",
+    424 => "Failed Dependency",
+    428 => "Precondition Required",
+    451 => "Unavailable For Legal Reasons",
+    500 => "Server Error",
+    506 => "Variant Also Negotiates",
+    507 => "Insufficient Storage",
+    508 => "Loop Detected",
+    511 => "Network Authentication Required",
+    _ => if (status.reason().isEmpty()) "Error" else status.reason(),
+};
+
+/// The Inertia error component's props: `error`, with `status` and `message`.
+fn errorProps(code: u16, message: StringView) -> Result<JsonObject, AllocError> {
+    var error = JsonObject.create();
+    error.insert("status", JsonValue.fromI64(code as i64))?;
+    error.insert("message", JsonValue.string(message)?)?;
+    var props = JsonObject.create();
+    props.insert("error", JsonValue.Object(error))?;
+    return Ok(props);
+}
+
+/// The application's view for the error, `errors/{code}.html` before `errors/4xx.html` or `errors/5xx.html`, with
+/// `status` and `message`; null when it has neither.
+fn errorView(state: borrow AppState, code: u16, message: StringView) -> Result<Vector<u8>?, ViewError> {
+    var data = ViewData.create();
+    memory(data.insert("status", JsonValue.fromI64(code as i64)))?;
+    memory(data.insert("message", memoryOr(JsonValue.string(message))?))?;
+    let publicPath = memoryOr(state.publicPath())?;
+    let functions = AppViewFunctions { vite: memoryOr(Vite.withPublicDir(publicPath.view()))? };
+    var name = Vector<u8>.create();
+    var digits = [0u8; 5];
+    var w = TextWriter.create(mut digits[..]);
+    w.decimal(code as u64);
+    memory(name.extend("resources/views/errors/".bytes()))?;
+    memory(name.extend(w.written()))?;
+    memory(name.extend(".html".bytes()))?;
+    let specific = StringView.fromUtf8(name.view()) ?? "";
+    let class = if (code >= 500) "resources/views/errors/5xx.html" else "resources/views/errors/4xx.html";
+    for (relative in [specific, class][..]) {
+        let path = memoryOr(state.path(relative))?;
+        var html = Vector<u8>.create();
+        match (View.renderFile(path.view(), borrow data, borrow functions, mut html)) {
+            Ok() => { return Ok(Some(html)); }
+            Err(ViewError.NotFound) => {}
+            Err(e) => { return Err(e); }
+        }
+    }
+    return Ok(null);
+}
+
+/// The built-in error page: Laravel for Rust's `page::simple`.
+fn builtInPage(code: u16, reason: StringView, shown: StringView) -> Result<Vector<u8>, AllocError> {
+    var page = Vector<u8>.create();
+    var digits = [0u8; 5];
+    var w = TextWriter.create(mut digits[..]);
+    w.decimal(code as u64);
+    let number = w.written();
+    page.extend(PAGE_START.bytes())?;
+    page.extend(number)?;
+    page.push(32)?;
+    escapeInto(mut page, reason.bytes())?;
+    page.extend("</title><style>body{margin:0}".bytes())?;
+    page.extend(PAGE_STYLE.bytes())?;
+    page.extend("</style></head><body><div class=\"laravel-error\"><div class=\"center\"><strong>".bytes())?;
+    page.extend(number)?;
+    page.extend("</strong><span>".bytes())?;
+    escapeInto(mut page, shown.bytes())?;
+    page.extend("</span></div></div></body></html>".bytes())?;
+    return Ok(page);
+}
+
+/// `text` with `&`, `<`, `>`, `"` and `'` escaped, for an HTML page.
+fn escapeInto(out: borrow mut Vector<u8>, text: Slice<u8>) -> Result<void, AllocError> {
+    for (b in text) {
+        match (b) {
+            38 => { out.extend("&amp;".bytes())?; }
+            60 => { out.extend("&lt;".bytes())?; }
+            62 => { out.extend("&gt;".bytes())?; }
+            34 => { out.extend("&quot;".bytes())?; }
+            39 => { out.extend("&#39;".bytes())?; }
+            _ => { out.push(b)?; }
+        }
+    }
+    return Ok();
+}
+
+const PAGE_START: StringView =
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>";
+
+/// Laravel for Rust's `page.css`, without the debug page's rules.
+const PAGE_STYLE: StringView = """
+    .laravel-error, .laravel-error * { box-sizing: border-box; }
+    .laravel-error {
+        position: fixed;
+        inset: 0;
+        overflow: auto;
+        z-index: 2147483647;
+        font: 15px/1.6 ui-sans-serif, system-ui, -apple-system, sans-serif;
+        background: #fafaf9;
+        color: #1c1917;
+        text-align: left;
+    }
+    .laravel-error .center {
+        min-height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 1rem;
+        color: #78716c;
+        font-size: 1.1rem;
+    }
+    .laravel-error .center strong { color: #1c1917; padding-right: 1rem; border-right: 1px solid #d6d3d1; }
+    """;
+
+/// The files under `public/` for what no route matches, with the `404` error page for a path that names none.
+struct PublicFiles {
+    files: Files<AppState>;
+    root: String;
+}
+
+impl Handler<AppState> for PublicFiles {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let method = request.method();
+        if (method == Method.Get || method == Method.Head) {
+            var decoded = Vector<u8>.create();
+            let raw = ctx.param("path") ?? "";
+            var path = String.from(this.root.view()).mapErr((e) => HandlerError.Internal)?;
+            let named = percentDecode(raw.bytes(), false, mut decoded) && isPlainPath(decoded.view()) &&
+                path.append("/").isOk() && path.append(StringView.fromUtf8(decoded.view()) ?? "").isOk();
+            let place = path.view();
+            let found = named && await Async.blocking(() => isServable(place));
+            if (!found) {
+                let notFound = StatusCode.of(404) ?? { return Err(HandlerError.Internal); };
+                return await ErrorPage.send(ctx, request, exchange, notFound, "Not Found", false);
+            }
+        }
+        return await this.files.handle(ctx, request, exchange);
+    }
+}
+
+/// Whether a decoded request path can name a file under the root: UTF-8, without NUL, `\` or a `..` segment.
+fn isPlainPath(path: Slice<u8>) -> bool {
+    if (StringView.fromUtf8(path).isNull()) {
+        return false;
+    }
+    var start: usize = 0;
+    for (i in 0..path.length + 1) {
+        if (i == path.length || path[i] == 47) {
+            if (path[start..i] == "..".bytes()) {
+                return false;
+            }
+            start = i + 1;
+        } else if (path[i] == 0 || path[i] == 92) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `path` is a file, or a directory with an `index.html`: what `Files` serves.
+fn isServable(path: StringView) -> bool {
+    match (File.kind(OsStringView.fromText(path))) {
+        Ok(Some(PathKind.File)) => { return true; }
+        Ok(Some(PathKind.Directory)) => {}
+        _ => { return false; }
+    }
+    var index = match (String.from(path)) {
+        Ok(p) => p,
+        Err(_) => { return false; },
+    };
+    let tail = if (path.endsWith("/")) "index.html" else "/index.html";
+    if (index.append(tail).isErr()) {
+        return false;
+    }
+    return match (File.kind(OsStringView.fromText(index.view()))) {
+        Ok(Some(PathKind.File)) => true,
+        _ => false,
+    };
+}

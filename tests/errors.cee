@@ -1,0 +1,227 @@
+// Error pages, against Laravel for Rust's tests/errors.rs, tests/views.rs and tests/inertia.rs.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.RouteError;
+import json;
+
+enum Failing {
+    /// Erring with `404`.
+    Missing,
+    /// Erring with `409`.
+    Conflict,
+    /// Erring with `Internal`.
+    Broken,
+    /// Answers `403` with a message that has markup in it.
+    Forbidden,
+    /// Answers `503` with a message of its own.
+    Upgrading,
+}
+
+struct Erring {
+    does: Failing;
+}
+
+impl Handler<AppState> for Erring {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let code: u16 = match (this.does) {
+            Failing.Missing => 404,
+            Failing.Conflict => 409,
+            Failing.Broken => { return Err(HandlerError.Internal); },
+            Failing.Forbidden => 403,
+            Failing.Upgrading => 503,
+        };
+        let status = StatusCode.of(code) ?? { return Err(HandlerError.Internal); };
+        return match (this.does) {
+            Failing.Forbidden => await ErrorPage.send(
+                ctx,
+                request,
+                exchange,
+                status,
+                "The name <script>alert(1)</script> is taken.",
+                false,
+            ),
+            Failing.Upgrading => await ErrorPage.send(ctx, request, exchange, status, "We're upgrading.", false),
+            _ => Err(HandlerError.Status(status)),
+        };
+    }
+}
+
+fn failingWeb(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/missing", Erring { does: Failing.Missing })?;
+    route.get("/conflict", Erring { does: Failing.Conflict })?;
+    route.get("/broken", Erring { does: Failing.Broken })?;
+    route.get("/forbidden", Erring { does: Failing.Forbidden })?;
+    route.get("/upgrading", Erring { does: Failing.Upgrading })?;
+    return Ok();
+}
+
+fn failingApi(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/missing", Erring { does: Failing.Missing })?;
+    return Ok();
+}
+
+/// The application at `base`: `tests/fixtures/errors` has error views, `tests/fixtures/site` none.
+fn failing(base: StringView) -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withBasePath(base)
+        .withConfig(keyed)
+        .withRouting((routing) => {
+            routing.web(failingWeb);
+            routing.api(failingApi);
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the routes were refused"));
+
+const WANTS_JSON: StringView = "accept: application/json";
+
+fn messageJson(message: StringView) -> Result<JsonValue, TestFailure> {
+    var body = JsonValue.object();
+    let text = JsonValue.string(message).mapErr((e) => TestFailure.create("no memory"))?;
+    body.insert("message", text).mapErr((e) => TestFailure.create("no memory"))?;
+    return Ok(body);
+}
+
+/// Laravel for Rust's `error_types_respond_with_their_status`: a client that wants JSON gets the status and its message.
+@test
+async fn jsonClientsGetTheStatusAndItsMessage() -> Result<void, TestFailure> {
+    let app = failing("tests/fixtures/errors")?;
+    let missing = await app.getWith("/missing", WANTS_JSON)?;
+    missing.assertNotFound()?;
+    missing.assertExactJson(borrow messageJson("Not Found")?)?;
+    let forbidden = await app.getWith("/forbidden", WANTS_JSON)?;
+    forbidden.assertStatus(403)?;
+    return forbidden.assertExactJson(borrow messageJson("The name <script>alert(1)</script> is taken.")?);
+}
+
+/// Error pages' "every request to a route in the `api` group receive errors as JSON".
+@test
+async fn apiRoutesAnswerErrorsAsJson() -> Result<void, TestFailure> {
+    let app = failing("tests/fixtures/errors")?;
+    let missing = await app.get("/api/missing")?;
+    missing.assertNotFound()?;
+    missing.assertHeader("content-type", "application/json")?;
+    return missing.assertExactJson(borrow messageJson("Not Found")?);
+}
+
+/// Laravel for Rust's `failures_details_stay_out_of_json_outside_debug_mode` and
+/// `failures_raised_with_abort_show_their_message_only_as_json`, without `abort_with`: a failure's message is
+/// "Server Error", and its page shows the status's reason.
+@test
+async fn failuresSayServerError() -> Result<void, TestFailure> {
+    let app = failing("tests/fixtures/site")?;
+    let broken = await app.getWith("/broken", WANTS_JSON)?;
+    broken.assertStatus(500)?;
+    broken.assertExactJson(borrow messageJson("Server Error")?)?;
+    let upgrading = await app.getWith("/upgrading", WANTS_JSON)?;
+    upgrading.assertStatus(503)?;
+    upgrading.assertExactJson(borrow messageJson("Server Error")?)?;
+    let page = await app.get("/upgrading")?;
+    page.assertStatus(503)?;
+    page.assertSee("Service Unavailable")?;
+    page.assertDontSee("upgrading")?;
+    let failed = await app.get("/broken")?;
+    failed.assertStatus(500)?;
+    failed.assertSee("<title>500 Server Error</title>")?;
+    return failed.assertDontSee("Internal Server Error");
+}
+
+/// The built-in page: the status and its reason, and a `403`'s message, escaped. Laravel for Rust's
+/// `messages_on_the_built_in_error_page_are_escaped`.
+@test
+async fn theBuiltInPageShowsTheStatusAndEscapesMessages() -> Result<void, TestFailure> {
+    let app = failing("tests/fixtures/site")?;
+    let missing = await app.get("/missing")?;
+    missing.assertNotFound()?;
+    missing.assertHeader("content-type", "text/html; charset=utf-8")?;
+    missing.assertSee("<title>404 Not Found</title>")?;
+    missing.assertSee("<strong>404</strong><span>Not Found</span>")?;
+    // A web route that failed still sends its session's cookies.
+    Check.isTrue(missing.cookie("laravel_session").isSome(), "the failed request's session cookie")?;
+    let forbidden = await app.get("/forbidden")?;
+    forbidden.assertStatus(403)?;
+    forbidden.assertSee("<title>403 Forbidden</title>")?;
+    forbidden.assertSee("The name &lt;script&gt;alert(1)&lt;/script&gt; is taken.")?;
+    return forbidden.assertDontSee("<script>alert(1)");
+}
+
+/// Laravel for Rust's error views: `errors/{code}` before `errors/4xx` or `errors/5xx`, with `status` and `message`.
+@test
+async fn errorViewsRenderByStatusThenClass() -> Result<void, TestFailure> {
+    let app = failing("tests/fixtures/errors")?;
+    let missing = await app.get("/missing")?;
+    missing.assertNotFound()?;
+    missing.assertSee("<h1>Lost? 404</h1>")?;
+    let conflict = await app.get("/conflict")?;
+    conflict.assertStatus(409)?;
+    conflict.assertSee("<h1>409: Conflict</h1>")?;
+    let forbidden = await app.get("/forbidden")?;
+    forbidden.assertStatus(403)?;
+    forbidden.assertSee("<h1>403: The name &lt;script&gt;alert(1)&lt;&#x2f;script&gt; is taken.</h1>")?;
+    let broken = await app.get("/broken")?;
+    broken.assertStatus(500)?;
+    return broken.assertSee("<h1>Sorry: Server Error</h1>");
+}
+
+/// A path no route or file matches gets the error page; the files under `public/` are still served.
+@test
+async fn unknownPathsGetTheErrorPage() -> Result<void, TestFailure> {
+    let app = failing("tests/fixtures/site")?;
+    let missing = await app.get("/no/such/page")?;
+    missing.assertNotFound()?;
+    missing.assertSee("<title>404 Not Found</title>")?;
+    let asJson = await app.getWith("/no-such-file.js", WANTS_JSON)?;
+    asJson.assertNotFound()?;
+    asJson.assertExactJson(borrow messageJson("Not Found")?)?;
+    (await app.get("/build/../../../etc/passwd")?).assertNotFound()?;
+    return (await app.get("/build/assets/app-A1.js")?).assertOk();
+}
+
+/// The skeleton's `HandleInertiaRequests` with `error_page`.
+struct ErrorComponent {}
+
+impl InertiaMiddleware for ErrorComponent {
+    @effects(alloc)
+    fn share(
+        borrow this,
+        app: borrow AppState,
+        request: borrow Request,
+        props: borrow mut JsonObject,
+    ) -> Result<void, AllocError> {
+        let _ = props.insert("name", JsonValue.string(app.name())?)?;
+        return Ok();
+    }
+
+    @effects()
+    fn errorPage(borrow this) -> StringView? => "Error";
+}
+
+/// Laravel for Rust's Inertia `error_page`: the component gets `error`, with `status` and `message`, and the shared
+/// props.
+@test
+async fn inertiaRendersErrorsWithItsErrorPage() -> Result<void, TestFailure> {
+    let app = Application.configure()
+        .withBasePath("tests/fixtures/site")
+        .withConfig(keyed)
+        .withInertia(ErrorComponent {})
+        .withRouting((routing) => {
+            routing.web(failingWeb);
+            routing.api(failingApi);
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the routes were refused"))?;
+    let missing = await app.get("/missing")?;
+    missing.assertNotFound()?;
+    missing.assertInertia("Error")?;
+    let expected = Json.parse("{\"error\": {\"status\": 404, \"message\": \"Not Found\"}, \"name\": \"Laravel\"}".bytes())
+        .mapErr((e) => TestFailure.create("not JSON"))?;
+    missing.assertInertiaProps(borrow expected)?;
+    // A client that wants JSON, and an API route, still get JSON.
+    (await app.getWith("/missing", WANTS_JSON)?).assertExactJson(borrow messageJson("Not Found")?)?;
+    return (await app.get("/api/missing")?).assertExactJson(borrow messageJson("Not Found")?);
+}

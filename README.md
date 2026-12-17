@@ -100,8 +100,8 @@ sessions, CSRF protection, logging in, validation, redirects and route model bin
     an `InvalidInput` (a handler makes one itself too, `InvalidInput.create().with("email", "…")?`), whose
     `respond(request, exchange, borrow input)` answers as Laravel for Rust does: `422` with `{"message", "errors"}` to
     a client that expects JSON; on a web route, a redirect back (the same-origin `Referer`, else the session's
-    previous URL) with the messages flashed as `errors` and the input, without passwords, as old input; otherwise
-    the `422` page. Views have `error("email")`, `error("email", "login")` for a form named with `forForm`, and
+    previous URL) with the messages flashed as `errors` and the input, without passwords, as old input; on an `api`
+    route, JSON. Views have `error("email")`, `error("email", "login")` for a form named with `forForm`, and
     `old("email")`; Inertia pages get the messages as the `errors` prop. `Auth<User>.failedLogin()` is the failed
     login's message on the login field.
   - Redirects, Laravel for Rust's `Redirect`: `await Redirect.to("/users/2").withQuery("tab", "comments")
@@ -115,6 +115,13 @@ sessions, CSRF protection, logging in, validation, redirects and route model bin
     by its route key (`id`, or what `impl Model`'s `routeKey()` says, Laravel for Rust's `route_key`), or by the column
     the route names, `/blog/{post:slug}`. No row, or a key that can't be one, is `BindingError.NotFound`, whose
     `httpError()` is a `404`; httpserver's own kinds (`{id:int}`) stay as they are.
+  - Error pages, as Laravel for Rust's error handler renders them: a route's handler that fails with
+    `HandlerError.Status(..)` or `Internal`, and a path that no route or file under `public/` matches, gets
+    `{"message": "Not Found"}` when the client wants JSON or the route is an `api` one, else a page: the Inertia
+    middleware's `errorPage()` component (with an `error` prop holding `status` and `message`), else the view
+    `resources/views/errors/404.html`, then `errors/4xx.html` or `5xx.html` (with `status` and `message`), else the
+    built-in page. A page shows the status's reason, a `403` its message; a `5xx` says "Server Error". A handler
+    answers with its own message through `ErrorPage.send(ctx, request, exchange, status, message, false)`.
   - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
     `get`, `text`, `has`, `all` and `bytes`. CSRF protection may read a form or JSON body first, so a web route's handler
     reads it this way, not from the exchange.
@@ -186,18 +193,20 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 
 ## Not yet
 
-- Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in, validation and redirects:
-  no error pages yet. Route model binding is a call, not a handler argument, and has no scoped bindings
+- Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in, validation, redirects,
+  route model binding and error pages. Error pages have no debug page (`APP_DEBUG`), reporters, renderers or
+  responders (`with_errors`), `abort!`/`abort_with` (a handler fails with `HandlerError.Status`, or calls
+  `ErrorPage.send` for a message), and a failure's message is always "Server Error". Route model binding is a call, not a handler argument, and has no scoped bindings
   (`/users/{user}/blog/{post:slug}` finds the post by its slug alone, where Laravel for Rust scopes it to the user
   through a relationship): relationships aren't ported. A key column other than `id` is compared as text. There are
   no named routes, so no `Redirect::route` or
   `Redirect::intended`; a redirect route answers GET and HEAD, not every method, and a parameter in its destination
-  that isn't UTF-8 is a plain `404` until error pages are ported. There
+  that isn't UTF-8 is a `404`. There
   is no `Authenticate` or `RedirectIfAuthenticated` middleware, no auth pages (`#[auth::page(login)]`) or
   `Redirect::intended`, no request guards, policies, email verification or password resets, and user IDs are
   `u64`. The skeleton's `User` doesn't implement `Authenticatable` yet.
   A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. The check reads
-  bodies up to 2 MB, with no per-route `LimitBody`, and its `403` is a plain page until error pages are ported. A form's
+  bodies up to 2 MB, with no per-route `LimitBody`. A form's
   fields are texts, the last of a name that repeats: no `name[]` arrays yet.
   Validation has no typed form requests (`#[derive(Validate)]`, `Valid<T>`; a generator could write them), no
   `bail`, custom messages per rule, closures or database rules (`unique`, `exists`), and none of the date, file,
@@ -206,14 +215,16 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   Unicode's Alphabetic characters as letters, and `url` is a hand-written check of what the WHATWG parser takes,
   not the parser. Old input keeps every field but the three password fields: there is no `dont_flash`.
   `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
-- A handler that fails sends no cookies, though its session is saved: httpserver's error reply starts from empty headers.
-  A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. There is no `redis` session
+- A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. There is no `redis` session
   driver, and the `database` driver opens a connection for each operation, as connections aren't pooled.
 - Handlers are structs with an `impl Handler<AppState>`, not closures, and take httpserver's `(ctx, request,
   exchange)`, not extractors. See `CEESAFE_GAPS.md`.
-- No `route.fallback`: an unknown path is a file under `public/` or httpserver's 404.
+- No `route.fallback`: an unknown path is a file under `public/` or the `404` error page, for GET and HEAD; another
+  method gets httpserver's own answer. That page is an error view or the built-in page, never the Inertia
+  `errorPage()` component, as what no route matches has no session. There are no routes outside the `web` and `api`
+  groups (`routing.routes`).
 - The health route always reports the application up.
-- Inertia: no error page, no partial reloads or deferred, merge and once props, no dot-key
+- Inertia: no partial reloads or deferred, merge and once props, no dot-key
   props, no `<head>` beyond the title, no server-side rendering. The version check runs in `render`, not as
   middleware, and the manifest is read on each request.
 - The root view's template step has no `{% %}` statements or filters.
