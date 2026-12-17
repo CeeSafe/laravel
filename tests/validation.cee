@@ -1,0 +1,572 @@
+// Validation, against Laravel for Rust's tests/validation.rs and its fixtures.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+fn checkRoom(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+/// The bytes of the file at `path`.
+fn fixtureBytes(path: StringView) -> Result<Vector<u8>, TestFailure> {
+    var bytes = Vector<u8>.create();
+    var file = File.open(path).mapErr((e) => TestFailure.create("a fixture is missing"))?;
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..]).mapErr((e) => TestFailure.create("a fixture can't be read"))?;
+        if (n == 0) {
+            break;
+        }
+        bytes.extend(buffer[..n]).mapErr(checkRoom)?;
+    }
+    return Ok(bytes);
+}
+
+fn fixture(path: StringView) -> Result<JsonValue, TestFailure> {
+    let bytes = fixtureBytes(path)?;
+    return Json.parse(bytes.view()).mapErr((e) => TestFailure.create("a fixture isn't JSON"));
+}
+
+/// The messages `rules` find in `input`, as JSON: `{}` when it passes.
+fn messagesOf(rules: borrow Rules, input: borrow JsonObject) -> Result<JsonValue, TestFailure> {
+    match (rules.validate(input)) {
+        Ok() => { return Ok(JsonValue.object()); }
+        Err(ValidationError.Invalid(invalid)) => {
+            return Ok(JsonValue.Object(invalid.errors().clone().mapErr(checkRoom)?));
+        }
+        Err(ValidationError.OutOfMemory) => { return Err(TestFailure.create("out of memory")); }
+    }
+}
+
+fn encoded(value: borrow JsonValue) -> String {
+    let bytes = Json.encode(value).ok() ?? { return String.create(); };
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "").ok() ?? String.create();
+}
+
+/// Laravel for Rust's `rule_semantics_and_messages_match_classic_fixtures`: `required`, `string`, `max:2` and
+/// `nullable` on missing, null, blank, empty, Unicode and oversized values.
+@test
+fn rulesMatchLaravelsFixtures() -> Result<void, TestFailure> {
+    let cases = fixture("tests/fixtures/validation/rules.json")?;
+    let list = cases.asArray() ?? { return Check.fail("a list of cases"); };
+    var mismatches = String.create();
+    for (i in 0..list.length) {
+        let case = borrow list[i];
+        var rule = Rule.create();
+        let names = (case.get("rules") ?? { return Check.fail("rules"); }).asStr() ?? "";
+        for (name in names.split("|")) {
+            rule = match (name) {
+                "required" => rule.required(),
+                "string" => rule.string(),
+                "max:2" => rule.maxLength(2),
+                "nullable" => rule.nullable(),
+                _ => { return Check.fail(name); },
+            };
+        }
+        let rules = Rules.create().field("value", rule);
+        let input = (case.get("input") ?? {
+            return Check.fail("input");
+        }).asObject() ?? { return Check.fail("an input object"); };
+        let found = messagesOf(borrow rules, input)?;
+        let expected = case.get("errors") ?? { return Check.fail("the expected errors"); };
+        if (!found.equals(expected)) {
+            let caseName = (case.get("name") ?? { return Check.fail("name"); }).asStr() ?? "?";
+            let got = encoded(borrow found);
+            mismatches.append(String.format($"\n{caseName}: {got}").mapErr(checkRoom)?.view()).mapErr(checkRoom)?;
+        }
+    }
+    return Check.equalText("", mismatches.view());
+}
+
+/// Laravel for Rust's address fixtures: `email` and `url` (with and without schemes, nullable or not) on values of
+/// every type, and on addresses that are and aren't valid.
+@test
+fn emailsAndUrlsMatchLaravelsFixtures() -> Result<void, TestFailure> {
+    let cases = fixture("tests/fixtures/validation/addresses.json")?;
+    let list = cases.asArray() ?? { return Check.fail("a list of cases"); };
+    var mismatches = String.create();
+    for (i in 0..list.length) {
+        let case = borrow list[i];
+        var rule = Rule.create();
+        if ((case.get("nullable") ?? { return Check.fail("nullable"); }).asBool() ?? false) {
+            rule = rule.nullable();
+        }
+        let schemes = (case.get("schemes") ?? {
+            return Check.fail("schemes");
+        }).asArray() ?? { return Check.fail("schemes"); };
+        if ((case.get("rule") ?? { return Check.fail("rule"); }).asStr() == Some("email")) {
+            rule = rule.email();
+        } else if (schemes.length == 0) {
+            rule = rule.url();
+        } else {
+            var names = Vector<StringView>.create();
+            for (s in 0..schemes.length) {
+                names.push(schemes[s].asStr() ?? "").mapErr(checkRoom)?;
+            }
+            rule = rule.urlWith(names.view());
+        }
+        let rules = Rules.create().field("contact", rule).label("contact", "Contact address");
+        let input = (case.get("input") ?? {
+            return Check.fail("input");
+        }).asObject() ?? { return Check.fail("an input object"); };
+        let found = messagesOf(borrow rules, input)?;
+        let expected = case.get("errors") ?? { return Check.fail("the expected errors"); };
+        if (!found.equals(expected)) {
+            let value = match (input.get("contact")) {
+                Some(v) => encoded(v),
+                null => String.from("(missing)").mapErr(checkRoom)?,
+            };
+            let got = encoded(borrow found);
+            mismatches.append(String.format($"\n{value}: {got}").mapErr(checkRoom)?.view()).mapErr(checkRoom)?;
+        }
+    }
+    return Check.equalText("", mismatches.view());
+}
+
+fn objectOf(text: StringView) -> Result<JsonObject, TestFailure> {
+    let value = Json.parse(text.bytes()).mapErr((e) => TestFailure.create("not JSON"))?;
+    return match (value) {
+        JsonValue.Object(o) => Ok(o),
+        _ => Err(TestFailure.create("not an object")),
+    };
+}
+
+fn checkMessages(rules: borrow Rules, input: StringView, expected: StringView) -> Result<void, TestFailure> {
+    let fields = objectOf(input)?;
+    let found = messagesOf(rules, borrow fields)?;
+    let wanted = Json.parse(expected.bytes()).mapErr((e) => TestFailure.create("not JSON"))?;
+    return Check.equalText(encoded(borrow wanted).view(), encoded(borrow found).view());
+}
+
+/// The other rules' checks and messages, Laravel's defaults with their placeholders filled.
+@test
+fn rulesCheckTheirValuesAndSayWhy() -> Result<void, TestFailure> {
+    let rules = Rules.create()
+        .field("age", Rule.create().integer().minValue(18).maxValue(130))
+        .field("price", Rule.create().numeric())
+        .field("password", Rule.create().required().minLength(8).confirmed())
+        .field("terms", Rule.create().accepted())
+        .field("role", Rule.create().oneOf(["admin", "editor"][..]))
+        .field("username", Rule.create().alphaDash().lowercase())
+        .field("firstName", Rule.create().alpha())
+        .field("backup_email", Rule.create().different("email"))
+        .field("repeat", Rule.create().same("email"))
+        .field("flag", Rule.create().boolean())
+        .field("code", Rule.create().startsWith(["AB", "CD"][..]).uppercase());
+    checkMessages(
+        borrow rules,
+        """
+        {"age": "17", "price": "1e3", "password": "secret", "password_confirmation": "secrets", "role": "owner",
+         "username": "Taylor Otwell", "firstName": "Taylor1", "email": "a@b.co", "backup_email": "a@b.co",
+         "repeat": "c@d.co", "flag": "yes", "code": "xy"}
+        """,
+        """
+        {"age": ["The age field must be at least 18."],
+         "password": ["The password field must be at least 8 characters.", "The password field confirmation does not match."],
+         "terms": ["The terms field must be accepted."],
+         "role": ["The selected role is invalid."],
+         "username": ["The username field must only contain letters, numbers, dashes, and underscores.", "The username field must be lowercase."],
+         "firstName": ["The first name field must only contain letters."],
+         "backup_email": ["The backup email field and email must be different."],
+         "repeat": ["The repeat field must match email."],
+         "flag": ["The flag field must be true or false."],
+         "code": ["The code field must start with one of the following: AB, CD.", "The code field must be uppercase."]}
+        """,
+    )?;
+    // Field names in words: `firstName` is "first name". JSON values of the right types pass.
+    checkMessages(
+        borrow rules,
+        """
+        {"age": 200, "price": "1.5", "password": "long enough", "password_confirmation": "long enough", "terms": "on",
+         "role": "admin", "username": "taylor_otwell-2", "firstName": "Taylor1", "flag": 1, "code": "AB12"}
+        """,
+        """
+        {"age": ["The age field must not be greater than 130."],
+         "firstName": ["The first name field must only contain letters."]}
+        """,
+    )?;
+    checkMessages(
+        borrow rules,
+        """
+            {"age": "eighteen", "price": "1.2.3", "terms": "no", "firstName": "Taylor1", "flag": true, "code": "AB"}
+            """,
+        """
+        {"age": ["The age field must be an integer."],
+         "price": ["The price field must be a number."],
+         "password": ["The password field is required."],
+         "terms": ["The terms field must be accepted."],
+         "firstName": ["The first name field must only contain letters."]}
+        """,
+    )?;
+    checkMessages(
+        borrow rules,
+        """
+        {"age": 18, "price": -2.5, "password": "long enough", "password_confirmation": "long enough", "terms": true,
+         "role": "editor", "username": "taylor", "firstName": "Taylor", "email": "a@b.co", "backup_email": "c@d.co",
+         "repeat": "a@b.co", "flag": "0", "code": "CD12"}
+        """,
+        "{}",
+    )?;
+    // A label in place of the name; `sometimes` checks only what the input has; dotted paths reach nested input.
+    let labelled = Rules.create()
+        .field("email", Rule.create().required().email())
+        .label("email", "email address")
+        .field("nickname", Rule.create().sometimes().required().maxLength(3))
+        .field("address.city", Rule.create().required());
+    checkMessages(
+        borrow labelled,
+        """
+            {"email": "nobody", "address": {"city": ""}}
+            """,
+        """
+        {"email": ["The email address field must be a valid email address."],
+         "address.city": ["The address.city field is required."]}
+        """,
+    )?;
+    checkMessages(
+        borrow labelled,
+        """
+            {"email": "a@b.co", "nickname": "", "address": {"city": "Paris"}}
+            """,
+        """
+            {"nickname": ["The nickname field is required."]}
+            """,
+    )?;
+    return checkMessages(borrow labelled, """
+        {"email": "a@b.co", "address": {"city": "Paris"}}
+        """, "{}");
+}
+
+/// Laravel for Rust's `summaries_show_the_first_message_and_count_the_rest`.
+@test
+fn summariesShowTheFirstMessageAndCountTheRest() -> Result<void, TestFailure> {
+    var input = InvalidInput.create();
+    Check.equalText("The given data was invalid.", input.summary().mapErr(checkRoom)?.view())?;
+    input.add("name", "The name field is required.").mapErr(checkRoom)?;
+    Check.equalText("The name field is required.", input.summary().mapErr(checkRoom)?.view())?;
+    input.add("email", "The email field is required.").mapErr(checkRoom)?;
+    Check.equalText("The name field is required. (and 1 more error)", input.summary().mapErr(checkRoom)?.view())?;
+    input.add("email", "The email must be valid.").mapErr(checkRoom)?;
+    Check.equalText("The name field is required. (and 2 more errors)", input.summary().mapErr(checkRoom)?.view())?;
+    Check.equalText("The email field is required.", input.first("email") ?? "")?;
+    return Check.equalText("default", input.form());
+}
+
+enum Validating {
+    /// Validates a new user: `name` required and at most 5 characters, `email` required text, `nickname` text.
+    Store,
+    /// Answers with errors of its own, as a login that matches nobody.
+    Login,
+    /// Answers the default form's flashed errors and the old `name`, as JSON.
+    Form,
+    /// Renders the Inertia page `Signup`.
+    Page,
+    /// Fails for the form `login`.
+    NamedLogin,
+}
+
+struct Validates {
+    does: Validating;
+}
+
+fn validateRoom(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+impl Handler<AppState> for Validates {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        match (this.does) {
+            Validating.Store => {
+                let input = await RequestInput.load(request, exchange)?;
+                let rules = Rules.create()
+                    .field("name", Rule.create().required().maxLength(5))
+                    .field("email", Rule.create().required().string())
+                    .field("nickname", Rule.create().string());
+                match (rules.validate(input.all())) {
+                    Ok() => { return await Reply.text(exchange, Status.ok(), "stored"); }
+                    Err(e) => { return await e.respond(request, exchange, borrow input); }
+                }
+            }
+            Validating.Login => {
+                let input = await RequestInput.load(request, exchange)?;
+                var invalid = InvalidInput.create();
+                invalid.add("email", "These credentials do not match our records.").mapErr(validateRoom)?;
+                invalid.add("password", "The password is too common.").mapErr(validateRoom)?;
+                invalid.add("password", "The password appeared in a data breach.").mapErr(validateRoom)?;
+                invalid.add("email", "Too many attempts.").mapErr(validateRoom)?;
+                invalid.add("remember.device", "Unknown device.").mapErr(validateRoom)?;
+                return await invalid.respond(request, exchange, borrow input);
+            }
+            Validating.NamedLogin => {
+                let input = await RequestInput.load(request, exchange)?;
+                let invalid = InvalidInput.create()
+                    .with("email", "These credentials do not match our records.")
+                    .mapErr(validateRoom)?
+                    .forForm("login")
+                    .mapErr(validateRoom)?;
+                return await invalid.respond(request, exchange, borrow input);
+            }
+            Validating.Form => {
+                let session = Session.current() ?? { return Err(HandlerError.Internal); };
+                var answer = JsonValue.object();
+                answer.insert(
+                    "errors",
+                    session.get<JsonValue>("errors.default") ?? JsonValue.Null,
+                ).mapErr(validateRoom)?;
+                answer.insert("old", session.old<JsonValue>("name") ?? JsonValue.Null).mapErr(validateRoom)?;
+                answer.insert("password", session.old<JsonValue>("password") ?? JsonValue.Null).mapErr(validateRoom)?;
+                let bytes = Json.encode(borrow answer).mapErr((e) => HandlerError.Internal)?;
+                return await Reply.json(exchange, Status.ok(), bytes.view());
+            }
+            Validating.Page => {
+                return await Inertia.render(ctx, request, exchange, "Signup", JsonObject.create());
+            }
+        }
+    }
+}
+
+fn validatedWebRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/manual", Validates { does: Validating.Store })?;
+    route.post("/login", Validates { does: Validating.Login })?;
+    route.post("/named-login", Validates { does: Validating.NamedLogin })?;
+    route.get("/form", Validates { does: Validating.Form })?;
+    route.get("/signup", Validates { does: Validating.Page })?;
+    return Ok();
+}
+
+fn validatedApiRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/users", Validates { does: Validating.Store })?;
+    route.post("/login", Validates { does: Validating.Login })?;
+    return Ok();
+}
+
+fn validating() -> Result<Application, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("APP_KEY", SEVENS).isOk() && env.set("SESSION_DRIVER", "memory").isOk(), "the environment")?;
+    return Application.configure()
+        .withEnv(env)
+        .withBasePath("tests/fixtures/validation")
+        .withRouting((routing) => {
+            routing.web(validatedWebRoutes);
+            routing.api(validatedApiRoutes);
+        })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"));
+}
+
+const JSON_BODY: StringView = "content-type: application/json\naccept: application/json";
+const FORM_BODY: StringView = "content-type: application/x-www-form-urlencoded";
+
+fn jsonOf(text: StringView) -> Result<JsonValue, TestFailure> =>
+    Json.parse(text.bytes()).mapErr((e) => TestFailure.create("not JSON"));
+
+/// Laravel for Rust's `rules_and_decoding_errors_are_reported_together`, without the decoding: a JSON client gets
+/// `422` and every field's messages.
+@test
+async fn jsonClientsGetTheMessagesAs422() -> Result<void, TestFailure> {
+    let app = validating()?;
+    let response = await app.callWith(
+        "POST",
+        "/api/users",
+        JSON_BODY,
+        """
+            {"name": "longer", "email": 123, "nickname": []}
+            """.bytes(),
+    )?;
+    response.assertStatus(422)?;
+    response.assertExactJson(
+        borrow jsonOf(
+            """
+            {"message": "The name field must not be greater than 5 characters. (and 2 more errors)",
+             "errors": {"name": ["The name field must not be greater than 5 characters."],
+                        "email": ["The email field must be a string."],
+                        "nickname": ["The nickname field must be a string."]}}
+            """,
+        )?,
+    )?;
+    let valid = await app.callWith("POST", "/api/users", JSON_BODY, """
+        {"name": "Ann", "email": "a@b.co"}
+        """.bytes())?;
+    valid.assertOk()?;
+    // A form posted by a script that accepts JSON is answered with JSON too.
+    let form = await app.callWith(
+        "POST",
+        "/api/users",
+        "accept: application/json\ncontent-type: application/x-www-form-urlencoded",
+        "name=&email=".bytes(),
+    )?;
+    form.assertStatus(422)?;
+    return form.assertJson(
+        borrow jsonOf(
+            """
+                {"errors": {"name": ["The name field is required."], "email": ["The email field is required."]}}
+                """,
+        )?,
+    );
+}
+
+/// Laravel for Rust's `browser_forms_redirect_with_errors_and_old_input_for_one_request`.
+@test
+async fn browserFormsRedirectBackWithErrorsAndOldInputForOneRequest() -> Result<void, TestFailure> {
+    let app = validating()?;
+    let response = await app.callWith(
+        "POST",
+        "/manual",
+        "referer: /form\ncontent-type: application/x-www-form-urlencoded",
+        "name=longer&email=&password=secret&password_confirmation=secret&current_password=secret".bytes(),
+    )?;
+    response.assertStatus(302)?;
+    response.assertHeader("location", "/form")?;
+    let next = await app.getWith("/form", response.cookieHeader()?.view())?;
+    next.assertExactJson(
+        borrow jsonOf(
+            """
+            {"errors": {"name": ["The name field must not be greater than 5 characters."],
+                        "email": ["The email field is required."]},
+             "old": "longer", "password": null}
+            """,
+        )?,
+    )?;
+    let after = await app.getWith("/form", next.cookieHeader()?.view())?;
+    return after.assertExactJson(borrow jsonOf("""
+        {"errors": null, "old": null, "password": null}
+        """)?);
+}
+
+/// Laravel for Rust's `invalid_input_from_a_handler_redirects_like_validation_does`.
+@test
+async fn invalidInputFromAHandlerAnswersLikeValidation() -> Result<void, TestFailure> {
+    let app = validating()?;
+    let browser = await app.callWith(
+        "POST",
+        "/login",
+        "referer: /form\ncontent-type: application/x-www-form-urlencoded",
+        "email=taylor%40laravel.com&password=secret".bytes(),
+    )?;
+    browser.assertStatus(302)?;
+    browser.assertHeader("location", "/form")?;
+    let json = await app.callWith(
+        "POST",
+        "/api/login",
+        JSON_BODY,
+        """
+            {"email": "taylor@laravel.com", "password": "secret"}
+            """.bytes(),
+    )?;
+    json.assertStatus(422)?;
+    return json.assertExactJson(
+        borrow jsonOf(
+            """
+            {"message": "These credentials do not match our records. (and 4 more errors)",
+             "errors": {"email": ["These credentials do not match our records.", "Too many attempts."],
+                        "password": ["The password is too common.", "The password appeared in a data breach."],
+                        "remember.device": ["Unknown device."]}}
+            """,
+        )?,
+    );
+}
+
+/// "Back" is the `Referer` on this application, else the page the session saw last, else `/`; a `Referer` on
+/// another site is never followed.
+@test
+async fn backIsTheRefererOnlyOnThisApplication() -> Result<void, TestFailure> {
+    let app = validating()?;
+    let absolute = await app.callWith(
+        "POST",
+        "/manual",
+        "referer: http://localhost/form?step=2\ncontent-type: application/x-www-form-urlencoded",
+        "name=".bytes(),
+    )?;
+    absolute.assertHeader("location", "http://localhost/form?step=2")?;
+    for (referer in [
+        "referer: https://evil.example/form",
+        "referer: //evil.example/form",
+        "referer: http://localhost.evil.example/",
+    ]) {
+        let headers = String.format($"{referer}\n{FORM_BODY}").mapErr(checkRoom)?;
+        let elsewhere = await app.callWith("POST", "/manual", headers.view(), "name=".bytes())?;
+        elsewhere.assertHeader("location", "http://localhost/")?;
+    }
+    // The page the session saw last.
+    let page = await app.get("/form")?;
+    let cookies = page.cookieHeader()?;
+    let headers = String.format($"{cookies}\n{FORM_BODY}").mapErr(checkRoom)?;
+    let back = await app.callWith("POST", "/manual", headers.view(), "name=".bytes())?;
+    return back.assertHeader("location", "http://localhost/form");
+}
+
+/// Laravel for Rust's `browser_forms_without_a_session_receive_the_error_page`.
+@test
+async fn browserFormsWithoutASessionGetTheErrorPage() -> Result<void, TestFailure> {
+    let app = validating()?;
+    let response = await app.callWith("POST", "/api/users", FORM_BODY, "name=longer".bytes())?;
+    response.assertStatus(422)?;
+    response.assertHeader("content-type", "text/html; charset=utf-8")?;
+    return response.assertSee("Unprocessable Content");
+}
+
+/// Views read a field's first message with `error(..)`, a named form's with `error(.., "login")`, and the old input
+/// with `old(..)`; Inertia pages get the messages as the `errors` prop.
+@test
+async fn viewsAndPagesShowTheMessages() -> Result<void, TestFailure> {
+    let app = validating()?;
+    let failed = await app.callWith(
+        "POST",
+        "/manual",
+        "referer: /signup\ncontent-type: application/x-www-form-urlencoded",
+        "name=Ann&email=%20%20&nickname=%3Cb%3E".bytes(),
+    )?;
+    failed.assertHeader("location", "/signup")?;
+    let page = await app.getWith("/signup", failed.cookieHeader()?.view())?;
+    page.assertOk()?;
+    page.assertSee("<input name=\"email\" value=\"  \">")?;
+    page.assertSee("<p class=\"error\">The email field is required.</p>")?;
+    page.assertSee("<p class=\"login-error\"></p>")?;
+    // The messages last one request: the page that shows them uses them up, and the next visit has none.
+    let shown = await app.getWith("/signup", inertiaHeaders(borrow page)?.view())?;
+    let shownPage = shown.inertiaPage()?;
+    let shownErrors = shownPage.pointer("/props/errors") ?? { return Check.fail("an errors prop"); };
+    Check.equalU64(0, shownErrors.length() as u64)?;
+    let again = await app.callWith(
+        "POST",
+        "/manual",
+        "referer: /signup\ncontent-type: application/x-www-form-urlencoded",
+        "name=Ann&email=".bytes(),
+    )?;
+    let props = await app.getWith("/signup", inertiaHeaders(borrow again)?.view())?;
+    props.assertInertiaProps(borrow jsonOf("""
+        {"errors": {"email": "The email field is required."}}
+        """)?)?;
+    // A named form's messages, under its name.
+    let named = await app.callWith(
+        "POST",
+        "/named-login",
+        "referer: /signup\ncontent-type: application/x-www-form-urlencoded",
+        "email=a".bytes(),
+    )?;
+    let login = await app.getWith("/signup", named.cookieHeader()?.view())?;
+    login.assertSee("<p class=\"error\"></p>")?;
+    login.assertSee("<p class=\"login-error\">These credentials do not match our records.</p>")?;
+    let namedAgain = await app.callWith(
+        "POST",
+        "/named-login",
+        "referer: /signup\ncontent-type: application/x-www-form-urlencoded",
+        "email=a".bytes(),
+    )?;
+    let loginProps = await app.getWith("/signup", inertiaHeaders(borrow namedAgain)?.view())?;
+    return loginProps.assertInertiaProps(
+        borrow jsonOf("""
+            {"errors": {"login": {"email": "These credentials do not match our records."}}}
+            """)?,
+    );
+}
+
+/// The headers of an Inertia visit from the browser that got `after`.
+fn inertiaHeaders(after: borrow TestResponse) -> Result<String, TestFailure> {
+    let cookies = after.cookieHeader()?;
+    return String.format($"{cookies}\nx-inertia: true").mapErr(checkRoom);
+}

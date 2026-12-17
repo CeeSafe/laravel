@@ -1,0 +1,1488 @@
+// Validating a request's input: Laravel for Rust's `laravel::validation` with its `Rules`, `Rule` and `InvalidInput`.
+// The rules, their order of checks and their messages are Laravel's; a failed validation answers as Laravel for Rust
+// answers: `422` with the messages as JSON to a client that expects JSON, otherwise a redirect back to the form with
+// the messages and the old input flashed to the session.
+import web_http;
+import json;
+import httpserver.Reply;
+
+/// Validation stops at this many failed fields, or bytes of names and messages, so that a huge input can't make a
+/// response many times its size. Laravel for Rust's `MAX_FAILED_FIELDS` and `MAX_ERROR_BYTES`.
+const MAX_FAILED_FIELDS: usize = 1000;
+const MAX_ERROR_BYTES: usize = 262144;
+
+/// The fields whose values are never flashed as old input: Laravel for Rust's `PASSWORD_FIELDS`.
+static UNFLASHED_FIELDS: [StringView; 3] = ["password", "password_confirmation", "current_password"];
+
+/// The messages of input that didn't validate, by field, in the order they failed: Laravel for Rust's `InvalidInput`.
+/// A handler makes one itself for a check of its own, such as a login that matches no user:
+/// `InvalidInput.create().with("email", "These credentials do not match our records.")?`.
+public struct InvalidInput {
+    fields: JsonObject;
+    bytes: usize;
+    formName: String?;
+
+    /// No messages yet.
+    public fn create() -> InvalidInput => InvalidInput { fields: JsonObject.create(), bytes: 0, formName: null };
+
+    /// Adds `message` to `field`'s messages.
+    public fn add(borrow mut this, field: StringView, message: StringView) -> Result<void, AllocError> {
+        let text = JsonValue.string(message)?;
+        match (this.fields.getMut(field)) {
+            Some(messages) => {
+                messages.push(text)?;
+                this.bytes += message.length;
+                return Ok();
+            }
+            null => {}
+        }
+        var messages = JsonValue.array();
+        messages.push(text)?;
+        let _ = this.fields.insert(field, messages)?;
+        this.bytes += field.length + message.length;
+        return Ok();
+    }
+
+    /// This input with `message` added to `field`'s messages.
+    public fn with(this, field: StringView, message: StringView) -> Result<InvalidInput, AllocError> {
+        var input = this;
+        input.add(field, message)?;
+        return Ok(input);
+    }
+
+    /// The messages by field: `{"email": ["The email field is required."]}`.
+    public fn errors(borrow this) -> borrow(this) JsonObject => borrow this.fields;
+
+    /// `field`'s first message, if it has one.
+    public fn first(borrow this, field: StringView) -> StringView? {
+        let messages = this.fields.get(field) ?? { return null; };
+        let message = messages.at(0) ?? { return null; };
+        return message.asStr();
+    }
+
+    /// Whether `field` has a message.
+    public fn has(borrow this, field: StringView) -> bool => this.fields.contains(field);
+
+    /// Whether no field has a message.
+    public fn isEmpty(borrow this) -> bool => this.fields.isEmpty();
+
+    /// Whether validation should stop, because the messages are already as many or as long as a response may carry.
+    fn isFull(borrow this) -> bool => this.fields.length() >= MAX_FAILED_FIELDS || this.bytes >= MAX_ERROR_BYTES;
+
+    /// The messages of the form `form`, for a page with more than one form: they are flashed under its name, and a
+    /// view reads them with `error("email", "login")`. Without it, the form is the one the input's `_form` field
+    /// names, or `default`.
+    public fn forForm(this, form: StringView) -> Result<InvalidInput, AllocError> {
+        var input = this;
+        input.formName = Some(String.from(form)?);
+        return Ok(input);
+    }
+
+    /// The form whose messages these are: the one `forForm` named, else `default`.
+    public fn form(borrow this) -> StringView => match (borrow this.formName) {
+        Some(name) => name.view(),
+        null => "default",
+    };
+
+    /// The first message, and how many others there are: "The name field is required. (and 2 more errors)", or
+    /// "The given data was invalid." without any. Laravel's `ValidationException` message.
+    public fn summary(borrow this) -> Result<String, AllocError> {
+        var count: usize = 0;
+        var first: StringView = "The given data was invalid.";
+        for (i in 0..this.fields.length()) {
+            let messages = this.fields.valueAt(i);
+            let n = messages.length();
+            if (count == 0 && n > 0) {
+                match (messages.at(0)) {
+                    Some(message) => { first = message.asStr() ?? first; }
+                    null => {}
+                }
+            }
+            count += n;
+        }
+        var text = String.from(first)?;
+        if (count == 2) {
+            text.append(" (and 1 more error)")?;
+        } else if (count > 2) {
+            text.append(" (and ")?;
+            text.appendNumber(count - 1)?;
+            text.append(" more errors)")?;
+        }
+        return Ok(text);
+    }
+
+    /// Answers the request with these messages: `422` and `{"message": …, "errors": {…}}` to a client that expects
+    /// JSON; on a `web` route, a redirect back to the form, with the messages flashed as `errors` and the input,
+    /// without its passwords, as old input; otherwise the `422` error page. `input` is the request's input, as the
+    /// handler loaded it.
+    public async fn respond(
+        borrow this,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        input: borrow RequestInput,
+    ) -> Result<void, HandlerError> {
+        let unprocessable = StatusCode.of(422) ?? { return Err(HandlerError.Internal); };
+        if (expectsJson(request)) {
+            let body = this.jsonBody().mapErr(validationMemory)?;
+            let bytes = Json.encode(borrow body).mapErr((e) => HandlerError.Internal)?;
+            return await Reply.json(exchange, unprocessable, bytes.view());
+        }
+        let session = Session.current() ?? {
+            return await Reply.html(exchange, unprocessable, UNPROCESSABLE_PAGE.bytes());
+        };
+        let form = match (borrow this.formName) {
+            Some(name) => name.view(),
+            null => submittedForm(input.all()) ?? "default",
+        };
+        var bags = JsonValue.object();
+        bags.insert(form, JsonValue.Object(this.fields.clone().mapErr(validationMemory)?)).mapErr(validationMemory)?;
+        session.flash("errors", bags);
+        session.flash("_old_input", JsonValue.Object(flashableInput(input.all()).mapErr(validationMemory)?));
+        let target = backTarget(request, borrow session).mapErr(validationMemory)?;
+        return await Reply.redirect(exchange, target.view().bytes(), false, false);
+    }
+
+    fn jsonBody(borrow this) -> Result<JsonValue, AllocError> {
+        var body = JsonValue.object();
+        let summary = this.summary()?;
+        body.insert("message", JsonValue.string(summary.view())?)?;
+        body.insert("errors", JsonValue.Object(this.fields.clone()?))?;
+        return Ok(body);
+    }
+}
+
+/// The page a browser gets for input that didn't validate on a route without a session, which can't redirect back.
+const UNPROCESSABLE_PAGE: StringView =
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Unprocessable Content</title></head><body><h1>422</h1><p>Unprocessable Content</p></body></html>";
+
+fn validationMemory(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+/// The form a request names in its `_form` field, if it names one.
+fn submittedForm(input: borrow JsonObject) -> StringView? {
+    let form = input.get("_form") ?? { return null; };
+    let name = form.asStr() ?? { return null; };
+    return if (name.length == 0) null else Some(name);
+}
+
+/// The input to flash as old input: all of it but the passwords.
+fn flashableInput(input: borrow JsonObject) -> Result<JsonObject, AllocError> {
+    var kept = input.clone()?;
+    for (name in UNFLASHED_FIELDS) {
+        let _ = kept.remove(name);
+    }
+    return Ok(kept);
+}
+
+/// Where "back" is: the `Referer` when it is this application's, else the session's previous URL, else `/`. Laravel
+/// for Rust's `Redirect::back`.
+fn backTarget(request: borrow Request, session: borrow Session) -> Result<String, AllocError> {
+    let referer = StringView.fromUtf8(request.headers().getNamed("referer") ?? "".bytes()) ?? "";
+    var origin = String.create();
+    origin.append(StringView.fromUtf8(request.headers().getNamed("x-forwarded-proto") ?? "http".bytes()) ?? "http")?;
+    origin.append("://")?;
+    origin.append(StringView.fromUtf8(request.headers().get(HeaderName.Host) ?? "localhost".bytes()) ?? "localhost")?;
+    if (referer.length > 0 && isSameOrigin(referer, origin.view())) {
+        return String.from(referer);
+    }
+    match (session.previousUrl()) {
+        Some(url) => { return Ok(url); }
+        null => {}
+    }
+    origin.append("/")?;
+    return Ok(origin);
+}
+
+/// Whether `url` is on `origin`: a path on this host, or an absolute URL whose scheme, host and port are `origin`'s.
+fn isSameOrigin(url: StringView, origin: StringView) -> bool {
+    if (url.startsWith("/")) {
+        return !url.startsWith("//") && !url.startsWith("/\\");
+    }
+    if (url.length < origin.length || !url.bytes()[..origin.length].equalsIgnoreAsciiCase(origin.bytes())) {
+        return false;
+    }
+    if (url.length == origin.length) {
+        return true;
+    }
+    let next = url.bytes()[origin.length];
+    return next == '/' || next == '?' || next == '#';
+}
+
+/// Why validation didn't pass: the input is invalid, or there wasn't the memory to check it.
+public enum ValidationError {
+    Invalid(InvalidInput),
+    OutOfMemory,
+}
+
+impl ValidationError {
+    /// Answers the request: the messages as `InvalidInput.respond` answers, or a `500`.
+    public async fn respond(
+        this,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        input: borrow RequestInput,
+    ) -> Result<void, HandlerError> {
+        match (this) {
+            ValidationError.Invalid(invalid) => { return await invalid.respond(request, exchange, input); }
+            ValidationError.OutOfMemory => { return Err(HandlerError.Internal); }
+        }
+    }
+}
+
+/// One check of a field's rule.
+enum RuleCheck {
+    Required,
+    Nullable,
+    Sometimes,
+    Text,
+    Integer,
+    Numeric,
+    Boolean,
+    Accepted,
+    MinLength(usize),
+    MaxLength(usize),
+    MinValue(i64),
+    MaxValue(i64),
+    Email,
+    Url(Vector<String>),
+    Confirmed,
+    Same(String),
+    Different(String),
+    OneOf(Vector<String>),
+    StartsWith(Vector<String>),
+    EndsWith(Vector<String>),
+    Alpha,
+    AlphaNum,
+    AlphaDash,
+    Lowercase,
+    Uppercase,
+}
+
+static WEB_SCHEMES: [StringView; 2] = ["http", "https"];
+
+/// The checks of one field, in the order they run: `Rule.create().required().email().maxLength(255)`. Laravel's
+/// `required|email|max:255`, Laravel for Rust's `[Rule::required(), Rule::email(), Rule::max_length(255)]`.
+public struct Rule {
+    checks: Vector<RuleCheck>;
+    outOfMemory: bool;
+
+    /// No checks: any value passes.
+    public fn create() -> Rule => Rule { checks: Vector<RuleCheck>.create(), outOfMemory: false };
+
+    fn adding(this, check: RuleCheck) -> Rule {
+        var rule = this;
+        if (rule.checks.push(check).isErr()) {
+            rule.outOfMemory = true;
+        }
+        return rule;
+    }
+
+    fn failing(this) -> Rule {
+        var rule = this;
+        rule.outOfMemory = true;
+        return rule;
+    }
+
+    /// Whether the rule has `sometimes` (or, with `nullable`, whether it has `nullable`).
+    fn marks(borrow this, nullable: bool) -> bool {
+        for (i in 0..this.checks.length) {
+            let found = match (borrow this.checks[i]) {
+                RuleCheck.Sometimes => !nullable,
+                RuleCheck.Nullable => nullable,
+                _ => false,
+            };
+            if (found) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The field must be present and not blank: not null, not text of only whitespace, not an empty list or object.
+    public fn required(this) -> Rule => this.adding(RuleCheck.Required);
+
+    /// The field may be null: no other check runs on a null.
+    public fn nullable(this) -> Rule => this.adding(RuleCheck.Nullable);
+
+    /// The field is checked only when the input has it.
+    public fn sometimes(this) -> Rule => this.adding(RuleCheck.Sometimes);
+
+    /// The field must be text. Laravel's `string`.
+    public fn string(this) -> Rule => this.adding(RuleCheck.Text);
+
+    /// The field must be an integer, or text of one.
+    public fn integer(this) -> Rule => this.adding(RuleCheck.Integer);
+
+    /// The field must be a number, or text of one.
+    public fn numeric(this) -> Rule => this.adding(RuleCheck.Numeric);
+
+    /// The field must be `true`, `false`, `1`, `0`, `"1"` or `"0"`.
+    public fn boolean(this) -> Rule => this.adding(RuleCheck.Boolean);
+
+    /// The field must be `"yes"`, `"on"`, `1`, `"1"`, `true` or `"true"`, as a checkbox for terms of service.
+    public fn accepted(this) -> Rule => this.adding(RuleCheck.Accepted);
+
+    /// The field must be text of at least `min` characters. Laravel's `min:` on a string.
+    public fn minLength(this, min: usize) -> Rule => this.adding(RuleCheck.MinLength(min));
+
+    /// The field must be text of at most `max` characters. Laravel's `max:` on a string.
+    public fn maxLength(this, max: usize) -> Rule => this.adding(RuleCheck.MaxLength(max));
+
+    /// The field must be a number, or text of one, of at least `min`. Laravel's `min:` on a number.
+    public fn minValue(this, min: i64) -> Rule => this.adding(RuleCheck.MinValue(min));
+
+    /// The field must be a number, or text of one, of at most `max`. Laravel's `max:` on a number.
+    public fn maxValue(this, max: i64) -> Rule => this.adding(RuleCheck.MaxValue(max));
+
+    /// The field must be an email address.
+    public fn email(this) -> Rule => this.adding(RuleCheck.Email);
+
+    /// The field must be an absolute `http` or `https` URL with a host.
+    public fn url(this) -> Rule => this.urlWith(WEB_SCHEMES[..]);
+
+    /// The field must be an absolute URL with a host and one of `schemes`, in any case.
+    public fn urlWith(this, schemes: Slice<StringView>) -> Rule => match (texts(schemes)) {
+        Ok(owned) => this.adding(RuleCheck.Url(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must equal `<field>_confirmation`, as a password typed twice.
+    public fn confirmed(this) -> Rule => this.adding(RuleCheck.Confirmed);
+
+    /// The field must equal the field `other`.
+    public fn same(this, other: StringView) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.Same(name)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must differ from the field `other`, when the input has it.
+    public fn different(this, other: StringView) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.Different(name)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be one of `values`. Laravel's `in:`.
+    public fn oneOf(this, values: Slice<StringView>) -> Rule => match (texts(values)) {
+        Ok(owned) => this.adding(RuleCheck.OneOf(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be text that starts with one of `values`.
+    public fn startsWith(this, values: Slice<StringView>) -> Rule => match (texts(values)) {
+        Ok(owned) => this.adding(RuleCheck.StartsWith(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be text that ends with one of `values`.
+    public fn endsWith(this, values: Slice<StringView>) -> Rule => match (texts(values)) {
+        Ok(owned) => this.adding(RuleCheck.EndsWith(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be text of letters only.
+    public fn alpha(this) -> Rule => this.adding(RuleCheck.Alpha);
+
+    /// The field must be text of letters and digits only.
+    public fn alphaNum(this) -> Rule => this.adding(RuleCheck.AlphaNum);
+
+    /// The field must be text of letters, digits, dashes and underscores only.
+    public fn alphaDash(this) -> Rule => this.adding(RuleCheck.AlphaDash);
+
+    /// The field must be text without uppercase letters.
+    public fn lowercase(this) -> Rule => this.adding(RuleCheck.Lowercase);
+
+    /// The field must be text without lowercase letters.
+    public fn uppercase(this) -> Rule => this.adding(RuleCheck.Uppercase);
+}
+
+fn texts(values: Slice<StringView>) -> Result<Vector<String>, AllocError> {
+    var owned = Vector<String>.create();
+    for (value in values) {
+        owned.push(String.from(value)?)?;
+    }
+    return Ok(owned);
+}
+
+struct FieldRule {
+    name: String;
+    rule: Rule;
+}
+
+struct FieldLabel {
+    name: String;
+    label: String;
+}
+
+/// The rules of a request's fields: `Rules.create().field("email", Rule.create().required().email())`. Laravel's
+/// `$request->validate([...])`, Laravel for Rust's `Rules::new().field(..)`. A field name may be a dotted path into
+/// nested input, `address.city`.
+public struct Rules {
+    fields: Vector<FieldRule>;
+    labels: Vector<FieldLabel>;
+    outOfMemory: bool;
+
+    /// No fields.
+    public fn create() -> Rules =>
+        Rules { fields: Vector<FieldRule>.create(), labels: Vector<FieldLabel>.create(), outOfMemory: false };
+
+    /// These rules and `name`'s `rule`.
+    public fn field(this, name: StringView, rule: Rule) -> Rules {
+        var rules = this;
+        match (String.from(name)) {
+            Ok(owned) => {
+                if (rule.outOfMemory || rules.fields.push(FieldRule { name: owned, rule: rule }).isErr()) {
+                    rules.outOfMemory = true;
+                }
+            }
+            Err(_) => { rules.outOfMemory = true; }
+        }
+        return rules;
+    }
+
+    /// What messages call `name`: `label` in place of its name in words, as `:attribute`.
+    public fn label(this, name: StringView, label: StringView) -> Rules {
+        var rules = this;
+        match (String.from(name), String.from(label)) {
+            (Ok(n), Ok(l)) => {
+                if (rules.labels.push(FieldLabel { name: n, label: l }).isErr()) {
+                    rules.outOfMemory = true;
+                }
+            }
+            _ => { rules.outOfMemory = true; }
+        }
+        return rules;
+    }
+
+    /// Checks `input`: `Ok` when every field passes, else `ValidationError.Invalid` with every field's messages.
+    public fn validate(borrow this, input: borrow JsonObject) -> Result<void, ValidationError> {
+        if (this.outOfMemory) {
+            return Err(ValidationError.OutOfMemory);
+        }
+        var invalid = InvalidInput.create();
+        for (i in 0..this.fields.length) {
+            if (invalid.isFull()) {
+                break;
+            }
+            let field = borrow this.fields[i];
+            match (this.checkField(field, input, mut invalid)) {
+                Ok() => {}
+                Err(_) => { return Err(ValidationError.OutOfMemory); }
+            }
+        }
+        if (invalid.isEmpty()) {
+            return Ok();
+        }
+        return Err(ValidationError.Invalid(invalid));
+    }
+
+    /// What messages call `name`: its label, or its name in words.
+    fn labelOf(borrow this, name: StringView) -> Result<String, AllocError> {
+        for (i in 0..this.labels.length) {
+            if (this.labels[i].name.view() == name) {
+                return this.labels[i].label.clone();
+            }
+        }
+        return displayName(name);
+    }
+
+    fn checkField(
+        borrow this,
+        field: borrow FieldRule,
+        input: borrow JsonObject,
+        invalid: borrow mut InvalidInput,
+    ) -> Result<void, AllocError> {
+        let name = field.name.view();
+        let rule = borrow field.rule;
+        let value = lookup(input, name);
+        let present = value.isSome();
+        if (!present && rule.marks(false)) {
+            return Ok();
+        }
+        let nullable = rule.marks(true);
+        let isNull = match (value) {
+            Some(v) => v.isNull(),
+            null => false,
+        };
+        let blankText = match (value) {
+            Some(v) => isBlankText(v),
+            null => false,
+        };
+        let attribute = this.labelOf(name)?;
+        var failed = Vector<String>.create();
+        for (c in 0..rule.checks.length) {
+            let check = borrow rule.checks[c];
+            let implicit = match (check) {
+                RuleCheck.Required => true,
+                RuleCheck.Accepted => true,
+                _ => false,
+            };
+            // Only a rule that requires a value checks a missing field, or text of only whitespace; and nothing
+            // checks a null that the rule allows.
+            if (!implicit && (!present || blankText || (isNull && nullable))) {
+                continue;
+            }
+            let outcome = this.run(check, name, value, input)?;
+            let message = match (outcome) {
+                Checked.Passed => { continue; }
+                Checked.Failed(m) => m,
+            };
+            let text = render(message.message.template(), attribute.view(), borrow message.params)?;
+            var seen = false;
+            for (f in 0..failed.length) {
+                if (failed[f].view() == text.view()) {
+                    seen = true;
+                }
+            }
+            if (!seen) {
+                invalid.add(name, text.view())?;
+                failed.push(text)?;
+            }
+            // A missing value, or one of the wrong type, fails every later check the same way.
+            let stops = match (check) {
+                RuleCheck.Required => true,
+                RuleCheck.Text => true,
+                RuleCheck.Integer => true,
+                RuleCheck.Numeric => true,
+                RuleCheck.Boolean => true,
+                _ => false,
+            };
+            if (stops) {
+                break;
+            }
+        }
+        return Ok();
+    }
+
+    fn run(
+        borrow this,
+        check: borrow RuleCheck,
+        name: StringView,
+        value: borrow JsonValue?,
+        input: borrow JsonObject,
+    ) -> Result<Checked, AllocError> {
+        let v = match (value) {
+            Some(v) => v,
+            null => {
+                return match (check) {
+                    RuleCheck.Required => ruleFailed(RuleMessage.Required),
+                    RuleCheck.Accepted => ruleFailed(RuleMessage.Accepted),
+                    _ => Ok(Checked.Passed),
+                };
+            }
+        };
+        match (check) {
+            RuleCheck.Required => {
+                return if (isBlankValue(v)) ruleFailed(RuleMessage.Required) else Ok(Checked.Passed);
+            }
+            RuleCheck.Nullable => { return Ok(Checked.Passed); }
+            RuleCheck.Sometimes => { return Ok(Checked.Passed); }
+            RuleCheck.Text => { return passIf(v.isString(), RuleMessage.Text); }
+            RuleCheck.Integer => { return passIf(isInteger(v), RuleMessage.Integer); }
+            RuleCheck.Numeric => { return passIf(numberOf(v).isSome(), RuleMessage.Numeric); }
+            RuleCheck.Boolean => { return passIf(isBoolean(v), RuleMessage.Boolean); }
+            RuleCheck.Accepted => { return passIf(isAccepted(v), RuleMessage.Accepted); }
+            RuleCheck.MinLength(min) => {
+                let text = v.asStr() ?? { return ruleFailed(RuleMessage.Text); };
+                if (characters(text) >= min) {
+                    return Ok(Checked.Passed);
+                }
+                return ruleFailedWith(RuleMessage.MinLength, Params.number(Placeholder.Min, min)?);
+            }
+            RuleCheck.MaxLength(max) => {
+                let text = v.asStr() ?? { return ruleFailed(RuleMessage.Text); };
+                if (characters(text) <= max) {
+                    return Ok(Checked.Passed);
+                }
+                return ruleFailedWith(
+                    RuleMessage.MaxLength,
+                    Params.number(Placeholder.Max, max)?,
+                );
+            }
+            RuleCheck.MinValue(min) => {
+                let n = numberOf(v) ?? { return ruleFailed(RuleMessage.Numeric); };
+                if (n >= round<f64>(min)) {
+                    return Ok(Checked.Passed);
+                }
+                return ruleFailedWith(RuleMessage.MinValue, Params.signed(Placeholder.Min, min)?);
+            }
+            RuleCheck.MaxValue(max) => {
+                let n = numberOf(v) ?? { return ruleFailed(RuleMessage.Numeric); };
+                if (n <= round<f64>(max)) {
+                    return Ok(Checked.Passed);
+                }
+                return ruleFailedWith(RuleMessage.MaxValue, Params.signed(Placeholder.Max, max)?);
+            }
+            RuleCheck.Email => {
+                let valid = match (v.asStr()) {
+                    Some(text) => isEmail(text),
+                    null => false,
+                };
+                return passIf(valid, RuleMessage.Email);
+            }
+            RuleCheck.Url(schemes) => {
+                let valid = match (v.asStr()) {
+                    Some(text) => isUrl(text, schemes.view()),
+                    null => false,
+                };
+                return passIf(valid, RuleMessage.Url);
+            }
+            RuleCheck.Confirmed => {
+                var other = String.from(name)?;
+                other.append("_confirmation")?;
+                let matches = match (lookup(input, other.view())) {
+                    Some(confirmation) => confirmation.equals(v),
+                    null => false,
+                };
+                return passIf(matches, RuleMessage.Confirmed);
+            }
+            RuleCheck.Same(other) => {
+                let matches = match (lookup(input, other.view())) {
+                    Some(theirs) => theirs.equals(v),
+                    null => v.isNull(),
+                };
+                if (matches) {
+                    return Ok(Checked.Passed);
+                }
+                return ruleFailedWith(RuleMessage.Same, Params.text(Placeholder.Other, this.labelOf(other.view())?)?);
+            }
+            RuleCheck.Different(other) => {
+                let theirs = lookup(input, other.view()) ?? { return Ok(Checked.Passed); };
+                if (!theirs.equals(v)) {
+                    return Ok(Checked.Passed);
+                }
+                return ruleFailedWith(
+                    RuleMessage.Different,
+                    Params.text(Placeholder.Other, this.labelOf(other.view())?)?,
+                );
+            }
+            RuleCheck.OneOf(values) => {
+                var text = String.create();
+                let chosen = textOrNumber(v, mut text)? && hasText(values.view(), text.view());
+                if (chosen) {
+                    return Ok(Checked.Passed);
+                }
+                return ruleFailedWith(
+                    RuleMessage.OneOf,
+                    Params.text(Placeholder.Values, joinedValues(values.view())?)?,
+                );
+            }
+            RuleCheck.StartsWith(values) => {
+                let text = v.asStr() ?? "";
+                for (i in 0..values.length) {
+                    if (v.isString() && text.startsWith(values[i].view())) {
+                        return Ok(Checked.Passed);
+                    }
+                }
+                return ruleFailedWith(
+                    RuleMessage.StartsWith,
+                    Params.text(Placeholder.Values, joinedValues(values.view())?)?,
+                );
+            }
+            RuleCheck.EndsWith(values) => {
+                let text = v.asStr() ?? "";
+                for (i in 0..values.length) {
+                    if (v.isString() && text.endsWith(values[i].view())) {
+                        return Ok(Checked.Passed);
+                    }
+                }
+                return ruleFailedWith(
+                    RuleMessage.EndsWith,
+                    Params.text(Placeholder.Values, joinedValues(values.view())?)?,
+                );
+            }
+            RuleCheck.Alpha => {
+                let valid = match (v.asStr()) {
+                    Some(text) => allCharacters(text, CharacterClass.Letters),
+                    null => false,
+                };
+                return passIf(valid, RuleMessage.Alpha);
+            }
+            RuleCheck.AlphaNum => {
+                var text = String.create();
+                let valid = textOrNumber(v, mut text)? && allCharacters(text.view(), CharacterClass.LettersAndDigits);
+                return passIf(valid, RuleMessage.AlphaNum);
+            }
+            RuleCheck.AlphaDash => {
+                var text = String.create();
+                let valid = textOrNumber(v, mut text)? && allCharacters(text.view(), CharacterClass.Identifier);
+                return passIf(valid, RuleMessage.AlphaDash);
+            }
+            RuleCheck.Lowercase => {
+                let valid = match (v.asStr()) {
+                    Some(text) => sameCase(text, false),
+                    null => false,
+                };
+                return passIf(valid, RuleMessage.Lowercase);
+            }
+            RuleCheck.Uppercase => {
+                let valid = match (v.asStr()) {
+                    Some(text) => sameCase(text, true),
+                    null => false,
+                };
+                return passIf(valid, RuleMessage.Uppercase);
+            }
+        }
+    }
+}
+
+/// The message of a failed check: Laravel's default message of the rule.
+enum RuleMessage {
+    Required,
+    Accepted,
+    Text,
+    Integer,
+    Numeric,
+    Boolean,
+    MinLength,
+    MaxLength,
+    MinValue,
+    MaxValue,
+    Email,
+    Url,
+    Confirmed,
+    Same,
+    Different,
+    OneOf,
+    StartsWith,
+    EndsWith,
+    Alpha,
+    AlphaNum,
+    AlphaDash,
+    Lowercase,
+    Uppercase,
+}
+
+impl RuleMessage {
+    fn template(this) -> StringView => match (this) {
+        RuleMessage.Required => "The :attribute field is required.",
+        RuleMessage.Accepted => "The :attribute field must be accepted.",
+        RuleMessage.Text => "The :attribute field must be a string.",
+        RuleMessage.Integer => "The :attribute field must be an integer.",
+        RuleMessage.Numeric => "The :attribute field must be a number.",
+        RuleMessage.Boolean => "The :attribute field must be true or false.",
+        RuleMessage.MinLength => "The :attribute field must be at least :min characters.",
+        RuleMessage.MaxLength => "The :attribute field must not be greater than :max characters.",
+        RuleMessage.MinValue => "The :attribute field must be at least :min.",
+        RuleMessage.MaxValue => "The :attribute field must not be greater than :max.",
+        RuleMessage.Email => "The :attribute field must be a valid email address.",
+        RuleMessage.Url => "The :attribute field must be a valid URL.",
+        RuleMessage.Confirmed => "The :attribute field confirmation does not match.",
+        RuleMessage.Same => "The :attribute field must match :other.",
+        RuleMessage.Different => "The :attribute field and :other must be different.",
+        RuleMessage.OneOf => "The selected :attribute is invalid.",
+        RuleMessage.StartsWith => "The :attribute field must start with one of the following: :values.",
+        RuleMessage.EndsWith => "The :attribute field must end with one of the following: :values.",
+        RuleMessage.Alpha => "The :attribute field must only contain letters.",
+        RuleMessage.AlphaNum => "The :attribute field must only contain letters and numbers.",
+        RuleMessage.AlphaDash => "The :attribute field must only contain letters, numbers, dashes, and underscores.",
+        RuleMessage.Lowercase => "The :attribute field must be lowercase.",
+        RuleMessage.Uppercase => "The :attribute field must be uppercase.",
+    };
+}
+
+/// A failed check's message, before its placeholders are filled.
+struct Failure {
+    message: RuleMessage;
+    params: Params;
+}
+
+enum Checked {
+    Passed,
+    Failed(Failure),
+}
+
+fn passIf(passed: bool, message: RuleMessage) -> Result<Checked, AllocError> =>
+    if (passed) Ok(Checked.Passed) else ruleFailed(message);
+
+fn ruleFailed(message: RuleMessage) -> Result<Checked, AllocError> =>
+    Ok(Checked.Failed(Failure { message: message, params: Params.none() }));
+
+fn ruleFailedWith(message: RuleMessage, params: Params) -> Result<Checked, AllocError> =>
+    Ok(Checked.Failed(Failure { message: message, params: params }));
+
+/// A message's placeholder besides `:attribute`.
+enum Placeholder {
+    Nothing,
+    Min,
+    Max,
+    Other,
+    Values,
+}
+
+impl Placeholder {
+    fn name(this) -> StringView => match (this) {
+        Placeholder.Nothing => "",
+        Placeholder.Min => "min",
+        Placeholder.Max => "max",
+        Placeholder.Other => "other",
+        Placeholder.Values => "values",
+    };
+}
+
+/// The value of a message's one placeholder besides `:attribute`, such as `:min`.
+struct Params {
+    placeholder: Placeholder;
+    value: String;
+
+    fn none() -> Params => Params { placeholder: Placeholder.Nothing, value: String.create() };
+
+    fn text(placeholder: Placeholder, value: String) -> Result<Params, AllocError> =>
+        Ok(Params { placeholder: placeholder, value: value });
+
+    fn number(placeholder: Placeholder, n: usize) -> Result<Params, AllocError> {
+        var value = String.create();
+        value.appendNumber(n)?;
+        return Ok(Params { placeholder: placeholder, value: value });
+    }
+
+    fn signed(placeholder: Placeholder, n: i64) -> Result<Params, AllocError> {
+        var value = String.create();
+        value.appendNumber(n)?;
+        return Ok(Params { placeholder: placeholder, value: value });
+    }
+}
+
+/// `template` with its placeholders filled: `:attribute`, `:Attribute` and `:ATTRIBUTE` with `attribute` as it is,
+/// capitalized and in capitals, and the placeholder `params` names with its value. An unknown placeholder stays.
+fn render(template: StringView, attribute: StringView, params: borrow Params) -> Result<String, AllocError> {
+    var out = String.create();
+    var rest = template;
+    loop {
+        let colon = rest.indexOf(":") ?? {
+            out.append(rest)?;
+            return Ok(out);
+        };
+        out.append(rest[..colon])?;
+        rest = rest[colon + 1..];
+        var end: usize = 0;
+        let bytes = rest.bytes();
+        while (end < bytes.length && (isAsciiAlphanumeric(bytes[end]) || bytes[end] == '_')) {
+            end += 1;
+        }
+        let name = rest[..end];
+        rest = rest[end..];
+        if (name == "attribute") {
+            out.append(attribute)?;
+        } else if (name == "Attribute") {
+            var first = true;
+            for (ch in attribute.chars()) {
+                let _ = out.appendChar(if (first) Unicode.toUppercase(ch.value) else ch.value)?;
+                first = false;
+            }
+        } else if (name == "ATTRIBUTE") {
+            for (ch in attribute.chars()) {
+                let _ = out.appendChar(Unicode.toUppercase(ch.value))?;
+            }
+        } else if (name.length > 0 && name == params.placeholder.name()) {
+            out.append(params.value.view())?;
+        } else {
+            out.append(":")?;
+            out.append(name)?;
+        }
+    }
+}
+
+fn isAsciiAlphanumeric(b: u8) -> bool => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9');
+
+/// A field's name in words: `first_name` and `firstName` are "first name". A path through a list, such as
+/// `items.0.name`, stays as it is.
+fn displayName(path: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    for (segment in path.split(".")) {
+        if (segment.length > 0 && segment.parseInt<u64>().isSome()) {
+            return String.from(path);
+        }
+    }
+    var previous: u32 = 0;
+    for (ch in path.chars()) {
+        let c = ch.value;
+        if (c >= 'A' && c <= 'Z') {
+            if (previous != 0 && previous != '_' && previous != ' ' && previous != '.') {
+                out.append(" ")?;
+            }
+            let _ = out.appendChar(c + 32)?;
+        } else if (c == '_') {
+            out.append(" ")?;
+        } else {
+            let _ = out.appendChar(c)?;
+        }
+        previous = c;
+    }
+    return Ok(out);
+}
+
+/// `input`'s value at `path`: its member of that name, else the value its dotted path reaches.
+fn lookup(input: borrow JsonObject, path: StringView) -> borrow(input) JsonValue? {
+    match (input.get(path)) {
+        Some(v) => { return Some(v); }
+        null => {}
+    }
+    let halves = path.splitOnce(".") ?? { return null; };
+    let inner = input.get(halves.left) ?? { return null; };
+    let object = inner.asObject() ?? { return null; };
+    return lookup(object, halves.right);
+}
+
+/// PHP's `trim` characters, which Laravel's blank text is made of: space, tab, newline, carriage return, NUL and
+/// vertical tab.
+fn isTrimmed(b: u8) -> bool => b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0 || b == 0x0B;
+
+/// Whether `value` is text of only PHP's whitespace, the empty text included.
+fn isBlankText(value: borrow JsonValue) -> bool {
+    let text = value.asStr() ?? { return false; };
+    for (b in text.bytes()) {
+        if (!isTrimmed(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `value` fails `required`: null, blank text, or an empty list or object.
+fn isBlankValue(value: borrow JsonValue) -> bool {
+    if (value.isNull() || isBlankText(value)) {
+        return true;
+    }
+    return (value.isArray() || value.isObject()) && value.length() == 0;
+}
+
+/// The number of characters in `text`: code points, as PHP's `mb_strlen`.
+fn characters(text: StringView) -> usize {
+    var n: usize = 0;
+    for (b in text.bytes()) {
+        if ((b & 0xC0) != 0x80) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn isInteger(value: borrow JsonValue) -> bool {
+    match (value.asNumber()) {
+        Some(n) => { return n.isInteger(); }
+        null => {}
+    }
+    let text = value.asStr() ?? { return false; };
+    let digits = if (text.startsWith("-") || text.startsWith("+")) text[1..] else text;
+    if (digits.length == 0) {
+        return false;
+    }
+    for (b in digits.bytes()) {
+        if (b < '0' || b > '9') {
+            return false;
+        }
+    }
+    // PHP's `FILTER_VALIDATE_INT`: no leading zeros, and within 64 bits.
+    if (digits.length > 1 && digits.startsWith("0")) {
+        return false;
+    }
+    return digits.parseInt<i64>().isSome();
+}
+
+/// `value` as a number: a JSON number, or text of a decimal number such as `-1.5e3`.
+fn numberOf(value: borrow JsonValue) -> f64? {
+    match (value.asNumber()) {
+        Some(n) => { return Some(n.asF64()); }
+        null => {}
+    }
+    let text = value.asStr() ?? { return null; };
+    let bytes = text.bytes();
+    var i: usize = 0;
+    if (i < bytes.length && (bytes[i] == '+' || bytes[i] == '-')) {
+        i += 1;
+    }
+    var digits: usize = 0;
+    while (i < bytes.length && bytes[i] >= '0' && bytes[i] <= '9') {
+        i += 1;
+        digits += 1;
+    }
+    if (i < bytes.length && bytes[i] == '.') {
+        i += 1;
+        while (i < bytes.length && bytes[i] >= '0' && bytes[i] <= '9') {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if (digits == 0) {
+        return null;
+    }
+    if (i < bytes.length && (bytes[i] == 'e' || bytes[i] == 'E')) {
+        i += 1;
+        if (i < bytes.length && (bytes[i] == '+' || bytes[i] == '-')) {
+            i += 1;
+        }
+        var exponent: usize = 0;
+        while (i < bytes.length && bytes[i] >= '0' && bytes[i] <= '9') {
+            i += 1;
+            exponent += 1;
+        }
+        if (exponent == 0) {
+            return null;
+        }
+    }
+    if (i != bytes.length) {
+        return null;
+    }
+    let n = text.parseFloat<f64>() ?? { return null; };
+    return if (n - n == 0.0) Some(n) else null;
+}
+
+fn isBoolean(value: borrow JsonValue) -> bool {
+    if (value.isBool()) {
+        return true;
+    }
+    match (value.asNumber()) {
+        Some(n) => {
+            let i = n.asI64() ?? { return false; };
+            return n.isInteger() && (i == 0 || i == 1);
+        }
+        null => {}
+    }
+    let text = value.asStr() ?? { return false; };
+    return text == "0" || text == "1";
+}
+
+fn isAccepted(value: borrow JsonValue) -> bool {
+    match (value.asBool()) {
+        Some(b) => { return b; }
+        null => {}
+    }
+    match (value.asNumber()) {
+        Some(n) => { return n.isInteger() && n.asI64() == Some(1); }
+        null => {}
+    }
+    let text = value.asStr() ?? { return false; };
+    return text == "1" || text == "yes" || text == "on" || text == "true";
+}
+
+/// Writes `value`'s text to `out`, a number's in decimal: false for any other value.
+fn textOrNumber(value: borrow JsonValue, out: borrow mut String) -> Result<bool, AllocError> {
+    match (value.asStr()) {
+        Some(text) => {
+            out.append(text)?;
+            return Ok(true);
+        }
+        null => {}
+    }
+    let n = value.asNumber() ?? { return Ok(false); };
+    match (n.asI64()) {
+        Some(i) => {
+            out.appendNumber(i)?;
+            return Ok(true);
+        }
+        null => {}
+    }
+    match (n.asU64()) {
+        Some(u) => {
+            out.appendNumber(u)?;
+            return Ok(true);
+        }
+        null => {}
+    }
+    return Ok(false);
+}
+
+fn hasText(values: Slice<String>, text: StringView) -> bool {
+    for (i in 0..values.length) {
+        if (values[i].view() == text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `values` joined with ", ".
+fn joinedValues(values: Slice<String>) -> Result<String, AllocError> {
+    var out = String.create();
+    for (i in 0..values.length) {
+        if (i > 0) {
+            out.append(", ")?;
+        }
+        out.append(values[i].view())?;
+    }
+    return Ok(out);
+}
+
+enum CharacterClass {
+    Letters,
+    LettersAndDigits,
+    Identifier,
+}
+
+/// Whether `text` is not empty and every character is of `class`.
+fn allCharacters(text: StringView, class: CharacterClass) -> bool {
+    if (text.length == 0) {
+        return false;
+    }
+    for (ch in text.chars()) {
+        let c = ch.value;
+        let fits = match (class) {
+            CharacterClass.Letters => Unicode.isAlphabetic(c),
+            CharacterClass.LettersAndDigits => Unicode.isAlphanumeric(c),
+            CharacterClass.Identifier => Unicode.isAlphanumeric(c) || c == '-' || c == '_',
+        };
+        if (!fits) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `text` is the same in capitals (`upper`) or in small letters.
+fn sameCase(text: StringView, upper: bool) -> bool {
+    for (ch in text.chars()) {
+        let mapped = if (upper) Unicode.toUppercase(ch.value) else Unicode.toLowercase(ch.value);
+        if (mapped != ch.value) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `text` is an email address, as Laravel for Rust's `valid_email` decides: no control characters; a local
+/// part of at most 64 bytes, a dot-atom or a quoted string, in which any character beyond ASCII counts as a letter; a
+/// domain of labels of letters, digits and inner hyphens, at most 63 bytes each in their ASCII (Punycode) form; at
+/// most 254 bytes in all.
+fn isEmail(text: StringView) -> bool {
+    for (ch in text.chars()) {
+        if (ch.value < 0x20 || (ch.value >= 0x7F && ch.value < 0xA0)) {
+            return false;
+        }
+    }
+    let at = text.lastIndexOf("@") ?? { return false; };
+    let local = text[..at];
+    let domain = text[at + 1..];
+    if (local.length == 0 || local.length > 64 || domain.length == 0 || domain.endsWith(".")) {
+        return false;
+    }
+    let asciiDomain = asciiDomainLength(domain) ?? { return false; };
+    if (local.length + 1 + asciiDomain > 254) {
+        return false;
+    }
+    return isLocalPart(local);
+}
+
+/// RFC 5322's `atext`, beyond letters and digits.
+fn isAtextSymbol(b: u8) -> bool {
+    let symbols = "!#$%&'*+-/=?^_`{|}~".bytes();
+    for (s in symbols) {
+        if (s == b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isLocalPart(local: StringView) -> bool {
+    let bytes = local.bytes();
+    if (bytes[0] == '"') {
+        if (bytes.length < 2 || bytes[bytes.length - 1] != '"') {
+            return false;
+        }
+        var i: usize = 1;
+        while (i < bytes.length - 1) {
+            let b = bytes[i];
+            if (b == '\\') {
+                if (i + 1 >= bytes.length - 1) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if (b == '"') {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    var previousDot = true;
+    for (b in bytes) {
+        if (b == '.') {
+            if (previousDot) {
+                return false;
+            }
+            previousDot = true;
+            continue;
+        }
+        previousDot = false;
+        if (!(b >= 0x80 || isAsciiAlphanumeric(b) || isAtextSymbol(b))) {
+            return false;
+        }
+    }
+    return !previousDot;
+}
+
+/// The length of `domain` in ASCII, its labels beyond ASCII in Punycode; null when a label is empty, longer than 63
+/// bytes in ASCII, or has other characters than letters, digits and inner hyphens.
+fn asciiDomainLength(domain: StringView) -> usize? {
+    var total: usize = 0;
+    var first = true;
+    for (label in domain.split(".")) {
+        if (!first) {
+            total += 1;
+        }
+        first = false;
+        let length = asciiLabelLength(label) ?? { return null; };
+        if (length == 0 || length > 63) {
+            return null;
+        }
+        total += length;
+    }
+    return Some(total);
+}
+
+fn asciiLabelLength(label: StringView) -> usize? {
+    let bytes = label.bytes();
+    if (bytes.length == 0 || bytes[0] == '-' || bytes[bytes.length - 1] == '-') {
+        return null;
+    }
+    var ascii = true;
+    for (b in bytes) {
+        if (b >= 0x80) {
+            ascii = false;
+        } else if (!(isAsciiAlphanumeric(b) || b == '-')) {
+            return null;
+        }
+    }
+    if (ascii) {
+        return Some(bytes.length);
+    }
+    return punycodeLength(label);
+}
+
+/// The length of `label`'s Punycode form with its `xn--` prefix (RFC 3492), counted without writing it.
+fn punycodeLength(label: StringView) -> usize? {
+    let base: u64 = 36;
+    let tMin: u64 = 1;
+    let tMax: u64 = 26;
+    var codes = Vector<u32>.create();
+    for (ch in label.chars()) {
+        if (codes.push(ch.value).isErr()) {
+            return null;
+        }
+    }
+    var basic: usize = 0;
+    for (c in codes.view()) {
+        if (c < 0x80) {
+            basic += 1;
+        }
+    }
+    var length: usize = 4 + basic + (if (basic > 0) 1 else 0);
+    var n: u64 = 128;
+    var delta: u64 = 0;
+    var bias: u64 = 72;
+    var handled = basic;
+    while (handled < codes.length) {
+        var m: u64 = 0x110000;
+        for (c in codes.view()) {
+            if (c as u64 >= n && (c as u64) < m) {
+                m = c as u64;
+            }
+        }
+        delta += (m - n) * (handled as u64 + 1);
+        n = m;
+        for (c in codes.view()) {
+            if ((c as u64) < n) {
+                delta += 1;
+            }
+            if (c as u64 == n) {
+                var q = delta;
+                var k = base;
+                loop {
+                    let t = if (k <= bias) tMin else (if (k >= bias + tMax) tMax else k - bias);
+                    if (q < t) {
+                        break;
+                    }
+                    length += 1;
+                    q = (q - t) / (base - t);
+                    k += base;
+                }
+                length += 1;
+                bias = adapt(delta, handled as u64 + 1, handled == basic);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    return Some(length);
+}
+
+fn adapt(delta: u64, points: u64, first: bool) -> u64 {
+    var d = if (first) delta / 700 else delta / 2;
+    d += d / points;
+    var k: u64 = 0;
+    while (d > 455) {
+        d = d / 35;
+        k += 36;
+    }
+    return k + (36 * d) / (d + 38);
+}
+
+/// Whether `text` is an absolute URL with a host and one of `schemes`: Laravel for Rust's `valid_url`, which takes
+/// what the WHATWG URL parser takes without a syntax violation.
+fn isUrl(text: StringView, schemes: Slice<String>) -> bool {
+    for (ch in text.chars()) {
+        let c = ch.value;
+        if (c <= 0x20 || (c >= 0x7F && c < 0xA0) || c == '\\' || Unicode.isWhitespace(c)) {
+            return false;
+        }
+    }
+    let parts = text.splitOnce("://") ?? { return false; };
+    var known = false;
+    for (i in 0..schemes.length) {
+        if (parts.left.equalsIgnoreAsciiCase(schemes[i].view())) {
+            known = true;
+        }
+    }
+    if (!known) {
+        return false;
+    }
+    let rest = parts.right;
+    var end = rest.length;
+    for (i in 0..rest.length) {
+        let b = rest.bytes()[i];
+        if (b == '/' || b == '?' || b == '#') {
+            end = i;
+            break;
+        }
+    }
+    let authority = rest[..end];
+    if (authority.length == 0 || !isUrlTail(rest[end..])) {
+        return false;
+    }
+    let hostAndPort = match (authority.lastIndexOf("@")) {
+        Some(at) => authority[at + 1..],
+        null => authority,
+    };
+    if (hostAndPort.startsWith("[")) {
+        let close = hostAndPort.indexOf("]") ?? { return false; };
+        return isIpv6(hostAndPort[1..close]) && isPort(hostAndPort[close + 1..]);
+    }
+    let host = match (hostAndPort.lastIndexOf(":")) {
+        Some(colon) => {
+            if (!isPort(hostAndPort[colon..])) {
+                return false;
+            }
+            hostAndPort[..colon]
+        }
+        null => hostAndPort,
+    };
+    return isUrlHost(host);
+}
+
+/// Whether `port` is empty, or `:` and a port number.
+fn isPort(port: StringView) -> bool {
+    if (port.length == 0) {
+        return true;
+    }
+    if (!port.startsWith(":")) {
+        return false;
+    }
+    let digits = port[1..];
+    if (digits.length == 0) {
+        return true;
+    }
+    let n = digits.parseInt<u32>() ?? { return false; };
+    return n <= 65535;
+}
+
+/// Whether a host is a domain of non-empty labels, with at most a trailing dot, or an IPv4 address.
+fn isUrlHost(host: StringView) -> bool {
+    let name = if (host.endsWith(".")) host[..host.length - 1] else host;
+    if (name.length == 0) {
+        return false;
+    }
+    var numeric = true;
+    var labels: usize = 0;
+    for (label in name.split(".")) {
+        if (label.length == 0) {
+            return false;
+        }
+        labels += 1;
+        for (b in label.bytes()) {
+            if (b < 0x80 && !(isAsciiAlphanumeric(b) || b == '-' || b == '_' || b == '~')) {
+                return false;
+            }
+            if (b < '0' || b > '9') {
+                numeric = false;
+            }
+        }
+    }
+    if (!numeric) {
+        return true;
+    }
+    if (labels != 4) {
+        return false;
+    }
+    for (label in name.split(".")) {
+        let n = label.parseInt<u32>() ?? { return false; };
+        if (n > 255) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether `text` is an IPv6 address: at most eight groups of up to four hex digits, `::` at most once.
+fn isIpv6(text: StringView) -> bool {
+    if (text.length == 0) {
+        return false;
+    }
+    let compressed = text.indexOf("::");
+    match (compressed) {
+        Some(at) => {
+            if (text[at + 2..].contains("::")) {
+                return false;
+            }
+        }
+        null => {}
+    }
+    var groups: usize = 0;
+    var empty: usize = 0;
+    for (group in text.split(":")) {
+        if (group.length == 0) {
+            empty += 1;
+            continue;
+        }
+        if (group.length > 4) {
+            return false;
+        }
+        for (b in group.bytes()) {
+            let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+            if (!hex) {
+                return false;
+            }
+        }
+        groups += 1;
+    }
+    if (compressed.isNull()) {
+        return groups == 8 && empty == 0;
+    }
+    // The pieces `split` leaves empty: those of the `::` alone, one more for each end it is at.
+    let atStart = text.startsWith("::");
+    let atEnd = text.endsWith("::");
+    let expected: usize = if (text == "::") 3 else (if (atStart || atEnd) 2 else 1);
+    return groups < 8 && empty == expected;
+}
+
+/// Whether a URL's path, query and fragment need no repair: no character a URL must escape, and every `%` starts an
+/// escape.
+fn isUrlTail(tail: StringView) -> bool {
+    let bytes = tail.bytes();
+    for (i in 0..bytes.length) {
+        let b = bytes[i];
+        if (b == '"' || b == '<' || b == '>' || b == '`' || b == '{' || b == '}' || b == '|' || b == '^') {
+            return false;
+        }
+        if (b == '%') {
+            if (i + 2 >= bytes.length || !isHexDigit(bytes[i + 1]) || !isHexDigit(bytes[i + 2])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn isHexDigit(b: u8) -> bool => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');

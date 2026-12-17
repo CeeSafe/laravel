@@ -59,6 +59,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | `TaskLocal<T>.with(f)` can't take an `f` that returns `void` (N0226), and a field can't be assigned through a call's result (`guard.data().bytes = x`, N0216). | papercut | Marking the current request (it sends the `XSRF-TOKEN` cookie) and keeping its body. | The request's methods return `true` for `with`; the guard's data goes into a local first. |
 | A package's test program is one C file (660,000 lines here) that gcc compiles at `-O2` in over 10 minutes (one run went past 30 and was stopped). | papercut | Running the tests after each change. | `ceesafec test --cflag -O0`, about 3.5 minutes; `--cc clang --cflag -O0 --jobs 4` builds and runs the suite in about 80 seconds. |
 | **Compiler bug**, in 0.95.102: a method of an interface that takes `this` by value, implemented for `String` (or `Vector<u8>`), doesn't move its receiver: the caller frees it again after the call, a double free (`interface I { fn into(this) -> String; } impl I for String { fn into(this) -> String => this; }`, then `let t = String.from("…")!; let u = t.into();` aborts; the C drops `v_text` after passing it). Generic callers (`fn take<V: I>(v: V) => v.into()`) do the same; a struct of the program's own is moved correctly, and a static `fn into(value: Self)` called as `V.into(value)` works. The interpreter faults on the same program ("access out of bounds of local"). | workaround | `session.put("name", text)` with a `String`, and so `regenerateToken`; `col("name").eq(text)`. | `SessionValue.intoJson` is static (`V.intoJson(value)`), and there is no `IntoExpr for String`: a `String` goes in as `text.view()`. |
+| A raw `"""` literal can't be on one line: its opening `"""` must end its line (N0011). | papercut | Short JSON in tests, `"""{"email": "a@b.co"}"""`. | Three lines each, or an escaped string. |
 | Under `ceesafec test --interp` the web tests end with exit status 70 and no message. | papercut | Running a test without the C build. | Native builds only. |
 
 ## httpserver (CeeSafe/httpserver)
@@ -136,7 +137,7 @@ Each is a blocker for the Laravel feature named.
 | **Done:** `regex` in CeeSafeLibs (ADR 0369). Regex | validation rules (`regex`), routing constraints |
 | Time zone database | `Carbon`-style dates in a zone, the scheduler's zones |
 | Command-line parser | `artisan`-style commands (`serve`, `migrate`, `make:*`) |
-| Validation | `validate!` and form requests |
+| Validation | `validate!` and form requests. This package has its own `Rules` (`src/validation.cee`), with Laravel's common rules and messages; a library would hold the rest (dates, files, IDNA for `email`, a WHATWG URL parser for `url`). |
 | Fake data | model factories. `src/faker.cee` has its own generator and short lists of names, words and places, where Laravel for Rust uses the crate `fake`; a CeeSafeLibs package could hold them. |
 | Pluralizer | `Str::plural`, table names from model names |
 

@@ -7,7 +7,7 @@ Milestones 1 and 2: an application with web routes, API routes under `/api`, Lar
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
 migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
-sessions, CSRF protection and logging in. The plan for the rest is in the porting plan doc.
+sessions, CSRF protection, logging in and validation. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -91,6 +91,19 @@ sessions, CSRF protection and logging in. The plan for the rest is in the portin
     password hash under `_auth.web`, and "remember me" is the `remember_web` cookie, as Laravel for Rust's, so the two
     read each other's. A changed password logs the user's other sessions and remember cookies out; logging out gives
     them a new remember token. A hash with too few rounds is replaced when they log in.
+  - Validation, Laravel for Rust's `Rules` and `Rule`: `Rules.create().field("email", Rule.create().required().email()
+    .maxLength(255)).label("email", "email address")`, then `rules.validate(input.all())`. The rules are `required`,
+    `nullable`, `sometimes`, `string`, `integer`, `numeric`, `boolean`, `accepted`, `minLength`, `maxLength`,
+    `minValue`, `maxValue`, `email`, `url`/`urlWith(schemes)`, `confirmed`, `same`, `different`, `oneOf`,
+    `startsWith`, `endsWith`, `alpha`, `alphaNum`, `alphaDash`, `lowercase` and `uppercase`, with Laravel's messages
+    and its handling of missing, blank and null values; a field may be a dotted path into nested input. A failure is
+    an `InvalidInput` (a handler makes one itself too, `InvalidInput.create().with("email", "…")?`), whose
+    `respond(request, exchange, borrow input)` answers as Laravel for Rust does: `422` with `{"message", "errors"}` to
+    a client that expects JSON; on a web route, a redirect back (the same-origin `Referer`, else the session's
+    previous URL) with the messages flashed as `errors` and the input, without passwords, as old input; otherwise
+    the `422` page. Views have `error("email")`, `error("email", "login")` for a form named with `forForm`, and
+    `old("email")`; Inertia pages get the messages as the `errors` prop. `Auth<User>.failedLogin()` is the failed
+    login's message on the login field.
   - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
     `get`, `text`, `has`, `all` and `bytes`. CSRF protection may read a form or JSON body first, so a web route's handler
     reads it this way, not from the exchange.
@@ -162,15 +175,20 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 
 ## Not yet
 
-- Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection and logging in: no validation, redirects,
-  route model binding or error pages yet. A failed `attempt` is `AuthError.InvalidCredentials`, which a handler answers
-  (`httpError()` is a `422`), where Laravel for Rust's is a validation error that redirects back to the form. There
+- Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in and validation: no
+  redirects, route model binding or error pages yet. There
   is no `Authenticate` or `RedirectIfAuthenticated` middleware, no auth pages (`#[auth::page(login)]`) or
   `Redirect::intended`, no request guards, policies, email verification or password resets, and user IDs are
   `u64`. The skeleton's `User` doesn't implement `Authenticatable` yet.
   A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. The check reads
   bodies up to 2 MB, with no per-route `LimitBody`, and its `403` is a plain page until error pages are ported. A form's
   fields are texts, the last of a name that repeats: no `name[]` arrays yet.
+  Validation has no typed form requests (`#[derive(Validate)]`, `Valid<T>`; a generator could write them), no
+  `bail`, custom messages per rule, closures or database rules (`unique`, `exists`), and none of the date, file,
+  list, password-strength, `regex`, `ip`, `uuid` and conditional (`required_if`, `required_with`) rules yet. `email`
+  takes a domain beyond ASCII without mapping it as IDNA does (its labels' Punycode length is checked), `alpha` counts
+  Unicode's Alphabetic characters as letters, and `url` is a hand-written check of what the WHATWG parser takes,
+  not the parser. Old input keeps every field but the three password fields: there is no `dont_flash`.
   `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
 - A handler that fails sends no cookies, though its session is saved: httpserver's error reply starts from empty headers.
   A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. There is no `redis` session
