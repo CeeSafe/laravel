@@ -1,0 +1,651 @@
+// The query builder's SQL, against Laravel for Rust's tests/database_query_builder.rs, and its queries on SQLite and
+// PostgreSQL, against that file's and tests/database_query_aggregates.rs's execution tests. PostgreSQL runs when
+// LARAVEL_TEST_POSTGRES_URL names a database the test may use.
+
+/// `text|value|value`: the SQL and its values, so that one comparison checks both.
+fn compiled(query: borrow Builder, driver: Driver) -> Result<String, TestFailure> {
+    let sql = match (query.toSql(driver)) {
+        Ok(s) => s,
+        Err(e) => { return Err(TestFailure.create(e.message())); },
+    };
+    var out = String.create();
+    out.append(sql.text()).mapErr(noMemory)?;
+    for (v in sql.bindings()) {
+        out.append("|").mapErr(noMemory)?;
+        appendValue(mut out, v).mapErr(noMemory)?;
+    }
+    return Ok(out);
+}
+
+fn noMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn dbFailed(e: DbError) -> TestFailure => TestFailure.create(e.message());
+
+fn appendValue(out: borrow mut String, v: borrow Value) -> Result<void, AllocError> {
+    match (v) {
+        Value.Null => { return out.append("null"); }
+        Value.Integer(n) => {
+            let t = String.format($"{n}")?;
+            return out.append(t.view());
+        }
+        Value.Real(x) => {
+            let t = String.format($"{x}")?;
+            return out.append(t.view());
+        }
+        Value.Text(t) => {
+            out.append("'")?;
+            out.append(t.view())?;
+            return out.append("'");
+        }
+        Value.Blob(_) => { return out.append("bytes"); }
+        Value.Boolean(b) => { return out.append(if (b) "true" else "false"); }
+    }
+}
+
+fn onSqlite(query: Builder, expected: StringView) -> Result<void, TestFailure> {
+    let sql = compiled(borrow query, Driver.Sqlite)?;
+    return Check.equalText(expected, sql.view());
+}
+
+fn onPostgres(query: Builder, expected: StringView) -> Result<void, TestFailure> {
+    let sql = compiled(borrow query, Driver.Postgres)?;
+    return Check.equalText(expected, sql.view());
+}
+
+fn rejected(query: Builder, driver: Driver, expected: StringView) -> Result<void, TestFailure> =>
+    match (query.toSql(driver)) {
+        Ok(_) => Check.fail("the query compiled, and should have failed"),
+        Err(e) => Check.equalText(expected, e.message()),
+    };
+
+fn usersTable() -> Builder => DB.table("users");
+
+fn isA() -> Condition => col("a").eq(1);
+
+fn isB() -> Condition => col("b").eq(2);
+
+fn isC() -> Condition => col("c").eq(3);
+
+@test
+fn selectsKeepNamesAliasesAndExpressions() -> Result<void, TestFailure> {
+    onSqlite(
+        usersTable().select(["id", "users.name as author"][..]).addSelect("email")
+            .addSelect(col("votes").sum().alias("total")),
+        "select `id`, `users`.`name` as `author`, `email`, sum(`votes`) as `total` from `users`",
+    )?;
+    return onSqlite(
+        usersTable().addSelect(
+            DB.table("posts").addSelect(col("*").count()).filter(col("posts.user_id").eq(col("users.id")))
+                .alias("posts_count"),
+        ),
+        "select `users`.*, (select count(*) from `posts` where `posts`.`user_id` = `users`.`id`) as `posts_count` from `users`",
+    );
+}
+
+@test
+fn filtersOrderAndLimitCompile() -> Result<void, TestFailure> {
+    onSqlite(
+        usersTable().filter(col("active").eq(true).and(col("votes").gt(100))).orderBy(col("created_at").desc())
+            .orderBy("name").limit(10),
+        "select * from `users` where `active` = ? and `votes` > ? order by `created_at` desc, `name` asc limit 10|true|100",
+    )?;
+    onSqlite(
+        DB.table("orders").orderBy(raw("total - discount").desc()).orderBy(raw("id").asc()),
+        "select * from `orders` order by total - discount desc, id asc",
+    )?;
+    onSqlite(
+        DB.table("threads").latest(raw("coalesce(last_reply_at, created_at)")).oldest(col("id")),
+        "select * from `threads` order by coalesce(last_reply_at, created_at) desc, `id` asc",
+    )?;
+    return onSqlite(
+        usersTable().orderBy(col("created_at").desc()).unordered().orderBy(Expr.random()),
+        "select * from `users` order by random() asc",
+    );
+}
+
+@test
+fn inOrderOfOrdersByEachValuesPosition() -> Result<void, TestFailure> {
+    onSqlite(
+        DB.table("issues").filter(col("votes").gt(1)).inOrderOf("status", ["open", "closed"][..]).orderBy("id"),
+        "select * from `issues` where `votes` > ? order by case when `status` = ? then 0 when `status` = ? then 1 else 2 end asc, `id` asc|1|'open'|'closed'",
+    )?;
+    let none = Vector<StringView>.create();
+    return onSqlite(DB.table("issues").inOrderOf("status", none.view()), "select * from `issues`");
+}
+
+@test
+fn conditionsGroupWithSqlPrecedence() -> Result<void, TestFailure> {
+    onSqlite(usersTable().filter(isA().and(isB()).or(isC())), "select * from `users` where (`a` = ? and `b` = ?) or `c` = ?|1|2|3")?;
+    onSqlite(usersTable().filter(isA().and(isB().or(isC()))), "select * from `users` where `a` = ? and (`b` = ? or `c` = ?)|1|2|3")?;
+    onSqlite(usersTable().filter(isA().or(isB())).filter(isC()), "select * from `users` where (`a` = ? or `b` = ?) and `c` = ?|1|2|3")?;
+    onSqlite(usersTable().filter(isA().or(isB()).negate()), "select * from `users` where not (`a` = ? or `b` = ?)|1|2")?;
+    onSqlite(usersTable().filter(isA().negate().negate()), "select * from `users` where `a` = ?|1")?;
+    onSqlite(
+        usersTable().filter(isA().or(isB().and(isC().negate()))),
+        "select * from `users` where `a` = ? or (`b` = ? and not (`c` = ?))|1|2|3",
+    )?;
+    onSqlite(
+        usersTable().filter(Condition.never().or(raw("views > ").value(5)).or(Condition.never().or(raw("hidden")).negate()).and(isA())),
+        "select * from `users` where ((views > ?) or not (hidden)) and `a` = ?|5|1",
+    )?;
+    onSqlite(
+        usersTable().filter(raw("a = 1 or b = 2")).filter(isC()),
+        "select * from `users` where (a = 1 or b = 2) and `c` = ?|3",
+    )?;
+    onSqlite(usersTable().filter(Condition.never()), "select * from `users` where 0 = 1")?;
+    onSqlite(usersTable().filterSome(null).filterSome(Some(isA())), "select * from `users` where `a` = ?|1")?;
+    onSqlite(usersTable().filterSome(null), "select * from `users`")?;
+    return onSqlite(usersTable().filter(Condition.always()), "select * from `users` where 1 = 1");
+}
+
+@test
+fn nullValuesCompareWithIsNull() -> Result<void, TestFailure> {
+    onSqlite(usersTable().filter(col("deleted_at").eq(Value.Null)), "select * from `users` where `deleted_at` is null")?;
+    onSqlite(usersTable().filter(col("deleted_at").ne(Value.Null)), "select * from `users` where `deleted_at` is not null")?;
+    return onSqlite(
+        usersTable().filter(col("deleted_at").eq(Value.Null).negate().and(col("verified_at").isNotNull())),
+        "select * from `users` where `deleted_at` is not null and `verified_at` is not null",
+    );
+}
+
+@test
+fn inListsHandleEmptyAndNegatedLists() -> Result<void, TestFailure> {
+    let none = Vector<i64>.create();
+    onSqlite(usersTable().filter(col("id").isIn([3, 7][..])), "select * from `users` where `id` in (?, ?)|3|7")?;
+    onSqlite(usersTable().filter(col("id").isNotIn(["a", "b"][..])), "select * from `users` where `id` not in (?, ?)|'a'|'b'")?;
+    onSqlite(usersTable().filter(col("id").isIn(none.view())), "select * from `users` where 0 = 1")?;
+    return onSqlite(
+        usersTable().filter(col("id").isNotIn(none.view()).and(col("active").eq(true))),
+        "select * from `users` where 1 = 1 and `active` = ?|true",
+    );
+}
+
+@test
+fn betweenLikeDatesAndArithmeticCompile() -> Result<void, TestFailure> {
+    onSqlite(
+        usersTable().filter(col("votes").between(1, col("max_votes")).and(col("age").between(18, 65).negate())),
+        "select * from `users` where `votes` between ? and `max_votes` and `age` not between ? and ?|1|18|65",
+    )?;
+    onSqlite(
+        usersTable().filter(col("name").like("%tay%").and(col("email").like("%@spam%").negate())),
+        "select * from `users` where `name` like ? and `email` not like ?|'%tay%'|'%@spam%'",
+    )?;
+    onSqlite(
+        usersTable().filter(col("created_at").date().eq("2024-02-29").and(col("created_at").day().eq(5))),
+        "select * from `users` where strftime('%Y-%m-%d', `created_at`) = ? and cast(strftime('%d', `created_at`) as integer) = ?|'2024-02-29'|5",
+    )?;
+    onSqlite(
+        usersTable().filter(col("price").plus(1).times(col("quantity")).minus(col("tax").minus(2)).gt(0)),
+        "select * from `users` where (`price` + ?) * `quantity` - (`tax` - ?) > ?|1|2|0",
+    )?;
+    onSqlite(
+        usersTable().addSelect(col("total").times(raw("1 - ").value(0.5)).alias("net")),
+        "select `total` * (1 - ?) as `net` from `users`|0.5",
+    )?;
+    onSqlite(
+        usersTable().filter(
+            Expr.value(DB.table("plans").select(["name"][..]).filter(col("plans.id").eq(col("users.plan_id")))).eq("Pro")
+                .and(Expr.value(100).between(col("min_price"), col("max_price"))),
+        ),
+        "select * from `users` where (select `name` from `plans` where `plans`.`id` = `users`.`plan_id`) = ? and ? between `min_price` and `max_price`|'Pro'|100",
+    )?;
+    onPostgres(
+        usersTable().filter(
+            col("name").like("%tay%").and(col("created_at").date().eq("2024-02-29")).and(col("created_at").day().eq(5)),
+        ),
+        "select * from \"users\" where \"name\"::text ilike $1 and \"created_at\"::date = $2 and extract(day from \"created_at\")::integer = $3|'%tay%'|'2024-02-29'|5",
+    )?;
+    return rejected(
+        DB.table("coupons").filter(col("code").likeCaseSensitive(col("prefix"))),
+        Driver.Sqlite,
+        "a case-sensitive `like` on SQLite needs a text pattern, not a column or SQL",
+    );
+}
+
+@test
+fn subqueryValuesFollowTheirPlaceholdersAcrossClauses() -> Result<void, TestFailure> {
+    let following = DB.table("follows").select(["followed_id"][..]).filter(col("follower_id").eq(7));
+    let comments = DB.table("comments").select(["post_id"][..]).filter(col("spam").eq(false));
+    let posts = DB.table("posts")
+        .join("users", col("users.id").eq(col("posts.user_id")).and(col("users.kind").eq("author")))
+        .join(DB.sub(comments, "c"), col("c.post_id").eq(col("posts.id")))
+        .filter(col("posts.user_id").isInQuery(following))
+        .filter(col("posts.votes").gt(10))
+        .groupBy(["posts.id"][..])
+        .having(col("*").count().gt(2));
+    onPostgres(
+        posts.union(DB.table("archived_posts").filter(col("year").eq(2020))).orderBy(col("votes").desc()).limit(5),
+        "(select * from \"posts\" inner join \"users\" on \"users\".\"id\" = \"posts\".\"user_id\" and \"users\".\"kind\" = $1 inner join (select \"post_id\" from \"comments\" where \"spam\" = $2) as \"c\" on \"c\".\"post_id\" = \"posts\".\"id\" where \"posts\".\"user_id\" in (select \"followed_id\" from \"follows\" where \"follower_id\" = $3) and \"posts\".\"votes\" > $4 group by \"posts\".\"id\" having count(*) > $5) union (select * from \"archived_posts\" where \"year\" = $6) order by \"votes\" desc limit 5|'author'|false|7|10|2|2020",
+    )?;
+    return onPostgres(
+        DB.table(DB.sub(usersTable().filter(col("id").eq(1)), "u")).filter(
+            Condition.exists(DB.table("posts").filter(col("posts.user_id").eq(col("u.id")))).and(col("u.votes").gt(2)),
+        ),
+        "select * from (select * from \"users\" where \"id\" = $1) as \"u\" where exists (select * from \"posts\" where \"posts\".\"user_id\" = \"u\".\"id\") and \"u\".\"votes\" > $2|1|2",
+    );
+}
+
+@test
+fn rawFragmentsNumberPostgresPlaceholdersInOrder() -> Result<void, TestFailure> {
+    onPostgres(
+        DB.table("orders").addSelect(col("id")).addSelect(raw("total * ").value(2).alias("doubled"))
+            .filter(col("region").eq("eu"))
+            .filter(raw("total * ").value(2).sql(" > ").value(100).sql(" and status in (").values(["paid", "shipped"][..]).sql(")"))
+            .filter(raw("tags ? 'gift'")),
+        "select \"id\", total * $1 as \"doubled\" from \"orders\" where \"region\" = $2 and (total * $3 > $4 and status in ($5, $6)) and (tags ? 'gift')|2|'eu'|2|100|'paid'|'shipped'",
+    )?;
+    let none = Vector<StringView>.create();
+    return rejected(
+        DB.table("orders").filter(raw("status in (").values(none.view()).sql(")")),
+        Driver.Postgres,
+        "a list of `values` in `raw` is empty",
+    );
+}
+
+@test
+fn offsetsPagesAndLocksFollowEachDialect() -> Result<void, TestFailure> {
+    onSqlite(usersTable().offset(5), "select * from `users` limit -1 offset 5")?;
+    onPostgres(usersTable().offset(5), "select * from \"users\" offset 5")?;
+    onSqlite(usersTable().forPage(3, 15), "select * from `users` limit 15 offset 30")?;
+    onPostgres(usersTable().filter(isA()).lockForUpdate(), "select * from \"users\" where \"a\" = $1 for update|1")?;
+    onPostgres(usersTable().filter(isA()).sharedLock().noWait(), "select * from \"users\" where \"a\" = $1 for share nowait|1")?;
+    onPostgres(usersTable().filter(isA()).skipLocked(), "select * from \"users\" where \"a\" = $1 for update skip locked|1")?;
+    onSqlite(usersTable().filter(isA()).lockForUpdate(), "select * from `users` where `a` = ?|1")?;
+    return rejected(
+        usersTable().union(usersTable()).lockForUpdate(),
+        Driver.Postgres,
+        "a query with a `union` can't lock rows",
+    );
+}
+
+fn named(id: i64) -> Builder => usersTable().select(["name"][..]).filter(col("id").eq(id));
+
+@test
+fn unionsFollowEachDialect() -> Result<void, TestFailure> {
+    onSqlite(
+        named(1).union(named(2)),
+        "select * from (select `name` from `users` where `id` = ?) union select * from (select `name` from `users` where `id` = ?)|1|2",
+    )?;
+    onSqlite(
+        usersTable().select(["name"][..]).orderBy("id").limit(2).unionAll(named(2)).orderBy("name").limit(5),
+        "select * from (select `name` from `users` order by `id` asc limit 2) union all select * from (select `name` from `users` where `id` = ?) order by `name` asc limit 5|2",
+    )?;
+    onSqlite(
+        named(1).union(named(2)).filter(col("users.name").ne("Taylor")),
+        "select * from (select * from (select `name` from `users` where `id` = ?) union select * from (select `name` from `users` where `id` = ?)) as `users` where `users`.`name` <> ?|1|2|'Taylor'",
+    )?;
+    onPostgres(
+        named(1).union(named(2)).union(named(3)),
+        "(select \"name\" from \"users\" where \"id\" = $1) union (select \"name\" from \"users\" where \"id\" = $2) union (select \"name\" from \"users\" where \"id\" = $3)|1|2|3",
+    )?;
+    return onPostgres(
+        named(1).unionAll(DB.table("admins").select(["name"][..]).limit(3)).orderBy("name").limit(5),
+        "(select \"name\" from \"users\" where \"id\" = $1) union all (select \"name\" from \"admins\" limit 3) order by \"name\" asc limit 5|1",
+    );
+}
+
+@test
+fn jsonPathsCompileForBothDatabases() -> Result<void, TestFailure> {
+    onSqlite(
+        usersTable().filter(col("options->theme").eq("dark").and(col("options->tags[0]").isNull())),
+        "select * from `users` where json_extract(`options`, '$.\"theme\"') = ? and json_extract(`options`, '$.\"tags\"[0]') is null|'dark'",
+    )?;
+    onPostgres(
+        usersTable().filter(
+            col("options->theme").eq("dark").and(col("options->size").gt(2)).and(col("options->a->b[0]").isNull()),
+        ),
+        "select * from \"users\" where \"options\"->>'theme' = $1 and \"options\"::jsonb->'size' > $2 and \"options\"->'a'->'b'->>0 is null|'dark'|'2'",
+    )?;
+    return rejected(
+        usersTable().filter(col("options->the'me").eq("dark")),
+        Driver.Sqlite,
+        "JSON path key `the'me` must contain only letters, digits, `_`, and `-`",
+    );
+}
+
+@test
+fn escapedLikesAndNullSafeComparisonsCompile() -> Result<void, TestFailure> {
+    onSqlite(
+        usersTable().filter(col("name").startsWith("100%").or(col("name").contains("test_user").negate())),
+        "select * from `users` where `name` like ? escape '\\' or `name` not like ? escape '\\'|'100\\%%'|'%test\\_user%'",
+    )?;
+    onPostgres(
+        usersTable().filter(
+            col("preferences->theme").endsWith("_dark").or(col("team_id").isDistinctFrom(10))
+                .or(col("team_id").isDistinctFrom(20).negate()).or(col("team_id").isDistinctFrom(Value.Null).negate()),
+        ),
+        "select * from \"users\" where (\"preferences\"->>'theme')::text ilike $1 or \"team_id\" is distinct from $2 or \"team_id\" is not distinct from $3 or \"team_id\" is null|'%\\_dark'|10|20",
+    )?;
+    return onSqlite(
+        usersTable().filter(col("team_id").isDistinctFrom(10).or(col("team_id").isDistinctFrom(20).negate())),
+        "select * from `users` where `team_id` is not ? or `team_id` is ?|10|20",
+    );
+}
+
+@test
+fn identifiersEscapeQuotes() -> Result<void, TestFailure> {
+    onSqlite(DB.table("we`ird").filter(col("na`me").eq(1)), "select * from `we``ird` where `na``me` = ?|1")?;
+    onPostgres(DB.table("we\"ird").filter(col("na\"me").eq(1)), "select * from \"we\"\"ird\" where \"na\"\"me\" = $1|1")?;
+    return onPostgres(DB.table("app.users as u").select(["u.*"][..]), "select \"u\".* from \"app\".\"users\" as \"u\"");
+}
+
+@test
+fn scopesApplyWhenAsked() -> Result<void, TestFailure> {
+    onSqlite(usersTable().when(true, (q) => q.limit(3)).when(false, (q) => q.offset(9)), "select * from `users` limit 3")?;
+    return onSqlite(usersTable().scope((q) => q.orderBy("id")), "select * from `users` order by `id` asc");
+}
+
+// ---- On a database
+
+async fn createTables(db: borrow mut Connection) -> Result<void, DbError> {
+    let none = Vector<Value>.create();
+    let postgres = db.driver() == Driver.Postgres;
+    let id = if (postgres) "bigserial primary key" else "integer primary key autoincrement";
+    let json = if (postgres) "jsonb" else "text";
+    let users = String.format(
+        $"create temporary table qb_users (id {id}, name varchar(255) not null, email varchar(255) not null unique, votes bigint not null default 0, active boolean not null default true, options {json})",
+    ).mapErr(allocFailed)?;
+    await db.statement(users.view(), none.view())?;
+    let names = "create temporary table qb_names (name varchar(255) not null, votes bigint not null)";
+    await db.statement(names, none.view())?;
+    let orders = String.format(
+        $"create temporary table qb_orders (id {id}, status varchar(255) not null, total integer not null)",
+    ).mapErr(allocFailed)?;
+    await db.statement(orders.view(), none.view())?;
+    return Ok();
+}
+
+fn person(name: StringView, email: StringView, votes: i64) -> Values =>
+    Values.create().set("name", name).set("email", email).set("votes", votes);
+
+fn two(first: Values, second: Values) -> Result<Vector<Values>, DbError> {
+    var rows = Vector<Values>.create();
+    rows.push(first).mapErr(allocFailed)?;
+    rows.push(second).mapErr(allocFailed)?;
+    return Ok(rows);
+}
+
+/// `expected`, or an error that says which step differed.
+fn same(step: StringView, expected: StringView, actual: StringView) -> Result<void, DbError> {
+    if (expected == actual) {
+        return Ok();
+    }
+    return Err(errorOf(String.format($"{step}: expected {expected}, got {actual}")));
+}
+
+fn sameCount(step: StringView, expected: u64, actual: u64) -> Result<void, DbError> {
+    if (expected == actual) {
+        return Ok();
+    }
+    return Err(errorOf(String.format($"{step}: expected {expected}, got {actual}")));
+}
+
+/// The values, with commas between them.
+fn valuesText(values: Slice<Value>) -> Result<String, DbError> {
+    var out = String.create();
+    for (i in 0..values.length) {
+        if (i > 0) {
+            out.append(",").mapErr(allocFailed)?;
+        }
+        match (values[i].textView()) {
+            Some(t) => { out.append(t).mapErr(allocFailed)?; }
+            null => { appendValue(mut out, borrow values[i]).mapErr(allocFailed)?; }
+        }
+    }
+    return Ok(out);
+}
+
+async fn expectPluck(
+    db: borrow mut Connection,
+    query: Builder,
+    column: StringView,
+    expected: StringView,
+) -> Result<void, DbError> {
+    let values = await query.pluck(db, column)?;
+    let text = valuesText(values.view())?;
+    return same(column, expected, text.view());
+}
+
+fn optional(value: Value?) -> Result<String, DbError> {
+    var list = Vector<Value>.create();
+    match (value) {
+        Some(v) => { list.push(v).mapErr(allocFailed)?; }
+        null => {}
+    }
+    return valuesText(list.view());
+}
+
+fn people() -> Builder => DB.table("qb_users");
+
+async fn writesAndReads(db: borrow mut Connection) -> Result<void, DbError> {
+    let id = await people().insertGetId(db, person("Taylor", "taylor@example.com", 10), "id")?;
+    sameCount("insertGetId", 1, truncate<u64>(id))?;
+    let rows = two(
+        person("Abigail", "abigail@example.com", 3).set("active", true),
+        Values.create().set("email", "james@example.com").set("votes", 7).set("name", "James").set("active", false),
+    )?;
+    sameCount("insertAll", 2, await people().insertAll(db, rows)?)?;
+    let copies = two(person("Copy", "taylor@example.com", 0), person("Mohamed", "mohamed@example.com", 0))?;
+    sameCount("insertOrIgnore", 1, await people().insertOrIgnore(db, copies)?)?;
+    await expectPluck(
+        db,
+        people().filter(col("active").eq(true).and(col("votes").ge(0))).orderBy(col("votes").desc()),
+        "name",
+        "Taylor,Abigail,Mohamed",
+    )?;
+
+    let found = await people().find(db, 1)?;
+    same("find", "taylor@example.com", found.text(0, "email") ?? "")?;
+    let missing = await people().find(db, 99)?;
+    sameCount("find", 0, missing.count() as u64)?;
+    let first = await people().orderBy(col("votes").desc()).first(db)?;
+    sameCount("first", 1, first.count() as u64)?;
+    same("first", "Taylor", first.text(0, "name") ?? "")?;
+    let one = await people().filter(col("name").eq("James")).sole(db)?;
+    same("sole", "James", one.text(0, "name") ?? "")?;
+    match (await people().filter(col("name").eq("Nobody")).sole(db)) {
+        Ok(_) => { return Err(DbError.create("sole found nobody")); }
+        Err(e) => { same("sole", "No query results.", e.message())?; }
+    }
+    match (await people().sole(db)) {
+        Ok(_) => { return Err(DbError.create("sole found several")); }
+        Err(e) => { same("sole", "several records match the query", e.message())?; }
+    }
+    let email = optional(await people().filter(col("id").eq(1)).value(db, "email")?)?;
+    same("value", "taylor@example.com", email.view())?;
+    let nothing = await people().filter(col("id").eq(99)).value(db, "email")?;
+    same("value of no row", "", optional(nothing)?.view())?;
+
+    sameCount("count", 4, await people().count(db)?)?;
+    sameCount("count of groups", 2, await people().groupBy(["active"][..]).count(db)?)?;
+    sameCount("count of a limit", 3, await people().limit(3).count(db)?)?;
+    if (!await people().filter(col("email").like("%@EXAMPLE.com")).exists(db)?) {
+        return Err(DbError.create("exists: no row"));
+    }
+    if (await people().filter(col("votes").gt(100)).exists(db)?) {
+        return Err(DbError.create("exists: a row"));
+    }
+    same("min", "0", optional(await people().min(db, "votes")?)?.view())?;
+    same("max", "10", optional(await people().max(db, "votes")?)?.view())?;
+    same("sum", "20", optional(await people().sum(db, "votes")?)?.view())?;
+    same("max of no row", "", optional(await people().filter(col("votes").gt(100)).max(db, "votes")?)?.view())?;
+    let average = await people().filter(col("votes").gt(0)).avg(db, "votes")? ?? 0.0;
+    if (average < 6.6666 || average > 6.6667) {
+        return Err(DbError.create("avg isn't 20 / 3"));
+    }
+    await expectPluck(
+        db,
+        people().addSelect(raw("upper(name)").alias("loud")).orderBy("name"),
+        "loud",
+        "ABIGAIL,JAMES,MOHAMED,TAYLOR",
+    )?;
+
+    let taylor = people().filter(col("id").eq(1));
+    sameCount("increment", 1, await taylor.increment(db, "votes", 5)?)?;
+    sameCount("decrement", 1, await taylor.decrement(db, "votes", 2)?)?;
+    let changes = Values.create().set("name", "Taylor Otwell").set("votes", col("votes").times(2));
+    sameCount("update", 1, await taylor.update(db, changes)?)?;
+    same("updated votes", "26", optional(await taylor.value(db, "votes")?)?.view())?;
+    await people().updateOrInsert(
+        db,
+        Values.create().set("email", "james@example.com"),
+        Values.create().set("votes", 8),
+    )?;
+    await people().updateOrInsert(
+        db,
+        Values.create().set("email", "nuno@example.com"),
+        Values.create().set("name", "Nuno").set("votes", 1),
+    )?;
+    await expectPluck(
+        db,
+        people().filter(col("email").isIn(["james@example.com", "nuno@example.com"][..])).orderBy("email"),
+        "votes",
+        "8,1",
+    )?;
+    let upserted = two(person("Abigail", "abigail@example.com", 30), person("Jess", "jess@example.com", 2))?;
+    let _ = await people().upsertColumns(db, upserted, ["email"][..], ["votes"][..])?;
+    await expectPluck(
+        db,
+        people().filter(col("email").isIn(["abigail@example.com", "jess@example.com"][..])).orderBy("email"),
+        "votes",
+        "30,2",
+    )?;
+    sameCount("delete", 1, await people().filter(col("name").eq("Jess")).delete(db)?)?;
+    sameCount("count after delete", 5, await people().count(db)?)?;
+
+    let popular = people().select(["name", "votes"][..]).filter(col("votes").gt(5).and(col("name").ne("James")));
+    sameCount("insertUsing", 2, await DB.table("qb_names").insertUsing(db, ["name", "votes"][..], popular)?)?;
+    return await expectPluck(db, DB.table("qb_names").orderBy("name"), "votes", "30,26");
+}
+
+async fn textAndJson(db: borrow mut Connection) -> Result<void, DbError> {
+    let one = await people().insertGetId(
+        db,
+        person("100% pure_rust", "json@example.com", 0).set(
+            "options",
+            "{\"theme\":\"light\",\"size\":3,\"enabled\":true,\"tags\":[\"a\",\"b\"]}",
+        ),
+        "id",
+    )?;
+    let json = people().filter(col("id").eq(one));
+    await expectPluck(db, people().filter(col("name").startsWith("100%")), "email", "json@example.com")?;
+    await expectPluck(db, people().filter(col("name").startsWith("10_%")), "email", "")?;
+    await expectPluck(db, people().filter(col("name").endsWith("pure_rust")), "email", "json@example.com")?;
+    await expectPluck(db, people().filter(col("name").likeCaseSensitive("%PURE%")), "email", "")?;
+    await expectPluck(db, people().filter(col("name").likeCaseSensitive("%pure%")), "email", "json@example.com")?;
+    let both = col("options->theme").eq("light").and(col("options->size").gt(2)).and(col("options->enabled").eq(true));
+    sameCount("json filter", 1, await people().filter(both).count(db)?)?;
+    sameCount("json in", 1, await people().filter(col("options->size").isIn([3, 4][..])).count(db)?)?;
+    same("json value", "b", optional(await json.value(db, "options->tags[1]")?)?.view())?;
+    let changes = Values.create().set("options->theme", "da\"rk").set("options->size", 5).set("options->enabled", false);
+    sameCount("json update", 1, await json.update(db, changes)?)?;
+    same("json theme", "da\"rk", optional(await json.value(db, "options->theme")?)?.view())?;
+    let after = col("options->size").eq(5).and(col("options->enabled").eq(false)).and(col("options->theme").ne("light"));
+    sameCount("json after", 1, await people().filter(after).count(db)?)?;
+    let _ = await json.delete(db)?;
+    return Ok();
+}
+
+fn order(status: StringView, total: i64) -> Values => Values.create().set("status", status).set("total", total);
+
+fn pairs() -> Builder => DB.table("qb_orders as orders").join("qb_orders as peer", col("orders.id").lt(col("peer.id")));
+
+async fn aggregates(db: borrow mut Connection) -> Result<void, DbError> {
+    let orders = DB.table("qb_orders");
+    let _ = await orders.insertAll(db, two(order("paid", 100), order("paid", 250))?)?;
+    let _ = await orders.insertAll(db, two(order("refunded", 40), order("paid", 100))?)?;
+    let totals = DB.table("qb_orders").addSelect(col("total").sum().alias("revenue")).having(col("total").sum().gt(400));
+    sameCount("count with having", 1, await totals.count(db)?)?;
+    await expectPluck(db, totals, "revenue", "490")?;
+    let distinct = DB.table("qb_orders").select(["qb_orders.total"][..]).distinct();
+    sameCount("count distinct", 3, await distinct.count(db)?)?;
+    same("sum distinct", "390", optional(await distinct.sum(db, "qb_orders.total")?)?.view())?;
+    let limited = pairs().select(["orders.id", "peer.id as later"][..]).orderBy("later").offset(1).limit(2);
+    same("max of a limit", "3", optional(await limited.max(db, "peer.id")?)?.view())?;
+    let twice = pairs().select(["orders.id", "peer.id"][..]).distinct();
+    sameCount("count of same names", 6, await twice.count(db)?)?;
+    match (await twice.max(db, "peer.id")) {
+        Ok(_) => { return Err(DbError.create("an ambiguous column was aggregated")); }
+        Err(e) => {
+            same(
+                "same names",
+                "the query selects several columns named `id`; give them aliases to aggregate one",
+                e.message(),
+            )?;
+        }
+    }
+    match (await pairs().select(["peer.total"][..]).distinct().sum(db, "orders.total")) {
+        Ok(_) => { return Err(DbError.create("another table's column was aggregated")); }
+        Err(_) => {}
+    }
+    sameCount("count of a joined limit", 3, await pairs().limit(3).count(db)?)?;
+    sameCount(
+        "count of a union",
+        4,
+        await DB.table("qb_orders").select(["id"][..]).union(DB.table("qb_orders").select(["id"][..])).count(db)?,
+    )?;
+    let commonest = DB.table("qb_orders as peers").addSelect(col("*").count())
+        .filter(col("peers.status").eq(col("qb_orders.status")));
+    await expectPluck(db, DB.table("qb_orders").orderBy(commonest.asc()).orderBy(col("id").desc()), "id", "3,4,2,1")?;
+    if (db.driver() == Driver.Postgres) {
+        sameCount("locked count", 4, await DB.table("qb_orders").lockForUpdate().count(db)?)?;
+    }
+    return Ok();
+}
+
+async fn invalidWrites(db: borrow mut Connection) -> Result<void, DbError> {
+    let one = Values.create().set("name", "b");
+    let messages = [
+        "row 2 of the insert has different columns than row 1",
+        "`upsert` needs at least one column to update",
+        "`update` can't use `limit`; filter with a subquery instead",
+        "`delete` can't use a join; filter with a subquery instead",
+        "`update` needs a table, not a subquery, a union, or raw SQL",
+        "`update` needs at least one column",
+    ];
+    for (i in 0..messages.length) {
+        let result = match (i) {
+            0 => await people().insertAll(db, two(Values.create().set("email", "a"), Values.create().set("name", "b"))?),
+            1 => await people().upsert(db, two(person("a", "a", 1), person("b", "b", 1))?, ["email"][..], Values.create()),
+            2 => await people().limit(1).update(db, Values.create().set("name", "b")),
+            3 => await people().join("qb_names", col("qb_names.name").eq(col("qb_users.name"))).delete(db),
+            4 => await people().union(people()).update(db, Values.create().set("name", "b")),
+            _ => await people().update(db, Values.create()),
+        };
+        match (result) {
+            Ok(_) => { return Err(DbError.create(messages[i])); }
+            Err(e) => { same("invalid write", messages[i], e.message())?; }
+        }
+    }
+    let before = await people().count(db)?;
+    return sameCount("rows after refused writes", 5, before);
+}
+
+async fn runsOn(url: StringView) -> Result<void, DbError> {
+    var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+    config.addConnection("primary", ConnectionConfig.create(url).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    let manager = DatabaseManager.create(borrow config, ".").mapErr(allocFailed)?;
+    var db = await manager.connection("primary")?;
+    await createTables(mut db)?;
+    await writesAndReads(mut db)?;
+    await textAndJson(mut db)?;
+    await aggregates(mut db)?;
+    await invalidWrites(mut db)?;
+    return await db.close();
+}
+
+@test
+fn queriesRunOnSqlite() -> Result<void, TestFailure> => Async.run(runsOn("sqlite::memory:")).mapErr(dbFailed);
+
+@test
+fn queriesRunOnPostgres() -> Result<void, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let url = match (env.text("LARAVEL_TEST_POSTGRES_URL")) {
+        Some(u) => String.from(u).mapErr(noMemory)?,
+        null => {
+            Console.writeLine("skipped: LARAVEL_TEST_POSTGRES_URL is not set");
+            return Ok();
+        },
+    };
+    return Async.run(runsOn(url.view())).mapErr(dbFailed);
+}

@@ -5,8 +5,8 @@ names and behaviour, and checks itself against what Laravel for Rust's own tests
 
 Milestones 1 and 2: an application with web routes, API routes under `/api`, Laravel's health route, `serve`,
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
-so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder and
-migrations, on SQLite and PostgreSQL). The plan for the rest is in the porting plan doc.
+so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
+migrations and the query builder, on SQLite and PostgreSQL). The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -43,6 +43,13 @@ migrations, on SQLite and PostgreSQL). The plan for the rest is in the porting p
     [--step=N]`, `migrate:reset` and `migrate:refresh` commands (`--database=`, and `--force` in production). Each
     migration runs in a transaction that records it, on SQLite with foreign key checks off and checked before it
     commits.
+  - The query builder: `DB.table("users").filter(col("votes").gt(100)).orderBy(col("created_at").desc()).limit(10)`,
+    run with `get`, `first`, `find`, `sole`, `value`, `pluck`, `exists`, `count`, `min`, `max`, `sum`, `avg`, `insert`,
+    `insertAll`, `insertGetId`, `insertOrIgnore`, `insertUsing`, `upsert`, `update`, `updateOrInsert`, `increment`,
+    `decrement` and `delete`, each taking the connection. Joins, subqueries, unions, locks, JSON paths
+    (`col("options->theme")`) and `raw("total * ").value(2)` compile to the SQL Laravel for Rust writes;
+    `query.toSql(driver)` shows it. CeeSafe has no operator overloading, so conditions combine with `and`, `or` and
+    `negate`, and arithmetic is `plus`, `minus`, `times`, `dividedBy` and `remainder`.
   - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
   - Files under `public/` for any GET no route matches.
 - `tests/`: the package's tests.
@@ -105,9 +112,14 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (which need cache locks: a task that asks for
   them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
   offset or the system's (`timezone(...)`); there is no time zone database.
-- The database layer has no query builder, models, factories, seeders, schema dumps (`--schema-path`,
+- The database layer has no models, factories, seeders, schema dumps (`--schema-path`,
   `--schema-only`), `--seed`, `make:migration`, MySQL or MariaDB, and no transactions API beyond what migrations
   use. Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, and
   `sqlite::memory:` lasts one connection. SQLite changes that rebuild a table (changing a column, dropping a primary
   key or foreign key) aren't ported. `migrate` doesn't create a missing PostgreSQL database. Laravel for Rust's
   migrations only go forward; `down` and `migrate:rollback`, `reset` and `refresh` follow PHP Laravel.
+- The query builder has no `truncate`, `chunk`, `chunk_by_id`, cursors, pagination, full-text search, vectors,
+  `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`). A query can't be cloned.
+  Rows come as `Rows`, not as a type. An aggregate of a distinct or limited query that joins needs its columns named,
+  and one of a union can't name a member's table (`sum("peer.id")`): both are errors, where Laravel for Rust reads the
+  columns' names from the database first.

@@ -1,0 +1,871 @@
+// The columns, values, expressions and conditions a query is built from. Laravel for Rust's `db/builder/expr.rs`.
+// CeeSafe has no operator overloading, so `&`, `|`, `!` and `+` are `and`, `or`, `negate` and `plus`. Building never
+// returns an error: an expression that ran out of memory is `Failed`, and the query reports it when it compiles.
+
+/// A part of a JSON path: `->theme` or `[0]`.
+enum JsonKey {
+    Key(String),
+    Index(u64),
+}
+
+/// A column, as `col` reads it: `users.name`, `users.*` or `options->theme`.
+struct ColumnRef {
+    qualifiers: Vector<String>;
+    name: String;
+    keys: Vector<JsonKey>;
+
+    fn parse(text: StringView) -> Result<ColumnRef, AllocError> {
+        var keys = Vector<JsonKey>.create();
+        var base = text;
+        match (text.indexOf("->")) {
+            Some(arrow) => {
+                base = text[..arrow];
+                for (segment in text[arrow + 2..].split("->")) {
+                    parseJsonSegment(segment, mut keys)?;
+                }
+            }
+            null => {}
+        }
+        var qualifiers = Vector<String>.create();
+        var name = base;
+        match (base.lastIndexOf(".")) {
+            Some(dot) => {
+                for (part in base[..dot].split(".")) {
+                    qualifiers.push(String.from(part)?)?;
+                }
+                name = base[dot + 1..];
+            }
+            null => {}
+        }
+        if (name == "*") {
+            keys.clear();
+        }
+        return Ok(ColumnRef { qualifiers: qualifiers, name: String.from(name)?, keys: keys });
+    }
+
+    fn isStar(borrow this) -> bool => this.name.view() == "*";
+
+    fn isJson(borrow this) -> bool => this.keys.length > 0;
+
+    /// Whether both name the same column and JSON path.
+    fn sameAs(borrow this, other: borrow ColumnRef) -> bool {
+        if (this.name.view() != other.name.view() || this.qualifiers.length != other.qualifiers.length ||
+            this.keys.length != other.keys.length) {
+            return false;
+        }
+        for (i in 0..this.qualifiers.length) {
+            if (this.qualifiers[i].view() != other.qualifiers[i].view()) {
+                return false;
+            }
+        }
+        for (i in 0..this.keys.length) {
+            let same = match (borrow this.keys[i]) {
+                JsonKey.Key(a) => match (borrow other.keys[i]) {
+                    JsonKey.Key(b) => a.view() == b.view(),
+                    JsonKey.Index(_) => false,
+                },
+                JsonKey.Index(a) => match (borrow other.keys[i]) {
+                    JsonKey.Key(_) => false,
+                    JsonKey.Index(b) => a == b,
+                },
+            };
+            if (!same) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+/// Adds the keys of one `->` segment: `tags[0][1]` is a key and two indexes. A segment whose brackets aren't
+/// indexes is one key, which the compiler then refuses.
+fn parseJsonSegment(segment: StringView, keys: borrow mut Vector<JsonKey>) -> Result<void, AllocError> {
+    let open = segment.indexOf("[") ?? segment.length;
+    let before = keys.length;
+    if (open > 0) {
+        keys.push(JsonKey.Key(String.from(segment[..open])?))?;
+    }
+    var rest = segment[open..];
+    while (rest.startsWith("[")) {
+        let close = rest.indexOf("]") ?? { break; };
+        let index = rest[1..close].parseInt<u64>() ?? { break; };
+        keys.push(JsonKey.Index(index))?;
+        rest = rest[close + 1..];
+    }
+    if (rest.length > 0 || keys.length == before) {
+        while (keys.length > before) {
+            let _ = keys.pop();
+        }
+        keys.push(JsonKey.Key(String.from(segment)?))?;
+    }
+    return Ok();
+}
+
+enum Arithmetic {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+impl Arithmetic {
+    fn sql(this) -> StringView => match (this) {
+        Arithmetic.Add => " + ",
+        Arithmetic.Subtract => " - ",
+        Arithmetic.Multiply => " * ",
+        Arithmetic.Divide => " / ",
+        Arithmetic.Remainder => " % ",
+    };
+
+    fn precedence(this) -> u32 => match (this) {
+        Arithmetic.Add => 1,
+        Arithmetic.Subtract => 1,
+        _ => 2,
+    };
+}
+
+enum DatePart {
+    Date,
+    Time,
+    Year,
+    Month,
+    Day,
+}
+
+impl DatePart {
+    fn name(this) -> StringView => match (this) {
+        DatePart.Date => "date",
+        DatePart.Time => "time",
+        DatePart.Year => "year",
+        DatePart.Month => "month",
+        DatePart.Day => "day",
+    };
+
+    /// SQLite's `strftime` format.
+    fn format(this) -> StringView => match (this) {
+        DatePart.Date => "'%Y-%m-%d'",
+        DatePart.Time => "'%H:%M:%S'",
+        DatePart.Year => "'%Y'",
+        DatePart.Month => "'%m'",
+        DatePart.Day => "'%d'",
+    };
+
+    fn isInteger(this) -> bool => match (this) {
+        DatePart.Date => false,
+        DatePart.Time => false,
+        _ => true,
+    };
+}
+
+enum Aggregate {
+    Count,
+    CountDistinct,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+impl Aggregate {
+    fn name(this) -> StringView => match (this) {
+        Aggregate.Count => "count",
+        Aggregate.CountDistinct => "count",
+        Aggregate.Sum => "sum",
+        Aggregate.Avg => "avg",
+        Aggregate.Min => "min",
+        Aggregate.Max => "max",
+    };
+}
+
+enum ExprKind {
+    Column(ColumnRef),
+    Value(Value),
+    Excluded(String),
+    Binary(Box<Expr>, Arithmetic, Box<Expr>),
+    DatePart(DatePart, Box<Expr>),
+    Aggregate(Aggregate, Box<Expr>),
+    Subquery(Box<Select>),
+    Condition(Box<Condition>),
+    Random,
+    /// The position of a column's value in a list, for `inOrderOf`.
+    Position(Box<Expr>, Vector<Expr>),
+    Raw(Raw),
+    Failed,
+}
+
+/// A column, a value, or something computed from them. Laravel for Rust's `Expr`.
+public struct Expr {
+    kind: ExprKind;
+
+    fn of(kind: ExprKind) -> Expr => Expr { kind: kind };
+
+    fn failed() -> Expr => Expr { kind: ExprKind.Failed };
+
+    /// A value or a query as an expression: `Expr.value(100).between(col("low"), col("high"))`. Laravel for Rust's
+    /// `expr`.
+    public fn value<T: IntoExpr>(value: T) -> Expr => value.intoExpr();
+
+    /// Random numbers, to shuffle rows: `orderBy(Expr.random())`.
+    public fn random() -> Expr => Expr.of(ExprKind.Random);
+
+    /// In an `upsert`, the value the conflicting row would have had in `column`.
+    public fn excluded(column: StringView) -> Expr => match (String.from(column)) {
+        Ok(s) => Expr.of(ExprKind.Excluded(s)),
+        Err(_) => Expr.failed(),
+    };
+
+    fn isNullValue(borrow this) -> bool => match (borrow this.kind) {
+        ExprKind.Value(v) => v.isNull(),
+        _ => false,
+    };
+
+    /// `this = other`. With a null `other`, `this is null`.
+    public fn eq<T: IntoExpr>(this, other: T) -> Condition => this.compared(Comparison.Equal, other.intoExpr());
+
+    /// `this <> other`. With a null `other`, `this is not null`.
+    public fn ne<T: IntoExpr>(this, other: T) -> Condition => this.compared(Comparison.NotEqual, other.intoExpr());
+
+    /// `this < other`.
+    public fn lt<T: IntoExpr>(this, other: T) -> Condition => this.compared(Comparison.Less, other.intoExpr());
+
+    /// `this <= other`.
+    public fn le<T: IntoExpr>(this, other: T) -> Condition => this.compared(Comparison.LessOrEqual, other.intoExpr());
+
+    /// `this > other`.
+    public fn gt<T: IntoExpr>(this, other: T) -> Condition => this.compared(Comparison.Greater, other.intoExpr());
+
+    /// `this >= other`.
+    public fn ge<T: IntoExpr>(this, other: T) -> Condition =>
+        this.compared(Comparison.GreaterOrEqual, other.intoExpr());
+
+    fn compared(this, operator: Comparison, other: Expr) -> Condition {
+        if (other.isNullValue()) {
+            if (operator == Comparison.Equal) {
+                return this.isNull();
+            }
+            if (operator == Comparison.NotEqual) {
+                return this.isNotNull();
+            }
+        }
+        return Condition.of(ConditionKind.Compare(this, operator, other));
+    }
+
+    /// `this in (values)`. An empty list matches no row.
+    public fn isIn<T: IntoExpr + Copy>(this, values: Slice<T>) -> Condition {
+        let items = expressions(values) ?? { return Condition.failed(); };
+        return Condition.of(ConditionKind.In(this, items));
+    }
+
+    /// `this not in (values)`. An empty list matches every row.
+    public fn isNotIn<T: IntoExpr + Copy>(this, values: Slice<T>) -> Condition => this.isIn(values).negate();
+
+    /// `this in (select ...)`.
+    public fn isInQuery(this, query: Builder) -> Condition {
+        let select = Box.create(query.intoSelect()).ok() ?? { return Condition.failed(); };
+        return Condition.of(ConditionKind.InQuery(this, select));
+    }
+
+    /// `this not in (select ...)`.
+    public fn isNotInQuery(this, query: Builder) -> Condition => this.isInQuery(query).negate();
+
+    /// `this is null`.
+    public fn isNull(this) -> Condition => Condition.of(ConditionKind.Null(this));
+
+    /// `this is not null`.
+    public fn isNotNull(this) -> Condition => this.isNull().negate();
+
+    /// Whether the two differ, with null equal to null.
+    public fn isDistinctFrom<T: IntoExpr>(this, other: T) -> Condition =>
+        Condition.of(ConditionKind.Distinct(this, other.intoExpr()));
+
+    /// `this between low and high`.
+    public fn between<L: IntoExpr, H: IntoExpr>(this, low: L, high: H) -> Condition =>
+        Condition.of(ConditionKind.Between(this, low.intoExpr(), high.intoExpr()));
+
+    /// Whether the text matches `pattern`, in any letter case: `ilike` on PostgreSQL.
+    public fn like<T: IntoExpr>(this, pattern: T) -> Condition =>
+        Condition.of(ConditionKind.Like(this, pattern.intoExpr(), LikeStyle.AnyCase));
+
+    /// Whether the text matches `pattern` exactly: `glob` on SQLite, where the pattern must be a text value.
+    public fn likeCaseSensitive<T: IntoExpr>(this, pattern: T) -> Condition =>
+        Condition.of(ConditionKind.Like(this, pattern.intoExpr(), LikeStyle.ExactCase));
+
+    /// Whether the text starts with `text`, whose `%` and `_` match only themselves.
+    public fn startsWith(this, text: StringView) -> Condition => this.likeText("", text, "%");
+
+    /// Whether the text ends with `text`, whose `%` and `_` match only themselves.
+    public fn endsWith(this, text: StringView) -> Condition => this.likeText("%", text, "");
+
+    /// Whether the text contains `text`, whose `%` and `_` match only themselves.
+    public fn contains(this, text: StringView) -> Condition => this.likeText("%", text, "%");
+
+    fn likeText(this, prefix: StringView, text: StringView, suffix: StringView) -> Condition {
+        let pattern = escapedPattern(prefix, text, suffix).ok() ?? { return Condition.failed(); };
+        return Condition.of(
+            ConditionKind.Like(this, Expr.of(ExprKind.Value(Value.Text(pattern))), LikeStyle.Escaped),
+        );
+    }
+
+    /// `this + other`.
+    public fn plus<T: IntoExpr>(this, other: T) -> Expr => this.binary(Arithmetic.Add, other.intoExpr());
+
+    /// `this - other`.
+    public fn minus<T: IntoExpr>(this, other: T) -> Expr => this.binary(Arithmetic.Subtract, other.intoExpr());
+
+    /// `this * other`.
+    public fn times<T: IntoExpr>(this, other: T) -> Expr => this.binary(Arithmetic.Multiply, other.intoExpr());
+
+    /// `this / other`.
+    public fn dividedBy<T: IntoExpr>(this, other: T) -> Expr => this.binary(Arithmetic.Divide, other.intoExpr());
+
+    /// `this % other`.
+    public fn remainder<T: IntoExpr>(this, other: T) -> Expr => this.binary(Arithmetic.Remainder, other.intoExpr());
+
+    fn binary(this, operator: Arithmetic, other: Expr) -> Expr {
+        let left = Box.create(this).ok() ?? { return Expr.failed(); };
+        let right = Box.create(other).ok() ?? { return Expr.failed(); };
+        return Expr.of(ExprKind.Binary(left, operator, right));
+    }
+
+    /// The date of a timestamp.
+    public fn date(this) -> Expr => this.part(DatePart.Date);
+
+    /// The time of day of a timestamp.
+    public fn time(this) -> Expr => this.part(DatePart.Time);
+
+    /// The year of a date, as an integer.
+    public fn year(this) -> Expr => this.part(DatePart.Year);
+
+    /// The month of a date, 1 to 12.
+    public fn month(this) -> Expr => this.part(DatePart.Month);
+
+    /// The day of the month of a date.
+    public fn day(this) -> Expr => this.part(DatePart.Day);
+
+    fn part(this, part: DatePart) -> Expr {
+        let inner = Box.create(this).ok() ?? { return Expr.failed(); };
+        return Expr.of(ExprKind.DatePart(part, inner));
+    }
+
+    /// `count(this)`; `col("*").count()` counts rows.
+    public fn count(this) -> Expr => this.aggregate(Aggregate.Count);
+
+    /// `count(distinct this)`.
+    public fn countDistinct(this) -> Expr => this.aggregate(Aggregate.CountDistinct);
+
+    /// `sum(this)`.
+    public fn sum(this) -> Expr => this.aggregate(Aggregate.Sum);
+
+    /// The average, as a float on every database.
+    public fn avg(this) -> Expr => this.aggregate(Aggregate.Avg);
+
+    /// `min(this)`.
+    public fn min(this) -> Expr => this.aggregate(Aggregate.Min);
+
+    /// `max(this)`.
+    public fn max(this) -> Expr => this.aggregate(Aggregate.Max);
+
+    fn aggregate(this, aggregate: Aggregate) -> Expr {
+        let inner = Box.create(this).ok() ?? { return Expr.failed(); };
+        return Expr.of(ExprKind.Aggregate(aggregate, inner));
+    }
+
+    /// Selects this under a name: `col("votes").sum().alias("total")`.
+    public fn alias(this, name: StringView) -> Selection => match (String.from(name)) {
+        Ok(s) => Selection { expr: this, name: Some(s) },
+        Err(_) => Selection { expr: Expr.failed(), name: null },
+    };
+
+    /// Orders by this, smallest first.
+    public fn asc(this) -> Order => Order { expr: this, direction: Direction.Asc };
+
+    /// Orders by this, largest first.
+    public fn desc(this) -> Order => Order { expr: this, direction: Direction.Desc };
+
+    /// Orders by this in `direction`.
+    public fn order(this, direction: Direction) -> Order => Order { expr: this, direction: direction };
+}
+
+/// `text` between `prefix` and `suffix`, with a backslash before each `\`, `%` and `_`.
+fn escapedPattern(prefix: StringView, text: StringView, suffix: StringView) -> Result<String, AllocError> {
+    var out = String.from(prefix)?;
+    let bytes = text.bytes();
+    var start: usize = 0;
+    for (i in 0..bytes.length) {
+        if (bytes[i] == 92 || bytes[i] == 37 || bytes[i] == 95) {
+            out.append(text[start..i])?;
+            out.append("\\")?;
+            start = i;
+        }
+    }
+    out.append(text[start..])?;
+    out.append(suffix)?;
+    return Ok(out);
+}
+
+fn expressions<T: IntoExpr + Copy>(values: Slice<T>) -> Vector<Expr>? {
+    var items = Vector<Expr>.create();
+    for (v in values) {
+        if (items.push(v.intoExpr()).isErr()) {
+            return null;
+        }
+    }
+    return Some(items);
+}
+
+/// The column `name`: `col("votes")`, `col("users.id")`, `col("*")`, or a path into a JSON column,
+/// `col("options->theme")`. Laravel for Rust's `col`.
+public fn col(name: StringView) -> Expr => match (ColumnRef.parse(name)) {
+    Ok(c) => Expr.of(ExprKind.Column(c)),
+    Err(_) => Expr.failed(),
+};
+
+/// What can stand as a value or an expression in a query. Laravel for Rust's `IntoExpr`.
+public interface IntoExpr {
+    /// The expression.
+    fn intoExpr(this) -> Expr;
+}
+
+impl IntoExpr for Expr {
+    fn intoExpr(this) -> Expr => this;
+}
+
+impl IntoExpr for Value {
+    fn intoExpr(this) -> Expr => Expr.of(ExprKind.Value(this));
+}
+
+impl IntoExpr for i64 {
+    fn intoExpr(this) -> Expr => Expr.of(ExprKind.Value(Value.Integer(this)));
+}
+
+impl IntoExpr for i32 {
+    fn intoExpr(this) -> Expr => Expr.of(ExprKind.Value(Value.Integer(this as i64)));
+}
+
+impl IntoExpr for f64 {
+    fn intoExpr(this) -> Expr => Expr.of(ExprKind.Value(Value.Real(this)));
+}
+
+impl IntoExpr for bool {
+    fn intoExpr(this) -> Expr => Expr.of(ExprKind.Value(Value.Boolean(this)));
+}
+
+impl IntoExpr for StringView {
+    fn intoExpr(this) -> Expr => match (Value.text(this)) {
+        Ok(v) => Expr.of(ExprKind.Value(v)),
+        Err(_) => Expr.failed(),
+    };
+}
+
+impl IntoExpr for String {
+    fn intoExpr(this) -> Expr => Expr.of(ExprKind.Value(Value.Text(this)));
+}
+
+impl IntoExpr for Raw {
+    fn intoExpr(this) -> Expr => Expr.of(ExprKind.Raw(this));
+}
+
+impl IntoExpr for Condition {
+    fn intoExpr(this) -> Expr => match (Box.create(this)) {
+        Ok(c) => Expr.of(ExprKind.Condition(c)),
+        Err(_) => Expr.failed(),
+    };
+}
+
+impl IntoExpr for Builder {
+    fn intoExpr(this) -> Expr => match (Box.create(this.intoSelect())) {
+        Ok(q) => Expr.of(ExprKind.Subquery(q)),
+        Err(_) => Expr.failed(),
+    };
+}
+
+/// What names a column: its name, or an expression. Laravel for Rust's `IntoColumn`.
+public interface IntoColumn {
+    /// The column.
+    fn intoColumn(this) -> Expr;
+}
+
+impl IntoColumn for StringView {
+    fn intoColumn(this) -> Expr => col(this);
+}
+
+impl IntoColumn for Expr {
+    fn intoColumn(this) -> Expr => this;
+}
+
+impl IntoColumn for Raw {
+    fn intoColumn(this) -> Expr => this.intoExpr();
+}
+
+enum LikeStyle {
+    AnyCase,
+    ExactCase,
+    /// In any letter case, with `\` escaping a wildcard.
+    Escaped,
+}
+
+enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl Comparison {
+    fn sql(this) -> StringView => match (this) {
+        Comparison.Equal => " = ",
+        Comparison.NotEqual => " <> ",
+        Comparison.Less => " < ",
+        Comparison.LessOrEqual => " <= ",
+        Comparison.Greater => " > ",
+        Comparison.GreaterOrEqual => " >= ",
+    };
+}
+
+enum ConditionKind {
+    All(Vector<Condition>),
+    Any(Vector<Condition>),
+    Not(Box<Condition>),
+    Compare(Expr, Comparison, Expr),
+    In(Expr, Vector<Expr>),
+    InQuery(Expr, Box<Select>),
+    Null(Expr),
+    Distinct(Expr, Expr),
+    Between(Expr, Expr, Expr),
+    Like(Expr, Expr, LikeStyle),
+    Exists(Box<Select>),
+    Expr(Expr),
+    Failed,
+}
+
+/// What a row must meet: `col("votes").gt(100).and(col("active").eq(true))`. Laravel for Rust's `Condition`. A group
+/// is parenthesized where SQL's precedence needs it.
+public struct Condition {
+    kind: ConditionKind;
+
+    fn of(kind: ConditionKind) -> Condition => Condition { kind: kind };
+
+    fn failed() -> Condition => Condition { kind: ConditionKind.Failed };
+
+    /// A condition every row meets.
+    public fn always() -> Condition => Condition.of(ConditionKind.All(Vector<Condition>.create()));
+
+    /// A condition no row meets.
+    public fn never() -> Condition => Condition.of(ConditionKind.Any(Vector<Condition>.create()));
+
+    /// Whether `query` returns a row. Laravel for Rust's `exists`.
+    public fn exists(query: Builder) -> Condition => match (Box.create(query.intoSelect())) {
+        Ok(q) => Condition.of(ConditionKind.Exists(q)),
+        Err(_) => Condition.failed(),
+    };
+
+    /// Both conditions.
+    public fn and<C: IntoCondition>(this, other: C) -> Condition {
+        let right = other.intoCondition();
+        var all = match (this.kind) {
+            ConditionKind.All(conditions) => conditions,
+            kind => single(Condition.of(kind)) ?? { return Condition.failed(); },
+        };
+        match (right.kind) {
+            ConditionKind.All(conditions) => {
+                var more = conditions;
+                for (c in more.drain()) {
+                    if (all.push(c).isErr()) {
+                        return Condition.failed();
+                    }
+                }
+            }
+            kind => {
+                if (all.push(Condition.of(kind)).isErr()) {
+                    return Condition.failed();
+                }
+            }
+        }
+        return Condition.of(ConditionKind.All(all));
+    }
+
+    /// Either condition.
+    public fn or<C: IntoCondition>(this, other: C) -> Condition {
+        let right = other.intoCondition();
+        var any = match (this.kind) {
+            ConditionKind.Any(conditions) => conditions,
+            kind => single(Condition.of(kind)) ?? { return Condition.failed(); },
+        };
+        match (right.kind) {
+            ConditionKind.Any(conditions) => {
+                var more = conditions;
+                for (c in more.drain()) {
+                    if (any.push(c).isErr()) {
+                        return Condition.failed();
+                    }
+                }
+            }
+            kind => {
+                if (any.push(Condition.of(kind)).isErr()) {
+                    return Condition.failed();
+                }
+            }
+        }
+        return Condition.of(ConditionKind.Any(any));
+    }
+
+    /// The opposite condition. Negating twice gives the first one back.
+    public fn negate(this) -> Condition {
+        match (this.kind) {
+            ConditionKind.Not(inner) => { return inner; }
+            kind => {
+                let boxed = Box.create(Condition.of(kind)).ok() ?? { return Condition.failed(); };
+                return Condition.of(ConditionKind.Not(boxed));
+            }
+        }
+    }
+}
+
+fn single(condition: Condition) -> Vector<Condition>? {
+    var list = Vector<Condition>.create();
+    if (list.push(condition).isErr()) {
+        return null;
+    }
+    return Some(list);
+}
+
+/// What can be a condition. Laravel for Rust's `IntoCondition`; `Builder.filterSome` takes an optional one.
+public interface IntoCondition {
+    /// The condition.
+    fn intoCondition(this) -> Condition;
+}
+
+impl IntoCondition for Condition {
+    fn intoCondition(this) -> Condition => this;
+}
+
+impl IntoCondition for Expr {
+    fn intoCondition(this) -> Condition => Condition.of(ConditionKind.Expr(this));
+}
+
+impl IntoCondition for Raw {
+    fn intoCondition(this) -> Condition => this.intoExpr().intoCondition();
+}
+
+enum RawPart {
+    Sql(String),
+    Value(Expr),
+}
+
+/// SQL written by hand, with values bound as parameters: `raw("total * ").value(2).sql(" > 10")`. Laravel for Rust's
+/// `raw!`, whose `{value}` holes are calls to `value` here. The SQL goes into the query as it is: never build it from
+/// a user's input, but pass that to `value`.
+public struct Raw {
+    parts: Vector<RawPart>;
+    emptyList: bool;
+    isFailed: bool;
+
+    /// More SQL.
+    public fn sql(this, sql: StringView) -> Raw {
+        var me = this;
+        match (String.from(sql)) {
+            Ok(s) => { me.isFailed = me.parts.push(RawPart.Sql(s)).isErr() || me.isFailed; }
+            Err(_) => { me.isFailed = true; }
+        }
+        return me;
+    }
+
+    /// A value, bound as a parameter.
+    public fn value<T: IntoExpr>(this, value: T) -> Raw {
+        var me = this;
+        me.isFailed = me.parts.push(RawPart.Value(value.intoExpr())).isErr() || me.isFailed;
+        return me;
+    }
+
+    /// Several values with commas between them, for `in (...)`. An empty list is an error when the query compiles.
+    public fn values<T: IntoExpr + Copy>(this, values: Slice<T>) -> Raw {
+        var me = this;
+        if (values.length == 0) {
+            me.emptyList = true;
+        }
+        for (i in 0..values.length) {
+            if (i > 0) {
+                me = me.sql(", ");
+            }
+            me = me.value(values[i]);
+        }
+        return me;
+    }
+
+    /// Selects this under a name.
+    public fn alias(this, name: StringView) -> Selection => this.intoExpr().alias(name);
+
+    /// Orders by this, smallest first.
+    public fn asc(this) -> Order => this.intoExpr().asc();
+
+    /// Orders by this, largest first.
+    public fn desc(this) -> Order => this.intoExpr().desc();
+}
+
+/// Trusted SQL: see `Raw`.
+public fn raw(sql: StringView) -> Raw {
+    let empty = Raw { parts: Vector<RawPart>.create(), emptyList: false, isFailed: false };
+    return empty.sql(sql);
+}
+
+/// A column of the result: an expression, and its name when it has one. Laravel for Rust's `Selection`.
+public struct Selection {
+    expr: Expr;
+    name: String?;
+
+    /// The name the column has in the result, when the query gives it one.
+    fn outputName(borrow this) -> StringView? {
+        match (borrow this.name) {
+            Some(s) => { return Some(s.view()); }
+            null => {}
+        }
+        match (borrow this.expr.kind) {
+            ExprKind.Column(c) => {
+                if (c.isStar() || c.isJson()) {
+                    return null;
+                }
+                return Some(c.name.view());
+            }
+            _ => { return null; }
+        }
+    }
+}
+
+/// What can be selected: a name, which may have an alias (`"users.name as author"`), or an expression.
+public interface IntoSelection {
+    /// The column of the result.
+    fn intoSelection(this) -> Selection;
+}
+
+impl IntoSelection for Selection {
+    fn intoSelection(this) -> Selection => this;
+}
+
+impl IntoSelection for Expr {
+    fn intoSelection(this) -> Selection => Selection { expr: this, name: null };
+}
+
+impl IntoSelection for Raw {
+    fn intoSelection(this) -> Selection => this.intoExpr().intoSelection();
+}
+
+impl IntoSelection for StringView {
+    fn intoSelection(this) -> Selection {
+        let cut = aliasAt(this) ?? { return col(this.trim()).intoSelection(); };
+        return col(this[..cut].trim()).alias(this[cut + 4..].trim());
+    }
+}
+
+/// Where the last ` as ` of `text` is, in any letter case.
+fn aliasAt(text: StringView) -> usize? {
+    if (text.length < 4) {
+        return null;
+    }
+    let b = text.bytes();
+    var i = text.length - 3;
+    while (i > 0) {
+        i -= 1;
+        if (b[i] == 32 && (b[i + 1] == 97 || b[i + 1] == 65) && (b[i + 2] == 115 || b[i + 2] == 83) && b[i + 3] == 32) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// Which way an ordering goes. Laravel for Rust's `Direction`.
+public enum Direction {
+    Asc,
+    Desc,
+}
+
+impl Direction {
+    /// Reads `asc` or `desc` in any letter case; null for anything else.
+    public fn parse(text: StringView) -> Direction? {
+        if (text.equalsIgnoreAsciiCase("asc")) {
+            return Some(Direction.Asc);
+        }
+        if (text.equalsIgnoreAsciiCase("desc")) {
+            return Some(Direction.Desc);
+        }
+        return null;
+    }
+}
+
+/// An expression to order rows by, and the direction. Laravel for Rust's `Order`.
+public struct Order {
+    expr: Expr;
+    direction: Direction;
+}
+
+/// What can order rows: a column's name or an expression, smallest first, or an `Order`.
+public interface IntoOrder {
+    /// The ordering.
+    fn intoOrder(this) -> Order;
+}
+
+impl IntoOrder for Order {
+    fn intoOrder(this) -> Order => this;
+}
+
+impl IntoOrder for StringView {
+    fn intoOrder(this) -> Order => col(this).asc();
+}
+
+impl IntoOrder for Expr {
+    fn intoOrder(this) -> Order => this.asc();
+}
+
+impl IntoOrder for Raw {
+    fn intoOrder(this) -> Order => this.asc();
+}
+
+struct Assignment {
+    target: ColumnRef;
+    value: Expr;
+}
+
+/// A row to insert, or the changes of an update: `Values.create().set("name", "Taylor").set("votes", 0)`. Laravel for
+/// Rust's `values!`. A value may be an expression, `set("votes", col("votes").plus(1))`, and an update may name a
+/// path into a JSON column, `set("options->theme", "dark")`.
+public struct Values {
+    entries: Vector<Assignment>;
+    isFailed: bool;
+
+    /// No columns.
+    public fn create() -> Values => Values { entries: Vector<Assignment>.create(), isFailed: false };
+
+    /// The column `column` with `value`, replacing the value it had.
+    public fn set<T: IntoExpr>(this, column: StringView, value: T) -> Values {
+        var me = this;
+        let target = ColumnRef.parse(column).ok() ?? {
+            me.isFailed = true;
+            return me;
+        };
+        for (i in 0..me.entries.length) {
+            if (me.entries[i].target.sameAs(borrow target)) {
+                me.entries[i].value = value.intoExpr();
+                return me;
+            }
+        }
+        if (me.entries.push(Assignment { target: target, value: value.intoExpr() }).isErr()) {
+            me.isFailed = true;
+        }
+        return me;
+    }
+
+    /// Whether there are no columns.
+    public fn isEmpty(borrow this) -> bool => this.entries.length == 0;
+
+    /// The value of the column or path `target` names.
+    fn find(borrow this, target: borrow ColumnRef) -> usize? {
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].target.sameAs(target)) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+}

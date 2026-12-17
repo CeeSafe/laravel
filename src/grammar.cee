@@ -1,0 +1,1326 @@
+// The compiler that turns a query into SQL and its values, for SQLite and PostgreSQL. Laravel for Rust's
+// `db/builder/compile.rs`: the SQL is the same, text for text.
+import json;
+
+/// A query's SQL, with the placeholders of its driver (`?`, or `$1` on PostgreSQL), and its values in their order.
+/// Laravel for Rust's `Sql`.
+public struct Sql {
+    sql: String;
+    values: Vector<Value>;
+
+    /// The SQL.
+    public fn text(borrow this) -> StringView => this.sql.view();
+
+    /// The bound values.
+    public fn bindings(borrow this) -> Slice<Value> => this.values.view();
+}
+
+/// What a select is compiled as, when not just as written.
+enum Shape<region s> {
+    Plain,
+    /// With this limit in place of its own.
+    Limited(u64),
+    /// Selecting only this column, with this limit in place of its own when there is one.
+    Column(borrow(s) Selection, u64?),
+    /// One row, with this condition added.
+    Matching(borrow(s) Condition),
+    /// An aggregate of its rows.
+    Aggregated(Aggregate, borrow(s) Expr),
+    /// Inside an aggregate: null for each row, or this expression.
+    Counted(borrow(s) Expr?),
+    /// Inside `exists`: without its ordering, and grouped columns in place of `*`.
+    Tested(borrow(s) Values?),
+}
+
+/// Where a condition stands, which decides its parentheses.
+enum Group {
+    Top,
+    And,
+    Or,
+}
+
+/// How a value compared with a JSON path is bound.
+enum Operand {
+    Plain,
+    Jsonb,
+}
+
+struct Compiler {
+    driver: Driver;
+    sql: String;
+    values: Vector<Value>;
+
+    fn create(driver: Driver) -> Compiler =>
+        Compiler { driver: driver, sql: String.create(), values: Vector<Value>.create() };
+
+    fn finish(this) -> Sql => Sql { sql: this.sql, values: this.values };
+
+    fn put(borrow mut this, text: StringView) -> Result<void, DbError> => this.sql.append(text).mapErr(allocFailed);
+
+    fn number(borrow mut this, n: u64) -> Result<void, DbError> {
+        let text = String.format($"{n}").mapErr(allocFailed)?;
+        return this.put(text.view());
+    }
+
+    fn identifier(borrow mut this, name: StringView) -> Result<void, DbError> =>
+        pushQuoted(mut this.sql, this.driver, name).mapErr(allocFailed);
+
+    fn bind(borrow mut this, value: Value) -> Result<void, DbError> {
+        this.values.push(value).mapErr(allocFailed)?;
+        if (this.driver == Driver.Sqlite) {
+            return this.put("?");
+        }
+        this.put("$")?;
+        return this.number(this.values.length as u64);
+    }
+
+    // ---- Select
+
+    fn select<region s>(borrow mut this, query: borrow Select, shape: Shape<s>) -> Result<void, DbError> {
+        if (query.isFailed) {
+            return Err(DbError.outOfMemory());
+        }
+        var isUnion = false;
+        match (borrow query.source.kind) {
+            SourceKind.Union(queries, all) => {
+                if (query.rowLock.isSome()) {
+                    return Err(DbError.create("a query with a `union` can't lock rows"));
+                }
+                let plain = match (shape) {
+                    Shape.Plain => true,
+                    Shape.Limited(_) => true,
+                    _ => false,
+                };
+                if (plain && query.onlyReads()) {
+                    isUnion = true;
+                    this.union(queries, all)?;
+                }
+            }
+            _ => {}
+        }
+        if (!isUnion) {
+            this.selectBody(query, shape)?;
+        }
+        var ordered = true;
+        var most = query.maxRows;
+        match (shape) {
+            Shape.Limited(n) => { most = Some(n); }
+            Shape.Column(_, n) => {
+                if (n.isSome()) {
+                    most = n;
+                }
+            }
+            Shape.Matching(_) => { most = Some(1); }
+            Shape.Aggregated(_, _) => { ordered = false; }
+            // The order chooses the rows only with a limit or an offset.
+            Shape.Counted(_) => { ordered = query.maxRows.isSome() || query.skipRows.isSome(); }
+            Shape.Tested(_) => { ordered = false; }
+            Shape.Plain => {}
+        }
+        if (ordered) {
+            this.orderBy(borrow query.orders, isUnion)?;
+        }
+        this.limitOffset(most, query.skipRows)?;
+        match (borrow query.rowLock) {
+            Some(lock) => { this.rowLock(lock)?; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    fn union(borrow mut this, queries: borrow Vector<Select>, all: bool) -> Result<void, DbError> {
+        for (i in 0..queries.length) {
+            if (i > 0) {
+                this.put(if (all) " union all " else " union ")?;
+            }
+            if (this.driver == Driver.Sqlite) {
+                this.put("select * from ")?;
+            }
+            this.subselect(borrow queries[i])?;
+        }
+        return Ok();
+    }
+
+    fn subselect(borrow mut this, query: borrow Select) -> Result<void, DbError> {
+        this.put("(")?;
+        this.select(query, Shape.Plain)?;
+        return this.put(")");
+    }
+
+    fn selectBody<region s>(borrow mut this, query: borrow Select, shape: Shape<s>) -> Result<void, DbError> {
+        var distinct = query.isDistinct;
+        match (shape) {
+            Shape.Counted(_) => { distinct = false; }
+            _ => {}
+        }
+        this.put(if (distinct) "select distinct " else "select ")?;
+        match (shape) {
+            Shape.Column(selection, _) => { this.selection(selection)?; }
+            Shape.Aggregated(aggregate, e) => {
+                this.aggregateOf(aggregate, e)?;
+                this.put(" as ")?;
+                this.identifier("aggregate")?;
+            }
+            Shape.Counted(e) => {
+                match (e) {
+                    Some(value) => { this.expr(value)?; }
+                    null => { this.put("null")?; }
+                }
+                this.put(" as ")?;
+                this.identifier("aggregate_value")?;
+            }
+            Shape.Tested(_) => {
+                // A grouped `select *` names ungrouped columns, which PostgreSQL rejects.
+                if (query.columns.length == 0 && query.groups.length > 0) {
+                    this.list(borrow query.groups)?;
+                } else {
+                    this.selections(query)?;
+                }
+            }
+            _ => { this.selections(query)?; }
+        }
+        this.put(" from ")?;
+        this.source(borrow query.source)?;
+        for (i in 0..query.joins.length) {
+            let join = borrow query.joins[i];
+            this.put(
+                match (join.kind) {
+                    JoinKind.Inner => " inner join ",
+                    JoinKind.Left => " left join ",
+                    JoinKind.Right => " right join ",
+                    JoinKind.Cross => " cross join ",
+                },
+            )?;
+            this.source(borrow join.source)?;
+            if (join.kind != JoinKind.Cross) {
+                this.put(" on ")?;
+                this.condition(borrow join.on, Group.Top)?;
+            }
+        }
+        match (shape) {
+            Shape.Matching(condition) => {
+                this.put(" where ")?;
+                let alone = query.filters.length == 0;
+                for (i in 0..query.filters.length) {
+                    this.condition(borrow query.filters[i], Group.And)?;
+                    this.put(" and ")?;
+                }
+                this.condition(condition, if (alone) Group.Top else Group.And)?;
+            }
+            Shape.Tested(attributes) => { this.filtered(query, attributes)?; }
+            _ => { this.filtered(query, null)?; }
+        }
+        if (query.groups.length > 0) {
+            this.put(" group by ")?;
+            this.list(borrow query.groups)?;
+        }
+        return this.filter(" having ", borrow query.havings);
+    }
+
+    fn selections(borrow mut this, query: borrow Select) -> Result<void, DbError> {
+        if (query.columns.length == 0) {
+            return this.put("*");
+        }
+        for (i in 0..query.columns.length) {
+            if (i > 0) {
+                this.put(", ")?;
+            }
+            this.selection(borrow query.columns[i])?;
+        }
+        return Ok();
+    }
+
+    fn selection(borrow mut this, selection: borrow Selection) -> Result<void, DbError> {
+        this.expr(borrow selection.expr)?;
+        match (borrow selection.name) {
+            Some(name) => {
+                this.put(" as ")?;
+                this.identifier(name.view())?;
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// `select exists(...) as "exists"`, with the columns of `attributes` as more conditions.
+    fn existsQuery(
+        borrow mut this,
+        query: borrow Select,
+        attributes: borrow Values?,
+    ) -> Result<void, DbError> {
+        this.put("select exists(")?;
+        this.select(query, Shape.Tested(attributes))?;
+        this.put(") as ")?;
+        return this.identifier("exists");
+    }
+
+    /// An aggregate of the query's rows, or of its result when it groups, limits or removes duplicates.
+    fn aggregate(
+        borrow mut this,
+        query: borrow Select,
+        aggregate: Aggregate,
+        e: borrow Expr,
+    ) -> Result<void, DbError> {
+        let locks = query.rowLock.isSome() && this.driver != Driver.Sqlite;
+        if (!query.isDerived() && !locks) {
+            return this.select(query, Shape.Aggregated(aggregate, e));
+        }
+        this.put("select ")?;
+        // Each group or row already gives one row, so `count` needs none of its columns.
+        if ((query.columns.length == 0 || locks && !query.isDerived()) &&
+            (!query.isDistinct || query.groups.length > 0)) {
+            if (aggregate == Aggregate.Count) {
+                this.put("count(*)")?;
+            } else {
+                let value = col("aggregate_value");
+                this.aggregateOf(aggregate, borrow value)?;
+            }
+            this.put(" as ")?;
+            this.identifier("aggregate")?;
+            this.put(" from (")?;
+            this.select(query, Shape.Counted(if (aggregate == Aggregate.Count) null else Some(e)))?;
+        } else {
+            if (query.hasWildcard() && (query.joins.length > 0 || query.columns.length > 1)) {
+                return Err(
+                    DbError.create(
+                        "an aggregate of a distinct, grouped or limited query needs its columns named, not `*`, when it joins or selects more",
+                    ),
+                );
+            }
+            this.aggregateOfResult(query, aggregate, e)?;
+            this.put(" as ")?;
+            this.identifier("aggregate")?;
+            this.put(" from (")?;
+            let chooses = query.maxRows.isSome() || query.skipRows.isSome();
+            this.select(query, if (chooses) Shape.Plain else Shape.Tested(null))?;
+        }
+        this.put(") as ")?;
+        return this.identifier("aggregate_table");
+    }
+
+    /// The aggregate of a column of the query's result, by the name it has there. A column the result doesn't have, or
+    /// has twice, is an error rather than another column's value.
+    fn aggregateOfResult(
+        borrow mut this,
+        query: borrow Select,
+        aggregate: Aggregate,
+        e: borrow Expr,
+    ) -> Result<void, DbError> {
+        let column = match (borrow e.kind) {
+            ExprKind.Column(c) => c,
+            _ => { return this.aggregateOf(aggregate, e); },
+        };
+        if (column.isStar() || column.isJson()) {
+            return this.aggregateOf(aggregate, e);
+        }
+        var name: StringView? = null;
+        for (i in 0..query.columns.length) {
+            let output = query.columns[i].outputName();
+            let isIt = if (column.qualifiers.length == 0) output == Some(column.name.view())
+                else match (borrow query.columns[i].expr.kind) {
+                    ExprKind.Column(selected) =>
+                        selected.name.view() == column.name.view() && !selected.isJson() &&
+                            (selected.qualifiers.length == 0 || endsWithAll(selected, column)),
+                    _ => false,
+                };
+            if (isIt && name.isNull()) {
+                name = output;
+            }
+        }
+        let wanted = column.name.view();
+        if (name.isNull() && query.hasWildcard()) {
+            name = Some(wanted);
+        }
+        let found = name ?? {
+            return Err(
+                errorOf(
+                    String.format(
+                        $"the query doesn't select `{wanted}`, so it can't be aggregated; select it, or name its alias",
+                    ),
+                ),
+            );
+        };
+        var times: u32 = 0;
+        for (i in 0..query.columns.length) {
+            match (query.columns[i].outputName()) {
+                Some(n) => {
+                    if (n.equalsIgnoreAsciiCase(found)) {
+                        times += 1;
+                    }
+                }
+                null => {}
+            }
+        }
+        if (times > 1) {
+            return Err(
+                errorOf(
+                    String.format(
+                        $"the query selects several columns named `{found}`; give them aliases to aggregate one",
+                    ),
+                ),
+            );
+        }
+        var out = ColumnRef {
+            qualifiers: Vector<String>.create(),
+            name: String.create(),
+            keys: Vector<JsonKey>.create(),
+        };
+        out.name.append(found).mapErr(allocFailed)?;
+        let resolved = Expr.of(ExprKind.Column(out));
+        return this.aggregateOf(aggregate, borrow resolved);
+    }
+
+    fn orderBy(borrow mut this, orders: borrow Vector<Order>, union: bool) -> Result<void, DbError> {
+        for (i in 0..orders.length) {
+            this.put(if (i == 0) " order by " else ", ")?;
+            var written = false;
+            if (union) {
+                // A union's columns have no table.
+                match (borrow orders[i].expr.kind) {
+                    ExprKind.Column(c) => {
+                        if (!c.isJson()) {
+                            this.identifier(c.name.view())?;
+                            written = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if (!written) {
+                this.expr(borrow orders[i].expr)?;
+            }
+            this.put(if (orders[i].direction == Direction.Asc) " asc" else " desc")?;
+        }
+        return Ok();
+    }
+
+    fn limitOffset(borrow mut this, limit: u64?, offset: u64?) -> Result<void, DbError> {
+        match (limit) {
+            Some(n) => {
+                this.put(" limit ")?;
+                this.number(n)?;
+            }
+            null => {
+                if (offset.isSome() && this.driver == Driver.Sqlite) {
+                    this.put(" limit -1")?;
+                }
+            }
+        }
+        match (offset) {
+            Some(n) => {
+                this.put(" offset ")?;
+                this.number(n)?;
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    fn rowLock(borrow mut this, lock: borrow RowLock) -> Result<void, DbError> {
+        if (this.driver == Driver.Sqlite) {
+            return Ok();
+        }
+        this.put(if (lock.strength == LockStrength.Update) " for update" else " for share")?;
+        return this.put(
+            match (lock.wait) {
+                LockWait.Block => "",
+                LockWait.Fail => " nowait",
+                LockWait.SkipLocked => " skip locked",
+            },
+        );
+    }
+
+    fn source(borrow mut this, source: borrow Source) -> Result<void, DbError> {
+        match (borrow source.kind) {
+            SourceKind.Table(name, alias) => {
+                name.quoted(this.driver, mut this.sql).mapErr(allocFailed)?;
+                match (alias) {
+                    Some(a) => {
+                        this.put(" as ")?;
+                        this.identifier(a.view())?;
+                    }
+                    null => {}
+                }
+            }
+            SourceKind.Subquery(query, alias) => {
+                this.subselect(query)?;
+                this.put(" as ")?;
+                this.identifier(alias.view())?;
+            }
+            SourceKind.Union(queries, all) => {
+                this.put("(")?;
+                this.union(queries, all)?;
+                this.put(") as ")?;
+                this.identifier(unionAlias(queries))?;
+            }
+            SourceKind.Raw(r) => { this.raw(r)?; }
+            SourceKind.Failed => { return Err(DbError.outOfMemory()); }
+        }
+        return Ok();
+    }
+
+    // ---- Conditions
+
+    fn filter(
+        borrow mut this,
+        keyword: StringView,
+        conditions: borrow Vector<Condition>,
+    ) -> Result<void, DbError> {
+        for (i in 0..conditions.length) {
+            this.put(if (i == 0) keyword else " and ")?;
+            this.condition(borrow conditions[i], if (conditions.length == 1) Group.Top else Group.And)?;
+        }
+        return Ok();
+    }
+
+    /// The query's filter, and the columns of `attributes` equal to their values.
+    fn filtered(borrow mut this, query: borrow Select, attributes: borrow Values?) -> Result<void, DbError> {
+        let extra = match (attributes) {
+            Some(a) => a,
+            null => { return this.filter(" where ", borrow query.filters); },
+        };
+        if (extra.isFailed) {
+            return Err(DbError.outOfMemory());
+        }
+        let total = query.filters.length + extra.entries.length;
+        for (i in 0..query.filters.length) {
+            this.put(if (i == 0) " where " else " and ")?;
+            this.condition(borrow query.filters[i], if (total == 1) Group.Top else Group.And)?;
+        }
+        for (i in 0..extra.entries.length) {
+            this.put(if (i + query.filters.length == 0) " where " else " and ")?;
+            let entry = borrow extra.entries[i];
+            if (entry.value.isNullValue()) {
+                this.columnRef(borrow entry.target)?;
+                this.put(" is null")?;
+            } else {
+                let operand = this.comparedColumn(borrow entry.target, isJsonScalar(borrow entry.value))?;
+                this.put(" = ")?;
+                this.operand(borrow entry.value, operand)?;
+            }
+        }
+        return Ok();
+    }
+
+    fn condition(borrow mut this, condition: borrow Condition, group: Group) -> Result<void, DbError> {
+        match (borrow condition.kind) {
+            ConditionKind.All(conditions) => { return this.group(conditions, Group.And, group); }
+            ConditionKind.Any(conditions) => { return this.group(conditions, Group.Or, group); }
+            ConditionKind.Not(inner) => { return this.negation(inner); }
+            ConditionKind.Compare(left, operator, right) => {
+                let operand = this.compared(left, isJsonScalar(right))?;
+                this.put(operator.sql())?;
+                return this.operand(right, operand);
+            }
+            ConditionKind.Expr(e) => {
+                let isRaw = match (borrow e.kind) {
+                    ExprKind.Raw(_) => true,
+                    _ => false,
+                };
+                if (isRaw && group != Group.Top) {
+                    this.put("(")?;
+                    this.expr(e)?;
+                    return this.put(")");
+                }
+                return this.expr(e);
+            }
+            ConditionKind.Failed => { return Err(DbError.outOfMemory()); }
+            _ => { return this.test(condition, false); }
+        }
+    }
+
+    fn group(
+        borrow mut this,
+        conditions: borrow Vector<Condition>,
+        connective: Group,
+        parent: Group,
+    ) -> Result<void, DbError> {
+        if (conditions.length == 0) {
+            return this.put(if (connective == Group.And) "1 = 1" else "0 = 1");
+        }
+        if (conditions.length == 1) {
+            return this.condition(borrow conditions[0], parent);
+        }
+        let parenthesized = parent != Group.Top && parent != connective;
+        if (parenthesized) {
+            this.put("(")?;
+        }
+        for (i in 0..conditions.length) {
+            if (i > 0) {
+                this.put(if (connective == Group.And) " and " else " or ")?;
+            }
+            this.condition(borrow conditions[i], connective)?;
+        }
+        if (parenthesized) {
+            this.put(")")?;
+        }
+        return Ok();
+    }
+
+    fn negation(borrow mut this, inner: borrow Condition) -> Result<void, DbError> {
+        let wraps = match (borrow inner.kind) {
+            ConditionKind.All(_) => true,
+            ConditionKind.Any(_) => true,
+            ConditionKind.Not(_) => true,
+            ConditionKind.Compare(_, _, _) => true,
+            ConditionKind.Expr(_) => true,
+            _ => false,
+        };
+        if (!wraps) {
+            return this.test(inner, true);
+        }
+        this.put("not (")?;
+        this.condition(inner, Group.Top)?;
+        return this.put(")");
+    }
+
+    /// The conditions that negate inside: `not in`, `is not null`, `not between`, `not like` and `not exists`.
+    fn test(borrow mut this, condition: borrow Condition, negated: bool) -> Result<void, DbError> {
+        match (borrow condition.kind) {
+            ConditionKind.In(e, items) => {
+                if (items.length == 0) {
+                    return this.put(if (negated) "1 = 1" else "0 = 1");
+                }
+                var scalars = true;
+                for (i in 0..items.length) {
+                    scalars = scalars && isJsonScalar(borrow items[i]);
+                }
+                let operand = this.compared(e, scalars)?;
+                this.put(if (negated) " not in (" else " in (")?;
+                for (i in 0..items.length) {
+                    if (i > 0) {
+                        this.put(", ")?;
+                    }
+                    this.operand(borrow items[i], operand)?;
+                }
+                return this.put(")");
+            }
+            ConditionKind.InQuery(e, query) => {
+                this.expr(e)?;
+                this.put(if (negated) " not in " else " in ")?;
+                return this.subselect(query);
+            }
+            ConditionKind.Null(e) => {
+                this.expr(e)?;
+                return this.put(if (negated) " is not null" else " is null");
+            }
+            ConditionKind.Distinct(left, right) => {
+                if (right.isNullValue()) {
+                    this.expr(left)?;
+                    return this.put(if (negated) " is null" else " is not null");
+                }
+                let operand = this.compared(left, isJsonScalar(right))?;
+                if (this.driver == Driver.Sqlite) {
+                    this.put(if (negated) " is " else " is not ")?;
+                } else {
+                    this.put(if (negated) " is not distinct from " else " is distinct from ")?;
+                }
+                return this.operand(right, operand);
+            }
+            ConditionKind.Between(e, low, high) => {
+                let operand = this.compared(e, isJsonScalar(low) && isJsonScalar(high))?;
+                this.put(if (negated) " not between " else " between ")?;
+                this.operand(low, operand)?;
+                this.put(" and ")?;
+                return this.operand(high, operand);
+            }
+            ConditionKind.Like(e, pattern, style) => { return this.like(e, pattern, style, negated); }
+            ConditionKind.Exists(query) => {
+                this.put(if (negated) "not exists " else "exists ")?;
+                return this.subselect(query);
+            }
+            _ => { return Err(DbError.outOfMemory()); }
+        }
+    }
+
+    fn like(
+        borrow mut this,
+        e: borrow Expr,
+        pattern: borrow Expr,
+        style: LikeStyle,
+        negated: bool,
+    ) -> Result<void, DbError> {
+        let not = if (negated) " not" else "";
+        if (this.driver == Driver.Postgres) {
+            this.castOperand(e)?;
+            this.put("::text")?;
+            this.put(not)?;
+            this.put(if (style == LikeStyle.ExactCase) " like " else " ilike ")?;
+            return this.expr(pattern);
+        }
+        if (style == LikeStyle.ExactCase) {
+            let text = match (borrow pattern.kind) {
+                ExprKind.Value(v) => v.textView(),
+                _ => null,
+            };
+            let given = text ?? {
+                return Err(
+                    DbError.create("a case-sensitive `like` on SQLite needs a text pattern, not a column or SQL"),
+                );
+            };
+            this.expr(e)?;
+            this.put(not)?;
+            this.put(" glob ")?;
+            return this.bind(Value.Text(globPattern(given).mapErr(allocFailed)?));
+        }
+        this.expr(e)?;
+        this.put(not)?;
+        this.put(" like ")?;
+        this.expr(pattern)?;
+        if (style == LikeStyle.Escaped) {
+            this.put(" escape '\\'")?;
+        }
+        return Ok();
+    }
+
+    /// Writes the left side of a comparison, and says how to write the right one. PostgreSQL compares a JSON path
+    /// with numbers and booleans as `jsonb`.
+    fn compared(borrow mut this, left: borrow Expr, scalars: bool) -> Result<Operand, DbError> {
+        match (borrow left.kind) {
+            ExprKind.Column(c) => { return this.comparedColumn(c, scalars); }
+            _ => {
+                this.expr(left)?;
+                return Ok(Operand.Plain);
+            }
+        }
+    }
+
+    fn comparedColumn(borrow mut this, column: borrow ColumnRef, scalars: bool) -> Result<Operand, DbError> {
+        if (column.isJson() && scalars && this.driver == Driver.Postgres) {
+            this.jsonRead(column, true)?;
+            return Ok(Operand.Jsonb);
+        }
+        this.columnRef(column)?;
+        return Ok(Operand.Plain);
+    }
+
+    fn operand(borrow mut this, e: borrow Expr, operand: Operand) -> Result<void, DbError> {
+        if (operand == Operand.Jsonb) {
+            match (borrow e.kind) {
+                ExprKind.Value(v) => { return this.bind(Value.Text(jsonText(v)?)); }
+                _ => {}
+            }
+        }
+        return this.expr(e);
+    }
+
+    // ---- Expressions
+
+    fn expr(borrow mut this, e: borrow Expr) -> Result<void, DbError> {
+        match (borrow e.kind) {
+            ExprKind.Column(c) => { return this.columnRef(c); }
+            ExprKind.Value(v) => { return this.bind(copyOfValue(v).mapErr(allocFailed)?); }
+            ExprKind.Excluded(column) => {
+                this.identifier("excluded")?;
+                this.put(".")?;
+                return this.identifier(column.view());
+            }
+            ExprKind.Binary(left, operator, right) => {
+                this.arithmeticOperand(left, operator, false)?;
+                this.put(operator.sql())?;
+                return this.arithmeticOperand(right, operator, true);
+            }
+            ExprKind.DatePart(part, inner) => { return this.datePart(part, inner); }
+            ExprKind.Aggregate(aggregate, inner) => { return this.aggregateOf(aggregate, inner); }
+            ExprKind.Subquery(query) => { return this.subselect(query); }
+            ExprKind.Condition(condition) => {
+                this.put("(")?;
+                this.condition(condition, Group.Top)?;
+                return this.put(")");
+            }
+            ExprKind.Random => { return this.put("random()"); }
+            ExprKind.Position(column, items) => {
+                this.put("case")?;
+                for (i in 0..items.length) {
+                    this.put(" when ")?;
+                    if (items[i].isNullValue()) {
+                        this.expr(column)?;
+                        this.put(" is null")?;
+                    } else {
+                        let operand = this.compared(column, isJsonScalar(borrow items[i]))?;
+                        this.put(" = ")?;
+                        this.operand(borrow items[i], operand)?;
+                    }
+                    this.put(" then ")?;
+                    this.number(i as u64)?;
+                }
+                this.put(" else ")?;
+                this.number(items.length as u64)?;
+                return this.put(" end");
+            }
+            ExprKind.Raw(r) => { return this.raw(r); }
+            ExprKind.Failed => { return Err(DbError.outOfMemory()); }
+        }
+    }
+
+    fn list(borrow mut this, items: borrow Vector<Expr>) -> Result<void, DbError> {
+        for (i in 0..items.length) {
+            if (i > 0) {
+                this.put(", ")?;
+            }
+            this.expr(borrow items[i])?;
+        }
+        return Ok();
+    }
+
+    fn raw(borrow mut this, r: borrow Raw) -> Result<void, DbError> {
+        if (r.isFailed) {
+            return Err(DbError.outOfMemory());
+        }
+        if (r.emptyList) {
+            return Err(DbError.create("a list of `values` in `raw` is empty"));
+        }
+        for (i in 0..r.parts.length) {
+            match (borrow r.parts[i]) {
+                RawPart.Sql(s) => { this.put(s.view())?; }
+                RawPart.Value(e) => { this.expr(e)?; }
+            }
+        }
+        return Ok();
+    }
+
+    fn arithmeticOperand(
+        borrow mut this,
+        e: borrow Expr,
+        parent: Arithmetic,
+        right: bool,
+    ) -> Result<void, DbError> {
+        let parenthesized = match (borrow e.kind) {
+            ExprKind.Binary(_, child, _) =>
+                child.precedence() < parent.precedence() || (right && child.precedence() == parent.precedence()),
+            ExprKind.Raw(_) => true,
+            _ => false,
+        };
+        if (!parenthesized) {
+            return this.expr(e);
+        }
+        this.put("(")?;
+        this.expr(e)?;
+        return this.put(")");
+    }
+
+    fn aggregateOf(borrow mut this, aggregate: Aggregate, e: borrow Expr) -> Result<void, DbError> {
+        // Databases average integers as decimals or floats; a cast makes it a float on each.
+        if (aggregate == Aggregate.Avg) {
+            this.put("cast(avg(")?;
+            this.expr(e)?;
+            return this.put(if (this.driver == Driver.Postgres) ") as double precision)" else ") as real)");
+        }
+        this.put(aggregate.name())?;
+        this.put(if (aggregate == Aggregate.CountDistinct) "(distinct " else "(")?;
+        this.expr(e)?;
+        return this.put(")");
+    }
+
+    /// An operand of `::`, in parentheses unless it is a column.
+    fn castOperand(borrow mut this, e: borrow Expr) -> Result<void, DbError> {
+        let isColumn = match (borrow e.kind) {
+            ExprKind.Column(c) => !c.isJson(),
+            _ => false,
+        };
+        if (isColumn) {
+            return this.expr(e);
+        }
+        this.put("(")?;
+        this.expr(e)?;
+        return this.put(")");
+    }
+
+    fn datePart(borrow mut this, part: DatePart, e: borrow Expr) -> Result<void, DbError> {
+        if (this.driver == Driver.Postgres) {
+            if (!part.isInteger()) {
+                this.castOperand(e)?;
+                this.put("::")?;
+                return this.put(part.name());
+            }
+            this.put("extract(")?;
+            this.put(part.name())?;
+            this.put(" from ")?;
+            this.expr(e)?;
+            return this.put(")::integer");
+        }
+        if (part.isInteger()) {
+            this.put("cast(")?;
+        }
+        this.put("strftime(")?;
+        this.put(part.format())?;
+        this.put(", ")?;
+        this.expr(e)?;
+        return this.put(if (part.isInteger()) ") as integer)" else ")");
+    }
+
+    // ---- Columns and JSON paths
+
+    fn columnRef(borrow mut this, column: borrow ColumnRef) -> Result<void, DbError> {
+        if (column.isJson()) {
+            return this.jsonRead(column, false);
+        }
+        return this.columnName(column);
+    }
+
+    fn columnName(borrow mut this, column: borrow ColumnRef) -> Result<void, DbError> {
+        for (i in 0..column.qualifiers.length) {
+            this.identifier(column.qualifiers[i].view())?;
+            this.put(".")?;
+        }
+        if (column.isStar()) {
+            return this.put("*");
+        }
+        return this.identifier(column.name.view());
+    }
+
+    fn jsonRead(borrow mut this, column: borrow ColumnRef, jsonb: bool) -> Result<void, DbError> {
+        if (this.driver == Driver.Sqlite) {
+            this.put("json_extract(")?;
+            this.columnName(column)?;
+            this.put(", ")?;
+            this.jsonPath(borrow column.keys)?;
+            return this.put(")");
+        }
+        this.columnName(column)?;
+        if (jsonb) {
+            this.put("::jsonb")?;
+        }
+        for (i in 0..column.keys.length) {
+            let textLast = !jsonb && i + 1 == column.keys.length;
+            this.put(if (textLast) "->>" else "->")?;
+            match (borrow column.keys[i]) {
+                JsonKey.Key(key) => {
+                    this.put("'")?;
+                    this.jsonKey(key.view())?;
+                    this.put("'")?;
+                }
+                JsonKey.Index(n) => { this.number(n)?; }
+            }
+        }
+        return Ok();
+    }
+
+    /// SQLite's `'$."options"[0]'`.
+    fn jsonPath(borrow mut this, keys: borrow Vector<JsonKey>) -> Result<void, DbError> {
+        this.put("'$")?;
+        for (i in 0..keys.length) {
+            match (borrow keys[i]) {
+                JsonKey.Key(key) => {
+                    this.put(".\"")?;
+                    this.jsonKey(key.view())?;
+                    this.put("\"")?;
+                }
+                JsonKey.Index(n) => {
+                    this.put("[")?;
+                    this.number(n)?;
+                    this.put("]")?;
+                }
+            }
+        }
+        return this.put("'");
+    }
+
+    /// A key inside a quoted path. Only these characters are safe there.
+    fn jsonKey(borrow mut this, key: StringView) -> Result<void, DbError> {
+        var safe = key.length > 0;
+        for (b in key.bytes()) {
+            safe =
+                safe && ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45);
+        }
+        if (!safe) {
+            return Err(
+                errorOf(
+                    String.format($"JSON path key `{key}` must contain only letters, digits, `_`, and `-`"),
+                ),
+            );
+        }
+        return this.put(key);
+    }
+
+    // ---- Writes
+
+    /// The table a write names.
+    fn table(
+        borrow mut this,
+        statement: StringView,
+        source: borrow Source,
+        withAlias: bool,
+    ) -> Result<void, DbError> {
+        match (borrow source.kind) {
+            SourceKind.Table(name, alias) => {
+                name.quoted(this.driver, mut this.sql).mapErr(allocFailed)?;
+                match (alias) {
+                    Some(a) => {
+                        if (withAlias) {
+                            this.put(" as ")?;
+                            this.identifier(a.view())?;
+                        }
+                    }
+                    null => {}
+                }
+                return Ok();
+            }
+            SourceKind.Failed => { return Err(DbError.outOfMemory()); }
+            _ => {
+                return Err(
+                    errorOf(String.format($"`{statement}` needs a table, not a subquery, a union, or raw SQL")),
+                );
+            }
+        }
+    }
+
+    /// `insert into ... values ...`; `ignoring` starts an insert that `ignoreConflicts` ends.
+    fn insert(
+        borrow mut this,
+        source: borrow Source,
+        rows: Slice<Values>,
+        ignoring: bool,
+    ) -> Result<void, DbError> {
+        let columns = borrow rows[0].entries;
+        for (r in 0..rows.length) {
+            if (rows[r].isFailed) {
+                return Err(DbError.outOfMemory());
+            }
+            var same = rows[r].entries.length == columns.length;
+            for (c in 0..columns.length) {
+                same = same && rows[r].find(borrow columns[c].target).isSome();
+            }
+            if (!same) {
+                let n = r + 1;
+                return Err(errorOf(String.format($"row {n} of the insert has different columns than row 1")));
+            }
+        }
+        this.put(if (ignoring && this.driver == Driver.Sqlite) "insert or ignore into " else "insert into ")?;
+        this.table("insert", source, true)?;
+        if (columns.length == 0) {
+            if (rows.length > 1) {
+                return Err(DbError.create("an insert of several rows needs at least one column"));
+            }
+            return this.put(" default values");
+        }
+        this.put(" (")?;
+        for (c in 0..columns.length) {
+            if (c > 0) {
+                this.put(", ")?;
+            }
+            if (columns[c].target.isJson()) {
+                return Err(DbError.create("insert columns can't have JSON paths"));
+            }
+            this.assignedName(borrow columns[c].target)?;
+        }
+        this.put(") values ")?;
+        for (r in 0..rows.length) {
+            this.put(if (r > 0) ", (" else "(")?;
+            for (c in 0..columns.length) {
+                if (c > 0) {
+                    this.put(", ")?;
+                }
+                let at = rows[r].find(borrow columns[c].target) ?? c;
+                this.expr(borrow rows[r].entries[at].value)?;
+            }
+            this.put(")")?;
+        }
+        return Ok();
+    }
+
+    fn assignedName(borrow mut this, column: borrow ColumnRef) -> Result<void, DbError> {
+        if (column.isStar()) {
+            return Err(DbError.create("can't assign a value to `*`"));
+        }
+        return this.identifier(column.name.view());
+    }
+
+    fn ignoreConflicts(borrow mut this) -> Result<void, DbError> {
+        if (this.driver == Driver.Postgres) {
+            return this.put(" on conflict do nothing");
+        }
+        return Ok();
+    }
+
+    fn returning(borrow mut this, column: StringView) -> Result<void, DbError> {
+        this.put(" returning ")?;
+        return this.identifier(column);
+    }
+
+    fn updateConflicts(
+        borrow mut this,
+        uniqueBy: Slice<StringView>,
+        updates: borrow Values,
+    ) -> Result<void, DbError> {
+        if (uniqueBy.length == 0) {
+            return Err(DbError.create("`upsert` needs at least one `unique_by` column"));
+        }
+        if (updates.isEmpty()) {
+            return Err(DbError.create("`upsert` needs at least one column to update"));
+        }
+        this.put(" on conflict (")?;
+        for (i in 0..uniqueBy.length) {
+            if (i > 0) {
+                this.put(", ")?;
+            }
+            let column = col(uniqueBy[i]);
+            this.expr(borrow column)?;
+        }
+        this.put(") do update set ")?;
+        return this.assignments(updates);
+    }
+
+    fn insertSelect(
+        borrow mut this,
+        source: borrow Source,
+        columns: Slice<StringView>,
+        query: borrow Select,
+    ) -> Result<void, DbError> {
+        this.put("insert into ")?;
+        this.table("insert", source, false)?;
+        for (i in 0..columns.length) {
+            this.put(if (i == 0) " (" else ", ")?;
+            let column = ColumnRef.parse(columns[i]).mapErr(allocFailed)?;
+            if (column.isJson()) {
+                return Err(DbError.create("insert columns can't have JSON paths"));
+            }
+            this.assignedName(borrow column)?;
+        }
+        this.put(if (columns.length > 0) ") " else " ")?;
+        return this.select(query, Shape.Plain);
+    }
+
+    fn update(
+        borrow mut this,
+        query: borrow Select,
+        values: borrow Values,
+        attributes: borrow Values?,
+    ) -> Result<void, DbError> {
+        this.singleTable("update", query)?;
+        if (values.isEmpty()) {
+            return Err(DbError.create("`update` needs at least one column"));
+        }
+        this.put("update ")?;
+        this.table("update", borrow query.source, true)?;
+        this.put(" set ")?;
+        this.assignments(values)?;
+        return this.filtered(query, attributes);
+    }
+
+    fn delete(borrow mut this, query: borrow Select) -> Result<void, DbError> {
+        this.singleTable("delete", query)?;
+        this.put("delete from ")?;
+        this.table("delete", borrow query.source, true)?;
+        return this.filtered(query, null);
+    }
+
+    /// Refuses the clauses that would choose rows a write would then not choose by.
+    fn singleTable(borrow mut this, statement: StringView, query: borrow Select) -> Result<void, DbError> {
+        if (query.isFailed) {
+            return Err(DbError.outOfMemory());
+        }
+        let clause = if (query.joins.length > 0) "a join"
+            else if (query.havings.length > 0) "`having`"
+            else if (query.orders.length > 0) "`order_by`"
+            else if (query.maxRows.isSome()) "`limit`"
+            else if (query.skipRows.isSome()) "`offset`"
+            else "";
+        if (clause.length == 0) {
+            return Ok();
+        }
+        return Err(errorOf(String.format($"`{statement}` can't use {clause}; filter with a subquery instead")));
+    }
+
+    fn assignments(borrow mut this, values: borrow Values) -> Result<void, DbError> {
+        if (values.isFailed) {
+            return Err(DbError.outOfMemory());
+        }
+        var first = true;
+        for (i in 0..values.entries.length) {
+            let target = borrow values.entries[i].target;
+            // One assignment writes every path of a JSON column.
+            var isWritten = false;
+            if (target.isJson()) {
+                for (k in 0..i) {
+                    let earlier = borrow values.entries[k].target;
+                    isWritten = isWritten || (earlier.isJson() && earlier.name.view() == target.name.view());
+                }
+            }
+            if (isWritten) {
+                continue;
+            }
+            if (!first) {
+                this.put(", ")?;
+            }
+            first = false;
+            this.assignedName(target)?;
+            this.put(" = ")?;
+            if (target.isJson()) {
+                this.jsonWrite(target.name.view(), values)?;
+            } else {
+                this.expr(borrow values.entries[i].value)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// The column with each path `values` names in it set.
+    fn jsonWrite(borrow mut this, name: StringView, values: borrow Values) -> Result<void, DbError> {
+        let postgres = this.driver == Driver.Postgres;
+        if (postgres) {
+            for (i in 0..values.entries.length) {
+                if (writesInto(borrow values.entries[i].target, name)) {
+                    this.put("jsonb_set(")?;
+                }
+            }
+        } else {
+            this.put("json_set(")?;
+        }
+        this.identifier(name)?;
+        if (postgres) {
+            this.put("::jsonb")?;
+        }
+        for (i in 0..values.entries.length) {
+            let entry = borrow values.entries[i];
+            if (!writesInto(borrow entry.target, name)) {
+                continue;
+            }
+            this.put(", ")?;
+            if (postgres) {
+                this.put("'{")?;
+                for (k in 0..entry.target.keys.length) {
+                    if (k > 0) {
+                        this.put(",")?;
+                    }
+                    match (borrow entry.target.keys[k]) {
+                        JsonKey.Key(key) => {
+                            this.put("\"")?;
+                            this.jsonKey(key.view())?;
+                            this.put("\"")?;
+                        }
+                        JsonKey.Index(n) => { this.number(n)?; }
+                    }
+                }
+                this.put("}'")?;
+            } else {
+                this.jsonPath(borrow entry.target.keys)?;
+            }
+            this.put(", ")?;
+            match (borrow entry.value.kind) {
+                ExprKind.Value(v) => {
+                    if (!postgres) {
+                        this.put("json(")?;
+                    }
+                    this.bind(Value.Text(jsonText(v)?))?;
+                    if (!postgres) {
+                        this.put(")")?;
+                    }
+                }
+                _ => {
+                    if (postgres) {
+                        this.put("to_jsonb(")?;
+                    }
+                    this.expr(borrow entry.value)?;
+                    if (postgres) {
+                        this.put(")")?;
+                    }
+                }
+            }
+            if (postgres) {
+                this.put(")")?;
+            }
+        }
+        if (!postgres) {
+            this.put(")")?;
+        }
+        return Ok();
+    }
+}
+
+/// Whether the qualifiers of `column` end with those of `last`: `app.users.id` is `users.id`.
+fn endsWithAll(column: borrow ColumnRef, last: borrow ColumnRef) -> bool {
+    if (column.qualifiers.length < last.qualifiers.length) {
+        return false;
+    }
+    let skip = column.qualifiers.length - last.qualifiers.length;
+    for (i in 0..last.qualifiers.length) {
+        if (column.qualifiers[skip + i].view() != last.qualifiers[i].view()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn writesInto(target: borrow ColumnRef, name: StringView) -> bool => target.isJson() && target.name.view() == name;
+
+/// The name a union has as a table: its first query's.
+fn unionAlias(queries: borrow Vector<Select>) -> StringView {
+    if (queries.length == 0) {
+        return "union";
+    }
+    return match (borrow queries[0].source.kind) {
+        SourceKind.Table(name, alias) => match (alias) {
+            Some(a) => a.view(),
+            null => name.name.view(),
+        },
+        SourceKind.Subquery(_, alias) => alias.view(),
+        SourceKind.Union(inner, _) => unionAlias(inner),
+        _ => "union",
+    };
+}
+
+/// Whether PostgreSQL compares the value with a JSON path as `jsonb`: any value but a text or null.
+fn isJsonScalar(e: borrow Expr) -> bool => match (borrow e.kind) {
+    ExprKind.Value(v) => match (v) {
+        Value.Integer(_) => true,
+        Value.Real(_) => true,
+        Value.Boolean(_) => true,
+        _ => false,
+    },
+    _ => false,
+};
+
+/// A `like` pattern as SQLite's `glob`: `%` and `_` are `*` and `?`, and glob's own characters match themselves.
+fn globPattern(pattern: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    let bytes = pattern.bytes();
+    var start: usize = 0;
+    for (i in 0..bytes.length) {
+        let replacement = match (bytes[i]) {
+            37 => "*",
+            95 => "?",
+            42 => "[*]",
+            63 => "[?]",
+            91 => "[[]",
+            _ => "",
+        };
+        if (replacement.length > 0) {
+            out.append(pattern[start..i])?;
+            out.append(replacement)?;
+            start = i + 1;
+        }
+    }
+    out.append(pattern[start..])?;
+    return Ok(out);
+}
+
+/// The value as JSON text.
+fn jsonText(value: borrow Value) -> Result<String, DbError> {
+    let tree = match (value) {
+        Value.Null => json.JsonValue.Null,
+        Value.Integer(n) => json.JsonValue.fromI64(n),
+        Value.Real(x) => json.JsonValue.fromF64(x),
+        Value.Text(t) => json.JsonValue.string(t.view()).mapErr(allocFailed)?,
+        Value.Boolean(b) => json.JsonValue.fromBool(b),
+        Value.Blob(_) => { return Err(DbError.create("bytes can't be written as JSON")); },
+    };
+    var bytes = Vector<u8>.create();
+    if (tree.write(mut bytes).isErr()) {
+        return Err(DbError.create("the value can't be written as JSON"));
+    }
+    return String.fromUtf8(bytes).mapErr((e) => DbError.create("the value can't be written as JSON"));
+}
+
+fn copyOfValue(value: borrow Value) -> Result<Value, AllocError> => match (value) {
+    Value.Null => Ok(Value.Null),
+    Value.Integer(n) => Ok(Value.Integer(n)),
+    Value.Real(x) => Ok(Value.Real(x)),
+    Value.Text(t) => Value.text(t.view()),
+    Value.Blob(b) => {
+        var bytes = Vector<u8>.create();
+        bytes.extend(b.view())?;
+        Ok(Value.Blob(bytes))
+    },
+    Value.Boolean(b) => Ok(Value.Boolean(b)),
+};

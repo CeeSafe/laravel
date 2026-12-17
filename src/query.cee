@@ -1,0 +1,784 @@
+// The query builder: queries built clause by clause, which compile to SQL for the connection they run on. Laravel for
+// Rust's `db/builder.rs` and `db/builder/execute.rs`. A query names no connection: each method that runs one takes it.
+
+enum SourceKind {
+    Table(TableName, String?),
+    Subquery(Box<Select>, String),
+    /// The queries of a union, and whether it keeps duplicate rows.
+    Union(Vector<Select>, bool),
+    Raw(Raw),
+    Failed,
+}
+
+/// What a query reads: a table, which may have an alias (`"contacts as c"`), a subquery from `sub`, or raw SQL.
+/// Laravel for Rust's `Source`.
+public struct Source {
+    kind: SourceKind;
+}
+
+/// What can be a query's source.
+public interface IntoSource {
+    /// The source.
+    fn intoSource(this) -> Source;
+}
+
+impl IntoSource for Source {
+    fn intoSource(this) -> Source => this;
+}
+
+impl IntoSource for StringView {
+    fn intoSource(this) -> Source => match (tableSource(this)) {
+        Ok(s) => s,
+        Err(_) => Source { kind: SourceKind.Failed },
+    };
+}
+
+impl IntoSource for Raw {
+    fn intoSource(this) -> Source => Source { kind: SourceKind.Raw(this) };
+}
+
+fn tableSource(text: StringView) -> Result<Source, AllocError> {
+    let cut = aliasAt(text) ?? { return Ok(Source { kind: SourceKind.Table(TableName.parse(text.trim())?, null) }); };
+    let name = TableName.parse(text[..cut].trim())?;
+    return Ok(Source { kind: SourceKind.Table(name, Some(String.from(text[cut + 4..].trim())?)) });
+}
+
+enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Cross,
+}
+
+struct Join {
+    source: Source;
+    kind: JoinKind;
+    on: Condition;
+}
+
+enum LockStrength {
+    Update,
+    Share,
+}
+
+enum LockWait {
+    Block,
+    Fail,
+    SkipLocked,
+}
+
+struct RowLock {
+    strength: LockStrength;
+    wait: LockWait;
+}
+
+/// The clauses of a select. Writes use its source and filter. Laravel for Rust's `Select`.
+struct Select {
+    isDistinct: bool;
+    /// Empty means `*`.
+    columns: Vector<Selection>;
+    source: Source;
+    joins: Vector<Join>;
+    /// All of them must hold.
+    filters: Vector<Condition>;
+    groups: Vector<Expr>;
+    havings: Vector<Condition>;
+    orders: Vector<Order>;
+    maxRows: u64?;
+    skipRows: u64?;
+    rowLock: RowLock?;
+    isFailed: bool;
+
+    fn create(source: Source) -> Select => Select {
+        isDistinct: false,
+        columns: Vector<Selection>.create(),
+        source: source,
+        joins: Vector<Join>.create(),
+        filters: Vector<Condition>.create(),
+        groups: Vector<Expr>.create(),
+        havings: Vector<Condition>.create(),
+        orders: Vector<Order>.create(),
+        maxRows: null,
+        skipRows: null,
+        rowLock: null,
+        isFailed: false,
+    };
+
+    /// Whether it only reads its source's rows, so a union compiles without a derived table.
+    fn onlyReads(borrow this) -> bool =>
+        !this.isDistinct && this.columns.length == 0 && this.joins.length == 0 && this.filters.length == 0 &&
+            this.groups.length == 0 && this.havings.length == 0;
+
+    /// Whether an aggregate must count this query's result rather than its rows.
+    fn isDerived(borrow this) -> bool =>
+        this.isDistinct || this.groups.length > 0 || this.havings.length > 0 || this.maxRows.isSome() ||
+            this.skipRows.isSome();
+
+    /// Whether the columns hold a `*`.
+    fn hasWildcard(borrow this) -> bool {
+        if (this.columns.length == 0) {
+            return true;
+        }
+        for (i in 0..this.columns.length) {
+            match (borrow this.columns[i].expr.kind) {
+                ExprKind.Column(c) => {
+                    if (c.isStar()) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+}
+
+/// Where queries start: `DB.table("users")`. Laravel's `DB` facade.
+public struct DB {
+    /// A query of a table (`"users"`, `"app.users as u"`) or of another source. Laravel for Rust's `db::table`.
+    public fn table<S: IntoSource>(source: S) -> Builder => Builder { query: Select.create(source.intoSource()) };
+
+    /// `query` as a table named `alias`, for `DB.table` or a join. Laravel for Rust's `db::sub`.
+    public fn sub(query: Builder, alias: StringView) -> Source {
+        let name = String.from(alias).ok() ?? { return Source { kind: SourceKind.Failed }; };
+        let select = Box.create(query.query).ok() ?? { return Source { kind: SourceKind.Failed }; };
+        return Source { kind: SourceKind.Subquery(select, name) };
+    }
+}
+
+/// A query built clause by clause: `DB.table("users").filter(col("votes").gt(100)).orderBy("name").limit(10)`.
+/// Laravel for Rust's `Builder`. Each clause takes the query and returns it changed; the methods that run a query
+/// borrow it, so one query can count its rows and then fetch them.
+public struct Builder {
+    query: Select;
+
+    fn intoSelect(this) -> Select => this.query;
+
+    /// Replaces the selected columns. A name may have an alias: `"users.name as author"`.
+    public fn select(this, names: Slice<StringView>) -> Builder {
+        var me = this;
+        me.query.columns.clear();
+        for (name in names) {
+            me.query.isFailed = me.query.columns.push(name.intoSelection()).isErr() || me.query.isFailed;
+        }
+        return me;
+    }
+
+    /// Adds a column: `addSelect(col("votes").sum().alias("total"))`. It replaces the `*` of a query that selects no
+    /// columns yet, except that a subquery's value is added to it.
+    public fn addSelect<S: IntoSelection>(this, column: S) -> Builder {
+        var me = this;
+        let selection = column.intoSelection();
+        let isSubquery = match (borrow selection.expr.kind) {
+            ExprKind.Subquery(_) => true,
+            _ => false,
+        };
+        if (isSubquery && me.query.columns.length == 0) {
+            match (allColumns(borrow me.query.source)) {
+                Ok(all) => { me.query.isFailed = me.query.columns.push(all).isErr() || me.query.isFailed; }
+                Err(_) => { me.query.isFailed = true; }
+            }
+        }
+        me.query.isFailed = me.query.columns.push(selection).isErr() || me.query.isFailed;
+        return me;
+    }
+
+    /// Selects this query's single value under a name, as a column of an outer query.
+    public fn alias(this, name: StringView) -> Selection => this.intoExpr().alias(name);
+
+    /// Orders an outer query by this query's single value, smallest first.
+    public fn asc(this) -> Order => this.intoExpr().asc();
+
+    /// Orders an outer query by this query's single value, largest first.
+    public fn desc(this) -> Order => this.intoExpr().desc();
+
+    /// Returns only distinct rows.
+    public fn distinct(this) -> Builder {
+        var me = this;
+        me.query.isDistinct = true;
+        return me;
+    }
+
+    /// Joins `source`, keeping only the rows that match `on`.
+    public fn join<S: IntoSource>(this, source: S, on: Condition) -> Builder =>
+        this.joined(source.intoSource(), JoinKind.Inner, on);
+
+    /// Joins `source`, keeping every row of the query.
+    public fn leftJoin<S: IntoSource>(this, source: S, on: Condition) -> Builder =>
+        this.joined(source.intoSource(), JoinKind.Left, on);
+
+    /// Joins `source`, keeping every row of `source`.
+    public fn rightJoin<S: IntoSource>(this, source: S, on: Condition) -> Builder =>
+        this.joined(source.intoSource(), JoinKind.Right, on);
+
+    /// Pairs every row of the query with every row of `source`.
+    public fn crossJoin<S: IntoSource>(this, source: S) -> Builder =>
+        this.joined(source.intoSource(), JoinKind.Cross, Condition.always());
+
+    fn joined(this, source: Source, kind: JoinKind, on: Condition) -> Builder {
+        var me = this;
+        me.query.isFailed = me.query.joins.push(Join { source: source, kind: kind, on: on }).isErr() ||
+            me.query.isFailed;
+        return me;
+    }
+
+    /// Keeps the rows that meet `condition`, besides the conditions of earlier calls. An `or` inside one call never
+    /// regroups another's.
+    public fn filter<C: IntoCondition>(this, condition: C) -> Builder {
+        var me = this;
+        me.query.isFailed = me.query.filters.push(condition.intoCondition()).isErr() || me.query.isFailed;
+        return me;
+    }
+
+    /// `filter`, when there is a condition.
+    public fn filterSome(this, condition: Condition?) -> Builder => match (condition) {
+        Some(c) => this.filter(c),
+        null => this,
+    };
+
+    /// Groups the rows by columns.
+    public fn groupBy(this, names: Slice<StringView>) -> Builder {
+        var me = this;
+        for (name in names) {
+            me.query.isFailed = me.query.groups.push(col(name)).isErr() || me.query.isFailed;
+        }
+        return me;
+    }
+
+    /// Groups the rows by an expression, besides the columns of earlier calls.
+    public fn groupByExpr<C: IntoColumn>(this, column: C) -> Builder {
+        var me = this;
+        me.query.isFailed = me.query.groups.push(column.intoColumn()).isErr() || me.query.isFailed;
+        return me;
+    }
+
+    /// Keeps the groups that meet `condition`: `having(col("*").count().gt(10))`.
+    public fn having<C: IntoCondition>(this, condition: C) -> Builder {
+        var me = this;
+        me.query.isFailed = me.query.havings.push(condition.intoCondition()).isErr() || me.query.isFailed;
+        return me;
+    }
+
+    /// Orders the rows, after the orderings of earlier calls: by a name, or by `col("created_at").desc()`.
+    public fn orderBy<O: IntoOrder>(this, order: O) -> Builder {
+        var me = this;
+        me.query.isFailed = me.query.orders.push(order.intoOrder()).isErr() || me.query.isFailed;
+        return me;
+    }
+
+    /// Orders the rows by `column`, newest first.
+    public fn latest<C: IntoColumn>(this, column: C) -> Builder => this.orderBy(column.intoColumn().desc());
+
+    /// Orders the rows by `column`, oldest first.
+    public fn oldest<C: IntoColumn>(this, column: C) -> Builder => this.orderBy(column.intoColumn().asc());
+
+    /// Orders the rows by the position of their `column` in `values`, the rest last. An empty list adds no ordering.
+    public fn inOrderOf<C: IntoColumn, T: IntoExpr + Copy>(this, column: C, values: Slice<T>) -> Builder {
+        if (values.length == 0) {
+            return this;
+        }
+        var me = this;
+        let items = expressions(values) ?? {
+            me.query.isFailed = true;
+            return me;
+        };
+        let boxed = Box.create(column.intoColumn()).ok() ?? {
+            me.query.isFailed = true;
+            return me;
+        };
+        return me.orderBy(Expr.of(ExprKind.Position(boxed, items)));
+    }
+
+    /// Removes every ordering.
+    public fn unordered(this) -> Builder {
+        var me = this;
+        me.query.orders.clear();
+        return me;
+    }
+
+    /// Returns at most `count` rows.
+    public fn limit(this, count: u64) -> Builder {
+        var me = this;
+        me.query.maxRows = Some(count);
+        return me;
+    }
+
+    /// Skips the first `count` rows.
+    public fn offset(this, count: u64) -> Builder {
+        var me = this;
+        me.query.skipRows = Some(count);
+        return me;
+    }
+
+    /// Page `page` of `perPage` rows. Pages start at 1, and page 0 is page 1.
+    public fn forPage(this, page: u64, perPage: u64) -> Builder {
+        let before = if (page > 1) page - 1 else 0;
+        return this.offset(before.saturatingMul(perPage)).limit(perPage);
+    }
+
+    /// Locks the rows for update until the transaction ends. SQLite has no row locks, so it leaves this out.
+    public fn lockForUpdate(this) -> Builder => this.locked(LockStrength.Update, LockWait.Block);
+
+    /// Locks the rows against writes by other transactions until this one ends. SQLite leaves this out.
+    public fn sharedLock(this) -> Builder => this.locked(LockStrength.Share, LockWait.Block);
+
+    /// Leaves out the rows another transaction has locked. Without a lock yet, it locks for update.
+    public fn skipLocked(this) -> Builder {
+        let strength = this.lockStrength();
+        return this.locked(strength, LockWait.SkipLocked);
+    }
+
+    /// Fails at once when another transaction has locked a row. Without a lock yet, it locks for update.
+    public fn noWait(this) -> Builder {
+        let strength = this.lockStrength();
+        return this.locked(strength, LockWait.Fail);
+    }
+
+    fn lockStrength(borrow this) -> LockStrength => match (borrow this.query.rowLock) {
+        Some(l) => l.strength,
+        null => LockStrength.Update,
+    };
+
+    fn locked(this, strength: LockStrength, wait: LockWait) -> Builder {
+        var me = this;
+        me.query.rowLock = Some(RowLock { strength: strength, wait: wait });
+        return me;
+    }
+
+    /// Applies `clauses`, such as a reusable scope function.
+    public fn scope(this, clauses: fn(Builder) -> Builder) -> Builder => clauses(this);
+
+    /// Applies `clauses` when `condition` holds.
+    public fn when(this, condition: bool, clauses: fn(Builder) -> Builder) -> Builder {
+        if (condition) {
+            return clauses(this);
+        }
+        return this;
+    }
+
+    /// The rows of this query and of `other`, without duplicates. Each keeps its own ordering and limit; clauses added
+    /// to the union apply to all the rows. Laravel for Rust's `db::union`.
+    public fn union(this, other: Builder) -> Builder => this.combined(other, false);
+
+    /// The rows of this query and of `other`, duplicates too.
+    public fn unionAll(this, other: Builder) -> Builder => this.combined(other, true);
+
+    fn combined(this, other: Builder, all: bool) -> Builder {
+        var members = Vector<Select>.create();
+        var me = this.query;
+        // A union with nothing added to it takes another member, as `db::union([a, b, c])` does.
+        let extends = match (borrow me.source.kind) {
+            SourceKind.Union(_, keeps) =>
+                keeps == all && me.onlyReads() &&
+                    me.orders.length == 0 && me.maxRows.isNull() && me.skipRows.isNull() &&
+                    me.rowLock.isNull(),
+            _ => false,
+        };
+        if (extends) {
+            match (borrow mut me.source.kind) {
+                SourceKind.Union(queries, _) => {
+                    if (queries.push(other.query).isErr()) {
+                        me.isFailed = true;
+                    }
+                }
+                _ => {}
+            }
+            return Builder { query: me };
+        }
+        let pushed = members.push(me).isOk() && members.push(other.query).isOk();
+        var union = Select.create(Source { kind: SourceKind.Union(members, all) });
+        union.isFailed = !pushed;
+        return Builder { query: union };
+    }
+
+    // ---- Reading
+
+    /// The query's SQL on `driver`, with its values in the order of their placeholders.
+    public fn toSql(borrow this, driver: Driver) -> Result<Sql, DbError> {
+        var compiler = Compiler.create(driver);
+        compiler.select(borrow this.query, Shape.Plain)?;
+        return Ok(compiler.finish());
+    }
+
+    /// The rows. Laravel for Rust's `get`.
+    public async fn get(borrow this, db: borrow mut Connection) -> Result<Rows, DbError> =>
+        await this.read(db, Shape.Plain);
+
+    /// The first row; `Rows` is empty when there is none. Laravel for Rust's `first`.
+    public async fn first(borrow this, db: borrow mut Connection) -> Result<Rows, DbError> =>
+        await this.read(db, Shape.Limited(1));
+
+    /// The row whose `id` is `id`; `Rows` is empty when there is none. Laravel for Rust's `find`.
+    public async fn find<T: IntoExpr>(borrow this, db: borrow mut Connection, id: T) -> Result<Rows, DbError> {
+        let key = col("id").eq(id);
+        var compiler = Compiler.create(db.driver());
+        compiler.select(borrow this.query, Shape.Matching(borrow key))?;
+        let sql = compiler.finish();
+        return await db.selectCompiled(borrow sql);
+    }
+
+    /// The only row: an error when there is none, or more than one. Laravel for Rust's `sole`.
+    public async fn sole(borrow this, db: borrow mut Connection) -> Result<Rows, DbError> {
+        let rows = await this.read(db, Shape.Limited(2))?;
+        if (rows.count() == 0) {
+            return Err(DbError.create("No query results."));
+        }
+        if (rows.count() > 1) {
+            return Err(DbError.create("several records match the query"));
+        }
+        return Ok(rows);
+    }
+
+    /// The first row's `column`; null when there is no row. Laravel for Rust's `value`.
+    public async fn value(borrow this, db: borrow mut Connection, column: StringView) -> Result<Value?, DbError> {
+        var values = await this.plucked(db, column, Some(1))?;
+        if (values.length == 0) {
+            return Ok(null);
+        }
+        return Ok(Some(values.swapRemove(0)));
+    }
+
+    /// Every row's `column`, which may be one the query selects under an alias. Laravel for Rust's `pluck`.
+    public async fn pluck(
+        borrow this,
+        db: borrow mut Connection,
+        column: StringView,
+    ) -> Result<Vector<Value>, DbError> => await this.plucked(db, column, null);
+
+    async fn plucked(
+        borrow this,
+        db: borrow mut Connection,
+        column: StringView,
+        most: u64?,
+    ) -> Result<Vector<Value>, DbError> {
+        // A column the query selects keeps its own expression, and the others stay for `having` and `order by`.
+        var index: usize? = null;
+        for (i in 0..this.query.columns.length) {
+            match (this.query.columns[i].outputName()) {
+                Some(name) => {
+                    if (index.isNull() && name == column) {
+                        index = Some(i);
+                    }
+                }
+                null => {}
+            }
+        }
+        let wanted = column.intoSelection();
+        var compiler = Compiler.create(db.driver());
+        if (index.isSome()) {
+            match (most) {
+                Some(n) => { compiler.select(borrow this.query, Shape.Limited(n))?; }
+                null => { compiler.select(borrow this.query, Shape.Plain)?; }
+            }
+        } else {
+            compiler.select(borrow this.query, Shape.Column(borrow wanted, most))?;
+        }
+        let sql = compiler.finish();
+        var rows = await db.selectCompiled(borrow sql)?;
+        return rows.takeColumn(if (index.isSome()) Some(column) else null).mapErr(allocFailed);
+    }
+
+    /// Whether the query returns a row. Laravel for Rust's `exists`.
+    public async fn exists(borrow this, db: borrow mut Connection) -> Result<bool, DbError> {
+        var compiler = Compiler.create(db.driver());
+        compiler.existsQuery(borrow this.query, null)?;
+        let sql = compiler.finish();
+        let rows = await db.selectCompiled(borrow sql)?;
+        return Ok(rows.count() > 0 && (rows.at(0, 0).integer() ?? 0) != 0);
+    }
+
+    /// How many rows the query returns. Laravel for Rust's `count`.
+    public async fn count(borrow this, db: borrow mut Connection) -> Result<u64, DbError> {
+        let value = await this.aggregated(db, Aggregate.Count, col("*"))?;
+        let n = match (borrow value) {
+            Some(v) => v.integer() ?? 0,
+            null => 0,
+        };
+        return Ok(truncate<u64>(n.max(0)));
+    }
+
+    /// The smallest `column`; null when there are no rows. Laravel for Rust's `min`.
+    public async fn min<C: IntoColumn>(borrow this, db: borrow mut Connection, column: C) -> Result<Value?, DbError> =>
+        await this.aggregated(db, Aggregate.Min, column.intoColumn());
+
+    /// The largest `column`; null when there are no rows. Laravel for Rust's `max`.
+    public async fn max<C: IntoColumn>(borrow this, db: borrow mut Connection, column: C) -> Result<Value?, DbError> =>
+        await this.aggregated(db, Aggregate.Max, column.intoColumn());
+
+    /// The sum of `column`; null when there are no rows. PostgreSQL sums a `bigint` as a decimal, which comes as text
+    /// that `integer()` reads. Laravel for Rust's `sum`.
+    public async fn sum<C: IntoColumn>(borrow this, db: borrow mut Connection, column: C) -> Result<Value?, DbError> =>
+        await this.aggregated(db, Aggregate.Sum, column.intoColumn());
+
+    /// The average of `column`; null when there are no rows. Laravel for Rust's `avg`.
+    public async fn avg<C: IntoColumn>(borrow this, db: borrow mut Connection, column: C) -> Result<f64?, DbError> {
+        let value = await this.aggregated(db, Aggregate.Avg, column.intoColumn())?;
+        return Ok(
+            match (borrow value) {
+                Some(v) => match (v) {
+                    Value.Real(x) => Some(x),
+                    _ => null,
+                },
+                null => null,
+            },
+        );
+    }
+
+    async fn aggregated(
+        borrow this,
+        db: borrow mut Connection,
+        aggregate: Aggregate,
+        column: Expr,
+    ) -> Result<Value?, DbError> {
+        if (aggregate != Aggregate.Count && this.query.groups.length > 0) {
+            let name = aggregate.name();
+            return Err(
+                errorOf(
+                    String.format(
+                        $"`{name}` can't aggregate a grouped query; select the aggregate and `get` each group instead",
+                    ),
+                ),
+            );
+        }
+        var compiler = Compiler.create(db.driver());
+        compiler.aggregate(borrow this.query, aggregate, borrow column)?;
+        let sql = compiler.finish();
+        var rows = await db.selectCompiled(borrow sql)?;
+        var values = rows.takeColumn(null).mapErr(allocFailed)?;
+        if (values.length == 0) {
+            return Ok(null);
+        }
+        let value = values.swapRemove(0);
+        if (value.isNull()) {
+            return Ok(null);
+        }
+        return Ok(Some(value));
+    }
+
+    async fn read<region s>(
+        borrow this,
+        db: borrow mut Connection,
+        shape: Shape<s>,
+    ) -> Result<Rows, DbError> {
+        var compiler = Compiler.create(db.driver());
+        compiler.select(borrow this.query, shape)?;
+        let sql = compiler.finish();
+        return await db.selectCompiled(borrow sql);
+    }
+
+    // ---- Writing
+
+    /// Inserts a row, and returns how many were inserted. Laravel for Rust's `insert`.
+    public async fn insert(borrow this, db: borrow mut Connection, row: Values) -> Result<u64, DbError> {
+        let rows = oneRow(row)?;
+        return await this.insertAll(db, rows);
+    }
+
+    /// Inserts several rows, which must have the same columns. No rows insert nothing.
+    public async fn insertAll(borrow this, db: borrow mut Connection, rows: Vector<Values>) -> Result<u64, DbError> {
+        if (rows.length == 0) {
+            return Ok(0);
+        }
+        var compiler = Compiler.create(db.driver());
+        compiler.insert(borrow this.query.source, rows.view(), false)?;
+        let sql = compiler.finish();
+        return await db.statementCompiled(borrow sql);
+    }
+
+    /// Inserts the rows that break no unique index, and returns how many. Laravel for Rust's `insert_or_ignore`.
+    public async fn insertOrIgnore(
+        borrow this,
+        db: borrow mut Connection,
+        rows: Vector<Values>,
+    ) -> Result<u64, DbError> {
+        if (rows.length == 0) {
+            return Ok(0);
+        }
+        var compiler = Compiler.create(db.driver());
+        compiler.insert(borrow this.query.source, rows.view(), true)?;
+        compiler.ignoreConflicts()?;
+        let sql = compiler.finish();
+        return await db.statementCompiled(borrow sql);
+    }
+
+    /// Inserts a row and returns the integer the database gave its `column`. Laravel for Rust's `insert_get_id`.
+    public async fn insertGetId(
+        borrow this,
+        db: borrow mut Connection,
+        row: Values,
+        column: StringView,
+    ) -> Result<i64, DbError> {
+        let rows = oneRow(row)?;
+        var compiler = Compiler.create(db.driver());
+        compiler.insert(borrow this.query.source, rows.view(), false)?;
+        compiler.returning(column)?;
+        let sql = compiler.finish();
+        let returned = await db.selectCompiled(borrow sql)?;
+        if (returned.count() > 0) {
+            match (returned.at(0, 0).integer()) {
+                Some(id) => { return Ok(id); }
+                null => {}
+            }
+        }
+        return Err(errorOf(String.format($"the insert didn't return `{column}`")));
+    }
+
+    /// Inserts rows, and for one whose `uniqueBy` columns are taken, sets `updates` on the row that has them. The
+    /// `uniqueBy` columns need a unique index. Laravel for Rust's `upsert`.
+    public async fn upsert(
+        borrow this,
+        db: borrow mut Connection,
+        rows: Vector<Values>,
+        uniqueBy: Slice<StringView>,
+        updates: Values,
+    ) -> Result<u64, DbError> {
+        if (rows.length == 0) {
+            return Ok(0);
+        }
+        var compiler = Compiler.create(db.driver());
+        compiler.insert(borrow this.query.source, rows.view(), false)?;
+        compiler.updateConflicts(uniqueBy, borrow updates)?;
+        let sql = compiler.finish();
+        return await db.statementCompiled(borrow sql);
+    }
+
+    /// `upsert` that copies `columns` from the row that would have been inserted: `upsertColumns(db, rows,
+    /// ["email"][..], ["votes"][..])`.
+    public async fn upsertColumns(
+        borrow this,
+        db: borrow mut Connection,
+        rows: Vector<Values>,
+        uniqueBy: Slice<StringView>,
+        columns: Slice<StringView>,
+    ) -> Result<u64, DbError> {
+        var updates = Values.create();
+        for (c in columns) {
+            updates = updates.set(c, Expr.excluded(c));
+        }
+        return await this.upsert(db, rows, uniqueBy, updates);
+    }
+
+    /// Inserts the rows `query` returns into `columns`; no columns means the table's, in order. Laravel for Rust's
+    /// `insert_using`.
+    public async fn insertUsing(
+        borrow this,
+        db: borrow mut Connection,
+        columns: Slice<StringView>,
+        query: Builder,
+    ) -> Result<u64, DbError> {
+        var compiler = Compiler.create(db.driver());
+        compiler.insertSelect(borrow this.query.source, columns, borrow query.query)?;
+        let sql = compiler.finish();
+        return await db.statementCompiled(borrow sql);
+    }
+
+    /// Changes the rows the query matches, and returns how many. Laravel for Rust's `update`.
+    public async fn update(borrow this, db: borrow mut Connection, values: Values) -> Result<u64, DbError> {
+        var compiler = Compiler.create(db.driver());
+        compiler.update(borrow this.query, borrow values, null)?;
+        let sql = compiler.finish();
+        return await db.statementCompiled(borrow sql);
+    }
+
+    /// Adds `amount` to `column` of the rows the query matches. Laravel for Rust's `increment`.
+    public async fn increment<T: IntoExpr>(
+        borrow this,
+        db: borrow mut Connection,
+        column: StringView,
+        amount: T,
+    ) -> Result<u64, DbError> =>
+        await this.update(db, Values.create().set(column, col(column).plus(amount)));
+
+    /// Subtracts `amount` from `column` of the rows the query matches. Laravel for Rust's `decrement`.
+    public async fn decrement<T: IntoExpr>(
+        borrow this,
+        db: borrow mut Connection,
+        column: StringView,
+        amount: T,
+    ) -> Result<u64, DbError> =>
+        await this.update(db, Values.create().set(column, col(column).minus(amount)));
+
+    /// Updates the rows whose columns equal `attributes` with `values`, or inserts a row with both when there are
+    /// none. Laravel for Rust's `update_or_insert`.
+    public async fn updateOrInsert(
+        borrow this,
+        db: borrow mut Connection,
+        attributes: Values,
+        values: Values,
+    ) -> Result<void, DbError> {
+        var search = Compiler.create(db.driver());
+        search.existsQuery(borrow this.query, Some(borrow attributes))?;
+        let searchSql = search.finish();
+        let found = await db.selectCompiled(borrow searchSql)?;
+        var compiler = Compiler.create(db.driver());
+        if (found.count() > 0 && (found.at(0, 0).integer() ?? 0) != 0) {
+            if (values.isEmpty()) {
+                return Ok();
+            }
+            compiler.update(borrow this.query, borrow values, Some(borrow attributes))?;
+            let sql = compiler.finish();
+            let _ = await db.statementCompiled(borrow sql)?;
+            return Ok();
+        }
+        let rows = oneRow(merged(attributes, values)?)?;
+        compiler.insert(borrow this.query.source, rows.view(), false)?;
+        let sql = compiler.finish();
+        let _ = await db.statementCompiled(borrow sql)?;
+        return Ok();
+    }
+
+    /// Deletes the rows the query matches, and returns how many. Laravel for Rust's `delete`.
+    public async fn delete(borrow this, db: borrow mut Connection) -> Result<u64, DbError> {
+        var compiler = Compiler.create(db.driver());
+        compiler.delete(borrow this.query)?;
+        let sql = compiler.finish();
+        return await db.statementCompiled(borrow sql);
+    }
+}
+
+/// `*`, as the columns of `source` when it has a name.
+fn allColumns(source: borrow Source) -> Result<Selection, AllocError> {
+    var name = String.create();
+    match (borrow source.kind) {
+        SourceKind.Table(table, alias) => {
+            match (alias) {
+                Some(a) => { name.append(a.view())?; }
+                null => { table.display(mut name)?; }
+            }
+            name.append(".")?;
+        }
+        SourceKind.Subquery(_, alias) => {
+            name.append(alias.view())?;
+            name.append(".")?;
+        }
+        _ => {}
+    }
+    name.append("*")?;
+    return Ok(col(name.view()).intoSelection());
+}
+
+fn oneRow(row: Values) -> Result<Vector<Values>, DbError> {
+    var rows = Vector<Values>.create();
+    rows.push(row).mapErr(allocFailed)?;
+    return Ok(rows);
+}
+
+/// `first` with the columns of `second` set on it.
+fn merged(first: Values, second: Values) -> Result<Values, DbError> {
+    var all = first;
+    var more = second;
+    all.isFailed = all.isFailed || more.isFailed;
+    for (entry in more.entries.drain()) {
+        match (all.find(borrow entry.target)) {
+            Some(i) => { all.entries[i].value = entry.value; }
+            null => { all.entries.push(entry).mapErr(allocFailed)?; }
+        }
+    }
+    return Ok(all);
+}
+
+/// The error `text` says, or that memory ran out formatting it.
+fn errorOf(text: Result<String, AllocError>) -> DbError => match (text) {
+    Ok(s) => DbError.create(s.view()),
+    Err(_) => DbError.outOfMemory(),
+};
