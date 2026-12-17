@@ -1,0 +1,712 @@
+// What a route gets around its handler: the request's cookies and, in the `web` group, its session. They are bound to
+// the task that serves the request (`CookieJar.current()`, `Session.current()`), and saved just before the response's
+// head is sent. Laravel for Rust's `EncryptCookies` and `StartSession`.
+import web_http;
+import json;
+import httpserver.Context;
+import httpserver.Flow;
+import httpserver.Handler;
+import httpserver.Middleware;
+
+/// The largest cookie that browsers keep, its name and value.
+const BROWSER_COOKIE_LIMIT: usize = 4096;
+
+/// The characters of a `User-Agent` that a session keeps.
+const USER_AGENT_LENGTH: usize = 500;
+
+/// The request the running task serves.
+static WEB_REQUEST: TaskLocal<WebRequest> = TaskLocal<WebRequest>.create();
+
+/// The application's time: the system's, or one that a test froze.
+struct AppClock {
+    frozen: AtomicU32;
+    /// Nanoseconds since 1970 while `frozen` is 1, a negative number's bits for a time before.
+    nanos: AtomicU64;
+
+    fn create() -> AppClock => AppClock { frozen: AtomicU32.create(0), nanos: AtomicU64.create(0) };
+
+    fn isFrozen(borrow this) -> bool => this.frozen.load() != 0;
+
+    fn freeze(borrow this, at: UnixTime) {
+        this.nanos.store(truncate<u64>(at.seconds * 1000000000 + at.nanoseconds as i64));
+        this.frozen.store(1);
+    }
+
+    fn release(borrow this) => this.frozen.store(0);
+
+    fn now(borrow this) -> UnixTime {
+        if (!this.isFrozen()) {
+            return Clock.now();
+        }
+        let nanos = truncate<i64>(this.nanos.load());
+        var seconds = nanos / 1000000000;
+        var rest = nanos % 1000000000;
+        if (rest < 0) {
+            rest += 1000000000;
+            seconds -= 1;
+        }
+        return UnixTime { seconds: seconds, nanoseconds: truncate<u32>(rest) };
+    }
+}
+
+/// Where the sessions are.
+enum SessionBackend {
+    /// In their encrypted cookies.
+    Cookie,
+    Store(Box<dyn SessionStore + Send + Share>),
+    /// The driver can't be used, for this reason.
+    Unusable(String),
+}
+
+/// A store that `withSessionStore` registered.
+struct NamedSessionStore {
+    name: String;
+    store: Box<dyn SessionStore + Send + Share>;
+}
+
+/// What requests need to start and save sessions and cookies: made once, from the configuration.
+struct WebServices {
+    backend: SessionBackend;
+    /// The session cookie with its attributes.
+    cookieName: String;
+    lifetimeSeconds: u64;
+    expireOnClose: bool;
+    encryptPayloads: bool;
+    httpOnly: bool;
+    lotteryWins: u32;
+    lotteryOutOf: u32;
+    defaults: CookieDefaults;
+    encrypter: Result<Encrypter, KeyError>;
+    /// The cookies of the `web` group that aren't encrypted.
+    plainCookies: Vector<String>;
+    /// Whether a session too large for its cookie fails the request, and isn't only reported: in debug and tests.
+    strict: bool;
+    clock: Arc<AppClock>;
+
+    fn create(
+        config: borrow Config,
+        basePath: StringView,
+        stores: Vector<NamedSessionStore>,
+        plainCookies: Vector<String>,
+        clock: Arc<AppClock>,
+    ) -> Result<WebServices, AllocError> {
+        let session = borrow config.session;
+        let backend = sessionBackend(config, basePath, stores)?;
+        return Ok(WebServices {
+            backend: backend,
+            cookieName: String.from(session.cookie.view())?,
+            lifetimeSeconds: session.lifetimeSeconds,
+            expireOnClose: session.expireOnClose,
+            encryptPayloads: session.encrypt,
+            httpOnly: session.httpOnly,
+            lotteryWins: session.lotteryWins,
+            lotteryOutOf: session.lotteryOutOf,
+            defaults: CookieDefaults {
+                path: String.from(session.path.view())?,
+                domain: copiedText(borrow session.domain)?,
+                secure: session.secure ?? config.app.url.view().startsWith("https://"),
+                sameSite: session.sameSite,
+            },
+            encrypter: Encrypter.fromConfig(borrow config.app),
+            plainCookies: plainCookies,
+            strict: config.app.debug || config.app.env == AppEnvironment.Testing,
+            clock: clock,
+        });
+    }
+
+    /// Why the application can't start, if its session configuration is wrong.
+    fn problem(borrow this) -> StringView? => match (borrow this.backend) {
+        SessionBackend.Unusable(reason) => Some(reason.view()),
+        _ => null,
+    };
+
+    fn encrypts(borrow this, cookie: StringView) -> bool {
+        for (i in 0..this.plainCookies.length) {
+            if (this.plainCookies[i].view() == cookie) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn key(borrow this) -> borrow(this) Encrypter? {
+        match (borrow this.encrypter) {
+            Ok(e) => { return Some(e); }
+            Err(_) => { return null; }
+        }
+    }
+
+    /// Why there is no `key`.
+    fn keyError(borrow this) -> SessionError => match (borrow this.encrypter) {
+        Err(e) => sessionFailure(e.message()),
+        Ok(_) => SessionError.outOfMemory(),
+    };
+
+    /// The browser's session, or a new one.
+    async fn start(borrow this, incoming: String?) -> Result<Session, SessionError> {
+        let cookie = match (incoming) {
+            Some(c) => c,
+            null => String.create(),
+        };
+        match (borrow this.backend) {
+            SessionBackend.Cookie => {
+                if (!this.encrypts(this.cookieName.view())) {
+                    let name = this.cookieName.view();
+                    return Err(sessionFailure(String.format(
+                        $"the `cookie` session driver requires the `{name}` cookie to be encrypted: remove it from `withPlainCookies`",
+                    )));
+                }
+                return sessionFromCookie(cookie.view(), this.clock.get().now());
+            }
+            SessionBackend.Store(store) => {
+                if (isSessionId(cookie.view())) {
+                    match (await store.read(cookie.view(), this.lifetimeSeconds, this.clock.get().now())?) {
+                        Some(payload) => {
+                            return Session.start(cookie, this.decode(payload.view())?, SessionWrite.Existing);
+                        }
+                        null => {}
+                    }
+                }
+                return Session.start(randomText(SESSION_ID_LENGTH)?, JsonObject.create(), SessionWrite.New);
+            }
+            SessionBackend.Unusable(reason) => { return Err(SessionError.create(reason.view())); }
+        }
+    }
+
+    /// A stored payload's values; none when it can't be read, as when the key changed.
+    fn decode(borrow this, payload: StringView) -> Result<JsonObject, SessionError> {
+        var text = String.from(payload).mapErr(sessionMemory)?;
+        if (this.encryptPayloads) {
+            let encrypter = this.key() ?? { return Err(this.keyError()); };
+            match (encrypter.decryptString(payload)) {
+                Ok(decrypted) => { text = decrypted; }
+                Err(DecryptError.OutOfMemory) => { return Err(SessionError.outOfMemory()); }
+                Err(_) => { return Ok(JsonObject.create()); }
+            }
+        }
+        match (Json.parse(text.view().bytes())) {
+            Ok(JsonValue.Object(values)) => { return Ok(values); }
+            _ => { return Ok(JsonObject.create()); }
+        }
+    }
+
+    /// Keeps the session. The `Set-Cookie` field's value for it; null when browsers would ignore it.
+    async fn save(borrow this, saved: SavedSession, identity: SessionIdentity) -> Result<String?, SessionError> {
+        let name = this.cookieName.view();
+        match (borrow this.backend) {
+            SessionBackend.Cookie => {
+                let now = this.clock.get().now().seconds;
+                let expires = (if (now > 0) truncate<u64>(now) else 0) + this.lifetimeSeconds;
+                let payload = cookiePayload(saved, expires)?;
+                let encrypter = this.key() ?? { return Err(this.keyError()); };
+                let encrypted = encryptedCookie(encrypter, name, payload.view())?;
+                if (!await this.fitsBrowsers(encrypted.view())?) {
+                    return Ok(null);
+                }
+                return Ok(Some(this.sessionCookie(encrypted.view())?));
+            }
+            SessionBackend.Store(store) => {
+                let now = this.clock.get().now();
+                match (borrow saved.destroy) {
+                    Some(old) => { await store.destroy(old.view())?; }
+                    null => {}
+                }
+                var who = identity;
+                match (dotGet(borrow saved.attributes, USER_ID_KEY)) {
+                    Some(id) => {
+                        if (!id.isNull()) {
+                            who.user = Some(id.clone().mapErr(sessionMemory)?);
+                        }
+                    }
+                    null => {}
+                }
+                let id = saved.id.view();
+                let payload = this.encode(borrow saved.attributes)?;
+                await store.write(id, payload.view(), who, saved.write, now)?;
+                match (borrow saved.destroyOthers) {
+                    Some(user) => {
+                        // Their password's fingerprint signs the other sessions out already, so they may stay.
+                        match (await store.destroyOthers(user, id)) {
+                            Ok() => {}
+                            Err(e) => { await report("destroying the user's other sessions failed", e.message()); }
+                        }
+                    }
+                    null => {}
+                }
+                if (this.lotteryOutOf > 0 &&
+                    (Random.below(
+                        this.lotteryOutOf as u64,
+                    ).ok() ?? this.lotteryWins as u64) < this.lotteryWins as u64) {
+                    match (await store.collectGarbage(this.lifetimeSeconds, now)) {
+                        Ok() => {}
+                        Err(e) => { await report("cleaning up expired sessions failed", e.message()); }
+                    }
+                }
+                if (this.encrypts(name)) {
+                    let encrypter = this.key() ?? { return Err(this.keyError()); };
+                    let encrypted = encryptedCookie(encrypter, name, id)?;
+                    return Ok(Some(this.sessionCookie(encrypted.view())?));
+                }
+                return Ok(Some(this.sessionCookie(id)?));
+            }
+            SessionBackend.Unusable(reason) => { return Err(SessionError.create(reason.view())); }
+        }
+    }
+
+    fn encode(borrow this, values: borrow JsonObject) -> Result<String, SessionError> {
+        let json = sessionJson(values)?;
+        if (this.encryptPayloads) {
+            let encrypter = this.key() ?? { return Err(this.keyError()); };
+            return encrypter.encryptString(json.view()).mapErr((e) => SessionError.create(e.message()));
+        }
+        return Ok(json);
+    }
+
+    /// The session cookie, whose value is already encrypted.
+    fn sessionCookie(borrow this, value: StringView) -> Result<String, SessionError> {
+        let name = this.cookieName.view();
+        var cookie = Cookie.create(name, "").httpOnly(this.httpOnly);
+        if (!this.expireOnClose) {
+            cookie = cookie.maxAge(this.lifetimeSeconds);
+        }
+        return cookieHeader(cookie.withDefaults(borrow this.defaults).mapErr(sessionMemory)?, value);
+    }
+
+    /// Whether browsers keep a session cookie with this value: if not, an error in debug and tests, else a report.
+    async fn fitsBrowsers(borrow this, value: StringView) -> Result<bool, SessionError> {
+        var sent = String.create();
+        encodeCookieText(mut sent, this.cookieName.view()).mapErr(sessionMemory)?;
+        sent.append("=").mapErr(sessionMemory)?;
+        encodeCookieText(mut sent, value).mapErr(sessionMemory)?;
+        let size = sent.length;
+        if (size <= BROWSER_COOKIE_LIMIT) {
+            return Ok(true);
+        }
+        let error = sessionFailure(String.format(
+            $"the encrypted session cookie is {size} bytes, and browsers ignore cookies over {BROWSER_COOKIE_LIMIT} bytes, so they won't keep this session: store less in it, or choose another session driver",
+        ));
+        if (this.strict) {
+            return Err(error);
+        }
+        await report("a session won't be kept", error.message());
+        return Ok(false);
+    }
+}
+
+/// The configured driver's sessions: an application's own store first, also under a built-in name.
+fn sessionBackend(
+    config: borrow Config,
+    basePath: StringView,
+    stores: Vector<NamedSessionStore>,
+) -> Result<SessionBackend, AllocError> {
+    let session = borrow config.session;
+    let name = session.driverName.view();
+    var registered = stores;
+    while (true) {
+        let next = registered.pop() ?? { break; };
+        if (next.name.view().equalsIgnoreAsciiCase(name)) {
+            return Ok(SessionBackend.Store(next.store));
+        }
+    }
+    match (session.driver) {
+        SessionDriver.Cookie => { return Ok(SessionBackend.Cookie); }
+        SessionDriver.Memory => { return Ok(SessionBackend.Store(Box.create(MemorySessionStore.create()?)?)); }
+        SessionDriver.File => {
+            let files = session.files.view();
+            let directory = if (files.startsWith("/")) String.from(files)? else String.format($"{basePath}/{files}")?;
+            return Ok(SessionBackend.Store(Box.create(FileSessionStore {
+                directory: directory,
+                writes: AtomicU64.create(0),
+            })?));
+        }
+        SessionDriver.Database => {
+            let table = session.table.view();
+            if (!isIdentifierPath(table)) {
+                return Ok(SessionBackend.Unusable(String.format(
+                    $"the session table `{table}` must be letters, digits and underscores, optionally schema-qualified",
+                )?));
+            }
+            return Ok(SessionBackend.Store(Box.create(DatabaseSessionStore {
+                database: DatabaseManager.create(borrow config.database, basePath)?,
+                connection: copiedText(borrow session.connection)?,
+                table: String.from(table)?,
+            })?));
+        }
+        SessionDriver.Redis => {
+            return Ok(SessionBackend.Unusable(String.from("the `redis` session driver isn't ported yet")?));
+        }
+        SessionDriver.Custom => {
+            if (name == "array") {
+                return Ok(SessionBackend.Unusable(
+                    String.from("the session driver `array` isn't registered: the in-memory driver is `memory`")?,
+                ));
+            }
+            return Ok(SessionBackend.Unusable(String.format($"the session driver `{name}` isn't registered")?));
+        }
+    }
+}
+
+fn sessionFailure(text: Result<String, AllocError>) -> SessionError => match (text) {
+    Ok(t) => SessionError { text: t },
+    Err(_) => SessionError.outOfMemory(),
+};
+
+/// Writes what went wrong to the standard error, as the application's log does until logging is ported.
+async fn report(what: StringView, why: StringView) {
+    match (String.format($"{what}: {why}")) {
+        Ok(line) => { let _ = await AsyncConsole.writeErrorLine(line.view()); }
+        Err(_) => { let _ = await AsyncConsole.writeErrorLine(what); }
+    }
+}
+
+fn sessionJson(values: borrow JsonObject) -> Result<String, SessionError> {
+    var writer = JsonWriter.compact();
+    writer.beginObject().mapErr(unwritable)?;
+    for (i in 0..values.length()) {
+        writer.key(values.keyAt(i)).mapErr(unwritable)?;
+        writer.json(values.valueAt(i)).mapErr(unwritable)?;
+    }
+    writer.endObject().mapErr(unwritable)?;
+    let bytes = writer.finish().mapErr(unwritable)?;
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "").mapErr(sessionMemory);
+}
+
+fn unwritable(e: JsonWriteError) -> SessionError => SessionError.create(e.message());
+
+/// The cookie driver's payload: `{"id":...,"data":{...},"expires":...}`.
+fn cookiePayload(saved: SavedSession, expires: u64) -> Result<String, SessionError> {
+    var payload = JsonObject.create();
+    let _ = payload.insert("id", JsonValue.String(saved.id)).mapErr(sessionMemory)?;
+    let _ = payload.insert("data", JsonValue.Object(saved.attributes)).mapErr(sessionMemory)?;
+    let _ = payload.insert("expires", JsonValue.fromU64(expires)).mapErr(sessionMemory)?;
+    return sessionJson(borrow payload);
+}
+
+/// The session in a decrypted cookie; a new one when there is none or it has expired.
+fn sessionFromCookie(cookie: StringView, now: UnixTime) -> Result<Session, SessionError> {
+    var id = String.create();
+    var values = JsonObject.create();
+    match (Json.parse(cookie.bytes())) {
+        Ok(payload) => {
+            let expires = match (payload.get("expires")) {
+                Some(e) => e.asU64() ?? 0,
+                null => 0,
+            };
+            if (now.seconds < 0 || expires > truncate<u64>(now.seconds)) {
+                match (payload.get("data")) {
+                    Some(JsonValue.Object(data)) => {
+                        values = data.clone().mapErr(sessionMemory)?;
+                        match (payload.get("id")) {
+                            Some(given) => { id = String.from(given.asStr() ?? "").mapErr(sessionMemory)?; }
+                            null => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    if (!isSessionId(id.view())) {
+        id = randomText(SESSION_ID_LENGTH)?;
+    }
+    return Session.start(id, values, SessionWrite.New);
+}
+
+fn encryptedCookie(encrypter: borrow Encrypter, name: StringView, value: StringView) -> Result<String, SessionError> =>
+    encrypter.encryptCookie(name, value).mapErr((e) => SessionError.create(e.message()));
+
+fn cookieHeader(cookie: borrow Cookie, value: StringView) -> Result<String, SessionError> {
+    match (cookie.header(value)) {
+        Ok(header) => { return Ok(header); }
+        Err(CookieError.OutOfMemory) => { return Err(SessionError.outOfMemory()); }
+        Err(CookieError.Invalid) => {
+            let name = cookie.name();
+            return Err(sessionFailure(String.format($"the `{name}` cookie isn't a valid header")));
+        }
+    }
+}
+
+/// A request being served: its cookies, and in the `web` group its session.
+struct WebRequest {
+    services: Arc<WebServices>;
+    jar: CookieJar;
+    /// Whether the route is in the `web` group, whose cookies are encrypted.
+    encrypted: bool;
+    session: Session?;
+    identity: SessionIdentity;
+    /// The URL the next request has as the previous page, when this one shows a page.
+    url: String?;
+    /// 1 once the session is saved and the cookies are taken for the response's head.
+    finished: AtomicU32;
+
+    fn sessionHandle(borrow this) -> Session? => match (borrow this.session) {
+        Some(s) => Some(s.clone()),
+        null => null,
+    };
+
+    /// Reads the request's cookies and starts its session.
+    async fn begin(
+        services: Arc<WebServices>,
+        peer: SocketAddress?,
+        request: borrow Request,
+        web: bool,
+    ) -> Result<WebRequest, SessionError> {
+        let with = services.clone();
+        let settings = with.get();
+        var sent = sentCookies(request).mapErr(sessionMemory)?;
+        var session: Session? = null;
+        var identity = SessionIdentity.unknown();
+        var url: String? = null;
+        if (web) {
+            sent = decryptedCookies(settings, sent)?;
+            var incoming: String? = null;
+            for (i in 0..sent.length) {
+                if (sent[i].name == settings.cookieName) {
+                    incoming = Some(String.from(sent[i].value.view()).mapErr(sessionMemory)?);
+                    break;
+                }
+            }
+            session = Some(await settings.start(incoming)?);
+            identity = identityOf(peer, request).mapErr(sessionMemory)?;
+            if (showsPage(request)) {
+                var full = Vector<u8>.create();
+                fullUrl(request, mut full).mapErr(sessionMemory)?;
+                match (StringView.fromUtf8(full.view())) {
+                    Some(text) => { url = Some(String.from(text).mapErr(sessionMemory)?); }
+                    null => {}
+                }
+            }
+        }
+        let defaults = CookieDefaults {
+            path: String.from(settings.defaults.path.view()).mapErr(sessionMemory)?,
+            domain: copiedText(borrow settings.defaults.domain).mapErr(sessionMemory)?,
+            secure: settings.defaults.secure,
+            sameSite: settings.defaults.sameSite,
+        };
+        let jar = Mutex<JarState>.create(
+            JarState { sent: sent, outgoing: Vector<Cookie>.create(), defaults: defaults, failed: false },
+        ).mapErr(sessionMemory)?;
+        return Ok(WebRequest {
+            services: services,
+            jar: CookieJar { state: Arc<Mutex<JarState>>.create(jar).mapErr(sessionMemory)? },
+            encrypted: web,
+            session: session,
+            identity: identity,
+            url: url,
+            finished: AtomicU32.create(0),
+        });
+    }
+
+    /// Saves the session and gives the response's `Set-Cookie` fields: the handler's cookies, then the session's.
+    /// Nothing the second time.
+    async fn finish(borrow this) -> Result<Vector<String>, SessionError> {
+        var headers = Vector<String>.create();
+        if (this.finished.swap(1) != 0) {
+            return Ok(headers);
+        }
+        let services = this.services.get();
+        for (cookie in this.takeCookies()?.drain()) {
+            let name = cookie.name();
+            var value = String.from(cookie.value()).mapErr(sessionMemory)?;
+            if (this.encrypted && services.encrypts(name)) {
+                let encrypter = services.key() ?? { return Err(services.keyError()); };
+                value = encryptedCookie(encrypter, name, cookie.value())?;
+            }
+            headers.push(cookieHeader(borrow cookie, value.view())?).mapErr(sessionMemory)?;
+        }
+        match (borrow this.session) {
+            Some(session) => {
+                match (borrow this.url) {
+                    Some(url) => { session.put("_previous.url", url.view()); }
+                    null => {}
+                }
+                let identity = SessionIdentity {
+                    ip: copiedText(borrow this.identity.ip).mapErr(sessionMemory)?,
+                    agent: copiedText(borrow this.identity.agent).mapErr(sessionMemory)?,
+                    user: null,
+                };
+                match (await services.save(session.save()?, identity)?) {
+                    Some(header) => { headers.push(header).mapErr(sessionMemory)?; }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        return Ok(headers);
+    }
+
+    fn takeCookies(borrow this) -> Result<Vector<Cookie>, SessionError> {
+        var guard = locked(this.jar.state.get());
+        let jar = guard.data();
+        if (jar.failed) {
+            return Err(SessionError.outOfMemory());
+        }
+        return Ok(replace(mut jar.outgoing, Vector<Cookie>.create()));
+    }
+}
+
+/// The cookies that decrypt, and those that aren't encrypted.
+fn decryptedCookies(
+    services: borrow WebServices,
+    sent: Vector<SentCookie>,
+) -> Result<Vector<SentCookie>, SessionError> {
+    let encrypter = services.key() ?? { return Err(services.keyError()); };
+    var kept = Vector<SentCookie>.create();
+    var all = sent;
+    for (cookie in all.drain()) {
+        if (!services.encrypts(cookie.name.view())) {
+            kept.push(cookie).mapErr(sessionMemory)?;
+            continue;
+        }
+        match (encrypter.decryptCookie(cookie.name.view(), cookie.value.view())) {
+            Ok(value) => { kept.push(SentCookie { name: cookie.name, value: value }).mapErr(sessionMemory)?; }
+            Err(DecryptError.OutOfMemory) => { return Err(SessionError.outOfMemory()); }
+            Err(_) => {}
+        }
+    }
+    return Ok(kept);
+}
+
+/// Who the request is from: the connection's address and the browser's name for itself.
+fn identityOf(peer: SocketAddress?, request: borrow Request) -> Result<SessionIdentity, AllocError> {
+    var identity = SessionIdentity.unknown();
+    match (peer) {
+        Some(address) => { identity.ip = Some(ipText(address)?); }
+        null => {}
+    }
+    match (request.headers().getNamed("user-agent")) {
+        Some(bytes) => {
+            // Characters, not bytes; a name that isn't UTF-8 is left out.
+            match (StringView.fromUtf8(bytes)) {
+                Some(text) => {
+                    var end: usize = 0;
+                    var count: usize = 0;
+                    while (end < text.length && count < USER_AGENT_LENGTH) {
+                        end += 1;
+                        while (end < text.length && (bytes[end] & 0xC0) == 0x80) {
+                            end += 1;
+                        }
+                        count += 1;
+                    }
+                    identity.agent = Some(String.from(text[..end])?);
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return Ok(identity);
+}
+
+/// The address without its port: `127.0.0.1`, `::1`.
+fn ipText(address: SocketAddress) -> Result<String, AllocError> {
+    var buffer = [0u8; 96];
+    var writer = TextWriter.create(mut buffer[..]);
+    address.write(mut writer);
+    let text = StringView.fromUtf8(writer.written()) ?? "";
+    let colon = text.lastIndexOf(":") ?? text.length;
+    let host = text[..colon];
+    let inner = if (host.startsWith("[")) host[1..host.length - 1] else host;
+    return String.from(inner[..inner.indexOf("%") ?? inner.length]);
+}
+
+/// Whether the request is a visit to a page, which the next one calls the previous: a GET that neither a script nor
+/// a prefetch made.
+fn showsPage(request: borrow Request) -> bool {
+    let headers = request.headers();
+    let ajax = headers.getNamed("x-requested-with") ?? "".bytes();
+    if (request.method() != Method.Get || ajax == "XMLHttpRequest".bytes()) {
+        return false;
+    }
+    let purpose = headers.getNamed("sec-purpose") ?? "".bytes();
+    let first = purpose[..find(purpose, ";".bytes()) ?? purpose.length];
+    return !isPrefetch(first) && !isPrefetch(headers.getNamed("purpose") ?? "".bytes()) &&
+        !isPrefetch(headers.getNamed("x-moz") ?? "".bytes());
+}
+
+fn isPrefetch(value: Slice<u8>) -> bool => sameIgnoringCase(trim(value), "prefetch".bytes());
+
+/// The response's head holds 4,096 bytes of fields (CEESAFE_GAPS.md).
+fn noRoom() -> SessionError => SessionError.create("the response's headers have no room for its cookies");
+
+/// A route's handler with the request's cookies, and its session when the route is in the `web` group.
+///
+/// It holds the handler itself, not a `Box<dyn Handler>`: to the compiler that could be another `WebRoute`, whose task
+/// would then contain itself (N0343).
+struct WebRoute<H: Handler<AppState> + Send + Share> {
+    inner: H;
+    web: bool;
+}
+
+async fn requestFailed(e: SessionError) -> HandlerError {
+    await report("a request failed", e.message());
+    return HandlerError.Internal;
+}
+
+impl<H: Handler<AppState> + Send + Share> Handler<AppState> for WebRoute<H> {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let services = ctx.state().web.clone();
+        let web = match (await WebRequest.begin(services, ctx.connection().peerAddress(), request, this.web)) {
+            Ok(started) => started,
+            Err(e) => { return Err(await requestFailed(e)); },
+        };
+        return await WEB_REQUEST.scope(web, async () => await this.serve(ctx, request, exchange));
+    }
+}
+
+impl<H: Handler<AppState> + Send + Share> WebRoute<H> {
+    /// Runs the handler, then saves the session, unless the handler sent the response's head: `SaveWebRequest` did then.
+    async fn serve(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let answered = await this.inner.handle(ctx, request, exchange);
+        if (exchange.headSent()) {
+            return answered;
+        }
+        for (header in (await finishCurrent()?).view()) {
+            if (exchange.header("set-cookie", header.view().bytes()).isErr()) {
+                return Err(await requestFailed(noRoom()));
+            }
+        }
+        return answered;
+    }
+}
+
+/// `WebRequest.finish` for the request the running task serves; nothing outside a route.
+async fn finishCurrent() -> Result<Vector<String>, HandlerError> {
+    let result = await WEB_REQUEST.with(async (web) => await web.finish()) ?? { return Ok(Vector<String>.create()); };
+    match (result) {
+        Ok(headers) => { return Ok(headers); }
+        Err(e) => { return Err(await requestFailed(e)); }
+    }
+}
+
+/// Adds the cookies to a response whose head the handler sends itself, by writing more than the response's buffer.
+struct SaveWebRequest {}
+
+impl Middleware<AppState> for SaveWebRequest {
+    async fn before(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> => Ok(Flow.Continue);
+
+    async fn after(borrow this, request: borrow Request, head: borrow mut ResponseHead) -> Result<void, HandlerError> {
+        for (header in (await finishCurrent()?).view()) {
+            if (head.add("set-cookie", header.view().bytes()).isErr()) {
+                return Err(await requestFailed(noRoom()));
+            }
+        }
+        return Ok();
+    }
+}

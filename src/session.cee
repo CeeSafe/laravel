@@ -1,0 +1,499 @@
+// The session of a request: values kept between a browser's requests, flash data that lasts one more request, the
+// CSRF token, and the ID a store keeps it under. Laravel for Rust's `laravel::session::Session`.
+import json;
+
+/// The length of a session's ID and of its CSRF token.
+const SESSION_ID_LENGTH: usize = 40;
+
+/// Where the signed-in user's ID is.
+const USER_ID_KEY: StringView = "_auth.web.id";
+
+/// Whether a session is written to a store it was read from.
+public enum SessionWrite {
+    /// The session was read from the store: only a session that is still there is written, so that a request in
+    /// flight during a logout can't store it again.
+    Existing,
+    /// The session is new, or has a new ID.
+    New,
+}
+
+/// A value that a session keeps, as JSON: text, a number, a bool, or a JSON value. A type of the application's own
+/// implements it to be given to `Session.put`.
+public interface SessionValue {
+    @effects(alloc)
+    fn intoJson(this) -> Result<JsonValue, AllocError>;
+}
+
+impl SessionValue for JsonValue {
+    fn intoJson(this) -> Result<JsonValue, AllocError> => Ok(this);
+}
+
+impl SessionValue for StringView {
+    fn intoJson(this) -> Result<JsonValue, AllocError> => JsonValue.string(this);
+}
+
+impl SessionValue for String {
+    fn intoJson(this) -> Result<JsonValue, AllocError> => Ok(JsonValue.String(this));
+}
+
+impl SessionValue for bool {
+    fn intoJson(this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromBool(this));
+}
+
+impl SessionValue for i32 {
+    fn intoJson(this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromI64(this as i64));
+}
+
+impl SessionValue for i64 {
+    fn intoJson(this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromI64(this));
+}
+
+impl SessionValue for u64 {
+    fn intoJson(this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromU64(this));
+}
+
+impl SessionValue for f64 {
+    fn intoJson(this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromF64(this));
+}
+
+/// What a session holds.
+struct SessionState {
+    id: String;
+    attributes: JsonObject;
+    origin: SessionWrite;
+    /// The ID the store has it under, when it has a new one.
+    replaced: String?;
+    /// The user whose other sessions go when this one is saved.
+    destroyOthers: JsonValue?;
+    /// Whether memory ran out in a call that couldn't say so: saving the session fails.
+    failed: bool;
+
+    fn note(borrow mut this, result: Result<void, AllocError>) {
+        if (result.isErr()) {
+            this.failed = true;
+        }
+    }
+
+    fn put(borrow mut this, key: StringView, value: Result<JsonValue, AllocError>) {
+        match (value) {
+            Ok(v) => { this.note(dotPut(mut this.attributes, key, v)); }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    fn flashKeys(borrow this, which: StringView) -> Result<Vector<String>, AllocError> {
+        var keys = Vector<String>.create();
+        let list = dotGet(borrow this.attributes, which) ?? { return Ok(keys); };
+        for (i in 0..list.length()) {
+            match (list.at(i)) {
+                Some(item) => {
+                    match (item.asStr()) {
+                        Some(text) => { keys.push(String.from(text)?)?; }
+                        // Keys of any other type aren't ones a session wrote.
+                        null => { return Ok(Vector<String>.create()); }
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok(keys);
+    }
+
+    fn setFlashKeys(borrow mut this, which: StringView, keys: Vector<String>) -> Result<void, AllocError> {
+        var list = JsonValue.array();
+        for (i in 0..keys.length) {
+            list.push(JsonValue.string(keys[i].view())?)?;
+        }
+        return dotPut(mut this.attributes, which, list);
+    }
+
+    /// Adds `key` to the flash keys `which`, or takes it from them.
+    fn mark(borrow mut this, which: StringView, key: StringView, present: bool) -> Result<void, AllocError> {
+        var kept = Vector<String>.create();
+        let keys = this.flashKeys(which)?;
+        for (i in 0..keys.length) {
+            if (keys[i].view() != key) {
+                kept.push(String.from(keys[i].view())?)?;
+            } else if (present) {
+                return Ok();
+            }
+        }
+        if (present) {
+            kept.push(String.from(key)?)?;
+        }
+        return this.setFlashKeys(which, kept);
+    }
+
+    /// Gives the session a new ID and token.
+    fn migrate(borrow mut this) -> Result<void, SessionError> {
+        let id = randomText(SESSION_ID_LENGTH)?;
+        let token = randomText(SESSION_ID_LENGTH)?;
+        let old = replace(mut this.id, id);
+        if (this.replaced.isNull()) {
+            this.replaced = Some(old);
+        }
+        return dotPut(mut this.attributes, "_token", JsonValue.String(token)).mapErr(sessionMemory);
+    }
+
+    /// Ages the flash data: what the last request flashed goes, and what this one flashed is the old.
+    fn age(borrow mut this) -> Result<void, AllocError> {
+        let old = this.flashKeys("_flash.old")?;
+        for (i in 0..old.length) {
+            dotForget(mut this.attributes, old[i].view());
+        }
+        let new = this.flashKeys("_flash.new")?;
+        this.setFlashKeys("_flash.old", new)?;
+        return this.setFlashKeys("_flash.new", Vector<String>.create());
+    }
+}
+
+/// What is written when the request ends.
+struct SavedSession {
+    id: String;
+    attributes: JsonObject;
+    write: SessionWrite;
+    /// The ID to delete: the session has a new one.
+    destroy: String?;
+    destroyOthers: JsonValue?;
+}
+
+/// The session of the request being served:
+///
+/// ```ceesafe
+/// let session = Session.current()?;
+/// session.put("cart.count", 3);
+/// session.flash("status", "Saved!");
+/// let name = session.get<String>("name");
+/// ```
+///
+/// Keys are paths: `user.name` is `name` in the object `user`, and `cart.items.0` the first item of a list. Copies
+/// made with `clone` are the same session. It is saved just before the response's head is sent, so changes made
+/// after that are lost.
+public struct Session {
+    state: Arc<Mutex<SessionState>>;
+
+    /// The session of the request that the running task serves; null outside the routes of the `web` group.
+    public fn current() -> Session? {
+        let found = WEB_REQUEST.with((web) => web.sessionHandle()) ?? { return null; };
+        return found;
+    }
+
+    /// A session with these attributes, and a CSRF token if they have none.
+    fn start(id: String, attributes: JsonObject, origin: SessionWrite) -> Result<Session, SessionError> {
+        var state = SessionState {
+            id: id,
+            attributes: attributes,
+            origin: origin,
+            replaced: null,
+            destroyOthers: null,
+            failed: false,
+        };
+        let tokened = match (state.attributes.get("_token")) {
+            Some(token) => !token.isNull(),
+            null => false,
+        };
+        if (!tokened) {
+            let token = randomText(SESSION_ID_LENGTH)?;
+            dotPut(mut state.attributes, "_token", JsonValue.String(token)).mapErr(sessionMemory)?;
+        }
+        let lock = Mutex<SessionState>.create(state).mapErr(sessionMemory)?;
+        return Ok(Session { state: Arc<Mutex<SessionState>>.create(lock).mapErr(sessionMemory)? });
+    }
+
+    /// Another handle to the same session.
+    public fn clone(borrow this) -> Session => Session { state: this.state.clone() };
+
+    /// The ID a store keeps the session under. Keep it secret: whoever has it has the session.
+    public fn id(borrow this) -> String {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        match (String.from(state.id.view())) {
+            Ok(id) => { return id; }
+            Err(_) => {
+                state.failed = true;
+                return String.create();
+            }
+        }
+    }
+
+    /// The value at `key`; null when there is none or it isn't a `T`.
+    public fn get<T: FromJson>(borrow this, key: StringView) -> T? {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        let value = dotGet(borrow state.attributes, key) ?? { return null; };
+        return T.fromJson(value).ok();
+    }
+
+    /// The input of the last request at `path`, when that request flashed it, such as a form that didn't validate.
+    /// Reading it doesn't consume it.
+    public fn old<T: FromJson>(borrow this, path: StringView) -> T? {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        let input = state.attributes.get("_old_input") ?? { return null; };
+        let fields = input.asObject() ?? { return null; };
+        let value = dotGet(fields, path) ?? { return null; };
+        return T.fromJson(value).ok();
+    }
+
+    /// Whether `key` has a value that isn't null.
+    public fn has(borrow this, key: StringView) -> bool {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        let value = dotGet(borrow state.attributes, key) ?? { return false; };
+        return !value.isNull();
+    }
+
+    /// Whether `key` has a value, null counting as one.
+    public fn exists(borrow this, key: StringView) -> bool {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        return dotGet(borrow state.attributes, key).isSome();
+    }
+
+    /// Keeps `value` at `key`.
+    public fn put<V: SessionValue>(borrow this, key: StringView, value: V) {
+        let json = value.intoJson();
+        var guard = locked(this.state.get());
+        guard.data().put(key, json);
+    }
+
+    /// The value at `key`, which the session then forgets. A value that isn't a `T` stays.
+    public fn pull<T: FromJson>(borrow this, key: StringView) -> T? {
+        let value = this.get<T>(key);
+        if (value.isSome()) {
+            this.forget(key);
+        }
+        return value;
+    }
+
+    /// Forgets the value at `key`. An item of a list becomes null, so the items after it keep their indexes.
+    public fn forget(borrow this, key: StringView) {
+        var guard = locked(this.state.get());
+        dotForget(mut guard.data().attributes, key);
+    }
+
+    /// Forgets every value but the CSRF token.
+    public fn flush(borrow this) {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        let token = state.attributes.remove("_token");
+        state.attributes = JsonObject.create();
+        match (token) {
+            Some(t) => { state.put("_token", Ok(t)); }
+            null => {}
+        }
+    }
+
+    /// Every value, the session's own keys included: `_token`, `_flash` and `_previous`.
+    public fn all(borrow this) -> Result<JsonObject, AllocError> {
+        var guard = locked(this.state.get());
+        return guard.data().attributes.clone();
+    }
+
+    /// Keeps `value` at `key` for this request and the next.
+    public fn flash<V: SessionValue>(borrow this, key: StringView, value: V) {
+        let json = value.intoJson();
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        state.put(key, json);
+        state.note(state.mark("_flash.new", key, true));
+        state.note(state.mark("_flash.old", key, false));
+    }
+
+    /// Keeps `value` at `key` for this request only.
+    public fn now<V: SessionValue>(borrow this, key: StringView, value: V) {
+        let json = value.intoJson();
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        state.put(key, json);
+        state.note(state.mark("_flash.old", key, true));
+    }
+
+    /// Keeps the flash data of the last request for the next one too.
+    public fn reflash(borrow this) {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        match (state.flashKeys("_flash.old")) {
+            Ok(old) => {
+                for (i in 0..old.length) {
+                    state.note(state.mark("_flash.new", old[i].view(), true));
+                }
+            }
+            Err(_) => { state.failed = true; }
+        }
+        state.note(state.setFlashKeys("_flash.old", Vector<String>.create()));
+    }
+
+    /// Keeps the flash data at `keys` for the next request too.
+    public fn keep(borrow this, keys: Slice<StringView>) {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        for (key in keys) {
+            state.note(state.mark("_flash.new", key, true));
+            state.note(state.mark("_flash.old", key, false));
+        }
+    }
+
+    /// The CSRF token, which forms that change something send back.
+    public fn token(borrow this) -> String => this.get<String>("_token") ?? String.create();
+
+    /// Gives the session a new CSRF token.
+    public fn regenerateToken(borrow this) -> Result<void, SessionError> {
+        let token = randomText(SESSION_ID_LENGTH)?;
+        this.put("_token", token);
+        return Ok();
+    }
+
+    /// Gives the session a new ID and CSRF token and keeps its values: after signing in, so that an ID from before
+    /// is of no use.
+    public fn regenerate(borrow this) -> Result<void, SessionError> {
+        var guard = locked(this.state.get());
+        return guard.data().migrate();
+    }
+
+    /// Forgets every value and gives the session a new ID and CSRF token: after signing out.
+    public fn invalidate(borrow this) -> Result<void, SessionError> {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        state.attributes = JsonObject.create();
+        return state.migrate();
+    }
+
+    /// The URL of the last page the browser visited, if the session has seen one.
+    public fn previousUrl(borrow this) -> String? => this.get<String>("_previous.url");
+
+    /// What to write now that the request is over, its flash data aged.
+    fn save(borrow this) -> Result<SavedSession, SessionError> {
+        var guard = locked(this.state.get());
+        let state = guard.data();
+        state.note(state.age());
+        if (state.failed) {
+            return Err(SessionError.outOfMemory());
+        }
+        let destroy = replace(mut state.replaced, null);
+        return Ok(SavedSession {
+            id: String.from(state.id.view()).mapErr(sessionMemory)?,
+            attributes: state.attributes.clone().mapErr(sessionMemory)?,
+            write: if (destroy.isSome()) SessionWrite.New else state.origin,
+            destroy: destroy,
+            destroyOthers: replace(mut state.destroyOthers, null),
+        });
+    }
+}
+
+/// `length` random letters and digits.
+fn randomText(length: usize) -> Result<String, SessionError> {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    var text = String.create();
+    while (text.length < length) {
+        var bytes = [0u8; 64];
+        if (Random.fill(mut bytes[..]).isErr()) {
+            return Err(SessionError.create("the system has no random numbers"));
+        }
+        for (b in bytes) {
+            // 248 is the largest multiple of 62 a byte reaches: past it, some characters would come up more.
+            if (b < 248 && text.length < length) {
+                let i = (b % 62) as usize;
+                text.append(alphabet[i..i + 1]).mapErr(sessionMemory)?;
+            }
+        }
+    }
+    return Ok(text);
+}
+
+/// Whether `id` is one that `randomText` could have made, so that a store may look for it: never a path.
+fn isSessionId(id: StringView) -> bool {
+    for (b in id.bytes()) {
+        if (!isAsciiLetter(b) && !isAsciiDigit(b)) {
+            return false;
+        }
+    }
+    return id.length == SESSION_ID_LENGTH;
+}
+
+// ---- Paths into JSON
+
+/// The value at the path `key`: names of members and indexes of items, between dots.
+fn dotGet<region r>(map: borrow(r) JsonObject, key: StringView) -> borrow(r) JsonValue? {
+    let dot = key.indexOf(".") ?? { return map.get(key); };
+    let value = map.get(key[..dot]) ?? { return null; };
+    return dotGetIn(value, key[dot + 1..]);
+}
+
+fn dotGetIn<region r>(value: borrow(r) JsonValue, key: StringView) -> borrow(r) JsonValue? {
+    let dot = key.indexOf(".");
+    let name = key[..dot ?? key.length];
+    let child = (if (value.isArray()) value.at(name.parseInt<usize>() ?? { return null; }) else value.get(name)) ?? {
+        return null;
+    };
+    match (dot) {
+        Some(d) => { return dotGetIn(child, key[d + 1..]); }
+        null => { return Some(child); }
+    }
+}
+
+/// Puts `value` at the path `key`, making objects for the members that aren't there, and in place of values that
+/// have none. An index may be a list's length, which adds an item.
+fn dotPut(map: borrow mut JsonObject, key: StringView, value: JsonValue) -> Result<void, AllocError> {
+    let dot = key.indexOf(".") ?? {
+        let _ = map.insert(key, value)?;
+        return Ok();
+    };
+    let name = key[..dot];
+    if (!map.contains(name)) {
+        let _ = map.insert(name, JsonValue.object())?;
+    }
+    let slot = map.getMut(name) ?? { return Ok(); };
+    return dotPutIn(slot, key[dot + 1..], value);
+}
+
+fn dotPutIn(slot: borrow mut JsonValue, key: StringView, value: JsonValue) -> Result<void, AllocError> {
+    if (slot.isArray()) {
+        let dot = key.indexOf(".");
+        let length = slot.length();
+        let index = key[..dot ?? key.length].parseInt<usize>() ?? length + 1;
+        if (index <= length) {
+            if (index == length) {
+                slot.push(JsonValue.Null)?;
+            }
+            let item = slot.atMut(index) ?? { return Ok(); };
+            match (dot) {
+                Some(d) => { return dotPutIn(item, key[d + 1..], value); }
+                null => {
+                    *item = value;
+                    return Ok();
+                }
+            }
+        }
+    }
+    if (!slot.isObject()) {
+        *slot = JsonValue.object();
+    }
+    let map = slot.asObjectMut() ?? { return Ok(); };
+    return dotPut(map, key, value);
+}
+
+/// Removes the value at the path `key`; an item of a list becomes null.
+fn dotForget(map: borrow mut JsonObject, key: StringView) {
+    let dot = key.indexOf(".") ?? {
+        let _ = map.remove(key);
+        return;
+    };
+    let slot = map.getMut(key[..dot]) ?? { return; };
+    dotForgetIn(slot, key[dot + 1..]);
+}
+
+fn dotForgetIn(slot: borrow mut JsonValue, key: StringView) {
+    if (slot.isArray()) {
+        let dot = key.indexOf(".");
+        let index = key[..dot ?? key.length].parseInt<usize>() ?? { return; };
+        let item = slot.atMut(index) ?? { return; };
+        match (dot) {
+            Some(d) => { dotForgetIn(item, key[d + 1..]); }
+            null => { *item = JsonValue.Null; }
+        }
+        return;
+    }
+    let map = slot.asObjectMut() ?? { return; };
+    dotForget(map, key);
+}

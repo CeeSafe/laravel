@@ -17,6 +17,7 @@ public struct AppState {
     settings: Config;
     base: String;
     inertia: Box<dyn InertiaMiddleware + Send + Share>?;
+    web: Arc<WebServices>;
 
     /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
     public fn name(borrow this) -> StringView => this.settings.app.name.view();
@@ -71,10 +72,9 @@ public struct Application {
     seederList: Seeders;
     /// What was wrong with the seeders, which `run` reports as it does the migrations'.
     seederProblem: String?;
-    /// The time `travelTo` froze, in nanoseconds since 1970, while `frozen` is set. A cell, so that `schedule:run`
-    /// can move it on while it waits for a sub-minute repeat.
-    frozenAt: Cell<i64>;
-    frozen: bool;
+    /// The time, which `travelTo` freezes and `schedule:run` moves on while it waits for a sub-minute repeat. Requests
+    /// share it.
+    clock: Arc<AppClock>;
 
     /// Starts building an application: `Application.configure().withRouting(...).create()`.
     public fn configure() -> ApplicationBuilder {
@@ -91,6 +91,8 @@ public struct Application {
             migrations: Migrations.create(),
             seeders: Seeders.create(),
             databaseSection: null,
+            sessionStores: Vector<NamedSessionStore>.create(),
+            plainCookies: Vector<String>.create(),
             outOfMemory: false,
         };
     }
@@ -121,6 +123,10 @@ public struct Application {
         }
     }
 
+    /// When the session's driver or table can't be used, why. Laravel for Rust doesn't start such an application; here
+    /// `run` reports it and stops, and every request of the `web` group fails.
+    public fn invalidSession(borrow this) -> StringView? => this.app.state().web.get().problem();
+
     /// The application's seeders, which `withSeeders` registered.
     public fn seeders(borrow this) -> borrow(this) Seeders => borrow this.seederList;
 
@@ -138,7 +144,7 @@ public struct Application {
     public fn database(borrow this) -> Result<DatabaseManager, AllocError> {
         var manager = DatabaseManager.create(borrow this.config().database, this.basePath())?;
         manager.hasher = this.hasher();
-        if (this.frozen) {
+        if (this.isTimeFrozen()) {
             manager.frozenAt = Some(this.now());
         }
         return Ok(manager);
@@ -152,39 +158,27 @@ public struct Application {
     public fn encrypter(borrow this) -> Result<Encrypter, KeyError> => Encrypter.fromConfig(borrow this.config().app);
 
     /// Now: the system's time, or the time `travelTo` froze. Laravel for Rust's `laravel::now()`.
-    public fn now(borrow this) -> UnixTime {
-        if (!this.frozen) {
-            return Clock.now();
-        }
-        let nanos = this.frozenAt.get();
-        var seconds = nanos / 1000000000;
-        var rest = nanos % 1000000000;
-        if (rest < 0) {
-            rest += 1000000000;
-            seconds -= 1;
-        }
-        return UnixTime { seconds: seconds, nanoseconds: truncate<u32>(rest) };
-    }
+    public fn now(borrow this) -> UnixTime => this.clock.get().now();
 
-    /// Freezes the application's time at `at` (`timestamp("2026-10-05T09:05:47Z")`), for tests of the schedule.
+    /// Freezes the application's time at `at` (`timestamp("2026-10-05T09:05:47Z")`), for tests of the schedule
+    /// and of sessions.
     /// Laravel for Rust's `app.travel_to(..)`. While it is frozen, `schedule:run` moves it on as it waits for a
     /// sub-minute repeat, instead of sleeping.
     public fn travelTo(borrow mut this, at: UnixTime) {
-        this.frozenAt.set(at.seconds * 1000000000 + at.nanoseconds as i64);
-        this.frozen = true;
+        this.clock.get().freeze(at);
     }
 
     /// Lets the application's time run with the system's again.
     public fn travelBack(borrow mut this) {
-        this.frozen = false;
+        this.clock.get().release();
     }
 
-    fn isTimeFrozen(borrow this) -> bool => this.frozen;
+    fn isTimeFrozen(borrow this) -> bool => this.clock.get().isFrozen();
 
-    fn frozenNanos(borrow this) -> u64 => truncate<u64>(this.frozenAt.get());
+    fn frozenNanos(borrow this) -> u64 => this.clock.get().nanos.load();
 
     fn advanceFrozen(borrow this, nanos: u64) {
-        this.frozenAt.set(this.frozenAt.get() + truncate<i64>(nanos));
+        let _ = this.clock.get().nanos.fetchAdd(nanos);
     }
 
     /// The directory that holds `resources/` and `public/`.
@@ -289,6 +283,13 @@ public struct Application {
                     Ok(m) => { Console.writeLine(m.view()); }
                     Err(_) => { Console.writeLine("the environment is invalid"); }
                 }
+                return 1;
+            }
+            null => {}
+        }
+        match (this.invalidSession()) {
+            Some(p) => {
+                Console.writeErrorLine(p);
                 return 1;
             }
             null => {}
@@ -531,6 +532,8 @@ public struct ApplicationBuilder {
     migrations: Migrations;
     seeders: Seeders;
     databaseSection: (@effects(alloc) fn(borrow mut DatabaseConfig, borrow mut Env) -> Result<void, AllocError>)?;
+    sessionStores: Vector<NamedSessionStore>;
+    plainCookies: Vector<String>;
     outOfMemory: bool;
 
     /// Adds the application's commands: `.withCommands((commands) => { commands.add(Inspire {}); })`. A command
@@ -573,6 +576,43 @@ public struct ApplicationBuilder {
         declare(mut b.seeders);
         if (b.seeders.outOfMemory()) {
             b.outOfMemory = true;
+        }
+        return b;
+    }
+
+    /// Registers `store` as the session driver `name`, which `SESSION_DRIVER` then names, in any letter case; a
+    /// built-in driver's name replaces that driver. Laravel for Rust's `sessions().extend(..)`.
+    public fn withSessionStore<T: SessionStore + Send + Share>(this, name: StringView, store: T) -> ApplicationBuilder {
+        var b = this;
+        match (String.from(name)) {
+            Ok(n) => {
+                match (Box.create(store)) {
+                    Ok(s) => {
+                        if (b.sessionStores.push(NamedSessionStore { name: n, store: s }).isErr()) {
+                            b.outOfMemory = true;
+                        }
+                    }
+                    Err(_) => { b.outOfMemory = true; }
+                }
+            }
+            Err(_) => { b.outOfMemory = true; }
+        }
+        return b;
+    }
+
+    /// Sends and reads the cookies `names` as they are in the `web` group, such as one that JavaScript sets. Laravel for
+    /// Rust's `EncryptCookies::except`.
+    public fn withPlainCookies(this, names: Slice<StringView>) -> ApplicationBuilder {
+        var b = this;
+        for (name in names) {
+            match (String.from(name)) {
+                Ok(n) => {
+                    if (b.plainCookies.push(n).isErr()) {
+                        b.outOfMemory = true;
+                    }
+                }
+                Err(_) => { b.outOfMemory = true; }
+            }
         }
         return b;
     }
@@ -734,8 +774,18 @@ public struct ApplicationBuilder {
         if (publicDir.append(base.view()).isErr() || publicDir.append("/public").isErr()) {
             return Err(RouteError.OutOfMemory);
         }
-        let state = AppState { settings: settings, base: base, inertia: builder.inertia };
+        let clock = Arc<AppClock>.create(AppClock.create()).mapErr(routeMemory)?;
+        let services = WebServices.create(
+            borrow settings,
+            base.view(),
+            builder.sessionStores,
+            builder.plainCookies,
+            clock.clone(),
+        ).mapErr(routeMemory)?;
+        let web = Arc<WebServices>.create(services).mapErr(routeMemory)?;
+        let state = AppState { settings: settings, base: base, inertia: builder.inertia, web: web };
         var app = App<AppState>.create(state, Limits.defaults())?;
+        app.use(Box.create(SaveWebRequest {}).mapErr(routeMemory)?)?;
         var infos = Vector<RouteInfo>.create();
         for (r in routing.webRoutes.routes.drain()) {
             recordRoute(mut infos, r.method, "", r.pattern.view(), labelOf(borrow r.label))?;
@@ -794,11 +844,12 @@ public struct ApplicationBuilder {
             migrationProblem: migrationProblem,
             seederList: builder.seeders,
             seederProblem: seederProblem,
-            frozenAt: Cell<i64>.create(0),
-            frozen: false,
+            clock: clock,
         });
     }
 }
+
+fn routeMemory(e: AllocError) -> RouteError => RouteError.OutOfMemory;
 
 /// The page Laravel serves at the health route while the application is up.
 const HEALTHY: StringView =

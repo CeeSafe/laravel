@@ -1,0 +1,480 @@
+// Where sessions are kept between requests: the `SessionStore` interface, and the memory, file and database stores.
+// Laravel for Rust's `session::SessionStore`. The cookie driver has no store: its sessions are in their cookie.
+import json;
+
+/// Why a session couldn't be read or saved.
+public struct SessionError {
+    text: String;
+
+    /// An error that says `reason`.
+    public fn create(reason: StringView) -> SessionError =>
+        SessionError { text: String.from(reason).ok() ?? String.create() };
+
+    fn outOfMemory() -> SessionError => SessionError.create("out of memory");
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+}
+
+fn sessionMemory(e: AllocError) -> SessionError => SessionError.outOfMemory();
+
+fn sessionDatabase(e: DbError) -> SessionError => SessionError.create(e.message());
+
+/// Who a session was last used by, which the database store keeps beside it.
+public struct SessionIdentity {
+    ip: String?;
+    agent: String?;
+    user: JsonValue?;
+
+    /// No address, browser or user.
+    public fn unknown() -> SessionIdentity => SessionIdentity { ip: null, agent: null, user: null };
+
+    /// The browser's IP address.
+    public fn ipAddress(borrow this) -> StringView? => labelOf(borrow this.ip);
+
+    /// The first 500 characters of the `User-Agent`.
+    public fn userAgent(borrow this) -> StringView? => labelOf(borrow this.agent);
+
+    /// The signed-in user's ID.
+    public fn userId(borrow this) -> borrow(this) JsonValue? {
+        match (borrow this.user) {
+            Some(id) => { return Some(id); }
+            null => { return null; }
+        }
+    }
+}
+
+/// Keeps sessions by ID. `ApplicationBuilder.withSessionStore` registers an application's own. `now` is the
+/// application's time, and a session expires `lifetimeSeconds` after it was last written. Laravel for Rust's
+/// `session::SessionStore`.
+public interface SessionStore {
+    /// The payload of the session `id`; null when there is none or it has expired.
+    async fn read(
+        borrow this,
+        id: StringView,
+        lifetimeSeconds: u64,
+        now: UnixTime,
+    ) -> Result<String?, SessionError>;
+
+    /// Keeps `payload` as the session `id`. With `SessionWrite.Existing`, only when the session is still there.
+    async fn write(
+        borrow this,
+        id: StringView,
+        payload: StringView,
+        identity: borrow SessionIdentity,
+        write: SessionWrite,
+        now: UnixTime,
+    ) -> Result<void, SessionError>;
+
+    /// Deletes the session `id`, if there is one.
+    async fn destroy(borrow this, id: StringView) -> Result<void, SessionError>;
+
+    /// Deletes the user's sessions other than `except`. A store that doesn't know the users does nothing.
+    async fn destroyOthers(borrow this, userId: borrow JsonValue, except: StringView) -> Result<void, SessionError> {
+        return Ok();
+    }
+
+    /// Deletes the sessions that have expired.
+    async fn collectGarbage(borrow this, lifetimeSeconds: u64, now: UnixTime) -> Result<void, SessionError> {
+        return Ok();
+    }
+}
+
+/// Whether a session written at `written` has been idle for longer than `lifetimeSeconds`.
+fn hasExpired(written: UnixTime, lifetimeSeconds: u64, now: UnixTime) -> bool {
+    let idle = now.seconds - written.seconds;
+    if (idle < 0) {
+        return false;
+    }
+    let seconds = truncate<u64>(idle);
+    return seconds > lifetimeSeconds || (seconds == lifetimeSeconds && now.nanoseconds > written.nanoseconds);
+}
+
+// ---- Memory
+
+struct MemorySession {
+    id: String;
+    payload: String;
+    written: UnixTime;
+    user: JsonValue?;
+}
+
+/// Keeps sessions in this process until it ends. Laravel for Rust's `session::MemoryStore`.
+public struct MemorySessionStore {
+    sessions: Mutex<HashMap<String, MemorySession>>;
+
+    /// A store without sessions.
+    public fn create() -> Result<MemorySessionStore, AllocError> => Ok(MemorySessionStore {
+        sessions: Mutex<HashMap<String, MemorySession>>.create(HashMap<String, MemorySession>.create())?,
+    });
+
+    /// The number of sessions it has, expired ones included.
+    public fn count(borrow this) -> usize {
+        var guard = locked(borrow this.sessions);
+        return guard.data().length();
+    }
+
+    /// Removes the sessions `condemned` picks.
+    fn removeWhere(
+        borrow this,
+        condemned: borrow @effects() fn(borrow MemorySession) -> bool,
+    ) -> Result<void, SessionError> {
+        var guard = locked(borrow this.sessions);
+        let sessions = guard.data();
+        var i = sessions.length();
+        while (i > 0) {
+            i -= 1;
+            if (condemned(sessions.valueAt(i))) {
+                // Removing moves the last entry here, which this loop has already seen.
+                let id = String.from(sessions.keyAt(i).view()).mapErr(sessionMemory)?;
+                let _ = sessions.remove(borrow id);
+            }
+        }
+        return Ok();
+    }
+}
+
+impl SessionStore for MemorySessionStore {
+    async fn read(
+        borrow this,
+        id: StringView,
+        lifetimeSeconds: u64,
+        now: UnixTime,
+    ) -> Result<String?, SessionError> {
+        let key = String.from(id).mapErr(sessionMemory)?;
+        var guard = locked(borrow this.sessions);
+        let stored = guard.data().get(borrow key) ?? { return Ok(null); };
+        if (hasExpired(stored.written, lifetimeSeconds, now)) {
+            return Ok(null);
+        }
+        return Ok(Some(String.from(stored.payload.view()).mapErr(sessionMemory)?));
+    }
+
+    async fn write(
+        borrow this,
+        id: StringView,
+        payload: StringView,
+        identity: borrow SessionIdentity,
+        write: SessionWrite,
+        now: UnixTime,
+    ) -> Result<void, SessionError> {
+        let key = String.from(id).mapErr(sessionMemory)?;
+        var user: JsonValue? = null;
+        match (identity.userId()) {
+            Some(u) => { user = Some(u.clone().mapErr(sessionMemory)?); }
+            null => {}
+        }
+        let session = MemorySession {
+            id: String.from(id).mapErr(sessionMemory)?,
+            payload: String.from(payload).mapErr(sessionMemory)?,
+            written: now,
+            user: user,
+        };
+        var guard = locked(borrow this.sessions);
+        let sessions = guard.data();
+        if (write == SessionWrite.Existing && !sessions.contains(borrow key)) {
+            return Ok();
+        }
+        let _ = sessions.put(key, session).mapErr(sessionMemory)?;
+        return Ok();
+    }
+
+    async fn destroy(borrow this, id: StringView) -> Result<void, SessionError> {
+        let key = String.from(id).mapErr(sessionMemory)?;
+        var guard = locked(borrow this.sessions);
+        let _ = guard.data().remove(borrow key);
+        return Ok();
+    }
+
+    async fn destroyOthers(borrow this, userId: borrow JsonValue, except: StringView) -> Result<void, SessionError> =>
+        this.removeWhere((session) => session.id.view() != except && match (borrow session.user) {
+            Some(user) => user.equals(userId),
+            null => false,
+        });
+
+    async fn collectGarbage(borrow this, lifetimeSeconds: u64, now: UnixTime) -> Result<void, SessionError> =>
+        this.removeWhere((session) => hasExpired(session.written, lifetimeSeconds, now));
+}
+
+// ---- Files
+
+/// Keeps each session in a file named after its ID, whose modification time says when it was last used. Laravel for
+/// Rust's file store.
+struct FileSessionStore {
+    directory: String;
+    /// Makes each write's temporary file its own.
+    writes: AtomicU64;
+}
+
+fn filePath(directory: StringView, name: StringView) -> Result<String, SessionError> =>
+    String.format($"{directory}/{name}").mapErr(sessionMemory);
+
+fn sessionFile(what: StringView, path: StringView, e: IoError) -> SessionError {
+    let why = e.message();
+    return sessionFailure(String.format($"failed to {what} `{path}`: {why}"));
+}
+
+/// Makes the directory `path` and those above it.
+fn makeDirectories(path: StringView) -> Result<void, IoError> {
+    match (Directory.create(path)) {
+        Ok() => { return Ok(); }
+        Err(IoError.AlreadyExists) => { return Ok(); }
+        Err(IoError.NotFound) => {}
+        Err(e) => { return Err(e); }
+    }
+    let slash = path.lastIndexOf("/") ?? { return Err(IoError.NotFound); };
+    if (slash == 0) {
+        return Err(IoError.NotFound);
+    }
+    makeDirectories(path[..slash])?;
+    match (Directory.create(path)) {
+        Err(IoError.AlreadyExists) => { return Ok(); }
+        made => { return made; }
+    }
+}
+
+fn writeSessionFile(
+    directory: StringView,
+    path: StringView,
+    temporary: StringView,
+    payload: StringView,
+    write: SessionWrite,
+) -> Result<void, SessionError> {
+    if (write == SessionWrite.Existing && !fileExists(path)) {
+        return Ok();
+    }
+    makeDirectories(directory).mapErr((e) => sessionFile("create", directory, e))?;
+    // A whole file is renamed into place, so that a request reading the session never sees half of it.
+    var file = File.create(temporary).mapErr((e) => sessionFile("create", temporary, e))?;
+    var done = file.write(payload.bytes());
+    if (done.isOk()) {
+        done = File.rename(temporary, path);
+    }
+    match (done) {
+        Ok() => { return Ok(); }
+        Err(e) => {
+            let _ = File.remove(temporary);
+            return Err(sessionFile("write", path, e));
+        }
+    }
+}
+
+fn readSessionFile(path: StringView, lifetimeSeconds: u64, now: UnixTime) -> String? {
+    let modified = File.modified(path).ok() ?? { return null; };
+    if (hasExpired(modified, lifetimeSeconds, now)) {
+        return null;
+    }
+    let bytes = readFile(path).ok() ?? { return null; };
+    let text = StringView.fromUtf8(bytes.view()) ?? { return null; };
+    return String.from(text).ok();
+}
+
+fn collectSessionFiles(directory: StringView, lifetimeSeconds: u64, now: UnixTime) -> Result<void, SessionError> {
+    let entries = match (Directory.entries(directory)) {
+        Ok(found) => found,
+        Err(_) => { return Ok(); },
+    };
+    for (i in 0..entries.length) {
+        let name = StringView.fromUtf8(entries[i].name.view().bytes()) ?? { continue; };
+        // `.gitignore` stays; a write that never finished leaves a `.tmp`.
+        if (name.startsWith(".") && !name.endsWith(".tmp")) {
+            continue;
+        }
+        let path = filePath(directory, name)?;
+        match (File.modified(path.view())) {
+            Ok(modified) => {
+                if (hasExpired(modified, lifetimeSeconds, now)) {
+                    let _ = File.remove(path.view());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    return Ok();
+}
+
+impl SessionStore for FileSessionStore {
+    async fn read(
+        borrow this,
+        id: StringView,
+        lifetimeSeconds: u64,
+        now: UnixTime,
+    ) -> Result<String?, SessionError> {
+        let path = filePath(this.directory.view(), id)?;
+        return Ok(await Async.blocking(() => readSessionFile(path.view(), lifetimeSeconds, now)));
+    }
+
+    async fn write(
+        borrow this,
+        id: StringView,
+        payload: StringView,
+        identity: borrow SessionIdentity,
+        write: SessionWrite,
+        now: UnixTime,
+    ) -> Result<void, SessionError> {
+        let directory = this.directory.view();
+        let path = filePath(directory, id)?;
+        let count = this.writes.fetchAdd(1);
+        let process = Process.id();
+        let temporary = String.format($"{directory}/.{id}.{process}.{count}.tmp").mapErr(sessionMemory)?;
+        return await Async.blocking(
+            () => writeSessionFile(directory, path.view(), temporary.view(), payload, write),
+        );
+    }
+
+    async fn destroy(borrow this, id: StringView) -> Result<void, SessionError> {
+        let path = filePath(this.directory.view(), id)?;
+        match (await Async.blocking(() => File.remove(path.view()))) {
+            Ok() => { return Ok(); }
+            Err(IoError.NotFound) => { return Ok(); }
+            Err(e) => { return Err(sessionFile("delete", path.view(), e)); }
+        }
+    }
+
+    async fn collectGarbage(borrow this, lifetimeSeconds: u64, now: UnixTime) -> Result<void, SessionError> {
+        let directory = this.directory.view();
+        return await Async.blocking(() => collectSessionFiles(directory, lifetimeSeconds, now));
+    }
+}
+
+// ---- Database
+
+/// Keeps each session in a row of the sessions table, which the skeleton's migration creates, with its user, address
+/// and browser beside it. Laravel for Rust's database store.
+struct DatabaseSessionStore {
+    database: DatabaseManager;
+    connection: String?;
+    table: String;
+
+    async fn open(borrow this) -> Result<Connection, SessionError> {
+        let name = labelOf(borrow this.connection) ?? this.database.defaultConnectionName();
+        return (await this.database.connection(name)).mapErr(sessionDatabase);
+    }
+
+    fn rows(borrow this) -> Builder => DB.table(this.table.view());
+}
+
+/// Whether `table` is a name, or a schema's name and a table's: letters, digits and underscores.
+fn isIdentifierPath(table: StringView) -> bool {
+    var parts: usize = 0;
+    for (part in table.split(".")) {
+        parts += 1;
+        if (part.length == 0 || isAsciiDigit(part.bytes()[0])) {
+            return false;
+        }
+        for (b in part.bytes()) {
+            if (!isAsciiLetter(b) && !isAsciiDigit(b) && b != '_') {
+                return false;
+            }
+        }
+    }
+    return parts > 0 && parts <= 2;
+}
+
+/// A user's ID as the column has it: a number, or text.
+fn userIdValue(id: borrow JsonValue) -> Result<Value, SessionError> {
+    match (id.asI64()) {
+        Some(n) => { return Ok(Value.Integer(n)); }
+        null => {}
+    }
+    match (id.asStr()) {
+        Some(text) => { return Value.text(text).mapErr(sessionMemory); }
+        null => {}
+    }
+    let json = Json.encode(id).mapErr((e) => SessionError.outOfMemory())?;
+    return Value.text(StringView.fromUtf8(json.view()) ?? "").mapErr(sessionMemory);
+}
+
+/// The earliest time a session that hasn't expired was used.
+fn idleSince(lifetimeSeconds: u64, now: UnixTime) -> UnixTime =>
+    UnixTime { seconds: now.seconds - saturatingTruncate<i64>(lifetimeSeconds), nanoseconds: now.nanoseconds };
+
+async fn closing<T: Send>(db: Connection, result: Result<T, DbError>) -> Result<T, SessionError> {
+    let closed = await db.close();
+    let value = result.mapErr(sessionDatabase)?;
+    closed.mapErr(sessionDatabase)?;
+    return Ok(value);
+}
+
+impl SessionStore for DatabaseSessionStore {
+    async fn read(
+        borrow this,
+        id: StringView,
+        lifetimeSeconds: u64,
+        now: UnixTime,
+    ) -> Result<String?, SessionError> {
+        let query = this.rows()
+            .filter(col("id").eq(id))
+            .filter(col("last_activity").ge(idleSince(lifetimeSeconds, now)));
+        var db = await this.open()?;
+        let found = await query.value(mut db, "payload");
+        match (await closing(db, found)?) {
+            Some(value) => {
+                let text = value.textView() ?? { return Ok(null); };
+                return Ok(Some(String.from(text).mapErr(sessionMemory)?));
+            }
+            null => { return Ok(null); }
+        }
+    }
+
+    async fn write(
+        borrow this,
+        id: StringView,
+        payload: StringView,
+        identity: borrow SessionIdentity,
+        write: SessionWrite,
+        now: UnixTime,
+    ) -> Result<void, SessionError> {
+        let user = match (identity.userId()) {
+            Some(u) => userIdValue(u)?,
+            null => Value.Null,
+        };
+        var row = Values.create()
+            .set("user_id", user)
+            .set("ip_address", optionalText(identity.ipAddress())?)
+            .set("user_agent", optionalText(identity.userAgent())?)
+            .set("payload", payload)
+            .set("last_activity", now);
+        var db = await this.open()?;
+        if (write == SessionWrite.Existing) {
+            let updated = await this.rows().filter(col("id").eq(id)).update(mut db, row);
+            let _ = await closing(db, updated)?;
+            return Ok();
+        }
+        var rows = Vector<Values>.create();
+        rows.push(row.set("id", id)).mapErr(sessionMemory)?;
+        let columns = ["user_id", "ip_address", "user_agent", "payload", "last_activity"];
+        let written = await this.rows().upsertColumns(mut db, rows, ["id"][..], columns[..]);
+        let _ = await closing(db, written)?;
+        return Ok();
+    }
+
+    async fn destroy(borrow this, id: StringView) -> Result<void, SessionError> {
+        var db = await this.open()?;
+        let deleted = await this.rows().filter(col("id").eq(id)).delete(mut db);
+        let _ = await closing(db, deleted)?;
+        return Ok();
+    }
+
+    async fn destroyOthers(borrow this, userId: borrow JsonValue, except: StringView) -> Result<void, SessionError> {
+        let user = userIdValue(userId)?;
+        var db = await this.open()?;
+        let deleted = await this.rows().filter(col("user_id").eq(user)).filter(col("id").ne(except)).delete(mut db);
+        let _ = await closing(db, deleted)?;
+        return Ok();
+    }
+
+    async fn collectGarbage(borrow this, lifetimeSeconds: u64, now: UnixTime) -> Result<void, SessionError> {
+        var db = await this.open()?;
+        let deleted = await this.rows()
+            .filter(col("last_activity").lt(idleSince(lifetimeSeconds, now)))
+            .delete(mut db);
+        let _ = await closing(db, deleted)?;
+        return Ok();
+    }
+}
+
+fn optionalText(text: StringView?) -> Result<Value, SessionError> => match (text) {
+    Some(t) => Value.text(t).mapErr(sessionMemory),
+    null => Ok(Value.Null),
+};

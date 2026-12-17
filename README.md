@@ -6,7 +6,8 @@ names and behaviour, and checks itself against what Laravel for Rust's own tests
 Milestones 1 and 2: an application with web routes, API routes under `/api`, Laravel's health route, `serve`,
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
-migrations, the query builder and models, on SQLite and PostgreSQL). The plan for the rest is in the porting plan doc.
+migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies and
+sessions. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -69,6 +70,13 @@ migrations, the query builder and models, on SQLite and PostgreSQL). The plan fo
     `APP_CIPHER` names, and Laravel's payloads: PHP Laravel and Laravel for Rust read them with the same `APP_KEY`.
     Decrypting tries the keys of `APP_PREVIOUS_KEYS` too. `encryptCookie` and `decryptCookie` bind a value to its
     cookie's name, as Laravel's cookies are. `key:generate` sets `APP_KEY` in `.env`.
+  - Cookies: in a web route's handler, `CookieJar.current()` reads the request's cookies and sets the reply's
+    (`jar.set(Cookie.create("theme", "dark").forever())`, `jar.forget("theme")`). They are encrypted, except those
+    named in `withPlainCookies`. API routes send and read theirs as they are.
+  - Sessions: every web route has `Session.current()`, with `get`, `put`, `pull`, `forget`, `flash`, `old`, `regenerate`,
+    `invalidate` and the rest of Laravel's. `SESSION_DRIVER` is `cookie`, `file`, `database` or `memory`, or a store of the
+    application's own (`withSessionStore`). Laravel for Rust reads the same cookies and `sessions` rows, and the other way
+    round. Web routes need `APP_KEY`; without it they answer 500.
   - Factories: a model's file with `impl UserFactory { public fn definition(fake: borrow mut Faker) -> UserRow … }` gets
     `User.factory()` from `laravel-gen`, with `state`, `with(User.row().name("Taylor"))` for Laravel for Rust's
     `create!(User::factory() { .. })`, `count(3)`, `sequence`, `create` and `insert`. The application's own states,
@@ -104,7 +112,7 @@ Needs ceesafec 0.95.102 or later.
 ceesafec test                          # the package's tests
 cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust's included
 ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
-out/app key:generate                   # in skeleton/: APP_KEY in .env, which encryption needs
+cp .env.example .env && out/app key:generate   # in skeleton/: APP_KEY, which web routes need; set DATABASE_URL too
 out/app migrate --seed && out/app migrate:status   # in skeleton/, with APP_ENV=local in .env
 LARAVEL_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:54329/laravel_test ceesafec test   # PostgreSQL too
 (cd gen/fixture && ceesafec test)      # models' queries; with LARAVEL_TEST_POSTGRES_URL, PostgreSQL too
@@ -136,14 +144,16 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 
 ## Not yet
 
-- Phase 4, the web stack, has encryption only: no cookies on requests and replies yet, and no sessions, CSRF protection,
-  auth, validation or error pages. `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models
-  have no encrypted columns.
+- Phase 4, the web stack, has encryption, cookies and sessions: no CSRF protection, auth, validation or error pages yet.
+  `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
+- A handler that fails sends no cookies, though its session is saved: httpserver's error reply starts from empty headers.
+  A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. There is no `redis` session
+  driver, and the `database` driver opens a connection for each operation, as connections aren't pooled.
 - Handlers are structs with an `impl Handler<AppState>`, not closures, and take httpserver's `(ctx, request,
   exchange)`, not extractors. See `CEESAFE_GAPS.md`.
 - No `route.fallback`: an unknown path is a file under `public/` or httpserver's 404.
 - The health route always reports the application up.
-- Inertia: no error page, no session `status`, no partial reloads or deferred, merge and once props, no dot-key
+- Inertia: no error page, no partial reloads or deferred, merge and once props, no dot-key
   props, no `<head>` beyond the title, no server-side rendering. The version check runs in `render`, not as
   middleware, and the manifest is read on each request.
 - The root view's template step has no `{% %}` statements or filters.

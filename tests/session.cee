@@ -1,0 +1,765 @@
+// Sessions, against Laravel for Rust's tests: the session itself (crates/http/src/session/mod.rs), and requests that
+// keep one with every driver (tests/session_stores.rs, tests/session_database.rs).
+import web_core;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+fn sessionFailed(e: SessionError) -> TestFailure => testFailure(e.message());
+
+fn aSession() -> Result<Session, TestFailure> {
+    let id = randomText(SESSION_ID_LENGTH).mapErr(sessionFailed)?;
+    return Session.start(id, JsonObject.create(), SessionWrite.New).mapErr(sessionFailed);
+}
+
+fn nextRequest(session: borrow Session) -> Result<Session, TestFailure> {
+    let saved = session.save().mapErr(sessionFailed)?;
+    return Session.start(saved.id, saved.attributes, SessionWrite.Existing).mapErr(sessionFailed);
+}
+
+fn jsonFrom(text: StringView) -> Result<JsonValue, TestFailure> =>
+    Json.parse(text.bytes()).mapErr((e) => testFailure(e.message()));
+
+/// The value at `key` is `expected`, as JSON; "" for no value.
+fn holds(session: borrow Session, key: StringView, expected: StringView) -> Result<void, TestFailure> {
+    match (session.get<JsonValue>(key)) {
+        Some(value) => {
+            let bytes = Json.encode(borrow value).mapErr((e) => testFailure(e.message()))?;
+            return Check.equalText(expected, StringView.fromUtf8(bytes.view()) ?? "");
+        }
+        null => { return Check.equalText(expected, ""); }
+    }
+}
+
+@test
+fn dotNotationNestsValuesAndReachesListItems() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.put("user.name", "Taylor");
+    session.put("cart.items", jsonFrom("[1,2]")?);
+    holds(session, "user.name", "\"Taylor\"")?;
+    holds(session, "user", "\{\"name\":\"Taylor\"\}")?;
+    holds(session, "cart.items.1", "2")?;
+    holds(session, "cart.items.2", "")?;
+    holds(session, "user.name.first", "")?;
+    return Check.isTrue(session.has("cart.items.0"), "the first item");
+}
+
+@test
+fn dotNotationWritesReachListItems() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.put("cart.items", jsonFrom("[{\"sku\":\"a\",\"quantity\":1},{\"sku\":\"b\",\"quantity\":1}]")?);
+    session.put("cart.items.1.quantity", 3);
+    session.put("cart.items.2", jsonFrom("{\"sku\":\"c\"}")?);
+    holds(
+        session,
+        "cart.items",
+        "[{\"sku\":\"a\",\"quantity\":1},{\"sku\":\"b\",\"quantity\":3},{\"sku\":\"c\"}]",
+    )?;
+    // An index past the end, and a value that has no members, make way for an object.
+    session.put("cart.items.9", 1);
+    holds(session, "cart.items", "{\"9\":1}")?;
+    session.put("name", "Taylor");
+    session.put("name.first", "Taylor");
+    return holds(session, "name", "{\"first\":\"Taylor\"}");
+}
+
+@test
+fn pullingAListItemClearsItAndKeepsTheLaterIndexes() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.put("cart.items", jsonFrom("[1,2,3]")?);
+    Check.isTrue(session.pull<u64>("cart.items.1") == Some(2), "the item")?;
+    Check.isTrue(session.pull<u64>("cart.items.1").isNull(), "it is gone")?;
+    return holds(session, "cart.items", "[1,null,3]");
+}
+
+@test
+fn pullingAValueAsAnotherTypeKeepsIt() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.put("count", "3");
+    Check.isTrue(session.pull<u64>("count").isNull(), "text isn't a number")?;
+    return holds(session, "count", "\"3\"");
+}
+
+@test
+fn flashDataLastsUntilTheNextRequest() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.flash("status", "Saved!");
+    let next = nextRequest(session)?;
+    holds(next, "status", "\"Saved!\"")?;
+    return Check.isTrue(!nextRequest(next)?.has("status"), "it is gone after one request");
+}
+
+@test
+fn reflashingAndKeepingLastAnotherRequest() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.flash("status", "Saved");
+    session.flash("other", "Gone");
+    let next = nextRequest(session)?;
+    next.keep(["status"][..]);
+    let after = nextRequest(next)?;
+    Check.isTrue(after.has("status"), "the kept value")?;
+    Check.isTrue(!after.has("other"), "the other value")?;
+    after.reflash();
+    return Check.isTrue(nextRequest(after)?.has("status"), "the reflashed value");
+}
+
+@test
+fn flashingAgainKeepsTheValueForTheNextRequest() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.flash("status", "First");
+    let next = nextRequest(session)?;
+    next.flash("status", "Second");
+    let after = nextRequest(next)?;
+    holds(after, "status", "\"Second\"")?;
+    let expired = nextRequest(after)?;
+    Check.isTrue(!expired.has("status"), "it expired")?;
+    expired.put("status", "Kept");
+    let kept = nextRequest(expired)?;
+    return Check.isTrue(nextRequest(kept)?.has("status"), "a value put later isn't flash data");
+}
+
+@test
+fn nowDataIsThereForThisRequestOnly() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.now("status", "Saved");
+    holds(session, "status", "\"Saved\"")?;
+    return Check.isTrue(!nextRequest(session)?.has("status"), "it is gone");
+}
+
+@test
+fn forgettingAndFlushingRemoveValues() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.put("a", 1);
+    session.put("b.c", 2);
+    session.put("b.d", JsonValue.Null);
+    session.forget("a");
+    session.forget("b.c");
+    Check.isTrue(!session.exists("a") && !session.exists("b.c"), "forgotten")?;
+    Check.isTrue(session.exists("b.d") && !session.has("b.d"), "null exists, and isn't had")?;
+    let token = session.token();
+    session.flush();
+    Check.equalText(token.view(), session.token().view())?;
+    let all = session.all().mapErr((e) => testFailure("out of memory"))?;
+    return Check.equalU64(1, all.length() as u64);
+}
+
+@test
+fn regeneratingChangesTheIdAndTokenAndKeepsTheData() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.put("user", 1);
+    let id = session.id();
+    let token = session.token();
+    session.regenerate().mapErr(sessionFailed)?;
+    let newId = session.id();
+    let newToken = session.token();
+    Check.isTrue(newId != id && newToken != token, "a new ID and token")?;
+    Check.isTrue(isSessionId(newId.view()) && isSessionId(newToken.view()), "40 letters and digits")?;
+    Check.isTrue(session.has("user"), "the data")?;
+    let saved = session.save().mapErr(sessionFailed)?;
+    Check.isTrue(saved.write == SessionWrite.New, "it is written as new")?;
+    return Check.equalText(id.view(), labelOf(borrow saved.destroy) ?? "none");
+}
+
+@test
+fn invalidatingAfterNewIdsDestroysTheStoredSession() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    session.put("user", 1);
+    let stored = session.id();
+    session.regenerate().mapErr(sessionFailed)?;
+    session.invalidate().mapErr(sessionFailed)?;
+    session.invalidate().mapErr(sessionFailed)?;
+    Check.isTrue(!session.has("user"), "the data is gone")?;
+    let saved = session.save().mapErr(sessionFailed)?;
+    return Check.equalText(stored.view(), labelOf(borrow saved.destroy) ?? "none");
+}
+
+@test
+fn oldInputIsReadWithoutConsumingIt() -> Result<void, TestFailure> {
+    let session = aSession()?;
+    Check.isTrue(session.old<String>("name").isNull(), "nothing flashed")?;
+    session.flash(
+        "_old_input",
+        jsonFrom("{\"name\":\"Previous\",\"users\":{\"7\":{\"name\":\"Sparse\"}},\"tags\":[\"rust\"]}")?,
+    );
+    Check.equalText("Previous", (session.old<String>("name") ?? String.create()).view())?;
+    Check.equalText("Previous", (session.old<String>("name") ?? String.create()).view())?;
+    Check.equalText("Sparse", (session.old<String>("users.7.name") ?? String.create()).view())?;
+    return Check.isTrue(session.old<u32>("name").isNull(), "text isn't a number");
+}
+
+@test
+fn onlyIdsASessionCouldHaveAreLookedUp() -> Result<void, TestFailure> {
+    Check.isTrue(isSessionId("aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9aZ9x"), "an ID")?;
+    for (id in [
+        "../../../../../../../../../../etc/passwd",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "",
+    ]) {
+        Check.isTrue(!isSessionId(id), id)?;
+    }
+    return Ok();
+}
+
+@test
+fn cookieSessionsLastUntilTheyExpire() -> Result<void, TestFailure> {
+    let cookie = "{\"data\":{\"name\":\"Taylor\"},\"expires\":1000}";
+    let before = sessionFromCookie(cookie, UnixTime { seconds: 999, nanoseconds: 0 }).mapErr(sessionFailed)?;
+    Check.isTrue(before.has("name"), "a second before")?;
+    let at = sessionFromCookie(cookie, UnixTime { seconds: 1000, nanoseconds: 0 }).mapErr(sessionFailed)?;
+    Check.isTrue(!at.has("name"), "when it expires")?;
+    let broken = sessionFromCookie("not json", UnixTime { seconds: 0, nanoseconds: 0 }).mapErr(sessionFailed)?;
+    return Check.isTrue(isSessionId(broken.id().view()), "a new session");
+}
+
+@test
+fn theSessionSectionReadsTheEnvironment() -> Result<void, TestFailure> {
+    var empty = Env.create();
+    let defaults = SessionConfig.fromEnv(mut empty).mapErr((e) => testFailure("out of memory"))?;
+    Check.isTrue(defaults.driver == SessionDriver.Cookie && defaults.lifetimeSeconds == 7200, "the defaults")?;
+    Check.equalText("laravel_session", defaults.cookie.view())?;
+    Check.equalText("sessions", defaults.table.view())?;
+    var env = Env.create();
+    for (pair in [
+        "SESSION_DRIVER=Database", "SESSION_TABLE=app.sessions", "SESSION_LIFETIME=5", "APP_NAME=My App!",
+        "SESSION_SAME_SITE=Strict", "SESSION_SECURE_COOKIE=false",
+    ]) {
+        let parts = pair.splitOnce("=") ?? { return Check.fail(pair); };
+        Check.isTrue(env.set(parts.left, parts.right).isOk(), pair)?;
+    }
+    let session = SessionConfig.fromEnv(mut env).mapErr((e) => testFailure("out of memory"))?;
+    Check.isTrue(session.driver == SessionDriver.Database && session.lifetimeSeconds == 300, "the driver")?;
+    Check.isTrue(session.sameSite == SameSite.Strict && session.secure == Some(false), "the cookie's attributes")?;
+    Check.equalText("app.sessions", session.table.view())?;
+    Check.equalText("my_app_session", session.cookie.view())?;
+    for (pair in ["Café Olé=caf_ol_session", "Dr. No=dr_no_session", "a@b=a_at_b_session"]) {
+        let parts = pair.splitOnce("=") ?? { return Check.fail(pair); };
+        let name = sessionCookieName(parts.left).mapErr((e) => testFailure("out of memory"))?;
+        Check.equalText(parts.right, name.view())?;
+    }
+    return Ok();
+}
+
+// ---- Requests
+
+/// What a `Visits` handler does with the session, before it answers with the session's ID.
+enum Visiting {
+    /// Keeps the body as `name`.
+    Remember,
+    /// Answers `<id> <name>`.
+    Show,
+    Login,
+    Logout,
+    /// Keeps `slow`, once `RELEASED` says that the other request is done.
+    Slow,
+    /// Flashes a status, for `Status` to answer.
+    Flash,
+    Status,
+    Previous,
+    /// Puts 5,000 characters, and more than a response's buffer holds, so that the handler sends the head.
+    Large,
+    Long,
+}
+
+static STARTED: AtomicU32 = AtomicU32.constant(0);
+static RELEASED: AtomicU32 = AtomicU32.constant(0);
+
+struct Visits {
+    does: Visiting;
+}
+
+fn internal(e: SessionError) -> HandlerError => HandlerError.Internal;
+
+fn outOfRoom(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+impl Handler<AppState> for Visits {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let session = Session.current() ?? { return await Reply.text(exchange, Status.ok(), "no session"); };
+        match (this.does) {
+            Visiting.Remember => {
+                var body = OwnedBuffer.create(1024).mapErr(outOfRoom)?;
+                await exchange.readToEnd(mut body)?;
+                session.put("name", StringView.fromUtf8(body.readable()) ?? "");
+            }
+            Visiting.Show => {
+                let id = session.id();
+                let name = session.get<String>("name") ?? String.from("nobody").mapErr(outOfRoom)?;
+                let text = String.format($"{id} {name}").mapErr(outOfRoom)?;
+                return await Reply.text(exchange, Status.ok(), text.view());
+            }
+            Visiting.Login => {
+                session.regenerate().mapErr(internal)?;
+                session.put(USER_ID_KEY, 7);
+            }
+            Visiting.Logout => { session.invalidate().mapErr(internal)?; }
+            Visiting.Slow => {
+                STARTED.store(1);
+                while (RELEASED.load() == 0) {
+                    let _ = await Timer.sleep(1);
+                }
+                session.put("slow", true);
+            }
+            Visiting.Flash => { session.flash("status", "Saved!"); }
+            Visiting.Status => {
+                let status = session.get<String>("status") ?? String.create();
+                return await Reply.text(exchange, Status.ok(), status.view());
+            }
+            Visiting.Previous => {
+                let url = session.previousUrl() ?? String.create();
+                return await Reply.text(exchange, Status.ok(), url.view());
+            }
+            Visiting.Large => {
+                let text = [120u8; 5000];
+                session.put("large", StringView.fromUtf8(text[..]) ?? "");
+            }
+            Visiting.Long => {
+                session.put("name", "Long");
+                let line = [120u8; 1024];
+                for (i in 0..200) {
+                    await exchange.write(line[..])?;
+                }
+                return Ok();
+            }
+        }
+        return await Reply.text(exchange, Status.ok(), session.id().view());
+    }
+}
+
+fn visits(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/remember", Visits { does: Visiting.Remember })?;
+    route.get("/show", Visits { does: Visiting.Show })?;
+    route.post("/login", Visits { does: Visiting.Login })?;
+    route.post("/logout", Visits { does: Visiting.Logout })?;
+    route.post("/slow", Visits { does: Visiting.Slow })?;
+    route.post("/flash", Visits { does: Visiting.Flash })?;
+    route.get("/status", Visits { does: Visiting.Status })?;
+    route.get("/previous", Visits { does: Visiting.Previous })?;
+    route.post("/large", Visits { does: Visiting.Large })?;
+    route.get("/long", Visits { does: Visiting.Long })?;
+    return Ok();
+}
+
+fn sessionless(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/show", Visits { does: Visiting.Show })?;
+    return Ok();
+}
+
+/// An application whose sessions are kept by `driver`, with `adjust` applied to its configuration.
+fn visited(
+    driver: StringView,
+    url: StringView,
+    base: StringView,
+    adjust: @effects(alloc) fn(borrow mut Config),
+) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("APP_KEY", SEVENS).isOk() && env.set("SESSION_DRIVER", driver).isOk() &&
+        env.set("DB_CONNECTION", "primary").isOk() && (url.length == 0 || env.set("DATABASE_URL", url).isOk());
+    Check.isTrue(set, "the environment")?;
+    let built = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => {
+            config.session.lotteryWins = 0;
+            adjust(mut config);
+        })
+        .withBasePath(base)
+        .withRouting((routing) => {
+            routing.web(visits);
+            routing.api(sessionless);
+        })
+        .create();
+    return built.mapErr((e) => testFailure("the application could not be created"));
+}
+
+fn unchanged(config: borrow mut Config) {}
+
+async fn visit(
+    app: borrow Application,
+    method: StringView,
+    path: StringView,
+    from: borrow TestResponse,
+    body: StringView,
+) -> Result<TestResponse, TestFailure> {
+    let cookies = from.cookieHeader()?;
+    let response = await app.callWith(method, path, cookies.view(), body.bytes())?;
+    response.assertOk()?;
+    return Ok(response);
+}
+
+fn bodyOf(response: borrow TestResponse) -> StringView => StringView.fromUtf8(response.body()) ?? "";
+
+/// `response` shows `name`, in the session `id`.
+fn shows(response: borrow TestResponse, id: StringView, name: StringView) -> Result<void, TestFailure> {
+    let expected = String.format($"{id} {name}").mapErr((e) => testFailure("out of memory"))?;
+    return Check.equalText(expected.view(), bodyOf(response));
+}
+
+/// `response` shows a new session, not `id`.
+fn showsAnother(response: borrow TestResponse, id: StringView) -> Result<void, TestFailure> {
+    Check.isTrue(bodyOf(response).endsWith(" nobody"), bodyOf(response))?;
+    return Check.isTrue(!bodyOf(response).startsWith(id), "the ID is new");
+}
+
+const NOON: i64 = 1791806400;
+
+fn afterNoon(minutes: i64, seconds: i64) -> UnixTime =>
+    UnixTime { seconds: NOON + minutes * 60 + seconds, nanoseconds: 0 };
+
+/// `session_contract` of Laravel for Rust's tests/session_database.rs, which every store keeps.
+async fn sessionContract(app: borrow mut Application) -> Result<void, TestFailure> {
+    app.travelTo(afterNoon(0, 0));
+    let none = TestResponse { code: 200, fields: Vector<TestHeader>.create(), content: Vector<u8>.create() };
+    let first = await visit(app, "POST", "/remember", none, "Taylor")?;
+    let id = String.from(bodyOf(first)).mapErr((e) => testFailure("out of memory"))?;
+    shows(await visit(app, "GET", "/show", first, "")?, id.view(), "Taylor")?;
+
+    app.travelTo(afterNoon(100, 0));
+    let second = await visit(app, "POST", "/remember", first, "Abigail")?;
+    Check.equalText(id.view(), bodyOf(second))?;
+    app.travelTo(afterNoon(220, 0));
+    shows(await visit(app, "GET", "/show", second, "")?, id.view(), "Abigail")?;
+    app.travelTo(afterNoon(340, 1));
+    showsAnother(await visit(app, "GET", "/show", second, "")?, id.view())?;
+
+    let third = await visit(app, "POST", "/remember", second, "Jess")?;
+    let login = await visit(app, "POST", "/login", third, "")?;
+    Check.isTrue(bodyOf(login) != bodyOf(third), "signing in gives a new ID")?;
+    shows(await visit(app, "GET", "/show", login, "")?, bodyOf(login), "Jess")?;
+    showsAnother(await visit(app, "GET", "/show", third, "")?, bodyOf(third))?;
+
+    // A request in flight during a logout doesn't store the session again.
+    STARTED.store(0);
+    RELEASED.store(0);
+    var signedOut: TestResponse? = null;
+    await logsOutDuringARequest(app, login, mut signedOut)?;
+    let logout = signedOut ?? { return Check.fail("there was no logout"); };
+    Check.isTrue(bodyOf(logout) != bodyOf(login), "signing out gives a new ID")?;
+    showsAnother(await visit(app, "GET", "/show", login, "")?, bodyOf(login))?;
+
+    // An ID the store doesn't hold is replaced.
+    let encrypter = app.encrypter().mapErr(noEncrypter)?;
+    let chosen = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sent = encrypter.encryptCookie("laravel_session", chosen).mapErr((e) => testFailure(e.message()))?;
+    let header = String.format($"cookie: laravel_session={sent}").mapErr((e) => testFailure("out of memory"))?;
+    return showsAnother(await app.getWith("/show", header.view())?, chosen);
+}
+
+/// Signs out, as `logout` then holds, while a slow request with the same cookies is being served.
+async fn logsOutDuringARequest(
+    app: borrow Application,
+    login: borrow TestResponse,
+    logout: borrow mut (TestResponse?),
+) -> Result<void, TestFailure> =>
+    await Async.scope(testFailure("out of memory"), (s) => {
+        s.spawn(async () => {
+            let _ = await visit(app, "POST", "/slow", login, "")?;
+            return Ok();
+        });
+        s.spawn(async () => {
+            while (STARTED.load() == 0) {
+                let _ = await Timer.sleep(1);
+            }
+            *logout = Some(await visit(app, "POST", "/logout", login, "")?);
+            RELEASED.store(1);
+            return Ok();
+        });
+    });
+
+fn contractOn(driver: StringView, url: StringView, base: StringView) -> Result<void, TestFailure> {
+    var app = visited(driver, url, base, unchanged)?;
+    return Async.run(sessionContract(mut app));
+}
+
+@test
+fn theMemoryDriverKeepsSessions() -> Result<void, TestFailure> => contractOn("memory", "", ".");
+
+struct CreateSessions {}
+
+/// The skeleton's sessions table.
+impl Migration for CreateSessions {
+    @effects() fn name(borrow this) -> StringView => "0001_01_01_000001_create_sessions_table";
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.create(db, "sessions", (table) => {
+            table.string("id").primary();
+            table.foreignId("user_id").nullable().index();
+            table.string("ip_address").length(45).nullable();
+            table.text("user_agent").nullable();
+            table.longText("payload");
+            table.timestamp("last_activity").index();
+        });
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.dropIfExists(db, "sessions");
+}
+
+fn sessionRows(app: borrow Application, sql: StringView) -> Result<String, TestFailure> =>
+    Async.run(firstTexts(app, sql)).mapErr(dbFailed);
+
+/// The first column of each row, between spaces.
+async fn firstTexts(app: borrow Application, sql: StringView) -> Result<String, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let none = Vector<Value>.create();
+    let result = await db.select(sql, none.view());
+    let _ = await db.close();
+    let rows = result?;
+    var text = String.create();
+    for (r in 0..rows.count()) {
+        if (r > 0) {
+            text.append(" ").mapErr((e) => DbError.outOfMemory())?;
+        }
+        text.append(rows.at(r, 0).textView() ?? "null").mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(text);
+}
+
+/// The contract in the sessions table of the database at `url`, then what its rows hold, and its garbage collection.
+fn sessionsOn(url: StringView) -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk(), "the environment")?;
+    let migrator = Application.configure()
+        .withEnv(env)
+        .withMigrations((migrations) => { migrations.add(CreateSessions {}); })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"))?;
+    let migrated = migrator.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    contractOn("database", url, ".")?;
+
+    let emptied = Async.run(firstTexts(migrator, "DELETE FROM sessions WHERE id = id RETURNING id"));
+    let _ = emptied.mapErr(dbFailed)?;
+    var app = visited("database", url, ".", (config) => {
+        config.session.lotteryWins = 1;
+        config.session.lotteryOutOf = 1;
+    })?;
+    app.travelTo(afterNoon(0, 0));
+    let agent = "user-agent: Firefox";
+    let login = Async.run(app.callWith("POST", "/login", agent, "".bytes()))?;
+    login.assertOk()?;
+    Check.equalText(bodyOf(login), sessionRows(app, "SELECT id FROM sessions")?.view())?;
+    Check.equalText("7", sessionRows(app, "SELECT CAST(user_id AS varchar(9)) FROM sessions")?.view())?;
+    Check.equalText("Firefox 127.0.0.1", sessionRows(
+        app,
+        "SELECT user_agent || ' ' || COALESCE(ip_address, '127.0.0.1') FROM sessions",
+    )?.view())?;
+    let payload = jsonFrom(sessionRows(app, "SELECT payload FROM sessions")?.view())?;
+    let user = payload.pointer("/_auth/web/id") ?? { return Check.fail("the payload has no user"); };
+    Check.isTrue(user.asU64() == Some(7), "the user in the payload")?;
+
+    // Only the expired session goes.
+    app.travelTo(afterNoon(60, 0));
+    let kept = Async.run(app.callWith("POST", "/remember", "", "Kept".bytes()))?;
+    app.travelTo(afterNoon(120, 1));
+    let new = Async.run(app.callWith("POST", "/remember", "", "New".bytes()))?;
+    let keptId = bodyOf(kept);
+    let newId = bodyOf(new);
+    let expected = String.format($"{keptId} {newId}").mapErr((e) => testFailure("out of memory"))?;
+    return Check.equalText(expected.view(), sessionRows(app, "SELECT id FROM sessions ORDER BY last_activity")?.view());
+}
+
+@test
+fn theDatabaseDriverKeepsSessionsInTheTable() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = sessionsOn(url.view());
+    temp.remove();
+    return result;
+}
+
+fn jarless() -> TestResponse =>
+    TestResponse { code: 200, fields: Vector<TestHeader>.create(), content: Vector<u8>.create() };
+
+/// The contract's last part is in `sessionContract`; a cookie session can't be destroyed, so these are its own.
+@test
+async fn theCookieDriverKeepsSessionsInTheCookie() -> Result<void, TestFailure> {
+    var app = visited("cookie", "", ".", unchanged)?;
+    app.travelTo(afterNoon(0, 0));
+    let first = await visit(app, "POST", "/remember", jarless(), "Taylor")?;
+    let header = first.header("set-cookie") ?? { return Check.fail("no cookie"); };
+    Check.isTrue(
+        header.startsWith("laravel_session=") && header.endsWith("; HttpOnly; SameSite=Lax; Path=/; Max-Age=7200"),
+        header,
+    )?;
+    Check.isTrue(!header.contains("Taylor"), "it is encrypted")?;
+    shows(await visit(app, "GET", "/show", first, "")?, bodyOf(first), "Taylor")?;
+    let login = await visit(app, "POST", "/login", first, "")?;
+    shows(await visit(app, "GET", "/show", login, "")?, bodyOf(login), "Taylor")?;
+    app.travelTo(afterNoon(120, 0));
+    return showsAnother(await visit(app, "GET", "/show", first, "")?, bodyOf(first));
+}
+
+@test
+async fn flashDataAndThePreviousUrlReachTheNextRequest() -> Result<void, TestFailure> {
+    let app = visited("cookie", "", ".", unchanged)?;
+    let page = await visit(app, "GET", "/show?tab=2", jarless(), "")?;
+    let flashed = await visit(app, "POST", "/flash", page, "")?;
+    let status = await visit(app, "GET", "/status", flashed, "")?;
+    Check.equalText("Saved!", bodyOf(status))?;
+    Check.equalText("", bodyOf(await visit(app, "GET", "/status", status, "")?))?;
+    // A POST isn't a page, nor is what a script or a prefetch asks for.
+    let previous = await visit(app, "GET", "/previous", flashed, "")?;
+    Check.equalText("http://localhost/show?tab=2", bodyOf(previous))?;
+    for (quiet in ["x-requested-with: XMLHttpRequest", "sec-purpose: prefetch;prerender", "purpose: Prefetch"]) {
+        let cookies = page.cookieHeader()?;
+        let headers = String.format($"{cookies}\n{quiet}").mapErr((e) => testFailure("out of memory"))?;
+        let asked = await app.getWith("/status", headers.view())?;
+        Check.equalText(
+            "http://localhost/show?tab=2",
+            bodyOf(await visit(app, "GET", "/previous", asked, "")?),
+        )?;
+    }
+    return Ok();
+}
+
+/// A handler that writes more than the response's buffer sends the head itself, with the session's cookie.
+@test
+async fn aLongResponseCarriesTheSession() -> Result<void, TestFailure> {
+    for (driver in ["cookie", "memory"]) {
+        let app = visited(driver, "", ".", unchanged)?;
+        let long = await visit(app, "GET", "/long", jarless(), "")?;
+        var cookies: usize = 0;
+        for (i in 0..long.fields.length) {
+            if (long.fields[i].name.view() == "set-cookie") {
+                cookies += 1;
+            }
+        }
+        Check.equalU64(1, cookies as u64)?;
+        let shown = await visit(app, "GET", "/show", long, "")?;
+        Check.isTrue(bodyOf(shown).endsWith(" Long"), bodyOf(shown))?;
+    }
+    return Ok();
+}
+
+@test
+async fn aSessionTooLargeForItsCookieFailsInTests() -> Result<void, TestFailure> {
+    let app = visited("cookie", "", ".", (config) => { config.app.env = AppEnvironment.Testing; })?;
+    (await app.call("POST", "/large", "".bytes())?).assertStatus(500)?;
+    let production = visited("cookie", "", ".", unchanged)?;
+    (await production.call("POST", "/large", "".bytes())?).assertOk()?;
+    let store = visited("memory", "", ".", unchanged)?;
+    return (await store.call("POST", "/large", "".bytes())?).assertOk();
+}
+
+@test
+async fn apiRoutesHaveNoSession() -> Result<void, TestFailure> {
+    let app = visited("cookie", "", ".", unchanged)?;
+    let api = await app.get("/api/show")?;
+    Check.equalText("no session", bodyOf(api))?;
+    return Check.isTrue(api.header("set-cookie").isNull(), "no cookie");
+}
+
+@test
+fn theFileDriverKeepsSessions() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let files = String.format($"{temp.dir}/storage/framework/sessions").mapErr((e) => testFailure("out of memory"))?;
+    // A file's time is the system's, so the contract's frozen times, in the future, don't apply to it.
+    let result = Async.run(filesKeepSessions(files.view()));
+    removeTree(temp.dir.view());
+    return result;
+}
+
+async fn filesKeepSessions(directory: StringView) -> Result<void, TestFailure> {
+    let store = FileSessionStore {
+        directory: String.from(directory).mapErr((e) => testFailure("out of memory"))?,
+        writes: AtomicU64.create(0),
+    };
+    let who = SessionIdentity.unknown();
+    let now = Clock.now();
+    let later = UnixTime { seconds: now.seconds + 7205, nanoseconds: 0 };
+    (await store.write("abc", "lost", who, SessionWrite.Existing, now)).mapErr(sessionFailed)?;
+    Check.isTrue(
+        ((await store.read("abc", 7200, now)).mapErr(sessionFailed)?).isNull(),
+        "only a stored one is updated",
+    )?;
+    (await store.write("abc", "payload", who, SessionWrite.New, now)).mapErr(sessionFailed)?;
+    (await store.write("abc", "updated", who, SessionWrite.Existing, now)).mapErr(sessionFailed)?;
+    Check.isTrue((await store.read("abc", 7200, now)).mapErr(sessionFailed)? == Some("updated"), "it is read back")?;
+    Check.isTrue(((await store.read("abc", 7200, later)).mapErr(sessionFailed)?).isNull(), "it expires")?;
+    (await store.destroy("abc")).mapErr(sessionFailed)?;
+    (await store.destroy("abc")).mapErr(sessionFailed)?;
+    Check.isTrue(((await store.read("abc", 7200, now)).mapErr(sessionFailed)?).isNull(), "it is destroyed")?;
+    let names = [".gitignore", "expired", ".expired.1.2.tmp"];
+    for (name in names) {
+        let path = filePath(directory, name).mapErr(sessionFailed)?;
+        let made = await Async.blocking(() => File.create(path.view()).isOk());
+        Check.isTrue(made, name)?;
+    }
+    (await store.collectGarbage(7200, later)).mapErr(sessionFailed)?;
+    for (name in names) {
+        let path = filePath(directory, name).mapErr(sessionFailed)?;
+        let there = await Async.blocking(() => fileExists(path.view()));
+        Check.isTrue(there == (name == ".gitignore"), name)?;
+    }
+    return Ok();
+}
+
+/// Removes the directory `path` and what it holds.
+fn removeTree(path: StringView) {
+    match (Directory.list(path)) {
+        Ok(names) => {
+            for (i in 0..names.length) {
+                let name = borrow names[i];
+                match (String.format($"{path}/{name}")) {
+                    Ok(inner) => {
+                        if (File.remove(inner.view()).isErr()) {
+                            removeTree(inner.view());
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    let _ = Directory.remove(path);
+}
+
+@test
+async fn aStoreDestroysAUsersOtherSessions() -> Result<void, TestFailure> {
+    let store = MemorySessionStore.create().mapErr((e) => testFailure("out of memory"))?;
+    let now = Clock.now();
+    for (pair in ["current=7", "other=7", "someone=8", "guest="]) {
+        let parts = pair.splitOnce("=") ?? { return Check.fail(pair); };
+        var who = SessionIdentity.unknown();
+        match (parts.right.parseInt<u64>()) {
+            Some(id) => { who.user = Some(JsonValue.fromU64(id)); }
+            null => {}
+        }
+        (await store.write(parts.left, "{}", who, SessionWrite.New, now)).mapErr(sessionFailed)?;
+    }
+    (await store.destroyOthers(JsonValue.fromU64(7), "current")).mapErr(sessionFailed)?;
+    Check.equalU64(3, store.count() as u64)?;
+    return Check.isTrue(
+        ((await store.read("other", 60, now)).mapErr(sessionFailed)?).isNull(),
+        "the other one is gone",
+    );
+}
+
+/// An unusable driver is what `run` reports, and fails the web routes; so does a missing key.
+@test
+async fn aWrongSessionConfigurationIsReported() -> Result<void, TestFailure> {
+    let array = visited("array", "", ".", unchanged)?;
+    Check.equalText(
+        "the session driver `array` isn't registered: the in-memory driver is `memory`",
+        array.invalidSession() ?? "",
+    )?;
+    (await array.get("/show")?).assertStatus(500)?;
+    let table = visited("database", "", ".", (config) => {
+        let _ = config.session.table.append("; DROP TABLE users");
+    })?;
+    Check.isTrue((table.invalidSession() ?? "").contains("must be letters, digits and underscores"), "the table")?;
+    let keyless = visited("memory", "", ".", (config) => { config.app.key = null; })?;
+    Check.isTrue(keyless.invalidSession().isNull(), "the driver is fine")?;
+    (await keyless.get("/show")?).assertStatus(500)?;
+    return (await keyless.get("/api/show")?).assertOk();
+}

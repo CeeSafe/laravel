@@ -55,6 +55,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | A value of a type parameter `R` that a stored `fn(borrow mut Faker) -> R` returns counts as borrowing the argument, so the next call with the same `borrow mut` is N0241. The bound `R: Send` ends that, but the message doesn't say so. | papercut | A factory's definition and states, called in turn with one `Faker`. | `Factory<M, R: ModelRowValues + Send>`. |
 | Stored closures capture nothing (a capturing one is a `Box<dyn fn>`). | papercut | `.state(move \|user, _\| user.name(name))`. | A factory's states capture nothing; a value from outside goes in with `with(User.row()...)`. |
 | A generic method's bound can't name its struct's own type parameter: `R: RowOf<M>` in `ModelQuery<M>` is N0204. | workaround | `User::query().update(...)` taking only a `User`'s columns, checked at compile time. | `ModelQuery.update` takes any `ModelRowValues`, and another model's row is an error when it runs. |
+| A generic handler wrapped around a boxed handler is instantiated without end (N0343), when the box is itself made by the generic code. | workaround | Wrapping each web route in its session and cookies. | `WebRoute<H>` holds the handler unboxed, and `Router.add` makes it (`src/routing.cee`). |
 
 ## httpserver (CeeSafe/httpserver)
 
@@ -68,6 +69,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | `Cron.parse` takes `@hourly`, `@daily` and the other aliases, which Laravel for Rust refuses. | papercut | | `Task.cron` takes exactly five fields, and a field that starts with `@` is refused. |
 | The civil-time helpers `Cron` uses (`civil`, `offsetAt`) are private, and `Cron` can't show its fields again. | papercut | `schedule:list`'s dates, and reading a task's time window on the task's clock. | Written again in `schedule.cee`; a task keeps its five fields as text. |
 | `Zone` is UTC, the system's zone or a fixed offset: no named zones (`America/New_York`). | workaround | Laravel's `timezone('America/New_York')` (Laravel for Rust reads every task in UTC). | `Task.timezone(Zone.Fixed(10800))`; see the time zone database below. |
+| An error reply (`exchange.respondError`) starts from empty headers, so what a handler or middleware set is lost. | workaround | Cookies, the session's included, on a failed request. | The session is saved, but the reply has no cookies. To be settled with error pages. |
 | It names its types `Router` and `Health`, which are also Laravel's names. | papercut | | Selective imports (`import httpserver.App;`). |
 
 ## CeeSafe.Web (CeeSafe/CeeSafe.Web)
@@ -75,6 +77,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | Gap | Kind | Laravel needs it for | Here |
 |---|---|---|---|
 | The README says "M0 ... nothing is usable yet", but httpserver is built on these packages and serves HTTP/1.1 and HTTP/2. | docs | | |
+| A response's head has a fixed 4,096 bytes for its fields (`web_http1/src/serve.cee`). | workaround | `SESSION_DRIVER=cookie`, where one cookie may take 4,096 bytes by itself; several cookies in one reply. | A cookie that doesn't fit is reported and not sent; in debug and in tests, one that browsers would refuse is an error. A cookie session has a little less room than in Laravel for Rust. |
 
 ## json (CeeSafe/CeeSafeLibs)
 

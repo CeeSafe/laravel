@@ -1,0 +1,220 @@
+// Cookies on requests and responses, against Laravel for Rust's tests/cookies.rs, and their encryption in the `web`
+// group.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+
+enum Baking {
+    Defaults,
+    Attributes,
+    Replace,
+    Delete,
+    /// Answers the cookies `theme` and `tour` the browser sent, after setting others.
+    Read,
+    Redirect,
+    Error,
+    Invalid,
+}
+
+struct Bakes {
+    does: Baking;
+}
+
+impl Handler<AppState> for Bakes {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let jar = CookieJar.current() ?? { return Err(HandlerError.Internal); };
+        match (this.does) {
+            Baking.Defaults => { jar.set(Cookie.create("theme", "dark")); }
+            Baking.Attributes => {
+                jar.set(Cookie.create("theme", "dark").path("/").domain("other.com").secure(false).httpOnly(false)
+                    .sameSite(SameSite.None));
+                jar.set(Cookie.create("remember", "1").maxAge(30 * 86400));
+                jar.set(Cookie.create("forever", "1").forever());
+                jar.set(Cookie.create("promo", "1").expires(UnixTime { seconds: 1893456000, nanoseconds: 0 }));
+            }
+            Baking.Replace => {
+                jar.set(Cookie.create("theme", "light"));
+                jar.set(Cookie.create("theme", "admin").path("/admin"));
+                jar.set(Cookie.create("theme", "other-domain").domain("other.com"));
+                jar.set(Cookie.create("theme", "dark"));
+            }
+            Baking.Delete => {
+                jar.set(Cookie.create("theme", "dark"));
+                jar.forget("theme");
+                jar.forgetCookie(Cookie.create("tour", "ignored").path("/admin").domain("other.com"));
+            }
+            Baking.Read => {
+                jar.set(Cookie.create("theme", "dark"));
+                jar.forget("tour");
+                let theme = jar.get("theme") ?? String.create();
+                let tour = jar.get("tour") ?? String.create();
+                let text = String.format($"{theme},{tour}").mapErr(outOfRoom)?;
+                return await Reply.text(exchange, Status.ok(), text.view());
+            }
+            Baking.Redirect => {
+                jar.set(Cookie.create("theme", "dark"));
+                return await Reply.redirect(exchange, "/".bytes(), false, false);
+            }
+            Baking.Error => {
+                jar.set(Cookie.create("theme", "dark"));
+                let status = StatusCode.of(422) ?? { return Err(HandlerError.Internal); };
+                return await Reply.text(exchange, status, "invalid");
+            }
+            Baking.Invalid => { jar.set(Cookie.create("theme", "dark").path("/\n")); }
+        }
+        return await Reply.text(exchange, Status.ok(), "saved");
+    }
+}
+
+fn bakery(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/defaults", Bakes { does: Baking.Defaults })?;
+    route.get("/attributes", Bakes { does: Baking.Attributes })?;
+    route.get("/replace", Bakes { does: Baking.Replace })?;
+    route.get("/delete", Bakes { does: Baking.Delete })?;
+    route.get("/read", Bakes { does: Baking.Read })?;
+    route.get("/redirect", Bakes { does: Baking.Redirect })?;
+    route.get("/error", Bakes { does: Baking.Error })?;
+    route.get("/invalid", Bakes { does: Baking.Invalid })?;
+    return Ok();
+}
+
+fn bakeryApp() -> Result<Application, TestFailure> {
+    var env = Env.create();
+    for (pair in [
+        "APP_URL=https://example.com", "SESSION_PATH=/api", "SESSION_DOMAIN=example.com",
+        "SESSION_SAME_SITE=strict",
+    ]) {
+        let parts = pair.splitOnce("=") ?? { return Err(testFailure(pair)); };
+        Check.isTrue(env.set(parts.left, parts.right).isOk(), pair)?;
+    }
+    Check.isTrue(env.set("APP_KEY", SEVENS).isOk(), "the key")?;
+    return Application.configure()
+        .withEnv(env)
+        .withPlainCookies(["tour"][..])
+        .withRouting((routing) => {
+            routing.web(bakery);
+            routing.api(bakery);
+        })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"));
+}
+
+/// The `Set-Cookie` fields, one to a line.
+async fn baked(path: StringView) -> Result<String, TestFailure> {
+    let app = bakeryApp()?;
+    let response = await app.get(path)?;
+    response.assertOk()?;
+    var lines = String.create();
+    for (i in 0..response.fields.length) {
+        if (response.fields[i].name.view() == "set-cookie") {
+            Check.isTrue(lines.append(response.fields[i].value.view()).isOk() && lines.append("\n").isOk(), "memory")?;
+        }
+    }
+    return Ok(lines);
+}
+
+@test
+async fn cookiesUseTheSessionsDefaultsAndTheirOwnAttributes() -> Result<void, TestFailure> {
+    Check.equalText(
+        "theme=dark; HttpOnly; SameSite=Strict; Secure; Path=/api; Domain=example.com\n",
+        (await baked("/api/defaults")?).view(),
+    )?;
+    return Check.equalText(
+        """
+        theme=dark; SameSite=None; Path=/; Domain=other.com
+        remember=1; HttpOnly; SameSite=Strict; Secure; Path=/api; Domain=example.com; Max-Age=2592000
+        forever=1; HttpOnly; SameSite=Strict; Secure; Path=/api; Domain=example.com; Max-Age=34560000
+        promo=1; HttpOnly; SameSite=Strict; Secure; Path=/api; Domain=example.com; Expires=Tue, 01 Jan 2030 00:00:00 GMT
+
+        """,
+        (await baked("/api/attributes")?).view(),
+    );
+}
+
+@test
+async fn replacingACookieKeepsOtherPathsAndDomains() -> Result<void, TestFailure> => Check.equalText(
+    """
+    theme=admin; HttpOnly; SameSite=Strict; Secure; Path=/admin; Domain=example.com
+    theme=other-domain; HttpOnly; SameSite=Strict; Secure; Path=/api; Domain=other.com
+    theme=dark; HttpOnly; SameSite=Strict; Secure; Path=/api; Domain=example.com
+
+    """,
+    (await baked("/api/replace")?).view(),
+);
+
+@test
+async fn forgettingReplacesASetCookieAndMatchesItsScope() -> Result<void, TestFailure> {
+    let text = await baked("/api/delete")?;
+    let lines = text.view().trim().splitOnce("\n") ?? { return Check.fail(text.view()); };
+    Check.isTrue(
+        lines.left.startsWith("theme=;") &&
+            lines.left.contains("Path=/api; Domain=example.com; Max-Age=0; Expires="),
+        lines.left,
+    )?;
+    return Check.isTrue(
+        lines.right.startsWith(
+            "tour=;",
+        ) && lines.right.contains("Path=/admin; Domain=other.com; Max-Age=0; Expires=") &&
+            lines.right.indexOf("\n").isNull(),
+        lines.right,
+    );
+}
+
+@test
+async fn settingCookiesLeavesTheBrowsersAsTheyWere() -> Result<void, TestFailure> {
+    let app = bakeryApp()?;
+    let read = await app.getWith("/api/read", "cookie: theme=li%67ht; broken; tour=seen")?;
+    return Check.equalText("light,seen", bodyOf(read));
+}
+
+@test
+async fn redirectsAndErrorResponsesCarryTheirCookies() -> Result<void, TestFailure> {
+    let app = bakeryApp()?;
+    let redirect = await app.get("/api/redirect")?;
+    redirect.assertStatus(302)?;
+    Check.equalText("dark", (redirect.cookie("theme") ?? String.create()).view())?;
+    let error = await app.get("/api/error")?;
+    error.assertStatus(422)?;
+    return Check.equalText("dark", (error.cookie("theme") ?? String.create()).view());
+}
+
+@test
+async fn invalidCookieAttributesFailTheResponse() -> Result<void, TestFailure> {
+    let app = bakeryApp()?;
+    return (await app.get("/api/invalid")?).assertStatus(500);
+}
+
+/// The `web` group sends cookies encrypted, but those `withPlainCookies` names, and drops what doesn't decrypt.
+@test
+async fn webRoutesEncryptTheirCookies() -> Result<void, TestFailure> {
+    let app = bakeryApp()?;
+    let encrypter = app.encrypter().mapErr(noEncrypter)?;
+    let set = await app.get("/defaults")?;
+    let sent = set.cookie("theme") ?? { return Check.fail("no cookie"); };
+    expectText("dark", encrypter.decryptCookie("theme", sent.view()))?;
+    let back = String.format($"cookie: theme={sent}; tour=seen").mapErr((e) => testFailure("out of memory"))?;
+    Check.equalText("dark,seen", bodyOf(await app.getWith("/read", back.view())?))?;
+    Check.equalText(",seen", bodyOf(await app.getWith("/read", "cookie: theme=dark; tour=seen")?))?;
+    // Another cookie's value isn't this one's.
+    let moved = encrypter.encryptCookie("other", "dark").mapErr((e) => testFailure(e.message()))?;
+    let header = String.format($"cookie: theme={moved}").mapErr((e) => testFailure("out of memory"))?;
+    return Check.equalText(",", bodyOf(await app.getWith("/read", header.view())?));
+}
+
+@test
+fn cookieTextIsEncodedAsLaravelForRustDoes() -> Result<void, TestFailure> {
+    let cookie = Cookie.create("a b", "{\"x\":1}=é;~!*'()");
+    let header = cookie.header(cookie.value()).mapErr((e) => testFailure("not a header"))?;
+    Check.equalText("a%20b=%7B%22x%22%3A1%7D%3D%C3%A9%3B~!*'%28%29", header.view())?;
+    let broken = decodeCookieText("%ff".bytes()).mapErr((e) => testFailure("out of memory"))?;
+    Check.isTrue(broken.isNull(), "not UTF-8")?;
+    let loose = decodeCookieText("100%+%4".bytes()).mapErr((e) => testFailure("out of memory"))?;
+    return Check.isTrue(loose == Some("100%+%4"), "a % that isn't an escape stays");
+}
