@@ -7,7 +7,7 @@ Milestones 1 and 2: an application with web routes, API routes under `/api`, Lar
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
 migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
-sessions, CSRF protection, logging in, validation and redirects. The plan for the rest is in the porting plan doc.
+sessions, CSRF protection, logging in, validation, redirects and route model binding. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -111,6 +111,10 @@ sessions, CSRF protection, logging in, validation and redirects. The plan for th
     {*page}", "/manual/{*page}")` and `route.permanentRedirect(..)`, with `{name}`, a last `{name?}` and `{*rest}`, a
     destination's query and fragment, `{{` for a brace, and wildcard destinations kept on the site. A destination
     that names a parameter its route hasn't fails when the application is created.
+  - Route model binding: `let post = await RouteModel.find<Post>(ctx, "post")?;` finds the model that `{post}` names
+    by its route key (`id`, or what `impl Model`'s `routeKey()` says, Laravel for Rust's `route_key`), or by the column
+    the route names, `/blog/{post:slug}`. No row, or a key that can't be one, is `BindingError.NotFound`, whose
+    `httpError()` is a `404`; httpserver's own kinds (`{id:int}`) stay as they are.
   - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
     `get`, `text`, `has`, `all` and `bytes`. CSRF protection may read a form or JSON body first, so a web route's handler
     reads it this way, not from the exchange.
@@ -183,7 +187,10 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 ## Not yet
 
 - Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in, validation and redirects:
-  no route model binding or error pages yet. There are no named routes, so no `Redirect::route` or
+  no error pages yet. Route model binding is a call, not a handler argument, and has no scoped bindings
+  (`/users/{user}/blog/{post:slug}` finds the post by its slug alone, where Laravel for Rust scopes it to the user
+  through a relationship): relationships aren't ported. A key column other than `id` is compared as text. There are
+  no named routes, so no `Redirect::route` or
   `Redirect::intended`; a redirect route answers GET and HEAD, not every method, and a parameter in its destination
   that isn't UTF-8 is a plain `404` until error pages are ported. There
   is no `Authenticate` or `RedirectIfAuthenticated` middleware, no auth pages (`#[auth::page(login)]`) or
