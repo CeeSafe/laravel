@@ -36,6 +36,15 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | A function can't name itself: no `type_name`, no caller location (`#[track_caller]`). | papercut | `schedule:list` shows a scheduled function by its path, or a closure as `Closure at: src/console/mod.rs:12`. | A scheduled function is `Closure` until `.name(...)` names it. |
 | A scheduled function is a plain `fn(borrow Application, borrow mut Output) -> Result<void, TaskError>`: no stored async closures and no blanket impls (rows above), so it can't be async, take injected services, or capture state without a `Box<dyn fn>` and `move`. | workaround | `schedule.call(\|records: Inject<Records>\| async move { ... })`. | Named functions and closures that capture nothing; they reach the application through `app`. |
 | **Fixed in 0.95.102.** The generated C gets `-Wmissing-braces` warnings from gcc (12 in this package's test build, more in httpserver's hello), though the README calls the C warning-clean. | docs | | None needed: the build succeeds. |
+| `drop`, `using`, `own` and `where` are reserved words, so they can't name a method or a variable. | papercut | `Schema::drop("users")`, a changed column's `->using(...)`, and `where` clauses. | `Schema.dropTable`, `ColumnDefinition.convertUsing`; locals named otherwise. |
+| `Async.blocking` lends its closure's captures, so an owned value can't be moved into the blocking call; a `move` closure is refused there (N0209), and an optional has no `take()`. | workaround | Closing a SQLite connection (its `close` takes the connection) without blocking the task. | The connection is pushed into a one-element `Vector` that the closure `pop()`s. |
+| A block closure given to `Async.blocking` can't infer its result type (N0236). | papercut | Each blocking SQLite call, which returns a result or an error. | Expression closures: `() => if (...) a else b`, `() => match (...) { ... }`. |
+| An async fn may not write to the console (N0295), and `Command.handle` is sync, so a command that does async work writes from async code through `Async.blocking`. | workaround | `migrate` prints `Migrating `x`...` before each migration runs, as the migrator calls back. | The migrator's messages go through `await Async.blocking(() => out.message(...))`; the command runs the migrator with `Async.run`. |
+| An interface method called from an async fn counts as blocking unless the interface declares it `@effects()` (N0295), and each implementation repeats the annotation. | papercut | `Migration.name()`, which the migrator reads between awaits. | `@effects() fn name(borrow this) -> StringView` in the interface and in every migration. |
+| One namespace per package, tests included: a private `enum Command` in one file collides with the public `Command` interface in another, and a test file's helper (`failure`, `contains`, `Registered`) collides with a library's private one. `Scratch` is a built-in name. | papercut | Laravel's names (`Command`, a schema `Command`). | `BlueprintCommand`; test helpers named apart. |
+| `StringView` has no `<` (N0207); `u32` has no `toString`; `String` has no `pushByte`; `f64` has no `isFinite`. | papercut | Sorting connection names, error codes in messages, escaping SQL text byte by byte, refusing an infinite default. | `a.compare(b) < 0`, `String.format($"{n}")`, appending one-byte slices, `x - x != 0.0`. |
+| No type aliases. | papercut | `withDatabase(section)`, whose function type (`@effects(alloc) fn(borrow mut DatabaseConfig, borrow mut Env) -> Result<void, AllocError>`) is a field, a parameter and an optional. | Written out each time. |
+| A `[patch]` applies only in the package being built, not in a package that depends on the one that has it. | workaround | The skeleton depends on `laravel`, which needs a patch for `postgres` (below). | The skeleton's `ceesafe.toml` repeats `laravel`'s `[patch]`. |
 
 ## httpserver (CeeSafe/httpserver)
 
@@ -63,6 +72,25 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 |---|---|---|---|
 | No literal for a JSON value (`json!`). An object of one key is four lines and two error checks. | workaround | Every `assert_json(json!({...}))` in Laravel's tests, and many handlers. | Built by hand with `JsonValue.object()` and `insert`. The generator could turn a JSON literal into this code. |
 
+## sqlite (CeeSafe/sqlite)
+
+Checked against e13adbf.
+
+| Gap | Kind | Laravel needs it for | Here |
+|---|---|---|---|
+| A pragma table-valued function takes one argument: `pragma_table_xinfo(?, ?)` is "too many arguments on pragma_table_xinfo", so there is no schema argument. | workaround | `Schema::columns`, `has_column` and SQLite's column drops, which pass the table and its schema. | One argument, the table, read in the main schema. A table in an attached schema isn't inspected right. |
+| The API is blocking only: no async connection. | workaround | Every query from an async handler, migration or command. | Each call runs in `Async.blocking`. |
+| `:memory:` is a private database for each connection, as in SQLite, and there is no pool to keep one connection open. | workaround | `sqlite::memory:` in tests, which Laravel for Rust's pool shares across queries. | Each `DatabaseManager.connection` opens a new connection, so a `:memory:` database lasts as long as one connection; the tests use a file in a temporary directory. |
+
+## PostgresClient (CeeSafe/PostgresClient)
+
+Checked against 20306f9.
+
+| Gap | Kind | Laravel needs it for | Here |
+|---|---|---|---|
+| Its `ceesafe.toml` names `sha256` and `encoding` by paths beside its checkout (`../../CeeSafeLibs/...`), which a git dependency can't follow (N0322, ADR 0152). | workaround | Depending on it by git, as the brief asked. | `[patch]` entries take both from CeeSafeLibs at json's commit, in `laravel`'s and the skeleton's manifests. |
+| A failed `PgConnection.connect` keeps only an error kind ("the server reported an error", "socket error"), not the server's message or SQLSTATE; `lastError()` needs a connection. | blocker | `migrate` creating a missing database: Laravel for Rust tells "database does not exist" (3D000) apart from other failures. Also every connection error message. | `migrate` doesn't create a missing database; the error says only the kind, the connection's name and the driver. |
+
 ## Libraries that don't exist yet
 
 Each is a blocker for the Laravel feature named.
@@ -70,6 +98,7 @@ Each is a blocker for the Laravel feature named.
 | Missing | Laravel feature |
 |---|---|
 | MySQL client | `db` with MySQL (PostgreSQL and SQLite clients exist) |
+| Database connection pool | `DB_MAX_CONNECTIONS`, read hosts and sticky writes: each `DatabaseManager.connection` opens a connection of its own, and the settings are kept but unused. |
 | Redis client | cache, queues, sessions, broadcasting on Redis |
 | S3 client | `storage` on S3 |
 | SQS client | queues on SQS |
@@ -87,4 +116,5 @@ Each is a blocker for the Laravel feature named.
 
 | Gap | Kind | Here |
 |---|---|---|
+| PostgreSQL won't run as root, and the environment runs as root. | papercut | The throwaway PostgreSQL 16 for the tests ran as the existing `postgres` user (`runuser -u postgres`), in a temporary directory on port 54329. |
 | The installer at ceesafe.github.io couldn't be reached from the cloud environment this was built in. | papercut | ceesafec was taken from the GitHub release assets instead, and its SHA-256 checked against `SHA256SUMS`. |

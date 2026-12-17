@@ -4,8 +4,9 @@ A port of [Laravel for Rust](https://github.com/laravel/rust) (`laravel-rust` 0.
 names and behaviour, and checks itself against what Laravel for Rust's own tests expect.
 
 Milestones 1 and 2: an application with web routes, API routes under `/api`, Laravel's health route, `serve`,
-Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. The plan
-for the rest is in the porting plan doc.
+Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
+so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder and
+migrations, on SQLite and PostgreSQL). The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -27,25 +28,44 @@ for the rest is in the porting plan doc.
     `everyThirtySeconds`), `between`, `unlessBetween`, `environments`, `when`, `skip`, `name`, `args`,
     `sendOutputTo`, and `schedule.call(f)` for a function; the `schedule:list [--json]`, `schedule:run` and
     `schedule:work` commands; `app.travelTo(timestamp("..."))` to test them at a given time.
+  - The `database` section of the configuration (`DatabaseConfig`: `DB_CONNECTION`, `DATABASE_URL`,
+    `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`), `.withDatabase(f)` for
+    an application's own connections, and `app.database()`, a `DatabaseManager` that opens a `Connection` by name:
+    SQLite through the `sqlite` package (`sqlite://database/database.sqlite?mode=rwc`, `sqlite::memory:`) and
+    PostgreSQL through `PostgresClient` (`postgres://...`). A connection runs `statement`, `select`, `scalar` and
+    `unprepared` with `?` parameters, and transactions.
+  - `Schema` (`create`, `alter`, `dropTable`, `dropIfExists`, `rename`, `hasTable`, `hasColumn`, `hasColumns`,
+    `columnNames`) and `Blueprint`, with Laravel's column types, modifiers, indexes, foreign keys and checks,
+    compiled to the SQL Laravel for Rust's SQLite and PostgreSQL grammars write. `SchemaChange.toSql(driver)` shows
+    it without a database.
+  - Migrations: the `Migration` interface (`name`, `up`, `down`), `.withMigrations((migrations) => { ... })`, the
+    `migrations` table and its batches, and the `migrate`, `migrate:status`, `migrate:fresh`, `migrate:rollback
+    [--step=N]`, `migrate:reset` and `migrate:refresh` commands (`--database=`, and `--force` in production). Each
+    migration runs in a transaction that records it, on SQLite with foreign key checks off and checked before it
+    commits.
   - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
   - Files under `public/` for any GET no route matches.
 - `tests/`: the package's tests.
 - `skeleton/`: laravel/rust's application skeleton, file for file where it can be: `src/app.cee`,
   `src/routes/web.cee`, `src/routes/api.cee`, `src/console/inspire.cee`, `src/console/mod.cee` (the schedule),
-  `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, and its tests, `tests/api.cee`,
-  `tests/console.cee` and `tests/welcome.cee`. Its
+  `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, `src/config/database.cee`,
+  the four migrations in `src/database/migrations/` (users, sessions, cache, jobs), and its tests, `tests/api.cee`,
+  `tests/console.cee`, `tests/database.cee` and `tests/welcome.cee`. Its default database is SQLite, in
+  `database/database.sqlite`, which `migrate` creates. Its
   frontend (`resources/`, `public/`, `package.json`, `vite.config.ts`) is laravel/rust's, MIT licensed
   (`LICENSE.laravel-rust.md`), with the `cargo` scripts changed to `ceesafec`.
 - `CEESAFE_GAPS.md`: what the CeeSafe repos are missing for the rest of the port.
 
 ## Use it
 
-Needs ceesafec 0.95.100 or later.
+Needs ceesafec 0.95.102 or later.
 
 ```sh
 ceesafec test                          # the package's tests
 cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust's included
 ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
+out/app migrate && out/app migrate:status   # in skeleton/, with APP_ENV=local in .env
+LARAVEL_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:54329/laravel_test ceesafec test   # PostgreSQL too
 npm install && npm run build           # in skeleton/: the React welcome page, then reload http://127.0.0.1:8000
 ```
 
@@ -85,3 +105,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (which need cache locks: a task that asks for
   them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
   offset or the system's (`timezone(...)`); there is no time zone database.
+- The database layer has no query builder, models, factories, seeders, schema dumps (`--schema-path`,
+  `--schema-only`), `--seed`, `make:migration`, MySQL or MariaDB, and no transactions API beyond what migrations
+  use. Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, and
+  `sqlite::memory:` lasts one connection. SQLite changes that rebuild a table (changing a column, dropping a primary
+  key or foreign key) aren't ported. `migrate` doesn't create a missing PostgreSQL database. Laravel for Rust's
+  migrations only go forward; `down` and `migrate:rollback`, `reset` and `refresh` follow PHP Laravel.
