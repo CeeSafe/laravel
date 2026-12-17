@@ -1,0 +1,299 @@
+// Cross-site request forgery (CSRF) protection for the `web` routes: Laravel for Rust's `PreventRequestForgery`.
+import web_http;
+import json;
+import httpserver.Multipart;
+import httpserver.Reply;
+
+/// The cookie that JavaScript clients, Inertia's among them, read the CSRF token from.
+const XSRF_COOKIE: StringView = "XSRF-TOKEN";
+
+/// What the `403` for a missing or wrong token says.
+const TOKEN_MISMATCH: StringView = "CSRF token mismatch.";
+
+/// How the `web` routes are protected from requests that other sites make a browser send. Laravel for Rust's
+/// `PreventRequestForgery`, given to `.withRequestForgery(...)`; by default `PreventRequestForgery.create()`.
+///
+/// `GET`, `HEAD` and `OPTIONS` requests always pass. Any other request passes when the browser says it comes from the
+/// application's own origin, with `Sec-Fetch-Site: same-origin`. Otherwise it must carry the session's CSRF token: in a
+/// `_token` field of a form or JSON body, in an `X-CSRF-TOKEN` header, or in the `X-XSRF-TOKEN` header that JavaScript
+/// clients send from the `XSRF-TOKEN` cookie, which every response from a `web` route sets. When a request carries more
+/// than one, the `_token` field wins, then `X-CSRF-TOKEN`, then `X-XSRF-TOKEN`. In a multipart form, a `_token` after
+/// the first file counts only when the request has no token header. A request that fails gets a `403` with
+/// `X-CSRF-Error: token-mismatch`.
+public struct PreventRequestForgery {
+    excepted: Vector<String>;
+    checksOriginOnly: bool;
+    sameSiteAllowed: bool;
+    outOfMemory: bool;
+
+    /// Protects every path, with the CSRF token as a fallback when the origin check fails.
+    public fn create() -> PreventRequestForgery => PreventRequestForgery {
+        excepted: Vector<String>.create(),
+        checksOriginOnly: false,
+        sameSiteAllowed: false,
+        outOfMemory: false,
+    };
+
+    /// Leaves these paths unprotected. A `*` matches any part of a path, as in `webhooks/*`; leading and trailing
+    /// slashes don't matter.
+    public fn except(this, paths: Slice<StringView>) -> PreventRequestForgery {
+        var p = this;
+        for (path in paths) {
+            match (String.from(path)) {
+                Ok(text) => {
+                    if (p.excepted.push(text).isErr()) {
+                        p.outOfMemory = true;
+                    }
+                }
+                Err(_) => { p.outOfMemory = true; }
+            }
+        }
+        return p;
+    }
+
+    /// Checks only `Sec-Fetch-Site`, with no CSRF token fallback, and sets no `XSRF-TOKEN` cookie. A request that fails
+    /// gets a `403`. Browsers send `Sec-Fetch-Site` only over HTTPS, so every request that changes something over
+    /// plain HTTP fails.
+    public fn originOnly(this) -> PreventRequestForgery {
+        var p = this;
+        p.checksOriginOnly = true;
+        return p;
+    }
+
+    /// Also accepts `Sec-Fetch-Site: same-site`, for requests from the site's other subdomains.
+    public fn allowSameSite(this) -> PreventRequestForgery {
+        var p = this;
+        p.sameSiteAllowed = true;
+        return p;
+    }
+
+    fn isExcepted(borrow this, path: StringView) -> bool {
+        for (i in 0..this.excepted.length) {
+            if (pathResembles(path, this.excepted[i].view())) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// What the check decided.
+enum ForgeryCheck {
+    Passed,
+    /// No token, or the wrong one.
+    TokenMismatch,
+    /// `originOnly`, and the request isn't from the application's origin.
+    OriginMismatch,
+}
+
+/// Whether `request` may go on to its handler. It reads the session's token, and the body's `_token` through
+/// `RequestInput`, which keeps the body for the handler.
+async fn checkForgery(
+    rules: borrow PreventRequestForgery,
+    session: borrow Session,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+    encrypter: borrow Encrypter?,
+) -> Result<ForgeryCheck, HandlerError> {
+    let method = request.method();
+    if (method == Method.Get || method == Method.Head || method == Method.Options) {
+        return Ok(ForgeryCheck.Passed);
+    }
+    if (rules.isExcepted(request.path())) {
+        return Ok(ForgeryCheck.Passed);
+    }
+    let site = request.headers().getNamed("sec-fetch-site") ?? "".bytes();
+    if (site == "same-origin".bytes() || (rules.sameSiteAllowed && site == "same-site".bytes())) {
+        return Ok(ForgeryCheck.Passed);
+    }
+    if (rules.checksOriginOnly) {
+        return Ok(ForgeryCheck.OriginMismatch);
+    }
+    let expected = session.token();
+    let sent = await sentToken(request, exchange, encrypter)?;
+    let token = sent ?? { return Ok(ForgeryCheck.TokenMismatch); };
+    if (sameSecret(token.view().bytes(), expected.view().bytes())) {
+        return Ok(ForgeryCheck.Passed);
+    }
+    return Ok(ForgeryCheck.TokenMismatch);
+}
+
+/// The token the request carries, in Laravel for Rust's order: the `_token` field (in a multipart form, one before
+/// the first file), `X-CSRF-TOKEN`, `X-XSRF-TOKEN`, then a multipart form's `_token` after a file.
+async fn sentToken(
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+    encrypter: borrow Encrypter?,
+) -> Result<String?, HandlerError> {
+    let kind = BodyKind.of(request);
+    var input = RequestInput.empty();
+    if (kind.hasFields()) {
+        input = await RequestInput.load(request, exchange)?;
+    }
+    var field: String? = null;
+    if (kind == BodyKind.Multipart) {
+        let contentType = request.headers().getNamed("content-type") ?? "".bytes();
+        let early = multipartFields(input.bytes(), contentType, true).mapErr(inputMemory)?;
+        field = tokenField(borrow early).mapErr(inputMemory)?;
+    } else {
+        field = tokenField(input.all()).mapErr(inputMemory)?;
+    }
+    match (field) {
+        Some(token) => { return Ok(Some(token)); }
+        null => {}
+    }
+    match (request.headers().getNamed("x-csrf-token")) {
+        Some(header) => {
+            if (header.length > 0) {
+                return Ok(Some(textOfBytes(header).mapErr(inputMemory)?));
+            }
+        }
+        null => {}
+    }
+    match (request.headers().getNamed("x-xsrf-token")) {
+        Some(header) => {
+            match (encrypter) {
+                Some(e) => {
+                    // Only a value that the `XSRF-TOKEN` cookie's own name was encrypted with is accepted.
+                    match (e.decryptCookie(XSRF_COOKIE, StringView.fromUtf8(header) ?? "")) {
+                        Ok(token) => { return Ok(Some(token)); }
+                        Err(DecryptError.OutOfMemory) => { return Err(HandlerError.Internal); }
+                        Err(_) => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    if (kind == BodyKind.Multipart) {
+        return tokenField(input.all()).mapErr(inputMemory);
+    }
+    return Ok(null);
+}
+
+/// The `_token` field when it is text and isn't empty.
+fn tokenField(values: borrow JsonObject) -> Result<String?, AllocError> {
+    match (values.get("_token")) {
+        Some(value) => {
+            let text = value.asStr() ?? { return Ok(null); };
+            if (text.length == 0) {
+                return Ok(null);
+            }
+            return Ok(Some(String.from(text)?));
+        }
+        null => { return Ok(null); }
+    }
+}
+
+fn textOfBytes(bytes: Slice<u8>) -> Result<String, AllocError> => String.from(StringView.fromUtf8(bytes) ?? "");
+
+/// Whether `a` and `b` are the same, in a time that depends only on their lengths.
+fn sameSecret(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    var difference: u8 = 0;
+    for (i in 0..a.length) {
+        difference = difference | (a[i] ^ b[i]);
+    }
+    return difference == 0;
+}
+
+/// Whether `path` matches `pattern`, as Laravel's `request.is(pattern)`: slashes at either end don't count, and a `*`
+/// matches any run of characters, slashes included.
+fn pathResembles(path: StringView, pattern: StringView) -> bool {
+    let p = trimSlashes(path).bytes();
+    let wanted = trimSlashes(pattern).bytes();
+    if (wanted.length == 0) {
+        return p.length == 0;
+    }
+    return wildcardMatch(p, wanted);
+}
+
+fn trimSlashes(text: StringView) -> StringView {
+    var start: usize = 0;
+    var end = text.length;
+    let bytes = text.bytes();
+    while (start < end && bytes[start] == 47) {
+        start += 1;
+    }
+    while (end > start && bytes[end - 1] == 47) {
+        end -= 1;
+    }
+    return text[start..end];
+}
+
+/// Whether `text` matches `pattern` whole, where `*` matches any run of bytes.
+fn wildcardMatch(text: Slice<u8>, pattern: Slice<u8>) -> bool {
+    var t: usize = 0;
+    var p: usize = 0;
+    var star: usize? = null;
+    var resume: usize = 0;
+    while (t < text.length) {
+        if (p < pattern.length && pattern[p] == 42) {
+            star = Some(p);
+            p += 1;
+            resume = t;
+        } else if (p < pattern.length && pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else {
+            match (star) {
+                Some(s) => {
+                    p = s + 1;
+                    resume += 1;
+                    t = resume;
+                }
+                null => { return false; }
+            }
+        }
+    }
+    while (p < pattern.length && pattern[p] == 42) {
+        p += 1;
+    }
+    return p == pattern.length;
+}
+
+/// Whether the client asked for JSON: Laravel for Rust's `expects_json`. Its first `Accept` type is JSON, or it is a
+/// script's request (not Inertia's) that accepts anything.
+fn expectsJson(request: borrow Request) -> bool {
+    let headers = request.headers();
+    let accept = headers.getNamed("accept") ?? "".bytes();
+    let first = trim(accept[..find(accept, ",".bytes()) ?? accept.length]);
+    let preferred = trim(first[..find(first, ";".bytes()) ?? first.length]);
+    if (contains(preferred, "/json".bytes()) || contains(preferred, "+json".bytes())) {
+        return true;
+    }
+    let ajax = headers.getNamed("x-requested-with") ?? "".bytes();
+    let anything = preferred.length == 0 || preferred == "*/*".bytes() || preferred == "*".bytes();
+    return ajax == "XMLHttpRequest".bytes() && headers.getNamed("x-inertia").isNull() && anything;
+}
+
+/// Answers a request that failed the check: `403`, as JSON when the client expects it.
+async fn refuseForgery(
+    check: ForgeryCheck,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let forbidden = StatusCode.of(403) ?? { return Err(HandlerError.Internal); };
+    let message = if (check == ForgeryCheck.OriginMismatch) "Origin mismatch." else TOKEN_MISMATCH;
+    if (check == ForgeryCheck.TokenMismatch) {
+        exchange.header("x-csrf-error", "token-mismatch".bytes())?;
+    }
+    if (expectsJson(request)) {
+        var writer = JsonWriter.compact();
+        let written = writer.beginObject().isOk() && writer.key("message").isOk() && writer.string(message).isOk() &&
+            writer.endObject().isOk();
+        if (!written) {
+            return Err(HandlerError.Internal);
+        }
+        let bytes = writer.finish().mapErr((e) => HandlerError.Internal)?;
+        return await Reply.json(exchange, forbidden, bytes.view());
+    }
+    let page = String.format(
+        $"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Forbidden</title></head><body><h1>403</h1><p>{message}</p></body></html>",
+    )
+        .mapErr(inputMemory)?;
+    return await Reply.html(exchange, forbidden, page.view().bytes());
+}

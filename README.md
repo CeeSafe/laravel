@@ -6,8 +6,8 @@ names and behaviour, and checks itself against what Laravel for Rust's own tests
 Milestones 1 and 2: an application with web routes, API routes under `/api`, Laravel's health route, `serve`,
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
-migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies and
-sessions. The plan for the rest is in the porting plan doc.
+migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
+sessions and CSRF protection. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -77,6 +77,16 @@ sessions. The plan for the rest is in the porting plan doc.
     `invalidate` and the rest of Laravel's. `SESSION_DRIVER` is `cookie`, `file`, `database` or `memory`, or a store of the
     application's own (`withSessionStore`). Laravel for Rust reads the same cookies and `sessions` rows, and the other way
     round. Web routes need `APP_KEY`; without it they answer 500.
+  - CSRF protection on the web routes, Laravel for Rust's `PreventRequestForgery`: a `POST`, `PUT`, `PATCH` or `DELETE`
+    passes when the browser sends `Sec-Fetch-Site: same-origin`, or carries the session's token in a `_token` field,
+    an `X-CSRF-TOKEN` header or the `X-XSRF-TOKEN` header that Inertia and Axios send from the `XSRF-TOKEN` cookie,
+    which every web response sets. Otherwise it gets a `403` with `X-CSRF-Error: token-mismatch`.
+    `.withRequestForgery(PreventRequestForgery.create().except(["webhooks/*"]))` changes it, with `allowSameSite()`
+    and `originOnly()` too. Views have `csrf_token()` and `csrf_field()`. The test client's requests send
+    `Sec-Fetch-Site: same-origin` unless a test gives another.
+  - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
+    `get`, `text`, `has`, `all` and `bytes`. CSRF protection may read a form or JSON body first, so a web route's handler
+    reads it this way, not from the exchange.
   - Factories: a model's file with `impl UserFactory { public fn definition(fake: borrow mut Faker) -> UserRow … }` gets
     `User.factory()` from `laravel-gen`, with `state`, `with(User.row().name("Taylor"))` for Laravel for Rust's
     `create!(User::factory() { .. })`, `count(3)`, `sequence`, `create` and `insert`. The application's own states,
@@ -144,7 +154,10 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 
 ## Not yet
 
-- Phase 4, the web stack, has encryption, cookies and sessions: no CSRF protection, auth, validation or error pages yet.
+- Phase 4, the web stack, has encryption, cookies, sessions and CSRF protection: no auth, validation or error pages yet.
+  A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. The check reads
+  bodies up to 2 MB, with no per-route `LimitBody`, and its `403` is a plain page until error pages are ported. A form's
+  fields are texts, the last of a name that repeats: no `name[]` arrays yet.
   `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
 - A handler that fails sends no cookies, though its session is saved: httpserver's error reply starts from empty headers.
   A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. There is no `redis` session

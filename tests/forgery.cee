@@ -1,0 +1,393 @@
+// CSRF protection of the `web` routes, against Laravel for Rust's tests/web.rs.
+import web_core;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Multipart;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+enum Guarding {
+    /// Answers the session's CSRF token.
+    Token,
+    /// Answers the input's fields, `name=value` between commas.
+    Echo,
+    /// Reads the body itself and answers its length.
+    Raw,
+    /// Answers each part of a multipart form, `name:length` between commas.
+    Uploads,
+    /// Gives the session a new token and answers it.
+    Login,
+    Received,
+}
+
+struct Guards {
+    does: Guarding;
+}
+
+fn guardRoom(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+impl Handler<AppState> for Guards {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        var text = String.create();
+        match (this.does) {
+            Guarding.Token => {
+                let session = Session.current() ?? { return Err(HandlerError.Internal); };
+                text = session.token();
+            }
+            Guarding.Echo => {
+                let input = await RequestInput.load(request, exchange)?;
+                let fields = input.all();
+                for (i in 0..fields.length()) {
+                    if (i > 0) {
+                        text.append(",").mapErr(guardRoom)?;
+                    }
+                    text.append(fields.keyAt(i)).mapErr(guardRoom)?;
+                    text.append("=").mapErr(guardRoom)?;
+                    text.append(fields.valueAt(i).asStr() ?? "?").mapErr(guardRoom)?;
+                }
+            }
+            Guarding.Raw => {
+                var body = OwnedBuffer.create(1024).mapErr(guardRoom)?;
+                await exchange.readToEnd(mut body)?;
+                let length = body.readable().length;
+                text = String.format($"{length}").mapErr(guardRoom)?;
+            }
+            Guarding.Uploads => {
+                let input = await RequestInput.load(request, exchange)?;
+                let contentType = request.headers().getNamed("content-type") ?? "".bytes();
+                let boundary = Multipart.boundary(contentType) ?? { return Err(HandlerError.Internal); };
+                var parts = Multipart.of(input.bytes(), boundary);
+                while (true) {
+                    let part = parts.next() ?? { break; };
+                    if (text.length > 0) {
+                        text.append(",").mapErr(guardRoom)?;
+                    }
+                    let name = StringView.fromUtf8(part.name) ?? "?";
+                    let length = part.data.length;
+                    text.append(String.format($"{name}:{length}").mapErr(guardRoom)?.view()).mapErr(guardRoom)?;
+                }
+            }
+            Guarding.Login => {
+                let session = Session.current() ?? { return Err(HandlerError.Internal); };
+                session.regenerate().mapErr((e) => HandlerError.Internal)?;
+                text = session.token();
+            }
+            Guarding.Received => { text = String.from("received").mapErr(guardRoom)?; }
+        }
+        return await Reply.text(exchange, Status.ok(), text.view());
+    }
+}
+
+fn guardedRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/token", Guards { does: Guarding.Token })?;
+    route.post("/echo", Guards { does: Guarding.Echo })?;
+    route.post("/stream", Guards { does: Guarding.Raw })?;
+    route.post("/uploads", Guards { does: Guarding.Uploads })?;
+    route.post("/login", Guards { does: Guarding.Login })?;
+    route.post("/webhooks/stripe", Guards { does: Guarding.Received })?;
+    return Ok();
+}
+
+fn unguardedRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/echo", Guards { does: Guarding.Received })?;
+    return Ok();
+}
+
+/// An application with sessions in memory, protected by `rules`.
+fn guarded(rules: PreventRequestForgery) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("APP_KEY", SEVENS).isOk() && env.set("SESSION_DRIVER", "memory").isOk(), "the environment")?;
+    return Application.configure()
+        .withEnv(env)
+        .withRouting((routing) => {
+            routing.web(guardedRoutes);
+            routing.api(unguardedRoutes);
+        })
+        .withRequestForgery(rules)
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"));
+}
+
+/// The application of Laravel for Rust's tests, whose webhooks are excepted.
+fn protectedApp() -> Result<Application, TestFailure> =>
+    guarded(PreventRequestForgery.create().except(["webhooks/*"][..]));
+
+fn answerOf(response: borrow TestResponse) -> Result<String, TestFailure> =>
+    String.from(StringView.fromUtf8(response.body()) ?? "").mapErr((e) => testFailure("out of memory"));
+
+fn twoLines(a: StringView, b: StringView) -> Result<String, TestFailure> =>
+    String.format($"{a}\n{b}").mapErr((e) => testFailure("out of memory"));
+
+const CROSS_SITE: StringView = "sec-fetch-site: cross-site";
+
+/// The headers of a cross-site request from the browser that got `page`, with `more`.
+fn crossSiteAfter(page: borrow TestResponse, more: StringView) -> Result<String, TestFailure> {
+    let cookies = page.cookieHeader()?;
+    let base = twoLines(cookies.view(), CROSS_SITE)?;
+    return twoLines(base.view(), more);
+}
+
+@test
+async fn crossSiteWritesWithoutTheCsrfTokenAreRejected() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    let page = await app.get("/token")?;
+    let token = answerOf(page)?;
+    let refused = await app.callWith("POST", "/echo", CROSS_SITE, "".bytes())?;
+    refused.assertStatus(403)?;
+    refused.assertHeader("x-csrf-error", "token-mismatch")?;
+    refused.assertSee("CSRF token mismatch.")?;
+    // A CSRF token in the query string is never accepted.
+    let path = String.format($"/echo?_token={token}").mapErr((e) => testFailure("out of memory"))?;
+    let headers = crossSiteAfter(page, "")?;
+    (await app.callWith("POST", path.view(), headers.view(), "".bytes())?).assertStatus(403)?;
+    let json = await app.callWith("POST", "/echo", "sec-fetch-site: cross-site\naccept: application/json", "".bytes())?;
+    json.assertStatus(403)?;
+    json.assertHeader("x-csrf-error", "token-mismatch")?;
+    let expected = Json.parse("{\"message\":\"CSRF token mismatch.\"}".bytes()).mapErr((e) => testFailure(e.message()))?;
+    return json.assertExactJson(expected);
+}
+
+@test
+async fn crossSiteWritesWithTheXsrfTokenAreAllowed() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    let page = await app.get("/token")?;
+    let xsrf = page.cookie("XSRF-TOKEN") ?? { return Check.fail("no XSRF-TOKEN cookie"); };
+    let header = String.format($"x-xsrf-token: {xsrf}").mapErr((e) => testFailure("out of memory"))?;
+    let headers = crossSiteAfter(page, header.view())?;
+    return (await app.callWith("POST", "/echo", headers.view(), "".bytes())?).assertOk();
+}
+
+/// Scripts read the cookie, which has the session cookie's other attributes; it is encrypted with its own name.
+@test
+async fn theXsrfCookieIsTheSessionsTokenForScripts() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    let page = await app.get("/token")?;
+    var found = false;
+    for (i in 0..page.fields.length) {
+        let value = page.fields[i].value.view();
+        if (page.fields[i].name.view() == "set-cookie" && value.startsWith("XSRF-TOKEN=")) {
+            Check.isTrue(!value.contains("HttpOnly"), value)?;
+            Check.isTrue(value.endsWith("; SameSite=Lax; Path=/; Max-Age=7200"), value)?;
+            found = true;
+        }
+    }
+    Check.isTrue(found, "the XSRF-TOKEN cookie")?;
+    let encrypter = app.encrypter().mapErr((e) => testFailure("no key"))?;
+    let xsrf = page.cookie("XSRF-TOKEN") ?? { return Check.fail("no XSRF-TOKEN cookie"); };
+    let token = encrypter.decryptCookie("XSRF-TOKEN", xsrf.view()).mapErr((e) => testFailure("it doesn't decrypt"))?;
+    Check.equalText(answerOf(page)?.view(), token.view())?;
+    // It follows the session's token when signing in changes it.
+    let cookies = page.cookieHeader()?;
+    let login = await app.callWith("POST", "/login", cookies.view(), "".bytes())?;
+    let renewed = login.cookie("XSRF-TOKEN") ?? { return Check.fail("no XSRF-TOKEN cookie after signing in"); };
+    let next = encrypter.decryptCookie("XSRF-TOKEN", renewed.view()).mapErr((e) => testFailure("it doesn't decrypt"))?;
+    Check.equalText(answerOf(login)?.view(), next.view())?;
+    Check.isTrue(next.view() != token.view(), "a new token")?;
+    // API routes have no session, and no XSRF-TOKEN cookie.
+    let api = await app.call("POST", "/api/echo", "".bytes())?;
+    api.assertOk()?;
+    return Check.isTrue(api.cookie("XSRF-TOKEN").isNull(), "no cookie from the API");
+}
+
+@test
+async fn theXsrfHeaderOnlyAcceptsTheXsrfCookie() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    let page = await app.get("/token")?;
+    let session = page.cookie("laravel_session") ?? { return Check.fail("no session cookie"); };
+    for (forged in ["forged", session.view()]) {
+        let header = String.format($"x-xsrf-token: {forged}").mapErr((e) => testFailure("out of memory"))?;
+        let headers = crossSiteAfter(page, header.view())?;
+        (await app.callWith("POST", "/echo", headers.view(), "".bytes())?).assertStatus(403)?;
+    }
+    return Ok();
+}
+
+const FORM: StringView = "content-type: application/x-www-form-urlencoded";
+
+@test
+async fn theTokenFieldComesBeforeTheHeaders() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    let page = await app.get("/token")?;
+    let token = answerOf(page)?;
+    let stale = twoLines(FORM, "x-csrf-token: stale")?;
+    let headers = crossSiteAfter(page, stale.view())?;
+    let body = String.format($"_token={token}&name=Taylor+Otwell").mapErr((e) => testFailure("out of memory"))?;
+    let posted = await app.callWith("POST", "/echo", headers.view(), body.view().bytes())?;
+    posted.assertOk()?;
+    // The handler reads the form that the check read first.
+    let echoed = String.format($"_token={token},name=Taylor Otwell").mapErr((e) => testFailure("out of memory"))?;
+    Check.equalText(echoed.view(), answerOf(posted)?.view())?;
+
+    let header = String.format($"x-csrf-token: {token}").mapErr((e) => testFailure("out of memory"))?;
+    let both = twoLines(FORM, header.view())?;
+    let empty = crossSiteAfter(page, both.view())?;
+    (await app.callWith("POST", "/echo", empty.view(), "_token=".bytes())?).assertOk()?;
+    (await app.callWith("POST", "/echo", headers.view(), "_token=forged".bytes())?).assertStatus(403)?;
+    return Ok();
+}
+
+@test
+async fn aJsonBodyCarriesTheToken() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    let page = await app.get("/token")?;
+    let token = answerOf(page)?;
+    let headers = crossSiteAfter(page, "content-type: application/json")?;
+    let body = String.format($"\{\"_token\":\"{token}\",\"name\":\"Taylor\"\}").mapErr((e) => testFailure("out of memory"))?;
+    let posted = await app.callWith("POST", "/echo", headers.view(), body.view().bytes())?;
+    posted.assertOk()?;
+    Check.isTrue(answerOf(posted)?.view().endsWith(",name=Taylor"), "the handler has the body")?;
+    let forged = "{\"_token\":\"forged\"}";
+    return (await app.callWith("POST", "/echo", headers.view(), forged.bytes())?).assertStatus(403);
+}
+
+@test
+async fn rawBodiesAreLeftForTheRouteToRead() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    let page = await app.get("/token")?;
+    let token = answerOf(page)?;
+    let header = String.format($"x-csrf-token: {token}").mapErr((e) => testFailure("out of memory"))?;
+    let more = twoLines("content-type: application/octet-stream", header.view())?;
+    let headers = crossSiteAfter(page, more.view())?;
+    let response = await app.callWith("POST", "/stream", headers.view(), "raw bytes".bytes())?;
+    response.assertOk()?;
+    return Check.equalText("9", answerOf(response)?.view());
+}
+
+/// A multipart body: `fields` in order, each `name` or `name@file`, with `value` its content.
+fn multipart(fields: Slice<StringView>, values: Slice<StringView>) -> Result<String, TestFailure> {
+    var body = String.create();
+    for (i in 0..fields.length) {
+        let field = fields[i];
+        let value = values[i];
+        let part = match (field.splitOnce("@")) {
+            Some(named) => {
+                let name = named.left;
+                let file = named.right;
+                String.format(
+                    $"--XyZ\r\ncontent-disposition: form-data; name=\"{name}\"; filename=\"{file}\"\r\ncontent-type: image/png\r\n\r\n{value}\r\n",
+                )
+            }
+            null => String.format($"--XyZ\r\ncontent-disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n"),
+        };
+        body.append(part.mapErr((e) => testFailure("out of memory"))?.view()).mapErr((e) => testFailure("out of memory"))?;
+    }
+    body.append("--XyZ--\r\n").mapErr((e) => testFailure("out of memory"))?;
+    return Ok(body);
+}
+
+const MULTIPART: StringView = "content-type: multipart/form-data; boundary=XyZ";
+
+@test
+async fn multipartFormsAreLeftForTheRouteToRead() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    let page = await app.get("/token")?;
+    let token = answerOf(page)?;
+    let photo = [49u8; 1000];
+    let pixels = StringView.fromUtf8(photo[..]) ?? "";
+    let headers = crossSiteAfter(page, MULTIPART)?;
+
+    let first = multipart(["_token", "photo@photo.png"][..], [token.view(), pixels][..])?;
+    let upload = await app.callWith("POST", "/uploads", headers.view(), first.view().bytes())?;
+    upload.assertOk()?;
+    let length = token.length;
+    let seen = String.format($"_token:{length},photo:1000").mapErr((e) => testFailure("out of memory"))?;
+    Check.equalText(seen.view(), answerOf(upload)?.view())?;
+
+    let header = String.format($"x-csrf-token: {token}").mapErr((e) => testFailure("out of memory"))?;
+    let withHeader = twoLines(headers.view(), header.view())?;
+    let file = multipart(["photo@photo.png"][..], [pixels][..])?;
+    let sent = await app.callWith("POST", "/uploads", withHeader.view(), file.view().bytes())?;
+    sent.assertOk()?;
+    Check.equalText("photo:1000", answerOf(sent)?.view())?;
+
+    let forged = multipart(["_token", "photo@photo.png"][..], ["forged", pixels][..])?;
+    (await app.callWith("POST", "/uploads", headers.view(), forged.view().bytes())?).assertStatus(403)?;
+
+    // A `_token` after a file counts only without a token header.
+    let late = multipart(["photo@photo.png", "_token"][..], [pixels, token.view()][..])?;
+    (await app.callWith("POST", "/uploads", headers.view(), late.view().bytes())?).assertOk()?;
+    let stale = twoLines(headers.view(), "x-csrf-token: stale")?;
+    return (await app.callWith("POST", "/uploads", stale.view(), late.view().bytes())?).assertStatus(403);
+}
+
+@test
+async fn exceptedPathsSkipForgeryProtection() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    (await app.callWith("POST", "/webhooks/stripe", CROSS_SITE, "".bytes())?).assertOk()?;
+    Check.isTrue(pathResembles("/webhooks/stripe", "webhooks/*"), "under the prefix")?;
+    Check.isTrue(pathResembles("/webhooks/stripe/", "/webhooks/*/"), "slashes at the ends")?;
+    Check.isTrue(pathResembles("/a/b/c", "a/*/c"), "a star in the middle")?;
+    Check.isTrue(pathResembles("/", "/"), "the root")?;
+    Check.isTrue(!pathResembles("/webhook", "webhooks/*"), "another path")?;
+    return Check.isTrue(!pathResembles("/webhooks", "webhooks/*"), "the prefix itself");
+}
+
+@test
+async fn sameSiteWritesNeedATokenUnlessAllowed() -> Result<void, TestFailure> {
+    let sameSite = "sec-fetch-site: same-site";
+    let app = protectedApp()?;
+    (await app.callWith("POST", "/echo", sameSite, "".bytes())?).assertStatus(403)?;
+    let allowing = guarded(PreventRequestForgery.create().allowSameSite())?;
+    (await allowing.callWith("POST", "/echo", sameSite, "".bytes())?).assertOk()?;
+    return (await allowing.callWith("POST", "/echo", CROSS_SITE, "".bytes())?).assertStatus(403);
+}
+
+@test
+async fn originOnlyProtectionRejectsCrossSiteRequestsAndSetsNoToken() -> Result<void, TestFailure> {
+    let app = guarded(PreventRequestForgery.create().originOnly())?;
+    let refused = await app.callWith("POST", "/echo", CROSS_SITE, "".bytes())?;
+    refused.assertStatus(403)?;
+    Check.isTrue(refused.header("x-csrf-error").isNull(), "no x-csrf-error")?;
+    refused.assertSee("Origin mismatch.")?;
+    (await app.call("POST", "/echo", "".bytes())?).assertOk()?;
+    return Check.isTrue((await app.get("/token")?).cookie("XSRF-TOKEN").isNull(), "no XSRF-TOKEN cookie");
+}
+
+/// The test client's requests come from the application's own pages, unless a test says otherwise.
+@test
+async fn readingAndSameOriginRequestsPass() -> Result<void, TestFailure> {
+    let app = protectedApp()?;
+    (await app.call("POST", "/echo", "".bytes())?).assertOk()?;
+    (await app.callWith("POST", "/echo", "sec-fetch-site: same-origin", "".bytes())?).assertOk()?;
+    for (method in ["GET", "HEAD", "OPTIONS"]) {
+        let response = await app.callWith(method, "/token", CROSS_SITE, "".bytes())?;
+        Check.isTrue(response.status() != 403, method)?;
+    }
+    return Ok();
+}
+
+fn formRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/token", Guards { does: Guarding.Token })?;
+    route.inertia("/form", "Form")?;
+    return Ok();
+}
+
+/// Laravel for Rust's `csrf_token()` and `csrf_field()` in a view.
+@test
+async fn viewsWriteTheTokenAndItsField() -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("APP_KEY", SEVENS).isOk() && env.set("SESSION_DRIVER", "memory").isOk(), "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withBasePath("tests/fixtures/forms")
+        .withRouting((routing) => { routing.web(formRoutes); })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"))?;
+    let page = await app.get("/form")?;
+    page.assertOk()?;
+    let cookies = page.cookieHeader()?;
+    let token = answerOf(await app.getWith("/token", cookies.view())?)?;
+    Check.equalU64(40, token.length as u64)?;
+    let meta = String.format($"<meta name=\"csrf-token\" content=\"{token}\">").mapErr((e) => testFailure("out of memory"))?;
+    page.assertSee(meta.view())?;
+    let field = String.format($"<form method=\"POST\" action=\"/echo\"><input type=\"hidden\" name=\"_token\" value=\"{token}\" autocomplete=\"off\"></form>")
+        .mapErr((e) => testFailure("out of memory"))?;
+    return page.assertSee(field.view());
+}

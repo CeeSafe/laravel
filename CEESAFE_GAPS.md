@@ -56,6 +56,8 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | Stored closures capture nothing (a capturing one is a `Box<dyn fn>`). | papercut | `.state(move \|user, _\| user.name(name))`. | A factory's states capture nothing; a value from outside goes in with `with(User.row()...)`. |
 | A generic method's bound can't name its struct's own type parameter: `R: RowOf<M>` in `ModelQuery<M>` is N0204. | workaround | `User::query().update(...)` taking only a `User`'s columns, checked at compile time. | `ModelQuery.update` takes any `ModelRowValues`, and another model's row is an error when it runs. |
 | A generic handler wrapped around a boxed handler is instantiated without end (N0343), when the box is itself made by the generic code. | workaround | Wrapping each web route in its session and cookies. | `WebRoute<H>` holds the handler unboxed, and `Router.add` makes it (`src/routing.cee`). |
+| `TaskLocal<T>.with(f)` can't take an `f` that returns `void` (N0226), and a field can't be assigned through a call's result (`guard.data().bytes = x`, N0216). | papercut | Marking the current request (it sends the `XSRF-TOKEN` cookie) and keeping its body. | The request's methods return `true` for `with`; the guard's data goes into a local first. |
+| A package's test program is one C file (660,000 lines here) that gcc compiles at `-O2` in over 10 minutes. | papercut | Running the tests after each change. | `ceesafec test --cflag -O0`, about 3.5 minutes. |
 
 ## httpserver (CeeSafe/httpserver)
 
@@ -71,6 +73,8 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | `Zone` is UTC, the system's zone or a fixed offset: no named zones (`America/New_York`). | workaround | Laravel's `timezone('America/New_York')` (Laravel for Rust reads every task in UTC). | `Task.timezone(Zone.Fixed(10800))`; see the time zone database below. |
 | An error reply (`exchange.respondError`) starts from empty headers, so what a handler or middleware set is lost. | workaround | Cookies, the session's included, on a failed request. | The session is saved, but the reply has no cookies. To be settled with error pages. |
 | It names its types `Router` and `Health`, which are also Laravel's names. | papercut | | Selective imports (`import httpserver.App;`). |
+| A request's body can be read from the `Exchange` once, and a middleware can't hand what it read on to the handler. | workaround | `PreventRequestForgery` reads `_token` from a form or JSON body, and the handler reads the same input. | `RequestInput.load(request, exchange)` reads the body once and keeps it in the request; a `web` handler reads its form or JSON body with it, not from the exchange. |
+| Route groups have no per-route middleware exclusion. | workaround | `.without_middleware::<PreventRequestForgery>()` on one route. | Not offered; `PreventRequestForgery.create().except([...])` excludes paths. |
 
 ## CeeSafe.Web (CeeSafe/CeeSafe.Web)
 

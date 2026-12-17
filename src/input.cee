@@ -1,0 +1,194 @@
+// A request's input: its form or JSON body, read once and kept, so that CSRF protection can look for `_token` and the
+// handler still has the body. Laravel for Rust's `request.input(..)` and `request.all()`.
+import web_core;
+import web_http;
+import json;
+import httpserver.Multipart;
+import httpserver.percentDecode;
+
+/// The most a body may hold that is read as input: Laravel for Rust's default `LimitBody`, 2 MB. A longer body is a
+/// `413`.
+const INPUT_LIMIT: usize = 2097152;
+
+/// What a body holds, by its `Content-Type`.
+public enum BodyKind {
+    Json,
+    Form,
+    Multipart,
+    Other,
+}
+
+impl BodyKind {
+    /// The kind that `request`'s `Content-Type` names: JSON for `application/json` and any `+json` type.
+    public fn of(request: borrow Request) -> BodyKind {
+        let full = request.headers().getNamed("content-type") ?? "".bytes();
+        let end = find(full, ";".bytes()) ?? full.length;
+        let media = trim(full[..end]);
+        if (sameIgnoringCase(media, "application/json".bytes())) {
+            return BodyKind.Json;
+        }
+        if (sameIgnoringCase(media, "application/x-www-form-urlencoded".bytes())) {
+            return BodyKind.Form;
+        }
+        if (sameIgnoringCase(media, "multipart/form-data".bytes())) {
+            return BodyKind.Multipart;
+        }
+        if (media.length >= 5 && sameIgnoringCase(media[media.length - 5..], "+json".bytes())) {
+            return BodyKind.Json;
+        }
+        return BodyKind.Other;
+    }
+
+    /// Whether a body of this kind holds fields that are read as input.
+    fn hasFields(this) -> bool => this != BodyKind.Other;
+}
+
+/// The body a request sent, as the route's handler reads it: `let input = await RequestInput.load(request, exchange)?;`.
+///
+/// The body is read from the exchange once, and kept: CSRF protection may have read it first, to find `_token`, and
+/// the handler gets the same bytes. A form's fields are texts; a JSON object's members are as they were sent; a
+/// multipart form's fields are its parts without a file name. `bytes()` is the body as sent, for anything else.
+public struct RequestInput {
+    content: Vector<u8>;
+    bodyKind: BodyKind;
+    values: JsonObject;
+
+    /// The request's body, read now or kept from an earlier read in this request.
+    public async fn load(request: borrow Request, exchange: borrow mut Exchange) -> Result<RequestInput, HandlerError> {
+        let kind = BodyKind.of(request);
+        let body = await loadedBody(request, exchange)?;
+        let values = fieldsOf(kind, body.view(), request).mapErr(inputMemory)?;
+        return Ok(RequestInput { content: body, bodyKind: kind, values: values });
+    }
+
+    /// An empty input, of a request without a body.
+    public fn empty() -> RequestInput =>
+        RequestInput { content: Vector<u8>.create(), bodyKind: BodyKind.Other, values: JsonObject.create() };
+
+    /// The body as sent.
+    public fn bytes(borrow this) -> Slice<u8> => this.content.view();
+
+    /// What the body holds, by its `Content-Type`.
+    public fn kind(borrow this) -> BodyKind => this.bodyKind;
+
+    /// Every field.
+    public fn all(borrow this) -> borrow(this) JsonObject => borrow this.values;
+
+    /// The field `name`, or null.
+    public fn get(borrow this, name: StringView) -> borrow(this) JsonValue? => this.values.get(name);
+
+    /// The field `name` when it is text, or null.
+    public fn text(borrow this, name: StringView) -> StringView? => match (this.values.get(name)) {
+        Some(value) => value.asStr(),
+        null => null,
+    };
+
+    /// Whether the body has the field `name`.
+    public fn has(borrow this, name: StringView) -> bool => this.values.get(name).isSome();
+}
+
+fn inputMemory(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+/// The body, read from the exchange the first time and kept in the request for the next. Outside a route, read.
+async fn loadedBody(request: borrow Request, exchange: borrow mut Exchange) -> Result<Vector<u8>, HandlerError> {
+    let kept = WEB_REQUEST.with((web) => web.keptBody()) ?? Ok(null);
+    match (kept.mapErr(inputMemory)?) {
+        Some(body) => { return Ok(body); }
+        null => {}
+    }
+    let body = await readBody(request, exchange)?;
+    let bytes = body.view();
+    if (!(WEB_REQUEST.with((web) => web.keepBody(bytes)) ?? true)) {
+        return Err(HandlerError.Internal);
+    }
+    return Ok(body);
+}
+
+/// The rest of the body, up to `INPUT_LIMIT` bytes: room for what `Content-Length` says, else for the limit.
+async fn readBody(request: borrow Request, exchange: borrow mut Exchange) -> Result<Vector<u8>, HandlerError> {
+    let declared = match (request.headers().getNamed("content-length")) {
+        Some(text) => Ascii.parseDecimal(trim(text)),
+        null => null,
+    };
+    let room = match (declared) {
+        Some(n) => if (n < INPUT_LIMIT as u64) truncate<usize>(n) + 1 else INPUT_LIMIT,
+        null => INPUT_LIMIT,
+    };
+    var buffer = OwnedBuffer.create(room).mapErr(inputMemory)?;
+    await exchange.readToEnd(mut buffer)?;
+    return copyBytes(buffer.readable()).mapErr(inputMemory);
+}
+
+fn copyBytes(bytes: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend(bytes)?;
+    return Ok(out);
+}
+
+/// The fields of a body of `kind`.
+fn fieldsOf(kind: BodyKind, body: Slice<u8>, request: borrow Request) -> Result<JsonObject, AllocError> {
+    match (kind) {
+        BodyKind.Json => {
+            match (Json.parse(body)) {
+                Ok(JsonValue.Object(values)) => { return Ok(values); }
+                _ => { return Ok(JsonObject.create()); }
+            }
+        }
+        BodyKind.Form => { return formFields(body); }
+        BodyKind.Multipart => {
+            let contentType = request.headers().getNamed("content-type") ?? "".bytes();
+            return multipartFields(body, contentType, false);
+        }
+        BodyKind.Other => { return Ok(JsonObject.create()); }
+    }
+}
+
+/// A URL-encoded form's fields, each a text; the last of a name that repeats.
+fn formFields(body: Slice<u8>) -> Result<JsonObject, AllocError> {
+    var values = JsonObject.create();
+    var at: usize = 0;
+    while (at < body.length) {
+        var end = at;
+        while (end < body.length && body[end] != 38) {
+            end += 1;
+        }
+        let pair = body[at..end];
+        at = end + 1;
+        if (pair.length == 0) {
+            continue;
+        }
+        let eq = find(pair, "=".bytes()) ?? pair.length;
+        var name = Vector<u8>.create();
+        var value = Vector<u8>.create();
+        if (!percentDecode(pair[..eq], true, mut name) ||
+            !percentDecode(if (eq < pair.length) pair[eq + 1..] else pair[pair.length..], true, mut value)) {
+            continue;
+        }
+        let key = StringView.fromUtf8(name.view()) ?? { continue; };
+        let text = StringView.fromUtf8(value.view()) ?? { continue; };
+        let _ = values.insert(key, JsonValue.String(String.from(text)?))?;
+    }
+    return Ok(values);
+}
+
+/// A multipart form's fields: its parts without a file name, as texts. With `beforeFiles`, only those before the
+/// first file.
+fn multipartFields(body: Slice<u8>, contentType: Slice<u8>, beforeFiles: bool) -> Result<JsonObject, AllocError> {
+    var values = JsonObject.create();
+    let boundary = Multipart.boundary(contentType) ?? { return Ok(values); };
+    var parts = Multipart.of(body, boundary);
+    while (true) {
+        let part = parts.next() ?? { break; };
+        if (part.filename.isSome()) {
+            if (beforeFiles) {
+                break;
+            }
+            continue;
+        }
+        let key = StringView.fromUtf8(part.name) ?? { continue; };
+        let text = StringView.fromUtf8(part.data) ?? { continue; };
+        let _ = values.insert(key, JsonValue.String(String.from(text)?))?;
+    }
+    let _ = parts.failed();
+    return Ok(values);
+}

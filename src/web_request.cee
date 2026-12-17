@@ -82,6 +82,8 @@ struct WebServices {
     /// Whether a session too large for its cookie fails the request, and isn't only reported: in debug and tests.
     strict: bool;
     clock: Arc<AppClock>;
+    /// How the `web` routes are protected from cross-site requests.
+    forgery: PreventRequestForgery;
 
     fn create(
         config: borrow Config,
@@ -89,6 +91,7 @@ struct WebServices {
         stores: Vector<NamedSessionStore>,
         plainCookies: Vector<String>,
         clock: Arc<AppClock>,
+        forgery: PreventRequestForgery,
     ) -> Result<WebServices, AllocError> {
         let session = borrow config.session;
         let backend = sessionBackend(config, basePath, stores)?;
@@ -111,6 +114,7 @@ struct WebServices {
             plainCookies: plainCookies,
             strict: config.app.debug || config.app.env == AppEnvironment.Testing,
             clock: clock,
+            forgery: forgery,
         });
     }
 
@@ -263,9 +267,22 @@ struct WebServices {
     }
 
     /// The session cookie, whose value is already encrypted.
-    fn sessionCookie(borrow this, value: StringView) -> Result<String, SessionError> {
-        let name = this.cookieName.view();
-        var cookie = Cookie.create(name, "").httpOnly(this.httpOnly);
+    fn sessionCookie(borrow this, value: StringView) -> Result<String, SessionError> =>
+        this.sessionLikeCookie(this.cookieName.view(), value, this.httpOnly);
+
+    /// The `XSRF-TOKEN` cookie, whose value is already encrypted when it should be: as the session's, but scripts may
+    /// read it.
+    fn xsrfCookie(borrow this, value: StringView) -> Result<String, SessionError> =>
+        this.sessionLikeCookie(XSRF_COOKIE, value, false);
+
+    /// A cookie `name` with the session cookie's attributes.
+    fn sessionLikeCookie(
+        borrow this,
+        name: StringView,
+        value: StringView,
+        httpOnly: bool,
+    ) -> Result<String, SessionError> {
+        var cookie = Cookie.create(name, "").httpOnly(httpOnly);
         if (!this.expireOnClose) {
             cookie = cookie.maxAge(this.lifetimeSeconds);
         }
@@ -427,6 +444,11 @@ fn cookieHeader(cookie: borrow Cookie, value: StringView) -> Result<String, Sess
     }
 }
 
+/// The body that `RequestInput.load` read.
+struct KeptBody {
+    bytes: Vector<u8>?;
+}
+
 /// A request being served: its cookies, and in the `web` group its session.
 struct WebRequest {
     services: Arc<WebServices>;
@@ -439,6 +461,34 @@ struct WebRequest {
     url: String?;
     /// 1 once the session is saved and the cookies are taken for the response's head.
     finished: AtomicU32;
+    /// The body, once `RequestInput.load` has read it.
+    body: Mutex<KeptBody>;
+    /// 1 when the response sets the `XSRF-TOKEN` cookie: the request passed CSRF protection, which sets one.
+    sendsXsrf: AtomicU32;
+
+    /// A copy of the body that `RequestInput.load` read, or null.
+    fn keptBody(borrow this) -> Result<Vector<u8>?, AllocError> {
+        var guard = locked(borrow this.body);
+        match (borrow guard.data().bytes) {
+            Some(bytes) => { return Ok(Some(copyBytes(bytes.view())?)); }
+            null => { return Ok(null); }
+        }
+    }
+
+    /// Keeps a copy of `bytes` as the body. False when there is no memory for it.
+    fn keepBody(borrow this, bytes: Slice<u8>) -> bool {
+        let copy = copyBytes(bytes).ok() ?? { return false; };
+        var guard = locked(borrow this.body);
+        let kept = guard.data();
+        kept.bytes = Some(copy);
+        return true;
+    }
+
+    /// Sets the `XSRF-TOKEN` cookie on the response. True, for `WEB_REQUEST.with`.
+    fn sendXsrf(borrow this) -> bool {
+        this.sendsXsrf.store(1);
+        return true;
+    }
 
     fn sessionHandle(borrow this) -> Session? => match (borrow this.session) {
         Some(s) => Some(s.clone()),
@@ -495,6 +545,8 @@ struct WebRequest {
             identity: identity,
             url: url,
             finished: AtomicU32.create(0),
+            body: Mutex<KeptBody>.create(KeptBody { bytes: null }).mapErr(sessionMemory)?,
+            sendsXsrf: AtomicU32.create(0),
         });
     }
 
@@ -517,6 +569,15 @@ struct WebRequest {
         }
         match (borrow this.session) {
             Some(session) => {
+                if (this.sendsXsrf.load() != 0) {
+                    let token = session.token();
+                    var value = String.from(token.view()).mapErr(sessionMemory)?;
+                    if (services.encrypts(XSRF_COOKIE)) {
+                        let encrypter = services.key() ?? { return Err(services.keyError()); };
+                        value = encryptedCookie(encrypter, XSRF_COOKIE, token.view())?;
+                    }
+                    headers.push(services.xsrfCookie(value.view())?).mapErr(sessionMemory)?;
+                }
                 match (borrow this.url) {
                     Some(url) => { session.put("_previous.url", url.view()); }
                     null => {}
@@ -668,7 +729,7 @@ impl<H: Handler<AppState> + Send + Share> WebRoute<H> {
         request: borrow Request,
         exchange: borrow mut Exchange,
     ) -> Result<void, HandlerError> {
-        let answered = await this.inner.handle(ctx, request, exchange);
+        let answered = await this.guarded(ctx, request, exchange);
         if (exchange.headSent()) {
             return answered;
         }
@@ -678,6 +739,28 @@ impl<H: Handler<AppState> + Send + Share> WebRoute<H> {
             }
         }
         return answered;
+    }
+}
+
+impl<H: Handler<AppState> + Send + Share> WebRoute<H> {
+    /// Runs the handler of a `web` route once the request passes CSRF protection; an API route's at once.
+    async fn guarded(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let session = Session.current() ?? { return await this.inner.handle(ctx, request, exchange); };
+        let services = ctx.state().web.clone();
+        let settings = services.get();
+        let check = await checkForgery(borrow settings.forgery, session, request, exchange, settings.key())?;
+        if (check != ForgeryCheck.Passed) {
+            return await refuseForgery(check, request, exchange);
+        }
+        if (!settings.forgery.checksOriginOnly) {
+            let _ = WEB_REQUEST.with((web) => web.sendXsrf());
+        }
+        return await this.inner.handle(ctx, request, exchange);
     }
 }
 
