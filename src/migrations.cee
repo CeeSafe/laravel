@@ -1,0 +1,665 @@
+// Migrations: the `Migration` interface, the set an application registers with `withMigrations`, the migrator
+// that runs them in batches and records them in the `migrations` table, and the `migrate` commands. Laravel for
+// Rust's `laravel::db::migrations` and the commands in its `db::commands`. Laravel for Rust's migrations only go
+// forward; `down`, `migrate:rollback`, `migrate:reset` and `migrate:refresh` come from PHP Laravel.
+
+/// One change to the database's schema, which `migrate` runs once. Its name orders it among the others and is
+/// what the `migrations` table records: `0001_01_01_000000_create_users_table`. `up` makes the change and `down`
+/// undoes it; each runs in a transaction that also records it, so a failure leaves neither its changes nor its
+/// record. Laravel for Rust's `migrations!` entry, with PHP Laravel's `down`.
+///
+/// ```
+/// struct CreateFlightsTable {}
+///
+/// impl Migration for CreateFlightsTable {
+///     fn name(borrow this) -> StringView => "2026_01_01_000000_create_flights_table";
+///
+///     async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+///         await Schema.create(db, "flights", (table) => {
+///             table.id();
+///             table.string("name");
+///             table.timestamps();
+///         });
+///
+///     async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+///         await Schema.dropIfExists(db, "flights");
+/// }
+/// ```
+public interface Migration {
+    @effects() fn name(borrow this) -> StringView;
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError>;
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError>;
+}
+
+/// The migrations an application has: `.withMigrations((migrations) => { migrations.add(CreateUsersTable {}); })`.
+/// Laravel for Rust's `Migrations`. They run in name order, whatever order they are added in.
+public struct Migrations {
+    list: Vector<Box<dyn Migration>>;
+    failed: bool;
+
+    /// No migrations.
+    public fn create() -> Migrations => Migrations { list: Vector<Box<dyn Migration>>.create(), failed: false };
+
+    /// Adds `migration`.
+    public fn add<M: Migration>(borrow mut this, migration: M) {
+        match (Box.create(migration)) {
+            Ok(boxed) => {
+                let entry: Box<dyn Migration> = boxed;
+                if (this.list.push(entry).isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    /// The number of migrations.
+    public fn count(borrow this) -> usize => this.list.length;
+
+    /// Whether memory ran out while migrations were added.
+    fn outOfMemory(borrow this) -> bool => this.failed;
+
+    /// The index of the migration named `name`.
+    fn find(borrow this, name: StringView) -> usize? {
+        for (i in 0..this.list.length) {
+            if (this.list[i].name() == name) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// The migrations' indexes, in name order.
+    fn ordered(borrow this) -> Result<Vector<usize>, AllocError> {
+        var order = Vector<usize>.create();
+        for (i in 0..this.list.length) {
+            order.push(i)?;
+        }
+        order.sortStableBy((a, b) => this.list[*a].name().compare(this.list[*b].name()));
+        return Ok(order);
+    }
+
+    /// When a name is registered more than once: `migrations are registered more than once: `a`, `b``. Laravel
+    /// for Rust's `validate`.
+    fn problem(borrow this) -> Result<String?, AllocError> {
+        let order = this.ordered()?;
+        var text = String.create();
+        var last = "";
+        var k: usize = 1;
+        while (k < order.length) {
+            let name = this.list[order[k]].name();
+            if (name == this.list[order[k - 1]].name() && name != last) {
+                text.append(if (text.length == 0) "migrations are registered more than once: `" else ", `")?;
+                text.append(name)?;
+                text.append("`")?;
+                last = name;
+            }
+            k += 1;
+        }
+        if (text.length == 0) {
+            return Ok(null);
+        }
+        return Ok(Some(text));
+    }
+}
+
+// ---- The migrator
+
+/// A row of the `migrations` table.
+struct Ran {
+    name: String;
+    batch: i64;
+}
+
+/// Creates the `migrations` table, unless it exists. Laravel for Rust's `create_table`.
+async fn createMigrationsTable(db: borrow mut Connection) -> Result<void, DbError> {
+    if (await Schema.hasTable(db, "migrations")?) {
+        return Ok();
+    }
+    return await Schema.create(db, "migrations", (table) => {
+        table.increments("id");
+        table.string("migration");
+        table.integer("batch");
+    });
+}
+
+/// The recorded migrations, by batch, then name. Without a `migrations` table, none has run. Laravel for Rust's
+/// `ran`.
+async fn ranMigrations(db: borrow mut Connection) -> Result<Vector<Ran>, DbError> {
+    var ran = Vector<Ran>.create();
+    if (!await Schema.hasTable(db, "migrations")?) {
+        return Ok(ran);
+    }
+    let none = Vector<Value>.create();
+    let rows = await db.select("SELECT migration, batch FROM migrations ORDER BY batch, migration", none.view())?;
+    for (r in 0..rows.count()) {
+        let name = String.from(rows.text(r, "migration") ?? "").mapErr(allocFailed)?;
+        ran.push(Ran { name: name, batch: rows.integer(r, "batch") ?? 0 }).mapErr(allocFailed)?;
+    }
+    return Ok(ran);
+}
+
+fn hasRan(ran: borrow Vector<Ran>, name: StringView) -> bool {
+    for (i in 0..ran.length) {
+        if (ran[i].name.view() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Runs the pending migrations, in name order, in one new batch, and returns how many ran. Each says `Migrating
+/// `name`...` first. Laravel for Rust's `Migrator::migrate`.
+async fn runPending(
+    db: borrow mut Connection,
+    migrations: borrow Migrations,
+    out: borrow mut Output,
+) -> Result<usize, DbError> {
+    await createMigrationsTable(db)?;
+    let ran = await ranMigrations(db)?;
+    var batch: i64 = 0;
+    for (i in 0..ran.length) {
+        batch = batch.max(ran[i].batch);
+    }
+    batch += 1;
+    let order = migrations.ordered().mapErr(allocFailed)?;
+    var count: usize = 0;
+    for (k in 0..order.length) {
+        let migration = borrow migrations.list[order[k]];
+        let name = migration.name();
+        if (hasRan(borrow ran, name)) {
+            continue;
+        }
+        await say(out, "◇", joined(["Migrating `", name, "`..."][..]).view());
+        await runStep(db, migration, batch, true)?;
+        count += 1;
+    }
+    return Ok(count);
+}
+
+/// Runs `migration`'s `up`, recording it in `batch`, or its `down`, deleting its record, in one transaction: on
+/// SQLite with foreign key checks off, and every reference checked before it commits, as Laravel for Rust's
+/// schema transactions run. A failure is `migration `name` failed: reason`.
+async fn runStep(
+    db: borrow mut Connection,
+    migration: borrow Box<dyn Migration>,
+    batch: i64,
+    up: bool,
+) -> Result<void, DbError> {
+    let name = migration.name();
+    let off = match (await beginSchemaTransaction(db)) {
+        Ok(o) => o,
+        Err(e) => { return Err(e.within(joined(["migration `", name, "` failed"][..]).view())); },
+    };
+    var result = if (up) await migration.up(db) else await migration.down(db);
+    if (result.isOk()) {
+        result = await recordStep(db, name, batch, up);
+    }
+    match (await finishSchemaTransaction(db, off, result)) {
+        Ok() => { return Ok(); }
+        Err(e) => { return Err(e.within(joined(["migration `", name, "` failed"][..]).view())); }
+    }
+}
+
+/// Records that `name` ran in `batch`, or, after its `down`, deletes its record.
+async fn recordStep(db: borrow mut Connection, name: StringView, batch: i64, up: bool) -> Result<void, DbError> {
+    var params = Vector<Value>.create();
+    params.push(Value.text(name).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    if (up) {
+        params.push(Value.Integer(batch)).mapErr(allocFailed)?;
+        await db.statement("INSERT INTO migrations (migration, batch) VALUES (?, ?)", params.view())?;
+    } else {
+        await db.statement("DELETE FROM migrations WHERE migration = ?", params.view())?;
+    }
+    return Ok();
+}
+
+/// Rolls back the recorded migrations `chosen` picks from `ran`, newest first, and returns how many were rolled
+/// back. A recorded migration the application no longer registers can't be undone, so it is reported and kept.
+async fn rollBackRan(
+    db: borrow mut Connection,
+    migrations: borrow Migrations,
+    ran: borrow Vector<Ran>,
+    chosen: Slice<bool>,
+    out: borrow mut Output,
+) -> Result<usize, DbError> {
+    var count: usize = 0;
+    var k = ran.length;
+    while (k > 0) {
+        k -= 1;
+        if (!chosen[k]) {
+            continue;
+        }
+        let name = ran[k].name.view();
+        let index = migrations.find(name) ?? {
+            await say(
+                out,
+                "▲",
+                joined(["Migration `", name, "` isn't registered, so it can't be rolled back."][..]).view(),
+            );
+            continue;
+        };
+        await say(out, "◇", joined(["Rolling back `", name, "`..."][..]).view());
+        await runStep(db, borrow migrations.list[index], ran[k].batch, false)?;
+        count += 1;
+    }
+    return Ok(count);
+}
+
+/// Which recorded migrations a rollback undoes: the last `steps` of them, else the last batch's. PHP Laravel's
+/// `migrate:rollback --step`.
+fn lastRan(ran: borrow Vector<Ran>, steps: usize) -> Result<Vector<bool>, AllocError> {
+    var chosen = Vector<bool>.create();
+    var lastBatch: i64 = 0;
+    for (i in 0..ran.length) {
+        lastBatch = lastBatch.max(ran[i].batch);
+    }
+    for (i in 0..ran.length) {
+        let fromEnd = ran.length - i;
+        chosen.push(if (steps > 0) fromEnd <= steps else ran[i].batch == lastBatch)?;
+    }
+    return Ok(chosen);
+}
+
+/// Drops every view and table in the connection's database, also those no migration created; foreign keys
+/// between them don't stop it. On PostgreSQL, also the materialized views, foreign tables, routines, types,
+/// domains and sequences in the schemas on the search path, except an extension's. Laravel for Rust's
+/// `drop_all`.
+public async fn dropAllTables(db: borrow mut Connection) -> Result<void, DbError> {
+    let none = Vector<Value>.create();
+    match (db.driver()) {
+        Driver.Postgres => {
+            let rows = await db.select(POSTGRES_OBJECTS, none.view())?;
+            if (rows.isEmpty()) {
+                return Ok();
+            }
+            var sql = String.create();
+            for (r in 0..rows.count()) {
+                if (r > 0) {
+                    sql.append("; ").mapErr(allocFailed)?;
+                }
+                sql.append(rows.text(r, "statement") ?? "").mapErr(allocFailed)?;
+            }
+            return await db.unprepared(sql.view());
+        }
+        Driver.Sqlite => {
+            let rows = await db.select(SQLITE_OBJECTS, none.view())?;
+            if (rows.isEmpty()) {
+                return Ok();
+            }
+            // SQLite ignores `PRAGMA foreign_keys` inside a transaction, so this runs outside any, one object
+            // per statement, and restores the setting it found.
+            let setting = await db.scalar("PRAGMA foreign_keys", none.view())?;
+            let enforced = match (setting) {
+                Some(v) => (v.integer() ?? 0) != 0,
+                null => { return Err(DbError.create("failed to read SQLite foreign_keys setting")); },
+            };
+            await db.unprepared("PRAGMA foreign_keys = OFF")?;
+            var dropped: Result<void, DbError> = Ok();
+            for (pass in 0..2) {
+                for (r in 0..rows.count()) {
+                    let isView = (rows.integer(r, "is_view") ?? 0) != 0;
+                    if (isView != (pass == 0) || dropped.isErr()) {
+                        continue;
+                    }
+                    let statement = joined(
+                        [if (isView) "DROP VIEW " else "DROP TABLE ", rows.text(r, "name") ?? ""][..],
+                    );
+                    dropped = await db.unprepared(statement.view());
+                }
+            }
+            if (enforced) {
+                let restored = await db.unprepared("PRAGMA foreign_keys = ON");
+                restored?;
+            }
+            return dropped;
+        }
+    }
+}
+
+const SQLITE_OBJECTS: StringView =
+    "SELECT '\"' || REPLACE(name, '\"', '\"\"') || '\"' AS name, type = 'view' AS is_view FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name";
+
+const POSTGRES_OBJECTS: StringView = """
+    SELECT statement || ' CASCADE' AS statement FROM ( SELECT CASE c.relkind WHEN 'm' THEN 1 WHEN 'v' THEN 2 WHEN 'r' THEN 3 WHEN 'p' THEN 3 ELSE 4 END AS rank, CASE c.relkind WHEN 'm' THEN 'DROP MATERIALIZED VIEW IF EXISTS ' WHEN 'v' THEN 'DROP VIEW IF EXISTS ' WHEN 'f' THEN 'DROP FOREIGN TABLE IF EXISTS ' ELSE 'DROP TABLE IF EXISTS ' END || quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS statement FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('m', 'v', 'r', 'p', 'f') AND n.nspname = ANY (current_schemas(false)) AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') UNION ALL SELECT 5, 'DROP ROUTINE IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(p.proname) || '(' || pg_get_function_identity_arguments(p.oid) || ')' FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.prokind IN ('f', 'p', 'a', 'w') AND n.nspname = ANY (current_schemas(false)) AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') UNION ALL SELECT CASE t.typtype WHEN 'd' THEN 6 ELSE 7 END, CASE t.typtype WHEN 'd' THEN 'DROP DOMAIN IF EXISTS ' ELSE 'DROP TYPE IF EXISTS ' END || quote_ident(n.nspname) || '.' || quote_ident(t.typname) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = ANY (current_schemas(false)) AND (t.typtype IN ('e', 'd', 'r') OR (t.typtype = 'c' AND (SELECT c.relkind FROM pg_class c WHERE c.oid = t.typrelid) = 'c')) AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e') UNION ALL SELECT 8, 'DROP SEQUENCE IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname = ANY (current_schemas(false)) AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND (d.deptype = 'e' OR (d.deptype IN ('a', 'i') AND d.refclassid = 'pg_class'::regclass))) ) objects ORDER BY rank, statement
+    """;
+
+/// `parts` joined; empty when memory runs out, which only shortens a message.
+fn joined(parts: Slice<StringView>) -> String {
+    var text = String.create();
+    for (p in parts) {
+        if (text.append(p).isErr()) {
+            return String.create();
+        }
+    }
+    return text;
+}
+
+/// "1 migration", "2 migrations": Laravel for Rust's `count`.
+fn migrationCount(n: usize) -> String {
+    if (n == 1) {
+        return joined(["1 migration"][..]);
+    }
+    return String.format($"{n} migrations").ok() ?? String.create();
+}
+
+/// Writes a message with `marker` to `out` from async code, which must not do console I/O on its own thread.
+async fn say(out: borrow mut Output, marker: StringView, text: StringView) {
+    await Async.blocking(() => out.message(marker, text));
+}
+
+// ---- Commands
+
+fn migrationCommands(commands: borrow mut Commands) {
+    commands.add(MigrateCommand {});
+    commands.add(MigrateFreshCommand {});
+    commands.add(MigrateStatusCommand {});
+    commands.add(MigrateRollbackCommand {});
+    commands.add(MigrateResetCommand {});
+    commands.add(MigrateRefreshCommand {});
+}
+
+/// What a migration command does once it has a connection.
+enum Work {
+    Migrate,
+    Fresh,
+    Status,
+    Rollback(usize),
+    Reset,
+    Refresh(usize),
+}
+
+/// Asks before a destructive command runs in production, unless `--force` was given: Laravel for Rust's
+/// `confirm_to_proceed`. Without a terminal to ask on, the answer is no.
+fn confirmToProceed(app: borrow Application, input: borrow Input, out: borrow mut Output) -> bool {
+    if (input.flag("force") || !app.config().app.isProduction()) {
+        return true;
+    }
+    out.warn("The application is in production.");
+    let confirmed = out.confirm("Are you sure you want to run this command?", false);
+    if (!confirmed) {
+        out.info("Command cancelled.");
+    }
+    return confirmed;
+}
+
+/// The `--step` option's number: 0 when not given.
+fn stepsOf(input: borrow Input, out: borrow mut Output) -> usize? {
+    let text = input.option("step") ?? { return Some(0); };
+    var n: usize = 0;
+    for (b in text.bytes()) {
+        if (b < 48 || b > 57 || n > 100000000) {
+            out.error("the option `--step` needs a whole number");
+            return null;
+        }
+        n = n * 10 + (b - 48) as usize;
+    }
+    if (text.length == 0) {
+        out.error("the option `--step` needs a whole number");
+        return null;
+    }
+    return Some(n);
+}
+
+/// Runs `work` on the `--database` connection, or the default one, and returns the exit code: 1, with the error
+/// written, when it fails.
+fn runWork(app: borrow Application, input: borrow Input, out: borrow mut Output, work: Work) -> i32 {
+    match (app.invalidMigrations()) {
+        Some(m) => {
+            out.error(m);
+            return 1;
+        }
+        null => {}
+    }
+    let manager = match (app.database()) {
+        Ok(m) => m,
+        Err(_) => {
+            out.error("out of memory");
+            return 1;
+        },
+    };
+    match (Async.run(onConnection(borrow manager, input.option("database"), app.migrations(), out, work))) {
+        Ok() => { return 0; }
+        Err(e) => {
+            out.error(e.message());
+            return 1;
+        }
+    }
+}
+
+async fn onConnection(
+    manager: borrow DatabaseManager,
+    database: StringView?,
+    migrations: borrow Migrations,
+    out: borrow mut Output,
+    work: Work,
+) -> Result<void, DbError> {
+    var db = match (database) {
+        Some(name) => await manager.connection(name)?,
+        null => await manager.defaultConnection()?,
+    };
+    let result = await perform(mut db, migrations, out, work);
+    let closed = await db.close();
+    result?;
+    return closed;
+}
+
+async fn perform(
+    db: borrow mut Connection,
+    migrations: borrow Migrations,
+    out: borrow mut Output,
+    work: Work,
+) -> Result<void, DbError> {
+    match (work) {
+        Work.Migrate => { return await migrate(db, migrations, out); }
+        Work.Fresh => {
+            await say(out, "◇", "Dropping all tables...");
+            await dropAllTables(db)?;
+            return await migrate(db, migrations, out);
+        }
+        Work.Status => { return await status(db, migrations, out); }
+        Work.Rollback(steps) => { return await rollBack(db, migrations, out, steps, false); }
+        Work.Reset => { return await rollBack(db, migrations, out, 0, true); }
+        Work.Refresh(steps) => {
+            await rollBack(db, migrations, out, steps, steps == 0)?;
+            return await migrate(db, migrations, out);
+        }
+    }
+}
+
+/// `migrate`'s work: runs what is pending, then says how many ran. Laravel for Rust's `migrate`.
+async fn migrate(
+    db: borrow mut Connection,
+    migrations: borrow Migrations,
+    out: borrow mut Output,
+) -> Result<void, DbError> {
+    let ran = await runPending(db, migrations, out)?;
+    if (ran == 0) {
+        await say(out, "●", "No pending migrations found.");
+    } else {
+        var text = migrationCount(ran);
+        text.append(" ran.").mapErr(allocFailed)?;
+        await say(out, "◆", text.view());
+    }
+    return Ok();
+}
+
+/// Rolls back the last batch, the last `steps` migrations, or, with `all`, every migration.
+async fn rollBack(
+    db: borrow mut Connection,
+    migrations: borrow Migrations,
+    out: borrow mut Output,
+    steps: usize,
+    all: bool,
+) -> Result<void, DbError> {
+    let ran = await ranMigrations(db)?;
+    var chosen = lastRan(borrow ran, if (all) ran.length else steps).mapErr(allocFailed)?;
+    let count = await rollBackRan(db, migrations, borrow ran, chosen.view(), out)?;
+    if (count == 0) {
+        await say(out, "●", "Nothing to rollback.");
+    } else {
+        var text = migrationCount(count);
+        text.append(" rolled back.").mapErr(allocFailed)?;
+        await say(out, "◆", text.view());
+    }
+    return Ok();
+}
+
+/// `migrate:status`'s work: every registered and recorded migration, in name order, with its batch and whether
+/// it ran. Laravel for Rust's `Status`.
+async fn status(
+    db: borrow mut Connection,
+    migrations: borrow Migrations,
+    out: borrow mut Output,
+) -> Result<void, DbError> {
+    let ran = await ranMigrations(db)?;
+    var latest = "";
+    for (i in 0..ran.length) {
+        if (ran[i].name.view().compare(latest) > 0) {
+            latest = ran[i].name.view();
+        }
+    }
+    var names = Vector<String>.create();
+    var batches = Vector<String>.create();
+    var statuses = Vector<StringView>.create();
+    let order = migrations.ordered().mapErr(allocFailed)?;
+    for (k in 0..order.length) {
+        let name = migrations.list[order[k]].name();
+        if (k > 0 && name == migrations.list[order[k - 1]].name()) {
+            continue;
+        }
+        var batch = String.create();
+        var state = if (latest.compare(name) > 0) "pending, out of order" else "pending";
+        for (i in 0..ran.length) {
+            if (ran[i].name.view() == name) {
+                let number = ran[i].batch;
+                batch = String.format($"{number}").mapErr(allocFailed)?;
+                state = "ran";
+            }
+        }
+        names.push(String.from(name).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        batches.push(batch).mapErr(allocFailed)?;
+        statuses.push(state).mapErr(allocFailed)?;
+    }
+    for (i in 0..ran.length) {
+        let name = ran[i].name.view();
+        if (migrations.find(name).isSome()) {
+            continue;
+        }
+        var at: usize = 0;
+        while (at < names.length && names[at].view().compare(name) < 0) {
+            at += 1;
+        }
+        names.insert(at, String.from(name).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        let batch = ran[i].batch;
+        batches.insert(at, String.format($"{batch}").mapErr(allocFailed)?).mapErr(allocFailed)?;
+        statuses.insert(at, "ran, not registered").mapErr(allocFailed)?;
+    }
+    if (names.length == 0) {
+        await say(out, "●", "No migrations found.");
+        return Ok();
+    }
+    var rows = Vector<Vector<String>>.create();
+    for (i in 0..names.length) {
+        var row = Vector<String>.create();
+        row.push(String.from(names[i].view()).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        row.push(String.from(batches[i].view()).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        row.push(String.from(statuses[i]).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        rows.push(row).mapErr(allocFailed)?;
+    }
+    await Async.blocking(() => out.table(["Migration", "Batch", "Status"][..], borrow rows));
+    return Ok();
+}
+
+struct MigrateCommand {}
+
+impl Command for MigrateCommand {
+    fn signature(borrow this) -> StringView =>
+        "migrate {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.}";
+
+    fn description(borrow this) -> StringView => "Run the database migrations.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (!confirmToProceed(app, input, out)) {
+            return 1;
+        }
+        return runWork(app, input, out, Work.Migrate);
+    }
+}
+
+struct MigrateFreshCommand {}
+
+impl Command for MigrateFreshCommand {
+    fn signature(borrow this) -> StringView =>
+        "migrate:fresh {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.}";
+
+    fn description(borrow this) -> StringView => "Drop all tables and run every migration.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (!confirmToProceed(app, input, out)) {
+            return 1;
+        }
+        return runWork(app, input, out, Work.Fresh);
+    }
+}
+
+struct MigrateStatusCommand {}
+
+impl Command for MigrateStatusCommand {
+    fn signature(borrow this) -> StringView => "migrate:status {--database= : The database connection to use.}";
+
+    fn description(borrow this) -> StringView => "List migrations and their status.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 =>
+        runWork(app, input, out, Work.Status);
+}
+
+struct MigrateRollbackCommand {}
+
+impl Command for MigrateRollbackCommand {
+    fn signature(borrow this) -> StringView =>
+        "migrate:rollback {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--step= : The number of migrations to roll back, instead of the last batch.}";
+
+    fn description(borrow this) -> StringView => "Roll back the last database migration batch.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let steps = stepsOf(input, out) ?? { return 2; };
+        if (!confirmToProceed(app, input, out)) {
+            return 1;
+        }
+        return runWork(app, input, out, Work.Rollback(steps));
+    }
+}
+
+struct MigrateResetCommand {}
+
+impl Command for MigrateResetCommand {
+    fn signature(borrow this) -> StringView =>
+        "migrate:reset {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.}";
+
+    fn description(borrow this) -> StringView => "Roll back every database migration.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (!confirmToProceed(app, input, out)) {
+            return 1;
+        }
+        return runWork(app, input, out, Work.Reset);
+    }
+}
+
+struct MigrateRefreshCommand {}
+
+impl Command for MigrateRefreshCommand {
+    fn signature(borrow this) -> StringView =>
+        "migrate:refresh {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--step= : The number of migrations to roll back before migrating, instead of all.}";
+
+    fn description(borrow this) -> StringView => "Roll back every database migration and run them again.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let steps = stepsOf(input, out) ?? { return 2; };
+        if (!confirmToProceed(app, input, out)) {
+            return 1;
+        }
+        return runWork(app, input, out, Work.Refresh(steps));
+    }
+}

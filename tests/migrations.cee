@@ -1,0 +1,570 @@
+// Migrations and the `migrate` commands on SQLite and PostgreSQL, against Laravel for Rust's tests/migrations.rs.
+// SQLite runs in a new temporary directory for each test. PostgreSQL runs when LARAVEL_TEST_POSTGRES_URL names a
+// database the test may empty, as Laravel for Rust's tests do; without it, that test passes without connecting.
+
+const USERS: StringView = "2026_01_01_000000_create_users_table";
+const AUDITS: StringView = "2026_01_01_120000_create_audits_table";
+const INDEX: StringView = "2026_01_02_000000_index_users_email";
+const POSTS: StringView = "2026_03_01_000000_create_posts_table";
+
+struct CreateUsersTable {}
+
+impl Migration for CreateUsersTable {
+    @effects() fn name(borrow this) -> StringView => USERS;
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.create(db, "users", (table) => {
+            table.id();
+            table.string("name");
+            table.string("email");
+        });
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.dropIfExists(db, "users");
+}
+
+/// Audits that reference users, so that dropping and rolling back have foreign keys to get past.
+struct CreateAuditsTable {}
+
+impl Migration for CreateAuditsTable {
+    @effects() fn name(borrow this) -> StringView => AUDITS;
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.create(db, "audits", (table) => {
+            table.id();
+            table.foreignId("user_id").constrained().cascadeOnDelete();
+            table.string("action");
+        });
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.dropIfExists(db, "audits");
+}
+
+struct IndexUsersEmail {}
+
+impl Migration for IndexUsersEmail {
+    @effects() fn name(borrow this) -> StringView => INDEX;
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        let none = Vector<Value>.create();
+        await db.statement("CREATE INDEX users_email_index ON users (email)", none.view())?;
+        return Ok();
+    }
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        let none = Vector<Value>.create();
+        await db.statement("DROP INDEX users_email_index", none.view())?;
+        return Ok();
+    }
+}
+
+/// Creates a table, then fails: neither the table nor the record may stay.
+struct CreatePostsTable {}
+
+impl Migration for CreatePostsTable {
+    @effects() fn name(borrow this) -> StringView => POSTS;
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        await Schema.create(db, "posts", (table) => {
+            table.id();
+            table.string("title");
+        })?;
+        let none = Vector<Value>.create();
+        await db.statement("INSERT INTO missing (id) VALUES (1)", none.view())?;
+        return Ok();
+    }
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.dropIfExists(db, "posts");
+}
+
+/// Which migrations an application registers.
+enum Fixture {
+    UsersAndIndex,
+    WithAudits,
+    WithFailingPosts,
+    Twice,
+}
+
+fn testFailure(text: StringView) -> TestFailure => TestFailure.create(text);
+
+/// An application whose default connection, "primary", is `url`.
+fn appOn(url: StringView, registered: Fixture, production: bool) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    if (env.set("DB_CONNECTION", "primary").isErr() || env.set("DATABASE_URL", url).isErr()) {
+        return Err(testFailure("out of memory"));
+    }
+    if (env.set("APP_ENV", if (production) "production" else "local").isErr()) {
+        return Err(testFailure("out of memory"));
+    }
+    let builder = Application.configure().withEnv(env);
+    let built = match (registered) {
+        Fixture.UsersAndIndex => builder.withMigrations((migrations) => {
+            migrations.add(IndexUsersEmail {});
+            migrations.add(CreateUsersTable {});
+        }).create(),
+        Fixture.WithAudits => builder.withMigrations((migrations) => {
+            migrations.add(CreateUsersTable {});
+            migrations.add(IndexUsersEmail {});
+            migrations.add(CreateAuditsTable {});
+        }).create(),
+        Fixture.WithFailingPosts => builder.withMigrations((migrations) => {
+            migrations.add(CreateUsersTable {});
+            migrations.add(IndexUsersEmail {});
+            migrations.add(CreatePostsTable {});
+        }).create(),
+        Fixture.Twice => builder.withMigrations((migrations) => {
+            migrations.add(CreateUsersTable {});
+            migrations.add(IndexUsersEmail {});
+            migrations.add(CreateUsersTable {});
+        }).create(),
+    };
+    return built.mapErr((e) => testFailure("the application could not be created"));
+}
+
+/// A new temporary directory, which `TempDir.remove` removes with its files.
+struct TempDir {
+    dir: String;
+
+    fn create() -> Result<TempDir, TestFailure> {
+        let dir = Directory.temporary().mapErr((e) => testFailure("no temporary directory"))?;
+        return Ok(TempDir { dir: dir });
+    }
+
+    /// The URL of a SQLite database in the directory, which the first connection creates.
+    fn sqliteUrl(borrow this) -> Result<String, TestFailure> =>
+        String.format($"sqlite://{this.dir}/database.sqlite?mode=rwc").mapErr((e) => testFailure("out of memory"));
+
+    fn remove(this) {
+        let dir = OsStringView.fromText(this.dir.view());
+        match (Directory.list(dir)) {
+            Ok(names) => {
+                for (i in 0..names.length) {
+                    let file = borrow names[i];
+                    match (String.format($"{this.dir}/{file}")) {
+                        Ok(path) => { let _ = File.remove(OsStringView.fromText(path.view())); }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        let _ = Directory.remove(dir);
+    }
+}
+
+/// The application's tables, by name, without SQLite's own.
+async fn tablesOf(app: borrow Application) -> Result<String, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let none = Vector<Value>.create();
+    let sql = match (db.driver()) {
+        Driver.Sqlite => "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        Driver.Postgres => "SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename",
+    };
+    let rows = await db.select(sql, none.view());
+    let _ = await db.close();
+    let found = rows?;
+    var text = String.create();
+    for (r in 0..found.count()) {
+        if (r > 0) {
+            text.append(" ").mapErr((e) => DbError.outOfMemory())?;
+        }
+        text.append(found.text(r, "name") ?? "?").mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(text);
+}
+
+/// The `migrations` table's rows, `name:batch` apart by spaces, by batch, then name.
+async fn recordedIn(app: borrow Application) -> Result<String, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let none = Vector<Value>.create();
+    let rows = await db.select("SELECT migration, batch FROM migrations ORDER BY batch, migration", none.view());
+    let _ = await db.close();
+    let found = rows?;
+    var text = String.create();
+    for (r in 0..found.count()) {
+        let name = found.text(r, "migration") ?? "?";
+        let batch = found.integer(r, "batch") ?? -1;
+        let entry = String.format($"{name}:{batch}").mapErr((e) => DbError.outOfMemory())?;
+        if (r > 0) {
+            text.append(" ").mapErr((e) => DbError.outOfMemory())?;
+        }
+        text.append(entry.view()).mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(text);
+}
+
+/// Runs a statement on the default connection.
+async fn statementOn(app: borrow Application, sql: StringView) -> Result<void, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let none = Vector<Value>.create();
+    let ran = await db.statement(sql, none.view());
+    let _ = await db.close();
+    ran?;
+    return Ok();
+}
+
+/// The SQLite setting `PRAGMA foreign_keys` on a new connection.
+async fn foreignKeysOn(app: borrow Application) -> Result<i64, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let none = Vector<Value>.create();
+    let setting = await db.scalar("PRAGMA foreign_keys", none.view());
+    let _ = await db.close();
+    match (setting?) {
+        Some(v) => { return Ok(v.integer() ?? -1); }
+        null => { return Ok(-1); }
+    }
+}
+
+fn tables(app: borrow Application) -> Result<String, TestFailure> =>
+    Async.run(tablesOf(app)).mapErr((e) => testFailure(e.message()));
+
+fn recorded(app: borrow Application) -> Result<String, TestFailure> =>
+    Async.run(recordedIn(app)).mapErr((e) => testFailure(e.message()));
+
+fn run(app: borrow Application, sql: StringView) -> Result<void, TestFailure> =>
+    Async.run(statementOn(app, sql)).mapErr((e) => testFailure(e.message()));
+
+/// The line of `migrate:status`'s listing for `name`, with its columns one space apart.
+fn statusLine(output: StringView, name: StringView) -> Result<String, TestFailure> {
+    for (line in output.split("\n")) {
+        if (!line.startsWith(name)) {
+            continue;
+        }
+        var text = String.create();
+        var first = true;
+        for (cell in line.split("  ")) {
+            let trimmed = cell.trim();
+            if (trimmed.length == 0) {
+                continue;
+            }
+            if (!first && text.append(" ").isErr()) {
+                return Err(testFailure("out of memory"));
+            }
+            first = false;
+            if (text.append(trimmed).isErr()) {
+                return Err(testFailure("out of memory"));
+            }
+        }
+        return Ok(text);
+    }
+    return Err(testFailure(output));
+}
+
+fn expectLine(output: StringView, name: StringView, expected: StringView) -> Result<void, TestFailure> {
+    let line = statusLine(output, name)?;
+    return Check.equalText(expected, line.view());
+}
+
+fn expectContains(text: StringView, part: StringView) -> Result<void, TestFailure> => Check.isTrue(text.contains(part), text);
+
+/// What every test below checks on one connection: migrate, status, a second migrate, rollback by batch, reset,
+/// refresh and fresh.
+fn migrateRollBackAndRefresh(url: StringView) -> Result<void, TestFailure> {
+    let first = appOn(url, Fixture.UsersAndIndex, false)?;
+    let empty = first.command("migrate:status");
+    Check.equalI64(0, empty.exitCode as i64)?;
+    expectLine(empty.output.view(), USERS, "2026_01_01_000000_create_users_table pending")?;
+    expectLine(empty.output.view(), INDEX, "2026_01_02_000000_index_users_email pending")?;
+
+    let migrate = first.command("migrate");
+    Check.equalI64(0, migrate.exitCode as i64)?;
+    Check.equalText(
+        "Migrating `2026_01_01_000000_create_users_table`...\nMigrating `2026_01_02_000000_index_users_email`...\n2 migrations ran.\n",
+        migrate.errorOutput.view(),
+    )?;
+    Check.equalText("2026_01_01_000000_create_users_table:1 2026_01_02_000000_index_users_email:1", recorded(first)?.view())?;
+    Check.equalText("migrations users", tables(first)?.view())?;
+
+    let again = first.command("migrate");
+    Check.equalI64(0, again.exitCode as i64)?;
+    Check.equalText("No pending migrations found.\n", again.errorOutput.view())?;
+
+    let status = first.command("migrate:status");
+    Check.equalI64(0, status.exitCode as i64)?;
+    expectContains(status.output.view(), "Migration")?;
+    expectLine(status.output.view(), USERS, "2026_01_01_000000_create_users_table 1 ran")?;
+    expectLine(status.output.view(), INDEX, "2026_01_02_000000_index_users_email 1 ran")?;
+
+    // A second batch, then a rollback of only that batch.
+    let second = appOn(url, Fixture.WithAudits, false)?;
+    let pending = second.command("migrate:status");
+    expectLine(pending.output.view(), AUDITS, "2026_01_01_120000_create_audits_table pending, out of order")?;
+    let more = second.command("migrate");
+    Check.equalI64(0, more.exitCode as i64)?;
+    Check.equalText("Migrating `2026_01_01_120000_create_audits_table`...\n1 migration ran.\n", more.errorOutput.view())?;
+    run(second, "INSERT INTO users (name, email) VALUES ('Taylor', 'taylor@example.com')")?;
+    run(second, "INSERT INTO audits (user_id, action) VALUES (1, 'signed up')")?;
+    let rollback = second.command("migrate:rollback");
+    Check.equalI64(0, rollback.exitCode as i64)?;
+    Check.equalText(
+        "Rolling back `2026_01_01_120000_create_audits_table`...\n1 migration rolled back.\n",
+        rollback.errorOutput.view(),
+    )?;
+    Check.equalText("2026_01_01_000000_create_users_table:1 2026_01_02_000000_index_users_email:1", recorded(second)?.view())?;
+    Check.equalText("migrations users", tables(second)?.view())?;
+
+    // The first application doesn't register the audits: a recorded migration it lacks is listed so.
+    let more2 = second.command("migrate");
+    Check.equalI64(0, more2.exitCode as i64)?;
+    let unregistered = first.command("migrate:status");
+    expectLine(unregistered.output.view(), AUDITS, "2026_01_01_120000_create_audits_table 2 ran, not registered")?;
+
+    let stepped = second.command("migrate:rollback --step=2");
+    Check.equalI64(0, stepped.exitCode as i64)?;
+    Check.equalText(
+        "Rolling back `2026_01_01_120000_create_audits_table`...\nRolling back `2026_01_02_000000_index_users_email`...\n2 migrations rolled back.\n",
+        stepped.errorOutput.view(),
+    )?;
+    Check.equalText("2026_01_01_000000_create_users_table:1", recorded(second)?.view())?;
+
+    let refresh = second.command("migrate:refresh");
+    Check.equalI64(0, refresh.exitCode as i64)?;
+    Check.equalText(
+        "Rolling back `2026_01_01_000000_create_users_table`...\n1 migration rolled back.\nMigrating `2026_01_01_000000_create_users_table`...\nMigrating `2026_01_01_120000_create_audits_table`...\nMigrating `2026_01_02_000000_index_users_email`...\n3 migrations ran.\n",
+        refresh.errorOutput.view(),
+    )?;
+    Check.equalText(
+        "2026_01_01_000000_create_users_table:1 2026_01_01_120000_create_audits_table:1 2026_01_02_000000_index_users_email:1",
+        recorded(second)?.view(),
+    )?;
+
+    // Fresh drops every table, also one no migration created, and a view.
+    run(second, "CREATE TABLE stray (id integer)")?;
+    run(second, "CREATE VIEW named_users AS SELECT name FROM users")?;
+    run(second, "INSERT INTO users (name, email) VALUES ('Taylor', 'taylor@example.com')")?;
+    run(second, "INSERT INTO audits (user_id, action) VALUES (1, 'signed up')")?;
+    let fresh = second.command("migrate:fresh");
+    Check.equalI64(0, fresh.exitCode as i64)?;
+    Check.equalText(
+        "Dropping all tables...\nMigrating `2026_01_01_000000_create_users_table`...\nMigrating `2026_01_01_120000_create_audits_table`...\nMigrating `2026_01_02_000000_index_users_email`...\n3 migrations ran.\n",
+        fresh.errorOutput.view(),
+    )?;
+    Check.equalText("audits migrations users", tables(second)?.view())?;
+
+    let reset = second.command("migrate:reset");
+    Check.equalI64(0, reset.exitCode as i64)?;
+    Check.equalText(
+        "Rolling back `2026_01_02_000000_index_users_email`...\nRolling back `2026_01_01_120000_create_audits_table`...\nRolling back `2026_01_01_000000_create_users_table`...\n3 migrations rolled back.\n",
+        reset.errorOutput.view(),
+    )?;
+    Check.equalText("migrations", tables(second)?.view())?;
+    let nothing = second.command("migrate:rollback");
+    Check.equalI64(0, nothing.exitCode as i64)?;
+    return Check.equalText("Nothing to rollback.\n", nothing.errorOutput.view());
+}
+
+/// A failed migration keeps neither its changes nor its record, and the error says where it failed.
+fn aFailedMigrationIsUndone(url: StringView, expected: StringView) -> Result<void, TestFailure> {
+    let app = appOn(url, Fixture.WithFailingPosts, false)?;
+    let migrate = app.command("migrate");
+    Check.equalI64(1, migrate.exitCode as i64)?;
+    let lines = migrate.errorOutput.view().trimEnd();
+    let last = match (lines.lastIndexOf("\n")) {
+        Some(i) => lines[i + 1..],
+        null => lines,
+    };
+    Check.equalText(expected, last)?;
+    Check.equalText("2026_01_01_000000_create_users_table:1 2026_01_02_000000_index_users_email:1", recorded(app)?.view())?;
+    Check.equalText("migrations users", tables(app)?.view())?;
+    let status = app.command("migrate:status");
+    return expectLine(status.output.view(), POSTS, "2026_03_01_000000_create_posts_table pending");
+}
+
+@test
+fn migrationsRunInBatchesOnSqlite() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = migrateRollBackAndRefresh(url.view());
+    let enforced = if (result.isOk()) Some(Async.run(foreignKeysOn(appOn(url.view(), Fixture.WithAudits, false)?))) else null;
+    temp.remove();
+    result?;
+    match (enforced) {
+        Some(Ok(on)) => { return Check.equalI64(1, on); }
+        Some(Err(e)) => { return Check.fail(e.message()); }
+        null => { return Ok(); }
+    }
+}
+
+@test
+fn aFailedMigrationKeepsNeitherItsChangesNorItsRecordOnSqlite() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = aFailedMigrationIsUndone(
+        url.view(),
+        "migration `2026_03_01_000000_create_posts_table` failed: no such table: missing (Connection: primary, Driver: SQLite, SQL: INSERT INTO missing (id) VALUES (1))",
+    );
+    temp.remove();
+    return result;
+}
+
+@test
+fn migrationsRegisteredTwiceAreRefused() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let app = appOn(url.view(), Fixture.Twice, false)?;
+    let migrate = app.command("migrate");
+    temp.remove();
+    Check.equalI64(1, migrate.exitCode as i64)?;
+    return Check.equalText(
+        "migrations are registered more than once: `2026_01_01_000000_create_users_table`\n",
+        migrate.errorOutput.view(),
+    );
+}
+
+@test
+fn productionNeedsForce() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let app = appOn(url.view(), Fixture.UsersAndIndex, true)?;
+    let refused = app.command("migrate");
+    let forced = app.command("migrate --force");
+    temp.remove();
+    Check.equalI64(1, refused.exitCode as i64)?;
+    Check.equalText(
+        "The application is in production.\nCommand cancelled.\n",
+        refused.errorOutput.view(),
+    )?;
+    Check.equalI64(0, forced.exitCode as i64)?;
+    return expectContains(forced.errorOutput.view(), "2 migrations ran.");
+}
+
+@test
+fn anotherConnectionIsChosenWithDatabase() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let app = appOn(url.view(), Fixture.UsersAndIndex, false)?;
+    let unknown = app.command("migrate --database reporting");
+    let known = app.command("migrate --database=primary");
+    temp.remove();
+    Check.equalI64(1, unknown.exitCode as i64)?;
+    Check.equalText("database connection `reporting` isn't configured\n", unknown.errorOutput.view())?;
+    Check.equalI64(0, known.exitCode as i64)?;
+    return expectContains(known.errorOutput.view(), "2 migrations ran.");
+}
+
+@test
+fn aMissingSqliteFileIsNotCreatedWithoutRwc() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = String.format($"sqlite://{temp.dir}/missing.sqlite").mapErr((e) => testFailure("out of memory"))?;
+    let app = appOn(url.view(), Fixture.UsersAndIndex, false)?;
+    let migrate = app.command("migrate");
+    temp.remove();
+    Check.equalI64(1, migrate.exitCode as i64)?;
+    return expectContains(migrate.errorOutput.view(), "unable to open database file (Connection: primary, Driver: SQLite)");
+}
+
+/// The schema builder's statements run as SQLite and PostgreSQL accept them: every column type, then the
+/// inspection functions.
+async fn buildTypes(app: borrow Application) -> Result<String, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let result = await typesOn(mut db);
+    let _ = await db.close();
+    return result;
+}
+
+async fn typesOn(db: borrow mut Connection) -> Result<String, DbError> {
+    await Schema.dropIfExists(db, "types")?;
+    await Schema.dropIfExists(db, "people")?;
+    await Schema.create(db, "types", (table) => {
+        table.increments("a");
+        table.tinyInteger("b");
+        table.smallInteger("c");
+        table.mediumInteger("d");
+        table.bigInteger("e");
+        table.float("f");
+        table.double("g");
+        table.char("h").length(2);
+        table.tinyText("i");
+        table.mediumText("j");
+        table.longText("k");
+        table.enumeration("l", ["x", "y"][..]);
+        table.jsonb("m");
+        table.date("n");
+        table.dateTime("o").precision(3);
+        table.timestamp("p").nullable().useCurrent();
+        table.time("q");
+        table.timeTz("r");
+        table.timestampTz("s");
+        table.year("t");
+        table.binary("u");
+        table.uuid("w");
+        table.ulid("x");
+        table.ipAddress("y");
+        table.macAddress("z");
+        table.decimal("price", 8, 2).defaultInteger(0);
+        table.boolean("flag").defaultBoolean(true);
+        table.string("status").defaultText("it's new").unique();
+        table.morphs("taggable");
+        table.rememberToken();
+        table.timestamps();
+        table.softDeletes();
+    })?;
+    var text = String.create();
+    let has = await Schema.hasTable(db, "types")?;
+    let hasMissing = await Schema.hasTable(db, "missing")?;
+    let column = await Schema.hasColumn(db, "types", "TAGGABLE_ID")?;
+    let columns = await Schema.hasColumns(db, "types", ["a", "nope"][..])?;
+    await Schema.alter(db, "types", (table) => {
+        table.string("nickname").nullable().index();
+        table.renameColumn("k", "body");
+    })?;
+    let renamed = await Schema.hasColumn(db, "types", "body")?;
+    let added = await Schema.hasColumn(db, "types", "nickname")?;
+    await Schema.rename(db, "types", "people")?;
+    let moved = await Schema.hasTable(db, "people")?;
+    await Schema.dropTable(db, "people")?;
+    let gone = !await Schema.hasTable(db, "people")?;
+    let report = String.format(
+        $"{has} {hasMissing} {column} {columns} {renamed} {added} {moved} {gone}",
+    ).mapErr((e) => DbError.outOfMemory())?;
+    text.append(report.view()).mapErr((e) => DbError.outOfMemory())?;
+    return Ok(text);
+}
+
+fn schemaRuns(url: StringView) -> Result<void, TestFailure> {
+    let app = appOn(url, Fixture.UsersAndIndex, false)?;
+    let report = Async.run(buildTypes(app)).mapErr((e) => testFailure(e.message()))?;
+    return Check.equalText("true false true false true true true true", report.view());
+}
+
+@test
+fn theSchemaBuilderRunsOnSqlite() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = schemaRuns(url.view());
+    temp.remove();
+    return result;
+}
+
+/// Everything above on PostgreSQL, in one test, as they share its database: LARAVEL_TEST_POSTGRES_URL, such as
+/// `postgres://me@127.0.0.1:54329/laravel_test`. The test empties the database first.
+@test
+fn postgresRunsTheSameMigrations() -> Result<void, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let url = match (env.text("LARAVEL_TEST_POSTGRES_URL")) {
+        Some(u) => String.from(u).mapErr((e) => testFailure("out of memory"))?,
+        null => {
+            Console.writeLine("skipped: LARAVEL_TEST_POSTGRES_URL is not set");
+            return Ok();
+        },
+    };
+    let app = appOn(url.view(), Fixture.UsersAndIndex, false)?;
+    let wiped = app.command("migrate:fresh");
+    Check.equalI64(0, wiped.exitCode as i64)?;
+    run(app, "DROP TABLE IF EXISTS migrations, users CASCADE")?;
+    migrateRollBackAndRefresh(url.view())?;
+    schemaRuns(url.view())?;
+    let clean = app.command("migrate:fresh");
+    Check.equalI64(0, clean.exitCode as i64)?;
+    run(app, "DROP TABLE IF EXISTS migrations, users CASCADE")?;
+    return aFailedMigrationIsUndone(
+        url.view(),
+        "migration `2026_03_01_000000_create_posts_table` failed: relation \"missing\" does not exist (Connection: primary, Driver: PostgreSQL, SQL: INSERT INTO missing (id) VALUES (1))",
+    );
+}
