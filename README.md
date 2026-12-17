@@ -127,6 +127,7 @@ Needs ceesafec 0.95.102 or later.
 
 ```sh
 ceesafec test                          # the package's tests
+ceesafec test --jobs 4 --cc clang --cflag -O0   # the same, built in about a minute
 cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust's included
 ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
 cp .env.example .env && out/app key:generate   # in skeleton/: APP_KEY, which web routes need; set DATABASE_URL too
@@ -204,4 +205,4 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`). A query can't be cloned.
   Rows come as `Rows`, not as a type. An aggregate of a distinct or limited query that joins needs its columns named,
   and one of a union can't name a member's table (`sum("peer.id")`): both are errors, where Laravel for Rust reads the
-  columns' names from the database first.
+  columns' names from the database first. A `String` goes into a condition as `text.view()` (CEESAFE_GAPS.md).
