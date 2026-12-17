@@ -1,0 +1,746 @@
+// Database connections: the database manager, which reads the `database` section of the configuration and opens
+// its connections by name, and a connection, which runs statements with parameters on SQLite (the `sqlite`
+// package) or PostgreSQL (the `postgres` package). Laravel for Rust's `laravel::db`: `DatabaseManager`,
+// `Connection`, `Driver`, `Value` and `Row`. SQLite runs on the calling thread, so its calls go through
+// `Async.blocking`; PostgreSQL's client is async.
+
+/// The kind of database a connection talks to. Laravel for Rust's `Driver`, without MySQL and MariaDB.
+public enum Driver {
+    Sqlite,
+    Postgres,
+}
+
+impl Driver {
+    /// The driver's name, as errors show it: "SQLite" or "PostgreSQL".
+    public fn name(this) -> StringView => match (this) {
+        Driver.Sqlite => "SQLite",
+        Driver.Postgres => "PostgreSQL",
+    };
+}
+
+/// A value bound to a statement's parameter or read from a row. Laravel for Rust's `Value`, in the five kinds the
+/// two drivers share, and booleans.
+public enum Value {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vector<u8>),
+    Boolean(bool),
+}
+
+impl Value {
+    /// A text value holding a copy of `text`.
+    public fn text(text: StringView) -> Result<Value, AllocError> => Ok(Value.Text(String.from(text)?));
+
+    /// The text of a text value; null for any other value.
+    public fn textView(borrow this) -> StringView? => match (this) {
+        Value.Text(t) => Some(t.view()),
+        _ => null,
+    };
+
+    /// The integer of an integer value, or of a text value that holds one (PostgreSQL's `count(*)` and
+    /// `bigint` come as integers, SQLite's as integers too); null for any other value.
+    public fn integer(borrow this) -> i64? => match (this) {
+        Value.Integer(n) => Some(n),
+        Value.Boolean(b) => Some(if (b) 1 else 0),
+        Value.Text(t) => t.view().parseInt<i64>(),
+        _ => null,
+    };
+
+    /// Whether the value is NULL.
+    public fn isNull(borrow this) -> bool => match (this) {
+        Value.Null => true,
+        _ => false,
+    };
+}
+
+/// What a query returned: its column names, and its rows of values in the same order. Laravel for Rust's
+/// `Vec<Row>`.
+public struct Rows {
+    names: Vector<String>;
+    values: Vector<Vector<Value>>;
+
+    /// How many rows there are.
+    public fn count(borrow this) -> usize => this.values.length;
+
+    /// Whether there are no rows.
+    public fn isEmpty(borrow this) -> bool => this.values.length == 0;
+
+    /// The names of the columns.
+    public fn columns(borrow this) -> Slice<String> => this.names.view();
+
+    /// Row `row`'s value in the column named `column`, in any letter case; null when there is no such column.
+    public fn get(borrow this, row: usize, column: StringView) -> borrow(this) Value? {
+        for (c in 0..this.names.length) {
+            if (this.names[c].view().equalsIgnoreAsciiCase(column)) {
+                return Some(borrow this.values[row][c]);
+            }
+        }
+        return null;
+    }
+
+    /// Row `row`'s value in column `c`.
+    public fn at(borrow this, row: usize, c: usize) -> borrow(this) Value => borrow this.values[row][c];
+
+    /// Row `row`'s text in the column named `column`; null when it is not text.
+    public fn text(borrow this, row: usize, column: StringView) -> StringView? {
+        let v = this.get(row, column) ?? { return null; };
+        return v.textView();
+    }
+
+    /// Row `row`'s integer in the column named `column`; null when it is not one.
+    public fn integer(borrow this, row: usize, column: StringView) -> i64? {
+        let v = this.get(row, column) ?? { return null; };
+        return v.integer();
+    }
+}
+
+/// What went wrong with a database operation: the reason, with the connection, driver, and SQL when there was
+/// one, as Laravel for Rust words it: `no such table: missing (Connection: primary, Driver: SQLite, SQL: ...)`.
+public struct DbError {
+    text: String;
+
+    /// An error with the message `reason`.
+    public fn create(reason: StringView) -> DbError {
+        var text = String.create();
+        let _ = text.append(reason);
+        return DbError { text: text };
+    }
+
+    /// The error that memory ran out.
+    public fn outOfMemory() -> DbError => DbError.create("out of memory");
+
+    /// The message.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// The error with `context` and ": " before its message: `migration `x` failed: ...`.
+    public fn within(this, context: StringView) -> DbError {
+        var text = String.create();
+        let _ = text.append(context);
+        let _ = text.append(": ");
+        let _ = text.append(this.text.view());
+        return DbError { text: text };
+    }
+}
+
+/// `reason`, with where it happened: ` (Connection: name, Driver: SQLite, SQL: sql)`.
+fn failure(reason: StringView, connection: StringView, driver: Driver, sql: StringView) -> DbError {
+    var text = String.create();
+    let _ = text.append(reason);
+    let _ = text.append(" (Connection: ");
+    let _ = text.append(connection);
+    let _ = text.append(", Driver: ");
+    let _ = text.append(driver.name());
+    if (sql.length > 0) {
+        let _ = text.append(", SQL: ");
+        let _ = text.append(sql);
+    }
+    let _ = text.append(")");
+    return DbError { text: text };
+}
+
+fn allocFailed(e: AllocError) -> DbError => DbError.outOfMemory();
+
+/// The open database behind a connection.
+enum Link {
+    Sqlite(sqlite.Connection),
+    Postgres(postgres.PgConnection),
+}
+
+/// One open connection to a database, by the name the configuration gives it. Laravel for Rust's `Connection`,
+/// without its pool: each `DatabaseManager.connection` opens a connection of its own. Statements take `?` for each
+/// parameter, on PostgreSQL too, where they become `$1`, `$2` and so on.
+public struct Connection {
+    connectionName: String;
+    kind: Driver;
+    precision: u8;
+    link: Link;
+    transactions: u32;
+
+    /// The connection's name in the configuration.
+    public fn name(borrow this) -> StringView => this.connectionName.view();
+
+    /// The database it talks to.
+    public fn driver(borrow this) -> Driver => this.kind;
+
+    /// The fractional-second digits of the time columns its schema builder creates.
+    public fn timePrecision(borrow this) -> u8 => this.precision;
+
+    /// Whether a transaction `beginTransaction` started is open.
+    public fn inTransaction(borrow this) -> bool => this.transactions > 0;
+
+    /// Runs one statement with `params` and returns how many rows it changed. Laravel for Rust's
+    /// `query(..).statement()`.
+    public async fn statement(borrow mut this, sql: StringView, params: Slice<Value>) -> Result<u64, DbError> {
+        let name = this.connectionName.view();
+        let driver = this.kind;
+        match (borrow mut this.link) {
+            Link.Sqlite(c) => {
+                let bound = sqliteParams(params).mapErr(allocFailed)?;
+                return match (await Async.blocking(() => c.execute(sql, borrow bound))) {
+                    Ok(n) => Ok(truncate<u64>(n.max(0))),
+                    Err(e) => Err(sqliteFailure(borrow e, name, sql)),
+                };
+            }
+            Link.Postgres(c) => {
+                let text = postgresPlaceholders(sql).mapErr(allocFailed)?;
+                let bound = postgresParams(params)?;
+                return match (await c.execute(text.view(), borrow bound)) {
+                    Ok(n) => Ok(n),
+                    Err(e) => Err(postgresFailure(c, e, name, sql)),
+                };
+            }
+        }
+    }
+
+    /// Runs a query with `params` and returns its rows. Laravel for Rust's `query(..).select()`.
+    public async fn select(borrow mut this, sql: StringView, params: Slice<Value>) -> Result<Rows, DbError> {
+        let name = this.connectionName.view();
+        match (borrow mut this.link) {
+            Link.Sqlite(c) => {
+                let bound = sqliteParams(params).mapErr(allocFailed)?;
+                return match (await Async.blocking(() => c.query(sql, borrow bound))) {
+                    Ok(result) => sqliteRows(result).mapErr(allocFailed),
+                    Err(e) => Err(sqliteFailure(borrow e, name, sql)),
+                };
+            }
+            Link.Postgres(c) => {
+                let text = postgresPlaceholders(sql).mapErr(allocFailed)?;
+                let bound = postgresParams(params)?;
+                return match (await c.query(text.view(), borrow bound)) {
+                    Ok(result) => postgresRows(borrow result),
+                    Err(e) => Err(postgresFailure(c, e, name, sql)),
+                };
+            }
+        }
+    }
+
+    /// The first column of the first row a query returns, or null when it returns no row. Laravel for Rust's
+    /// `query(..).scalar()`.
+    public async fn scalar(borrow mut this, sql: StringView, params: Slice<Value>) -> Result<Value?, DbError> {
+        var rows = await this.select(sql, params)?;
+        if (rows.values.length == 0 || rows.values[0].length == 0) {
+            return Ok(null);
+        }
+        return Ok(Some(rows.values[0].swapRemove(0)));
+    }
+
+    /// Runs `sql`, which may hold several statements separated by `;`, without parameters. Laravel for Rust's
+    /// `query(..).unprepared()`.
+    public async fn unprepared(borrow mut this, sql: StringView) -> Result<void, DbError> {
+        let name = this.connectionName.view();
+        match (borrow mut this.link) {
+            Link.Sqlite(c) => {
+                return match (await Async.blocking(() => c.executeScript(sql))) {
+                    Ok() => Ok(),
+                    Err(e) => Err(sqliteFailure(borrow e, name, sql)),
+                };
+            }
+            Link.Postgres(c) => {
+                return match (await c.batch(sql)) {
+                    Ok(_) => Ok(),
+                    Err(e) => Err(postgresFailure(c, e, name, sql)),
+                };
+            }
+        }
+    }
+
+    /// Starts a transaction. Laravel for Rust's `begin`.
+    public async fn beginTransaction(borrow mut this) -> Result<void, DbError> {
+        await this.unprepared("BEGIN")?;
+        this.transactions += 1;
+        return Ok();
+    }
+
+    /// Commits the transaction `beginTransaction` started.
+    public async fn commit(borrow mut this) -> Result<void, DbError> {
+        await this.unprepared("COMMIT")?;
+        this.transactions -= 1;
+        return Ok();
+    }
+
+    /// Rolls back the transaction `beginTransaction` started.
+    public async fn rollBack(borrow mut this) -> Result<void, DbError> {
+        this.transactions -= 1;
+        await this.unprepared("ROLLBACK")?;
+        return Ok();
+    }
+
+    /// Closes the connection, rolling back a transaction it left open.
+    public async fn close(this) -> Result<void, DbError> {
+        var me = this;
+        let name = me.connectionName.view();
+        match (me.link) {
+            Link.Sqlite(c) => {
+                // `Async.blocking` lends its captures, so the connection goes in through a vector it pops.
+                var slot = Vector<sqlite.Connection>.create();
+                if (slot.push(c).isErr()) {
+                    return Err(DbError.outOfMemory());
+                }
+                let closed = await Async.blocking(() => match (slot.pop()) {
+                    Some(open) => open.close(),
+                    null => Ok(),
+                });
+                return match (closed) {
+                    Ok() => Ok(),
+                    Err(e) => Err(sqliteFailure(borrow e, name, "")),
+                };
+            }
+            Link.Postgres(c) => {
+                var pg = c;
+                let _ = await pg.close();
+                return Ok();
+            }
+        }
+    }
+}
+
+/// `params` as the `sqlite` package binds them.
+fn sqliteParams(params: Slice<Value>) -> Result<sqlite.Params, AllocError> {
+    var bound = sqlite.Params.create();
+    for (v in params) {
+        let value = match (v) {
+            Value.Null => sqlite.SqliteValue.Null,
+            Value.Integer(n) => sqlite.SqliteValue.Integer(n),
+            Value.Real(x) => sqlite.SqliteValue.Real(x),
+            Value.Text(t) => sqlite.SqliteValue.text(t.view())?,
+            Value.Blob(b) => sqlite.SqliteValue.blob(b.view())?,
+            Value.Boolean(b) => sqlite.SqliteValue.Integer(if (b) 1 else 0),
+        };
+        bound.add(value)?;
+    }
+    return Ok(bound);
+}
+
+/// A query's result from the `sqlite` package as `Rows`.
+fn sqliteRows(result: sqlite.QueryResult) -> Result<Rows, AllocError> {
+    var columns = Vector<String>.create();
+    for (i in 0..result.columns.length) {
+        columns.push(result.columns[i].toUtf8Lossy()?)?;
+    }
+    var values = Vector<Vector<Value>>.create();
+    for (r in 0..result.rows.length) {
+        var row = Vector<Value>.create();
+        for (c in 0..result.rows[r].length) {
+            let value = match (borrow result.rows[r][c]) {
+                sqlite.SqliteValue.Null => Value.Null,
+                sqlite.SqliteValue.Integer(n) => Value.Integer(n),
+                sqlite.SqliteValue.Real(x) => Value.Real(x),
+                sqlite.SqliteValue.Text(t) => Value.Text(t.toUtf8Lossy()?),
+                sqlite.SqliteValue.Blob(b) => {
+                    var copy = Vector<u8>.create();
+                    copy.extend(b.view())?;
+                    Value.Blob(copy)
+                },
+            };
+            row.push(value)?;
+        }
+        values.push(row)?;
+    }
+    return Ok(Rows { names: columns, values: values });
+}
+
+fn sqliteFailure(e: borrow sqlite.SqliteError, connection: StringView, sql: StringView) -> DbError {
+    let reason = e.messageText().ok() ?? String.create();
+    return failure(reason.view(), connection, Driver.Sqlite, sql);
+}
+
+/// `sql` with each `?` outside quotes and comments numbered as PostgreSQL's `$1`, `$2`, ...
+fn postgresPlaceholders(sql: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    let bytes = sql.bytes();
+    var n: u32 = 0;
+    var i: usize = 0;
+    var start: usize = 0;
+    while (i < bytes.length) {
+        let b = bytes[i];
+        if (b == 39 || b == 34) {
+            // A quoted string or name: skip to its closing quote; a doubled quote is part of it.
+            let quote = b;
+            i += 1;
+            while (i < bytes.length) {
+                if (bytes[i] == quote) {
+                    if (i + 1 < bytes.length && bytes[i + 1] == quote) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (b == 45 && i + 1 < bytes.length && bytes[i + 1] == 45) {
+            while (i < bytes.length && bytes[i] != 10) {
+                i += 1;
+            }
+            continue;
+        }
+        if (b == 63) {
+            out.append(sql[start..i])?;
+            n += 1;
+            let number = String.format($"{n}")?;
+            out.append("$")?;
+            out.append(number.view())?;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.append(sql[start..])?;
+    return Ok(out);
+}
+
+/// `params` as the `postgres` package binds them.
+fn postgresParams(params: Slice<Value>) -> Result<postgres.PgParams, DbError> {
+    var bound = postgres.PgParams.create();
+    for (v in params) {
+        let added = match (v) {
+            Value.Null => bound.sqlNull(),
+            Value.Integer(n) => bound.int64(n),
+            Value.Real(x) => bound.float64(x),
+            Value.Text(t) => bound.text(t.view()),
+            Value.Blob(b) => bound.bytes(b.view()),
+            Value.Boolean(b) => bound.bool(b),
+        };
+        match (added) {
+            Ok() => {}
+            Err(e) => { return Err(DbError.create(postgres.PgErrors.describe(e))); }
+        }
+    }
+    return Ok(bound);
+}
+
+/// A query's result from the `postgres` package as `Rows`, each value by its column's type: integers, floats and
+/// booleans as such, `bytea` as bytes, anything else as its text.
+fn postgresRows(result: borrow postgres.PgRows) -> Result<Rows, DbError> {
+    var columns = Vector<String>.create();
+    for (c in 0..result.columnCount()) {
+        columns.push(String.from(result.columnName(c)).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    }
+    var values = Vector<Vector<Value>>.create();
+    for (r in 0..result.rowCount()) {
+        var row = Vector<Value>.create();
+        for (c in 0..result.columnCount()) {
+            var value = Value.Null;
+            if (!result.isNull(r, c)) {
+                let oid = result.columnType(c);
+                if (oid == postgres.OID_INT2 || oid == postgres.OID_INT4 || oid == postgres.OID_INT8) {
+                    value = Value.Integer(result.int64(r, c) ?? 0);
+                } else if (oid == postgres.OID_FLOAT4 || oid == postgres.OID_FLOAT8) {
+                    value = Value.Real(result.float64(r, c) ?? 0.0);
+                } else if (oid == postgres.OID_BOOL) {
+                    value = Value.Boolean(result.bool(r, c) ?? false);
+                } else if (oid == postgres.OID_BYTEA) {
+                    var bytes = Vector<u8>.create();
+                    match (result.bytea(r, c, mut bytes)) {
+                        Ok(_) => {}
+                        Err(e) => { return Err(DbError.create(postgres.PgErrors.describe(e))); }
+                    }
+                    value = Value.Blob(bytes);
+                } else {
+                    value = Value.text(result.text(r, c) ?? "").mapErr(allocFailed)?;
+                }
+            }
+            row.push(value).mapErr(allocFailed)?;
+        }
+        values.push(row).mapErr(allocFailed)?;
+    }
+    return Ok(Rows { names: columns, values: values });
+}
+
+fn postgresFailure(
+    c: borrow postgres.PgConnection,
+    e: postgres.PgError,
+    connection: StringView,
+    sql: StringView,
+) -> DbError {
+    match (e) {
+        postgres.PgError.Server => { return failure(c.lastError().message(), connection, Driver.Postgres, sql); }
+        _ => { return failure(postgres.PgErrors.describe(e), connection, Driver.Postgres, sql); }
+    }
+}
+
+/// Opens the application's database connections by name, from the `database` section of the configuration.
+/// Laravel for Rust's `DatabaseManager`.
+public struct DatabaseManager {
+    defaultName: String;
+    connections: Vector<NamedConnection>;
+    basePath: String;
+
+    /// A manager for the connections `config` defines; a SQLite path that is relative is under `basePath`.
+    public fn create(config: borrow DatabaseConfig, basePath: StringView) -> Result<DatabaseManager, AllocError> {
+        var connections = Vector<NamedConnection>.create();
+        for (i in 0..config.connections.length) {
+            let named = borrow config.connections[i];
+            let c = borrow named.config;
+            var copy = ConnectionConfig.create(c.url.view())?;
+            for (k in 0..c.initSql.length) {
+                copy.initialize(c.initSql[k].view())?;
+            }
+            copy.maxConnections = c.maxConnections;
+            copy.timePrecision = c.timePrecision;
+            copy.sticky = c.sticky;
+            connections.push(NamedConnection { name: String.from(named.name.view())?, config: copy })?;
+        }
+        return Ok(
+            DatabaseManager {
+                defaultName: String.from(config.default.view())?,
+                connections: connections,
+                basePath: String.from(basePath)?,
+            },
+        );
+    }
+
+    /// The name of the default connection.
+    public fn defaultConnectionName(borrow this) -> StringView => this.defaultName.view();
+
+    /// Whether a connection is named `name`.
+    public fn has(borrow this, name: StringView) -> bool {
+        for (i in 0..this.connections.length) {
+            if (this.connections[i].name.view() == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Opens the default connection. Laravel for Rust's `default_connection`.
+    public async fn defaultConnection(borrow this) -> Result<Connection, DbError> =>
+        await this.connection(this.defaultName.view());
+
+    /// Opens the connection `name`, and runs its initialization SQL. Laravel for Rust's `connection`.
+    public async fn connection(borrow this, name: StringView) -> Result<Connection, DbError> {
+        for (i in 0..this.connections.length) {
+            if (this.connections[i].name.view() == name) {
+                return await this.open(name, borrow this.connections[i].config);
+            }
+        }
+        var reason = String.create();
+        let _ = reason.append("database connection `");
+        let _ = reason.append(name);
+        let _ = reason.append("` isn't configured");
+        return Err(DbError.create(reason.view()));
+    }
+
+    async fn open(borrow this, name: StringView, config: borrow ConnectionConfig) -> Result<Connection, DbError> {
+        let url = config.url.view();
+        var connection = if (url.startsWith("sqlite:")) {
+            await this.openSqlite(name, config)?
+        } else if (url.startsWith("postgres://") || url.startsWith("postgresql://")) {
+            await openPostgres(name, config)?
+        } else {
+            var reason = String.create();
+            let _ = reason.append("database connection `");
+            let _ = reason.append(name);
+            let _ = reason.append("` has a URL whose scheme isn't `sqlite:`, `postgres:` or `postgresql:`");
+            return Err(DbError.create(reason.view()));
+        };
+        for (k in 0..config.initSql.length) {
+            await connection.unprepared(config.initSql[k].view())?;
+        }
+        return Ok(connection);
+    }
+
+    async fn openSqlite(borrow this, name: StringView, config: borrow ConnectionConfig) -> Result<Connection, DbError> {
+        let options = SqliteOptions.parse(config.url.view())?;
+        var path = String.create();
+        if (options.inMemory) {
+            path.append(":memory:").mapErr(allocFailed)?;
+        } else {
+            if (!options.filename.view().startsWith("/")) {
+                path.append(this.basePath.view()).mapErr(allocFailed)?;
+                if (!path.view().endsWith("/")) {
+                    path.append("/").mapErr(allocFailed)?;
+                }
+            }
+            path.append(options.filename.view()).mapErr(allocFailed)?;
+            if (!options.createIfMissing) {
+                let place = path.view();
+                let found = await Async.blocking(() => File.kind(OsStringView.fromText(place)));
+                match (found) {
+                    Ok(Some(_)) => {}
+                    _ => {
+                        return Err(failure("unable to open database file", name, Driver.Sqlite, ""));
+                    }
+                }
+            }
+        }
+        let file = path.view();
+        let busy = options.busyTimeout;
+        let readOnly = options.readOnly;
+        let opened = await Async.blocking(
+            () =>
+                if (readOnly) sqlite.Connection.openReadOnlyWaiting(OsStringView.fromText(file), busy)
+                    else sqlite.Connection.openWaiting(OsStringView.fromText(file), busy),
+        );
+        let c = match (opened) {
+            Ok(c) => c,
+            Err(e) => { return Err(sqliteFailure(borrow e, name, "")); },
+        };
+        var connection = Connection {
+            connectionName: String.from(name).mapErr(allocFailed)?,
+            kind: Driver.Sqlite,
+            precision: config.timePrecision,
+            link: Link.Sqlite(c),
+            transactions: 0,
+        };
+        if (options.foreignKeys) {
+            await connection.unprepared("PRAGMA foreign_keys = ON")?;
+        }
+        return Ok(connection);
+    }
+}
+
+async fn openPostgres(name: StringView, config: borrow ConnectionConfig) -> Result<Connection, DbError> {
+    let settings = match (postgres.PgConfig.parse(config.url.view())) {
+        Ok(s) => s,
+        Err(e) => { return Err(failure(postgres.PgErrors.describe(e), name, Driver.Postgres, "")); },
+    };
+    let c = match (await postgres.PgConnection.connect(borrow settings)) {
+        Ok(c) => c,
+        Err(e) => { return Err(failure(postgres.PgErrors.describe(e), name, Driver.Postgres, "")); },
+    };
+    return Ok(
+        Connection {
+            connectionName: String.from(name).mapErr(allocFailed)?,
+            kind: Driver.Postgres,
+            precision: config.timePrecision,
+            link: Link.Postgres(c),
+            transactions: 0,
+        },
+    );
+}
+
+/// What a `sqlite:` URL says: the file, or a private in-memory database, and how to open it. Laravel for Rust's
+/// `SqliteOptions` as `parse_sqlite_url` reads them: `mode` (`ro`, `rw`, `rwc`, `memory`), `foreign_keys` and
+/// `busy_timeout` (milliseconds; 5000 when not given). A file that does not exist is created only with `rwc`.
+struct SqliteOptions {
+    filename: String;
+    inMemory: bool;
+    readOnly: bool;
+    createIfMissing: bool;
+    foreignKeys: bool;
+    busyTimeout: i64;
+
+    fn parse(url: StringView) -> Result<SqliteOptions, DbError> {
+        if (!url.startsWith("sqlite:")) {
+            return Err(DbError.create("SQLite URL must start with `sqlite:`"));
+        }
+        var rest = url["sqlite:".length..];
+        var query = "";
+        match (rest.indexOf("?")) {
+            Some(q) => {
+                query = rest[q + 1..];
+                rest = rest[..q];
+            }
+            null => {}
+        }
+        if (rest.startsWith("//")) {
+            rest = rest[2..];
+        }
+        var options = SqliteOptions {
+            filename: percentDecoded(rest).mapErr(allocFailed)?,
+            inMemory: rest.length == 0 || rest == ":memory:",
+            readOnly: false,
+            createIfMissing: false,
+            foreignKeys: true,
+            busyTimeout: 5000,
+        };
+        if (query.length == 0) {
+            return Ok(options);
+        }
+        for (pair in query.split("&")) {
+            var key = pair;
+            var value = "";
+            match (pair.indexOf("=")) {
+                Some(e) => {
+                    key = pair[..e];
+                    value = pair[e + 1..];
+                }
+                null => {}
+            }
+            if (key == "mode") {
+                if (value == "ro") {
+                    options.readOnly = true;
+                    options.createIfMissing = false;
+                    options.inMemory = false;
+                } else if (value == "rw") {
+                    options.readOnly = false;
+                    options.createIfMissing = false;
+                } else if (value == "rwc") {
+                    options.readOnly = false;
+                    options.createIfMissing = true;
+                } else if (value == "memory") {
+                    options.inMemory = true;
+                } else {
+                    return Err(unknownValue(value, "SQLite `mode`"));
+                }
+            } else if (key == "foreign_keys") {
+                if (value.equalsIgnoreAsciiCase("1") || value.equalsIgnoreAsciiCase("true") ||
+                    value.equalsIgnoreAsciiCase("on") || value.equalsIgnoreAsciiCase("yes")) {
+                    options.foreignKeys = true;
+                } else if (value.equalsIgnoreAsciiCase("0") || value.equalsIgnoreAsciiCase("false") ||
+                    value.equalsIgnoreAsciiCase("off") || value.equalsIgnoreAsciiCase("no")) {
+                    options.foreignKeys = false;
+                } else {
+                    return Err(unknownValue(value, "`foreign_keys`"));
+                }
+            } else if (key == "busy_timeout") {
+                options.busyTimeout = value.parseInt<i64>() ?? { return Err(unknownValue(value, "`busy_timeout`")); };
+            }
+        }
+        return Ok(options);
+    }
+}
+
+fn unknownValue(value: StringView, what: StringView) -> DbError {
+    var text = String.create();
+    let _ = text.append("unknown value \"");
+    let _ = text.append(value);
+    let _ = text.append("\" for ");
+    let _ = text.append(what);
+    return DbError { text: text };
+}
+
+/// `text` with each `%XX` escape decoded.
+fn percentDecoded(text: StringView) -> Result<String, AllocError> {
+    var bytes = Vector<u8>.create();
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i < b.length) {
+        if (b[i] == 37 && i + 2 < b.length) {
+            match (hexDigit(b[i + 1])) {
+                Some(high) => {
+                    match (hexDigit(b[i + 2])) {
+                        Some(low) => {
+                            bytes.push(high * 16 + low)?;
+                            i += 3;
+                            continue;
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        bytes.push(b[i])?;
+        i += 1;
+    }
+    let view = StringView.fromUtf8(bytes.view()) ?? { return String.from(text); };
+    return String.from(view);
+}
+
+fn hexDigit(b: u8) -> u8? {
+    if (b >= 48 && b <= 57) {
+        return Some(b - 48);
+    }
+    if (b >= 97 && b <= 102) {
+        return Some(b - 87);
+    }
+    if (b >= 65 && b <= 70) {
+        return Some(b - 55);
+    }
+    return null;
+}
