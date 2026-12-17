@@ -1,0 +1,243 @@
+// laravel-gen writes the code Laravel for Rust's macros would: for each file in an application's `src/models/`, a
+// `.gen.cee` file beside it. It asks `ceesafec` for the syntax tree and the layout, so `ceesafec` must be in `PATH`.
+
+const USAGE: StringView = """
+    usage: laravel_gen [--check] [<package directory>]
+
+    Writes src/models/<name>.gen.cee for each model file of the package, the current directory by default.
+    With --check it writes nothing, and fails when a generated file is missing, out of date or left over.
+    """;
+
+/// What went wrong, as a message.
+struct GenError {
+    message: String;
+}
+
+fn outOfRoom(e: AllocError) -> GenError => GenError { message: String.create() };
+
+fn failed(text: Result<String, AllocError>) -> GenError => match (text) {
+    Ok(t) => GenError { message: t },
+    Err(e) => outOfRoom(e),
+};
+
+/// What a run did.
+struct Outcome {
+    /// The files written or removed, or with `--check` those that should be.
+    changed: Vector<String>;
+    models: usize;
+}
+
+fn main() {
+    var check = false;
+    var directory: StringView = ".";
+    for (i in 1..Process.argumentCount()) {
+        let argument = Process.argument(i) ?? "";
+        if (argument == "--check") {
+            check = true;
+        } else if (argument == "--help") {
+            Console.writeLine(USAGE);
+            return;
+        } else if (argument.length == 0 || argument.startsWith("-") || directory != ".") {
+            Console.writeErrorLine(USAGE);
+            Process.exit(2);
+        } else {
+            directory = argument;
+        }
+    }
+    let outcome = match (generate(directory, check)) {
+        Ok(o) => o,
+        Err(e) => {
+            let message = if (e.message.view().length == 0) "out of memory" else e.message.view();
+            Console.writeErrorLine($"laravel-gen: {message}");
+            Process.exit(1);
+        },
+    };
+    for (path in outcome.changed) {
+        let what = if (check) "out of date: " else "wrote ";
+        Console.writeErrorLine($"{what}{path}");
+    }
+    if (check && outcome.changed.length > 0) {
+        Console.writeErrorLine("laravel-gen: run laravel-gen to update them");
+        Process.exit(1);
+    }
+    let models = outcome.models;
+    let are = if (models == 1) "model is" else "models are";
+    Console.writeLine($"{models} {are} up to date.");
+}
+
+/// Writes the generated files of the package in `directory`; with `check`, only says which should change.
+fn generate(directory: StringView, check: bool) -> Result<Outcome, GenError> {
+    let folder = String.format($"{directory}/src/models").mapErr(outOfRoom)?;
+    var outcome = Outcome { changed: Vector<String>.create(), models: 0 };
+    let stems = modelFiles(folder.view())?;
+    // Every file is read before any is written, so that a mistake in one model changes nothing.
+    var codes = Vector<String>.create();
+    for (stem in stems) {
+        let path = String.format($"{folder}/{stem}.cee").mapErr(outOfRoom)?;
+        let tree = treeOf(path.view())?;
+        let models = match (modelsOf(borrow tree)) {
+            Ok(m) => m,
+            Err(ModelError.OutOfMemory) => { return Err(GenError { message: String.create() }); },
+            Err(ModelError.Problem(text)) => { return Err(failed(String.format($"{path}: {text}"))); },
+        };
+        outcome.models += models.length;
+        let code = if (models.length == 0) String.create() else laidOut(generated(models.view()).mapErr(outOfRoom)?)?;
+        codes.push(code).mapErr(outOfRoom)?;
+    }
+    for (i in 0..stems.length) {
+        let stem = stems[i].view();
+        let target = String.format($"{folder}/{stem}.gen.cee").mapErr(outOfRoom)?;
+        if (update(target.view(), codes[i].view(), check)?) {
+            outcome.changed.push(target).mapErr(outOfRoom)?;
+        }
+    }
+    let present = filesIn(folder.view())?;
+    for (name in present) {
+        if (!name.view().endsWith(".gen.cee")) {
+            continue;
+        }
+        let stem = name.view()[..name.view().length - ".gen.cee".length];
+        var hasSource = false;
+        for (s in stems) {
+            hasSource = hasSource || s.view() == stem;
+        }
+        let path = String.format($"{folder}/{name}").mapErr(outOfRoom)?;
+        if (!hasSource && update(path.view(), "", check)?) {
+            outcome.changed.push(path).mapErr(outOfRoom)?;
+        }
+    }
+    return Ok(outcome);
+}
+
+/// Makes the file at `path` hold `code`, or not exist when `code` is empty, and returns whether that changes it. A
+/// file that laravel-gen didn't write is an error. With `check`, nothing is written.
+fn update(path: StringView, code: StringView, check: bool) -> Result<bool, GenError> {
+    let current = match (readText(path)) {
+        Ok(t) => Some(t),
+        Err(IoError.NotFound) => null,
+        Err(e) => { return Err(ioFailed("read", path, e)); },
+    };
+    match (borrow current) {
+        Some(t) => {
+            if (t.view() == code) {
+                return Ok(false);
+            }
+            if (!t.view().startsWith(MARKER)) {
+                return Err(
+                    failed(String.format($"{path} wasn't written by laravel-gen, so it isn't replaced: rename it")),
+                );
+            }
+        }
+        null => {
+            if (code.length == 0) {
+                return Ok(false);
+            }
+        }
+    }
+    if (check) {
+        return Ok(true);
+    }
+    let done = if (code.length == 0) File.remove(path) else writeText(path, code);
+    return match (done) {
+        Ok() => Ok(true),
+        Err(e) => Err(ioFailed("write", path, e)),
+    };
+}
+
+/// The names of the files in `folder`, sorted.
+fn filesIn(folder: StringView) -> Result<Vector<String>, GenError> {
+    let entries = Directory.entries(folder).mapErr((e) => ioFailed("read", folder, e))?;
+    var names = Vector<String>.create();
+    for (entry in entries) {
+        let name = entry.name.view().toUtf8() ?? { continue; };
+        names.push(String.from(name).mapErr(outOfRoom)?).mapErr(outOfRoom)?;
+    }
+    names.sortBy((a, b) => a.view().compare(b.view()));
+    return Ok(names);
+}
+
+/// The `.cee` files in `folder` that a person wrote, sorted, without `.cee`.
+fn modelFiles(folder: StringView) -> Result<Vector<String>, GenError> {
+    var stems = Vector<String>.create();
+    let present = filesIn(folder)?;
+    for (name in present) {
+        let n = name.view();
+        if (n.endsWith(".cee") && !n.endsWith(".gen.cee")) {
+            stems.push(String.from(n[..n.length - ".cee".length]).mapErr(outOfRoom)?).mapErr(outOfRoom)?;
+        }
+    }
+    return Ok(stems);
+}
+
+/// The syntax tree of the file at `path`.
+fn treeOf(path: StringView) -> Result<Node, GenError> {
+    let text = compilerOutput("parse", "--dump-ast", path)?;
+    return match (parseTree(text.view())) {
+        Ok(t) => Ok(t),
+        Err(TreeError.OutOfMemory) => Err(GenError { message: String.create() }),
+        Err(TreeError.Malformed) => Err(
+            failed(String.format($"{path}: ceesafec's syntax tree isn't in a form that laravel-gen knows")),
+        ),
+    };
+}
+
+/// `code` in the canonical layout. `ceesafec fmt` takes a file, so it goes through one in a temporary directory.
+fn laidOut(code: String) -> Result<String, GenError> {
+    let folder = Directory.temporary().mapErr((e) => ioFailed("make", "a temporary directory", e))?;
+    let path = String.format($"{folder}/generated.cee").mapErr(outOfRoom)?;
+    let written = writeText(path.view(), code.view());
+    let result = match (written) {
+        Ok() => compilerOutput("fmt", "--stdout", path.view()),
+        Err(e) => Err(ioFailed("write", path.view(), e)),
+    };
+    let _ = File.remove(path.view());
+    let _ = Directory.remove(folder.view());
+    return result;
+}
+
+/// What `ceesafec <command> <option> <path>` writes to its standard output.
+fn compilerOutput(command: StringView, option: StringView, path: StringView) -> Result<String, GenError> {
+    var arguments = Vector<StringView>.create();
+    arguments.push(command).mapErr(outOfRoom)?;
+    arguments.push(option).mapErr(outOfRoom)?;
+    arguments.push(path).mapErr(outOfRoom)?;
+    let output = match (Process.capture("ceesafec", borrow arguments, "".bytes())) {
+        Ok(o) => o,
+        Err(e) => {
+            let reason = e.message();
+            return Err(failed(String.format($"couldn't run ceesafec, which must be in PATH: {reason}")));
+        },
+    };
+    if (output.status != 0) {
+        let reason = StringView.fromUtf8(output.stderr.view()) ?? "";
+        return Err(failed(String.format($"ceesafec {command} failed for {path}:\n{reason}")));
+    }
+    return match (String.fromUtf8(output.stdout)) {
+        Ok(t) => Ok(t),
+        Err(_) => Err(failed(String.format($"{path} isn't UTF-8"))),
+    };
+}
+
+fn readText(path: StringView) -> Result<String, IoError> {
+    var file = File.open(path)?;
+    var bytes = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..])?;
+        if (n == 0) {
+            break;
+        }
+        bytes.extend(buffer[0..n]).mapErr((e) => IoError.OutOfMemory)?;
+    }
+    return String.fromUtf8(bytes).mapErr((e) => IoError.InvalidInput);
+}
+
+fn writeText(path: StringView, text: StringView) -> Result<void, IoError> {
+    var file = File.create(path)?;
+    return file.write(text.bytes());
+}
+
+fn ioFailed(action: StringView, path: StringView, e: IoError) -> GenError {
+    let reason = e.message();
+    return failed(String.format($"couldn't {action} {path}: {reason}"));
+}

@@ -19,7 +19,8 @@ impl Driver {
 }
 
 /// A value bound to a statement's parameter or read from a row. Laravel for Rust's `Value`, in the five kinds the
-/// two drivers share, and booleans.
+/// two drivers share, booleans, and times, which are only bound: a driver gives a time back as its own text, and
+/// `UnixTime.fromValue` reads it.
 public enum Value {
     Null,
     Integer(i64),
@@ -27,6 +28,7 @@ public enum Value {
     Text(String),
     Blob(Vector<u8>),
     Boolean(bool),
+    Timestamp(UnixTime),
 }
 
 impl Value {
@@ -102,6 +104,14 @@ public struct Rows {
             taken.push(this.values[r].swapRemove(at))?;
         }
         return Ok(taken);
+    }
+
+    /// `get`, and null when there is no such row too.
+    fn columnAt(borrow this, row: usize, column: StringView) -> borrow(this) Value? {
+        if (row >= this.values.length) {
+            return null;
+        }
+        return this.get(row, column);
     }
 
     /// Row `row`'s text in the column named `column`; null when it is not text.
@@ -215,7 +225,7 @@ public struct Connection {
         let driver = this.kind;
         match (borrow mut this.link) {
             Link.Sqlite(c) => {
-                let bound = sqliteParams(params).mapErr(allocFailed)?;
+                let bound = sqliteParams(params, this.precision).mapErr(allocFailed)?;
                 return match (await Async.blocking(() => c.execute(sql, borrow bound))) {
                     Ok(n) => Ok(truncate<u64>(n.max(0))),
                     Err(e) => Err(sqliteFailure(borrow e, name, sql)),
@@ -223,7 +233,7 @@ public struct Connection {
             }
             Link.Postgres(c) => {
                 let text = (if (numbered) String.from(sql) else postgresPlaceholders(sql)).mapErr(allocFailed)?;
-                let bound = postgresParams(params)?;
+                let bound = postgresParams(params, this.precision)?;
                 return match (await c.execute(text.view(), borrow bound)) {
                     Ok(n) => Ok(n),
                     Err(e) => Err(postgresFailure(c, e, name, sql)),
@@ -245,7 +255,7 @@ public struct Connection {
         let name = this.connectionName.view();
         match (borrow mut this.link) {
             Link.Sqlite(c) => {
-                let bound = sqliteParams(params).mapErr(allocFailed)?;
+                let bound = sqliteParams(params, this.precision).mapErr(allocFailed)?;
                 return match (await Async.blocking(() => c.query(sql, borrow bound))) {
                     Ok(result) => sqliteRows(result).mapErr(allocFailed),
                     Err(e) => Err(sqliteFailure(borrow e, name, sql)),
@@ -253,7 +263,7 @@ public struct Connection {
             }
             Link.Postgres(c) => {
                 let text = (if (numbered) String.from(sql) else postgresPlaceholders(sql)).mapErr(allocFailed)?;
-                let bound = postgresParams(params)?;
+                let bound = postgresParams(params, this.precision)?;
                 return match (await c.query(text.view(), borrow bound)) {
                     Ok(result) => postgresRows(borrow result),
                     Err(e) => Err(postgresFailure(c, e, name, sql)),
@@ -342,8 +352,8 @@ public struct Connection {
     }
 }
 
-/// `params` as the `sqlite` package binds them.
-fn sqliteParams(params: Slice<Value>) -> Result<sqlite.Params, AllocError> {
+/// `params` as the `sqlite` package binds them, times cut to `precision` fractional digits.
+fn sqliteParams(params: Slice<Value>, precision: u8) -> Result<sqlite.Params, AllocError> {
     var bound = sqlite.Params.create();
     for (v in params) {
         let value = match (v) {
@@ -353,6 +363,7 @@ fn sqliteParams(params: Slice<Value>) -> Result<sqlite.Params, AllocError> {
             Value.Text(t) => sqlite.SqliteValue.text(t.view())?,
             Value.Blob(b) => sqlite.SqliteValue.blob(b.view())?,
             Value.Boolean(b) => sqlite.SqliteValue.Integer(if (b) 1 else 0),
+            Value.Timestamp(t) => sqlite.SqliteValue.text(storedTimeText(t, precision)?.view())?,
         };
         bound.add(value)?;
     }
@@ -438,8 +449,8 @@ fn postgresPlaceholders(sql: StringView) -> Result<String, AllocError> {
     return Ok(out);
 }
 
-/// `params` as the `postgres` package binds them.
-fn postgresParams(params: Slice<Value>) -> Result<postgres.PgParams, DbError> {
+/// `params` as the `postgres` package binds them, times cut to `precision` fractional digits.
+fn postgresParams(params: Slice<Value>, precision: u8) -> Result<postgres.PgParams, DbError> {
     var bound = postgres.PgParams.create();
     for (v in params) {
         let added = match (v) {
@@ -449,6 +460,10 @@ fn postgresParams(params: Slice<Value>) -> Result<postgres.PgParams, DbError> {
             Value.Text(t) => bound.text(t.view()),
             Value.Blob(b) => bound.bytes(b.view()),
             Value.Boolean(b) => bound.bool(b),
+            Value.Timestamp(t) => {
+                let text = storedTimeText(t, precision).mapErr(allocFailed)?;
+                bound.textAs(text.view(), postgres.OID_TIMESTAMPTZ)
+            },
         };
         match (added) {
             Ok() => {}
@@ -648,15 +663,16 @@ async fn openPostgres(name: StringView, config: borrow ConnectionConfig) -> Resu
         Ok(c) => c,
         Err(e) => { return Err(failure(postgres.PgErrors.describe(e), name, Driver.Postgres, "")); },
     };
-    return Ok(
-        Connection {
-            connectionName: String.from(name).mapErr(allocFailed)?,
-            kind: Driver.Postgres,
-            precision: config.timePrecision,
-            link: Link.Postgres(c),
-            transactions: 0,
-        },
-    );
+    var connection = Connection {
+        connectionName: String.from(name).mapErr(allocFailed)?,
+        kind: Driver.Postgres,
+        precision: config.timePrecision,
+        link: Link.Postgres(c),
+        transactions: 0,
+    };
+    // As Laravel for Rust does: a column without a time zone holds UTC, whatever zone the server is in.
+    await connection.unprepared("SET TIME ZONE 'UTC'")?;
+    return Ok(connection);
 }
 
 /// What a `sqlite:` URL says: the file, or a private in-memory database, and how to open it. Laravel for Rust's

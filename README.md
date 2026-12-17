@@ -6,7 +6,7 @@ names and behaviour, and checks itself against what Laravel for Rust's own tests
 Milestones 1 and 2: an application with web routes, API routes under `/api`, Laravel's health route, `serve`,
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
-migrations and the query builder, on SQLite and PostgreSQL). The plan for the rest is in the porting plan doc.
+migrations, the query builder and models' row mapping, on SQLite and PostgreSQL). The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -50,14 +50,22 @@ migrations and the query builder, on SQLite and PostgreSQL). The plan for the re
     (`col("options->theme")`) and `raw("total * ").value(2)` compile to the SQL Laravel for Rust writes;
     `query.toSql(driver)` shows it. CeeSafe has no operator overloading, so conditions combine with `and`, `or` and
     `negate`, and arithmetic is `plus`, `minus`, `times`, `dividedBy` and `remainder`.
+  - Models' columns: a struct with `impl Model for User { @effects() fn table() -> StringView => "users"; }`, for
+    which `laravel-gen` writes `User.columns()`, `User.fromRow(rows, row)`, `user.values()` and its JSON. A field is an
+    `i32`, `i64`, `u64`, `f64`, `bool`, `String`, `UnixTime`, `PasswordHash` or `RememberToken`, or one of them with
+    `?`; `emailVerifiedAt` holds `email_verified_at`. The two secret types are never in the JSON, nor are the columns
+    that the model's `hidden()` names.
   - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
   - Files under `public/` for any GET no route matches.
+- `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
+  `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
+  one is out of date. It runs `ceesafec`, which must be in `PATH`.
 - `tests/`: the package's tests.
 - `skeleton/`: laravel/rust's application skeleton, file for file where it can be: `src/app.cee`,
   `src/routes/web.cee`, `src/routes/api.cee`, `src/console/inspire.cee`, `src/console/mod.cee` (the schedule),
-  `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, `src/config/database.cee`,
+  `src/models/user.cee`, `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, `src/config/database.cee`,
   the four migrations in `src/database/migrations/` (users, sessions, cache, jobs), and its tests, `tests/api.cee`,
-  `tests/console.cee`, `tests/database.cee` and `tests/welcome.cee`. Its default database is SQLite, in
+  `tests/console.cee`, `tests/database.cee`, `tests/models.cee` and `tests/welcome.cee`. Its default database is SQLite, in
   `database/database.sqlite`, which `migrate` creates. Its
   frontend (`resources/`, `public/`, `package.json`, `vite.config.ts`) is laravel/rust's, MIT licensed
   (`LICENSE.laravel-rust.md`), with the `cargo` scripts changed to `ceesafec`.
@@ -73,6 +81,7 @@ cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust'
 ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
 out/app migrate && out/app migrate:status   # in skeleton/, with APP_ENV=local in .env
 LARAVEL_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:54329/laravel_test ceesafec test   # PostgreSQL too
+(cd gen && ceesafec build) && gen/out/laravel_gen skeleton   # after changing a model; --check only checks
 npm install && npm run build           # in skeleton/: the React welcome page, then reload http://127.0.0.1:8000
 ```
 
@@ -112,7 +121,11 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (which need cache locks: a task that asks for
   them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
   offset or the system's (`timezone(...)`); there is no time zone database.
-- The database layer has no models, factories, seeders, schema dumps (`--schema-path`,
+- Models have no queries of their own yet (`User::find`, `create`, `save`), relations, hooks, casts or `FromJson`, and
+  a model says its table's name, where Laravel for Rust makes the plural of the struct's. Passwords can't be hashed or
+  checked yet: `PasswordHash` only holds a hash. `laravel-gen` writes only models so far, not handlers' adapters,
+  validators or registries.
+- The database layer has no factories, seeders, schema dumps (`--schema-path`,
   `--schema-only`), `--seed`, `make:migration`, MySQL or MariaDB, and no transactions API beyond what migrations
   use. Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, and
   `sqlite::memory:` lasts one connection. SQLite changes that rebuild a table (changing a column, dropping a primary

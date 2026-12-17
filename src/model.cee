@@ -1,0 +1,462 @@
+// Models: structs whose values are rows of a table. An application writes the struct and `impl Model`, and
+// `laravel-gen` (gen/) writes `impl ModelRow` and `impl ToJson` beside it, as Laravel for Rust's `#[model]` does.
+import json;
+
+/// Marks a struct as a model and names its table. `laravel-gen` writes the rest. Laravel for Rust's `#[model]`.
+public interface Model {
+    /// The table's name. Laravel for Rust makes the plural of the struct's name; here the model says it.
+    @effects() fn table() -> StringView;
+
+    /// The columns to leave out of the model's JSON, separated by commas: `"phone, birth_date"`. Columns that hold a
+    /// `PasswordHash` or a `RememberToken` are always left out. Laravel's `$hidden`. `laravel-gen` reads it, so it
+    /// must be a literal.
+    @effects() fn hidden() -> StringView => "";
+}
+
+/// A model's columns, and how it is read from a row and written to one. `laravel-gen` implements it.
+public interface ModelRow: Model {
+    /// The columns, in the order of the struct's fields.
+    @effects() fn columns() -> Slice<static, StringView>;
+
+    /// The model that row `row` of `rows` holds.
+    @effects(alloc) fn fromRow(rows: borrow Rows, row: usize) -> Result<Self, DbError>;
+
+    /// Every column with the model's value.
+    @effects(alloc) fn values(borrow this) -> Result<Values, DbError>;
+}
+
+/// A type that a model's column can have. Laravel for Rust's `Decode` and `IntoExpr`.
+public interface ColumnValue {
+    /// The value a driver gave, as this type.
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<Self, DbError>;
+
+    /// This as a value to bind.
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError>;
+}
+
+/// A type that a model's JSON can hold. The types that hold secrets don't implement it.
+public interface JsonColumn {
+    /// Writes this as JSON.
+    fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError>;
+}
+
+/// What `laravel-gen`'s code calls for each field.
+public struct ModelField {
+    /// Row `row`'s column `column`, which can't be null.
+    @effects(alloc)
+    public fn read<T: ColumnValue>(rows: borrow Rows, row: usize, column: StringView) -> Result<T, DbError> {
+        let value = rows.columnAt(row, column) ?? { return Err(missingColumn(column)); };
+        if (value.isNull()) {
+            return Err(errorOf(String.format($"column `{column}` is null, and the model's field isn't optional")));
+        }
+        return T.fromValue(value).mapErr((e) => inColumn(e, column));
+    }
+
+    /// Row `row`'s column `column`; null when the column is.
+    @effects(alloc)
+    public fn readOptional<T: ColumnValue>(
+        rows: borrow Rows,
+        row: usize,
+        column: StringView,
+    ) -> Result<T?, DbError> {
+        let value = rows.columnAt(row, column) ?? { return Err(missingColumn(column)); };
+        if (value.isNull()) {
+            return Ok(null);
+        }
+        return Ok(Some(T.fromValue(value).mapErr((e) => inColumn(e, column))?));
+    }
+
+    /// An optional field as a value to bind.
+    @effects(alloc)
+    public fn optionalValue<T: ColumnValue>(field: borrow T?) -> Result<Value, DbError> => match (field) {
+        Some(v) => v.toValue(),
+        null => Ok(Value.Null),
+    };
+
+    /// Writes the key `name` with a field's value.
+    public fn writeJson<T: JsonColumn>(
+        w: borrow mut JsonWriter,
+        name: StringView,
+        field: borrow T,
+    ) -> Result<void, JsonWriteError> {
+        w.key(name)?;
+        return field.writeColumn(w);
+    }
+
+    /// Writes the key `name` with an optional field's value, or null.
+    public fn writeOptionalJson<T: JsonColumn>(
+        w: borrow mut JsonWriter,
+        name: StringView,
+        field: borrow T?,
+    ) -> Result<void, JsonWriteError> {
+        w.key(name)?;
+        return match (field) {
+            Some(v) => v.writeColumn(w),
+            null => w.nullValue(),
+        };
+    }
+}
+
+@effects(alloc)
+fn missingColumn(column: StringView) -> DbError =>
+    errorOf(String.format($"the query returned no column `{column}`"));
+
+@effects(alloc)
+fn inColumn(e: DbError, column: StringView) -> DbError {
+    let reason = e.message();
+    return errorOf(String.format($"column `{column}`: {reason}"));
+}
+
+@effects(alloc)
+fn unexpected(expected: StringView, value: borrow Value) -> DbError {
+    let found = match (value) {
+        Value.Null => "null",
+        Value.Integer(_) => "an integer",
+        Value.Real(_) => "a float",
+        Value.Text(_) => "text",
+        Value.Blob(_) => "bytes",
+        Value.Boolean(_) => "a boolean",
+        Value.Timestamp(_) => "a time",
+    };
+    return errorOf(String.format($"expected {expected}, found {found}"));
+}
+
+// ---- Column types
+
+@effects(alloc)
+fn storedInteger(value: borrow Value) -> Result<i64, DbError> => match (value) {
+    Value.Integer(n) => Ok(n),
+    _ => Err(unexpected("an integer", value)),
+};
+
+@effects(alloc)
+fn storedText(value: borrow Value) -> Result<String, DbError> => match (value) {
+    Value.Text(t) => String.from(t.view()).mapErr(allocFailed),
+    _ => Err(unexpected("text", value)),
+};
+
+impl ColumnValue for i64 {
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<i64, DbError> => storedInteger(value);
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> => Ok(Value.Integer(this));
+}
+
+impl ColumnValue for i32 {
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<i32, DbError> {
+        let n = storedInteger(value)?;
+        return match (checkedTruncate<i32>(n)) {
+            Some(v) => Ok(v),
+            null => Err(errorOf(String.format($"{n} doesn't fit in an i32"))),
+        };
+    }
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> => Ok(Value.Integer(this as i64));
+}
+
+impl ColumnValue for u64 {
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<u64, DbError> {
+        let n = storedInteger(value)?;
+        return match (checkedTruncate<u64>(n)) {
+            Some(v) => Ok(v),
+            null => Err(errorOf(String.format($"{n} doesn't fit in a u64"))),
+        };
+    }
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> {
+        let n = this;
+        return match (checkedTruncate<i64>(n)) {
+            Some(v) => Ok(Value.Integer(v)),
+            null => Err(errorOf(String.format($"{n} is larger than a database's integers"))),
+        };
+    }
+}
+
+impl ColumnValue for f64 {
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<f64, DbError> => match (value) {
+        Value.Real(x) => Ok(x),
+        _ => Err(unexpected("a float", value)),
+    };
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> => Ok(Value.Real(this));
+}
+
+/// SQLite has no booleans: 0 and 1 are read as them.
+impl ColumnValue for bool {
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<bool, DbError> => match (value) {
+        Value.Boolean(b) => Ok(b),
+        Value.Integer(n) => Ok(n != 0),
+        _ => Err(unexpected("a boolean", value)),
+    };
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> => Ok(Value.Boolean(this));
+}
+
+impl ColumnValue for String {
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<String, DbError> => storedText(value);
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> => Value.text(this.view()).mapErr(allocFailed);
+}
+
+/// A time is UTC unless the database's text has an offset. SQLite's numbers are read as it reads them: an integer
+/// is seconds since 1970, and a float is a Julian day.
+impl ColumnValue for UnixTime {
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<UnixTime, DbError> => match (value) {
+        Value.Text(t) => match (storedTime(t.view())) {
+            Some(at) => Ok(at),
+            null => {
+                let text = t.view();
+                Err(errorOf(String.format($"invalid timestamp: {text}")))
+            },
+        },
+        Value.Integer(n) => Ok(UnixTime { seconds: n, nanoseconds: 0 }),
+        Value.Real(day) => match (julianTime(day)) {
+            Some(at) => Ok(at),
+            null => Err(DbError.create("database Julian day is outside the supported finite range")),
+        },
+        Value.Timestamp(at) => Ok(at),
+        _ => Err(unexpected("a time", value)),
+    };
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> => Ok(Value.Timestamp(this));
+}
+
+impl ColumnValue for PasswordHash {
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<PasswordHash, DbError> =>
+        Ok(PasswordHash.fromHash(storedText(value)?));
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> => Value.text(this.asText()).mapErr(allocFailed);
+}
+
+impl ColumnValue for RememberToken {
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<RememberToken, DbError> =>
+        Ok(RememberToken.fromToken(storedText(value)?));
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> => Value.text(this.asText()).mapErr(allocFailed);
+}
+
+// ---- JSON
+
+impl JsonColumn for i64 {
+    fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.i64(this);
+}
+
+impl JsonColumn for i32 {
+    fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.i64(this as i64);
+}
+
+impl JsonColumn for u64 {
+    fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.u64(this);
+}
+
+impl JsonColumn for f64 {
+    fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.f64(this);
+}
+
+impl JsonColumn for bool {
+    fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.bool(this);
+}
+
+impl JsonColumn for String {
+    fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.string(this.view());
+}
+
+/// RFC 3339 in UTC: `2026-10-05T09:05:47Z`, with the fraction's digits when it has any.
+impl JsonColumn for UnixTime {
+    fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        let text = jsonTimeText(this).mapErr((e) => JsonWriteError.OutOfMemory)?;
+        return w.string(text.view());
+    }
+}
+
+// ---- Times as text
+
+/// `at` in UTC up to its seconds: `2026-10-05T09:05:47`.
+fn secondsText(at: UnixTime) -> Result<String, AllocError> {
+    let c = civilOf(at.seconds);
+    let sign = if (c.year < 0) "-" else "";
+    let year = if (c.year < 0) -c.year else c.year;
+    let month = c.month;
+    let day = c.day;
+    let hour = c.hour;
+    let minute = c.minute;
+    let second = c.second;
+    return String.format($"{sign}{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+}
+
+/// `at` as Laravel for Rust stores a timestamp in SQLite: `2024-02-29T17:47:41.123456+00:00`, the fraction cut to
+/// `precision` digits and written with 0, 3, 6 or 9 of them.
+fn storedTimeText(at: UnixTime, precision: u8) -> Result<String, AllocError> {
+    var step: u32 = 1;
+    for (i in 0..9 - (precision as usize).min(9)) {
+        step *= 10;
+    }
+    let nanos = at.nanoseconds - at.nanoseconds % step;
+    var text = secondsText(at)?;
+    if (nanos == 0) {
+        // No fraction.
+    } else if (nanos % 1000000 == 0) {
+        let part = nanos / 1000000;
+        text.append(String.format($".{part:03}")?.view())?;
+    } else if (nanos % 1000 == 0) {
+        let part = nanos / 1000;
+        text.append(String.format($".{part:06}")?.view())?;
+    } else {
+        text.append(String.format($".{nanos:09}")?.view())?;
+    }
+    text.append("+00:00")?;
+    return Ok(text);
+}
+
+/// `at` as Laravel for Rust's `Timestamp` writes itself in JSON: `2026-10-05T09:05:47.5Z`.
+fn jsonTimeText(at: UnixTime) -> Result<String, AllocError> {
+    var text = secondsText(at)?;
+    if (at.nanoseconds > 0) {
+        let nanos = at.nanoseconds;
+        let digits = String.format($"{nanos:09}")?;
+        var end = digits.view().length;
+        while (digits.view().bytes()[end - 1] == '0') {
+            end -= 1;
+        }
+        text.append(".")?;
+        text.append(digits.view()[..end])?;
+    }
+    text.append("Z")?;
+    return Ok(text);
+}
+
+/// Reads the digits and marks of a stored time, one after another.
+struct TimeReader<region t> {
+    text: Slice<t, u8>;
+    at: usize;
+
+    /// Whether the text has ended.
+    fn isDone(borrow this) -> bool => this.at >= this.text.length;
+
+    /// The digit `ahead` bytes on; null when that isn't a digit.
+    fn digit(borrow this, ahead: usize) -> u32? {
+        let i = this.at + ahead;
+        if (i >= this.text.length || this.text[i] < '0' || this.text[i] > '9') {
+            return null;
+        }
+        return Some((this.text[i] - '0') as u32);
+    }
+
+    /// Takes the next byte when it is one of `allowed`.
+    fn mark(borrow mut this, allowed: StringView) -> u8? {
+        if (this.isDone()) {
+            return null;
+        }
+        let b = this.text[this.at];
+        for (a in allowed.bytes()) {
+            if (a == b) {
+                this.at += 1;
+                return Some(b);
+            }
+        }
+        return null;
+    }
+
+    /// Takes a number of `least` to `most` digits.
+    fn number(borrow mut this, least: usize, most: usize) -> u32? {
+        var n: u32 = 0;
+        var count: usize = 0;
+        while (count < most) {
+            let d = this.digit(count) ?? { break; };
+            n = n * 10 + d;
+            count += 1;
+        }
+        if (count < least) {
+            return null;
+        }
+        this.at += count;
+        return Some(n);
+    }
+
+    /// Takes a fraction's digits, as nanoseconds; digits past the ninth are dropped.
+    fn fraction(borrow mut this) -> u32? {
+        var nanos: u32 = 0;
+        var count: usize = 0;
+        loop {
+            let d = this.digit(count) ?? { break; };
+            if (count < 9) {
+                nanos = nanos * 10 + d;
+            }
+            count += 1;
+        }
+        if (count == 0) {
+            return null;
+        }
+        for (i in count.min(9)..9) {
+            nanos *= 10;
+        }
+        this.at += count;
+        return Some(nanos);
+    }
+}
+
+/// The time a database's text holds: `2024-02-29 17:47:41.5`, with a `T` or a space, seconds or none, and a `Z`,
+/// `+hh`, `+hhmm` or `+hh:mm` offset or none, which is UTC. Null for any other text.
+fn storedTime(text: StringView) -> UnixTime? {
+    var r = TimeReader { text: text.bytes(), at: 0 };
+    let before = (r.mark("-+") ?? 0) == '-';
+    let digits = r.number(1, 5) ?? { return null; };
+    let year = if (before) -(digits as i64) else digits as i64;
+    let _ = r.mark("-") ?? { return null; };
+    let month = r.number(1, 2) ?? { return null; };
+    let _ = r.mark("-") ?? { return null; };
+    let day = r.number(1, 2) ?? { return null; };
+    let _ = r.mark("T ") ?? { return null; };
+    let hour = r.number(1, 2) ?? { return null; };
+    let _ = r.mark(":") ?? { return null; };
+    let minute = r.number(1, 2) ?? { return null; };
+    var second: u32 = 0;
+    var nanos: u32 = 0;
+    if (r.mark(":").isSome()) {
+        second = r.number(1, 2) ?? { return null; };
+        if (r.mark(".").isSome()) {
+            nanos = r.fraction() ?? { return null; };
+        }
+    }
+    var offset: i64 = 0;
+    match (r.mark("Zz+-")) {
+        Some(sign) => {
+            if (sign == '+' || sign == '-') {
+                let hours = r.number(2, 2) ?? { return null; };
+                var minutes: u32 = 0;
+                if (r.mark(":").isSome() || !r.isDone()) {
+                    minutes = r.number(2, 2) ?? { return null; };
+                }
+                if (hours > 23 || minutes > 59) {
+                    return null;
+                }
+                offset = (hours as i64) * 3600 + (minutes as i64) * 60;
+                if (sign == '-') {
+                    offset = -offset;
+                }
+            }
+        }
+        null => {}
+    }
+    if (!r.isDone() || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) {
+        return null;
+    }
+    if (hour > 23 || minute > 59 || second > 59) {
+        return null;
+    }
+    let time = (hour as i64) * 3600 + (minute as i64) * 60 + second as i64;
+    return Some(UnixTime { seconds: daysFromCivil(year, month, day) * 86400 + time - offset, nanoseconds: nanos });
+}
+
+/// The time a Julian day names, as SQLite's `julianday()` gives; null when it is out of range.
+fn julianTime(day: f64) -> UnixTime? {
+    let total = (day - 2440587.5) * 86400.0;
+    // About the year 290,000,000 either way, and false for a value that isn't a number.
+    if (!(total > -9.0e15 && total < 9.0e15)) {
+        return null;
+    }
+    let whole = total.floor();
+    let seconds = checkedTruncate<i64>(whole) ?? { return null; };
+    let part = (total - whole) * 1000000000.0;
+    let nanos = saturatingTruncate<u32>(part).min(999999999);
+    return Some(UnixTime { seconds: seconds, nanoseconds: nanos });
+}
