@@ -1,0 +1,548 @@
+// Authenticated encryption with the application's keys: Laravel for Rust's crates/core/src/crypt/mod.rs, which is
+// `laravel::crypt`, the cookies' values of crates/http/src/cookie/mod.rs, and the `key:generate` command. The payloads
+// are Laravel's, so PHP Laravel and Laravel for Rust read what this writes with the same key, and the other way round.
+import encoding.Base64;
+import encoding.Hex;
+import json;
+
+const IV_SIZE_CBC: usize = 16;
+const IV_SIZE_GCM: usize = 12;
+const TAG_SIZE: usize = 16;
+
+/// Why the application's keys can't be used.
+public enum KeyError {
+    /// There is no `APP_KEY`.
+    Missing,
+    /// The `base64:` key isn't valid base64.
+    InvalidEncoding,
+    /// The key has this many bytes, which the cipher doesn't take.
+    InvalidLength(Cipher, usize),
+    /// The key at this position of `APP_PREVIOUS_KEYS`, counting from 1, isn't one of the cipher's.
+    InvalidPreviousKey(Cipher, usize),
+    OutOfMemory,
+}
+
+impl KeyError {
+    /// The error as a message.
+    public fn message(borrow this) -> Result<String, AllocError> => match (this) {
+        KeyError.Missing => String.from(
+            "no application encryption key has been specified; run `key:generate` to create one",
+        ),
+        KeyError.InvalidEncoding => String.from("the application encryption key isn't valid base64"),
+        KeyError.InvalidLength(cipher, length) => wrongLength(*cipher, *length),
+        KeyError.InvalidPreviousKey(cipher, position) => wrongPreviousKey(*cipher, *position),
+        KeyError.OutOfMemory => String.from("out of memory"),
+    };
+}
+
+fn wrongLength(cipher: Cipher, length: usize) -> Result<String, AllocError> {
+    let name = cipher.upperName();
+    let needed = cipher.keySize();
+    return String.format(
+        $"the application encryption key is {length} bytes, but {name} needs {needed}; run `key:generate` to create a new one",
+    );
+}
+
+fn wrongPreviousKey(cipher: Cipher, position: usize) -> Result<String, AllocError> {
+    let name = cipher.upperName();
+    return String.format(
+        $"key {position} of `APP_PREVIOUS_KEYS` isn't a valid {name} key; list previous keys as they were set in `APP_KEY`, with their `base64:` prefix",
+    );
+}
+
+/// Why a value wasn't encrypted.
+@derive(Equal)
+public enum EncryptError {
+    /// The system gave no random bytes.
+    Random,
+    OutOfMemory,
+}
+
+impl EncryptError {
+    /// The error as a message.
+    public fn message(this) -> StringView => match (this) {
+        EncryptError.Random => "couldn't encrypt the data: the operating system couldn't provide random bytes",
+        EncryptError.OutOfMemory => "out of memory",
+    };
+}
+
+/// Why a payload wasn't decrypted.
+@derive(Equal)
+public enum DecryptError {
+    /// The payload isn't an encrypted payload.
+    InvalidPayload,
+    /// A CBC payload's MAC matches no key: it was changed, or encrypted with another key.
+    InvalidMac,
+    /// The ciphertext didn't decrypt, or the plaintext isn't text. A GCM payload that was changed or encrypted with
+    /// another key fails so.
+    Failed,
+    OutOfMemory,
+}
+
+impl DecryptError {
+    /// The error as a message.
+    public fn message(this) -> StringView => match (this) {
+        DecryptError.InvalidPayload => "The payload is invalid.",
+        DecryptError.InvalidMac => "The MAC is invalid.",
+        DecryptError.Failed => "Could not decrypt the data.",
+        DecryptError.OutOfMemory => "out of memory",
+    };
+}
+
+/// A key's bytes, which are overwritten when it is dropped.
+struct KeyBytes {
+    bytes: Vector<u8>;
+
+    drop {
+        let all = this.bytes.viewMut();
+        for (i in 0..all.length) {
+            all[i] = 0;
+        }
+    }
+}
+
+/// A decrypted text, and the position of the key that decrypted it: 0 for the current one.
+struct Decrypted {
+    text: String;
+    key: usize;
+}
+
+/// Encrypts with the current key, and decrypts with it or a previous one. `app.encrypter()` gives the application's.
+/// Laravel for Rust's `crypt::Encrypter`.
+public struct Encrypter {
+    /// The current key, then the previous ones.
+    keys: Vector<KeyBytes>;
+    cipher: Cipher;
+
+    /// An encrypter with one key, as `APP_KEY` has it: the key's bytes, or `base64:` and the encoded key.
+    public fn create(key: StringView, cipher: Cipher) -> Result<Encrypter, KeyError> {
+        var keys = Vector<KeyBytes>.create();
+        keys.push(parseKey(key, cipher)?).mapErr((e) => KeyError.OutOfMemory)?;
+        return Ok(Encrypter { keys: keys, cipher: cipher });
+    }
+
+    /// The encrypter of the application's key, cipher and previous keys.
+    public fn fromConfig(app: borrow AppConfig) -> Result<Encrypter, KeyError> {
+        let key = match (borrow app.key) {
+            Some(k) => k.view(),
+            null => { return Err(KeyError.Missing); },
+        };
+        var encrypter = Encrypter.create(key, app.cipher)?;
+        for (i in 0..app.previousKeys.length) {
+            let previous = match (parseKey(app.previousKeys[i].view(), app.cipher)) {
+                Ok(k) => k,
+                Err(KeyError.OutOfMemory) => { return Err(KeyError.OutOfMemory); },
+                Err(_) => { return Err(KeyError.InvalidPreviousKey(app.cipher, i + 1)); },
+            };
+            encrypter.keys.push(previous).mapErr((e) => KeyError.OutOfMemory)?;
+        }
+        return Ok(encrypter);
+    }
+
+    /// A random key for `cipher`, as `APP_KEY` takes it: `base64:...`.
+    public fn generateKey(cipher: Cipher) -> Result<String, EncryptError> {
+        var key = KeyBytes { bytes: randomBytes(cipher.keySize())? };
+        var text = String.from("base64:").mapErr(notEncrypted)?;
+        text.append(base64(key.bytes.view()).mapErr(notEncrypted)?.view()).mapErr(notEncrypted)?;
+        return Ok(text);
+    }
+
+    /// The payload of `value`, encrypted with the current key and a new random IV.
+    public fn encryptString(borrow this, value: StringView) -> Result<String, EncryptError> {
+        let key = this.keys[0].bytes.view();
+        var data = Vector<u8>.create();
+        data.extend(value.bytes()).mapErr(notEncrypted)?;
+        var iv = Vector<u8>.create();
+        var tag = Vector<u8>.create();
+        if (this.cipher.isAead()) {
+            var nonce = [0u8; 12];
+            Random.fill(mut nonce[..]).mapErr((e) => EncryptError.Random)?;
+            let sealed = sealGcm(this.cipher, key, nonce, mut data);
+            tag.extend(sealed[..]).mapErr(notEncrypted)?;
+            iv.extend(nonce[..]).mapErr(notEncrypted)?;
+        } else {
+            var start = [0u8; 16];
+            Random.fill(mut start[..]).mapErr((e) => EncryptError.Random)?;
+            Pkcs7.pad(mut data).mapErr(notEncrypted)?;
+            encryptCbc(this.cipher, key, start, mut data);
+            iv.extend(start[..]).mapErr(notEncrypted)?;
+        }
+        let ivText = base64(iv.view()).mapErr(notEncrypted)?;
+        let valueText = base64(data.view()).mapErr(notEncrypted)?;
+        let tagText = base64(tag.view()).mapErr(notEncrypted)?;
+        var mac = String.create();
+        if (!this.cipher.isAead()) {
+            mac = payloadMac(key, ivText.view(), valueText.view()).mapErr(notEncrypted)?;
+        }
+        // Base64 and hexadecimal have nothing that JSON escapes.
+        let json = String.format(
+            $"\{\"iv\":\"{ivText}\",\"value\":\"{valueText}\",\"mac\":\"{mac}\",\"tag\":\"{tagText}\"\}",
+        ).mapErr(notEncrypted)?;
+        return base64(json.view().bytes()).mapErr(notEncrypted);
+    }
+
+    /// The text of a payload that `encryptString` made, with the current key or else the first previous one that fits.
+    public fn decryptString(borrow this, payload: StringView) -> Result<String, DecryptError> {
+        let found = this.decryptWithKey(payload)?;
+        return Ok(found.text);
+    }
+
+    fn decryptWithKey(borrow this, payload: StringView) -> Result<Decrypted, DecryptError> {
+        let bytes = decoded(payload.trim())?;
+        let value = Json.parse(bytes.view()).mapErr((e) => DecryptError.InvalidPayload)?;
+        let ivText = textField(borrow value, "iv")?;
+        let valueText = textField(borrow value, "value")?;
+        let mac = textField(borrow value, "mac")?;
+        let tagText = if (value.get("tag").isNull()) "" else textField(borrow value, "tag")?;
+        let iv = decoded(ivText)?;
+        var data = decoded(valueText)?;
+        let tag = decoded(tagText)?;
+        if (iv.length != (if (this.cipher.isAead()) IV_SIZE_GCM else IV_SIZE_CBC)) {
+            return Err(DecryptError.InvalidPayload);
+        }
+        if (this.cipher.isAead()) {
+            return this.openGcm(iv.view(), borrow data, tag.view());
+        }
+        if (tag.length > 0) {
+            return Err(DecryptError.Failed);
+        }
+        // The MAC is checked before anything is decrypted, so a changed payload's padding is never looked at.
+        for (k in 0..this.keys.length) {
+            let key = this.keys[k].bytes.view();
+            let expected = payloadMac(key, ivText, valueText).mapErr(notDecrypted)?;
+            if (!ConstantTime.equal(expected.view().bytes(), mac.bytes())) {
+                continue;
+            }
+            var start = [0u8; 16];
+            for (i in 0..16) {
+                start[i] = iv[i];
+            }
+            if (!decryptCbc(this.cipher, key, start, mut data)) {
+                return Err(DecryptError.Failed);
+            }
+            let length = Pkcs7.unpaddedLength(data.view()) ?? { return Err(DecryptError.Failed); };
+            return Ok(Decrypted { text: asUtf8(data[..length])?, key: k });
+        }
+        return Err(DecryptError.InvalidMac);
+    }
+
+    fn openGcm(
+        borrow this,
+        iv: Slice<u8>,
+        sealed: borrow Vector<u8>,
+        tag: Slice<u8>,
+    ) -> Result<Decrypted, DecryptError> {
+        if (tag.length != TAG_SIZE) {
+            return Err(DecryptError.Failed);
+        }
+        var nonce = [0u8; 12];
+        for (i in 0..12) {
+            nonce[i] = iv[i];
+        }
+        var expected = [0u8; 16];
+        for (i in 0..16) {
+            expected[i] = tag[i];
+        }
+        for (k in 0..this.keys.length) {
+            // A tag that doesn't match leaves zeros, so each key gets a copy.
+            var data = Vector<u8>.create();
+            data.extend(sealed.view()).mapErr(notDecrypted)?;
+            if (openedGcm(this.cipher, this.keys[k].bytes.view(), nonce, mut data, expected)) {
+                return Ok(Decrypted { text: asUtf8(data.view())?, key: k });
+            }
+        }
+        return Err(DecryptError.Failed);
+    }
+
+    /// The value to send for the cookie `name`: `value` after a MAC of the name, encrypted, so that it can't be moved
+    /// to another cookie. Laravel for Rust's `cookie::encrypt_value`.
+    public fn encryptCookie(borrow this, name: StringView, value: StringView) -> Result<String, EncryptError> {
+        var text = cookiePrefix(name, this.keys[0].bytes.view()).mapErr(notEncrypted)?;
+        text.append(value).mapErr(notEncrypted)?;
+        return this.encryptString(text.view());
+    }
+
+    /// The value that `encryptCookie` encrypted for the cookie `name`. Laravel for Rust's `cookie::decrypt_value`,
+    /// which gives none for any failure.
+    public fn decryptCookie(borrow this, name: StringView, value: StringView) -> Result<String, DecryptError> {
+        let text = this.decryptString(value)?;
+        for (k in 0..this.keys.length) {
+            let prefix = cookiePrefix(name, this.keys[k].bytes.view()).mapErr(notDecrypted)?;
+            if (text.view().startsWith(prefix.view())) {
+                return String.from(text.view()[prefix.length..]).mapErr(notDecrypted);
+            }
+        }
+        return Err(DecryptError.Failed);
+    }
+}
+
+fn notEncrypted(e: AllocError) -> EncryptError => EncryptError.OutOfMemory;
+
+fn notDecrypted(e: AllocError) -> DecryptError => DecryptError.OutOfMemory;
+
+fn parseKey(key: StringView, cipher: Cipher) -> Result<KeyBytes, KeyError> {
+    var parsed = KeyBytes { bytes: Vector<u8>.create() };
+    if (key.startsWith("base64:")) {
+        match (decoded(key["base64:".length..])) {
+            Ok(bytes) => { parsed.bytes = bytes; }
+            Err(DecryptError.OutOfMemory) => { return Err(KeyError.OutOfMemory); }
+            Err(_) => { return Err(KeyError.InvalidEncoding); }
+        }
+    } else {
+        parsed.bytes.extend(key.bytes()).mapErr((e) => KeyError.OutOfMemory)?;
+    }
+    if (parsed.bytes.length != cipher.keySize()) {
+        return Err(KeyError.InvalidLength(cipher, parsed.bytes.length));
+    }
+    return Ok(parsed);
+}
+
+fn randomBytes(count: usize) -> Result<Vector<u8>, EncryptError> {
+    var bytes = Vector<u8>.create();
+    bytes.resize(count, 0).mapErr(notEncrypted)?;
+    Random.fill(bytes.viewMut()).mapErr((e) => EncryptError.Random)?;
+    return Ok(bytes);
+}
+
+fn base64(bytes: Slice<u8>) -> Result<String, AllocError> {
+    var out = Vector<u8>.create();
+    Base64.encode(bytes, mut out)?;
+    return String.from(StringView.fromUtf8(out.view()) ?? "");
+}
+
+/// The bytes of a base64 text, padded and without stray bits, as the Rust crate `base64` requires. The encoding package
+/// takes text without padding too.
+fn decoded(text: StringView) -> Result<Vector<u8>, DecryptError> {
+    var out = Vector<u8>.create();
+    if (Base64.decode(text.bytes(), mut out).isErr()) {
+        return Err(DecryptError.InvalidPayload);
+    }
+    let canonical = base64(out.view()).mapErr(notDecrypted)?;
+    return if (canonical.view() == text) Ok(out) else Err(DecryptError.InvalidPayload);
+}
+
+fn textField<region r>(payload: borrow(r) JsonValue, name: StringView) -> Result<StringView<r>, DecryptError> {
+    let field = payload.get(name) ?? { return Err(DecryptError.InvalidPayload); };
+    let text = field.asStr() ?? { return Err(DecryptError.InvalidPayload); };
+    return Ok(text);
+}
+
+fn asUtf8(bytes: Slice<u8>) -> Result<String, DecryptError> {
+    let text = StringView.fromUtf8(bytes) ?? { return Err(DecryptError.Failed); };
+    return String.from(text).mapErr(notDecrypted);
+}
+
+fn hex(bytes: Slice<u8>) -> Result<String, AllocError> {
+    var out = Vector<u8>.create();
+    Hex.encode(bytes, mut out)?;
+    return String.from(StringView.fromUtf8(out.view()) ?? "");
+}
+
+/// The MAC of a CBC payload: HMAC-SHA256 of the IV's and the value's base64, in hexadecimal.
+fn payloadMac(key: Slice<u8>, iv: StringView, value: StringView) -> Result<String, AllocError> {
+    var mac = HmacSha256.create(key);
+    mac.update(iv.bytes());
+    mac.update(value.bytes());
+    let sum = mac.finish();
+    return hex(sum[..]);
+}
+
+/// What a cookie's value starts with: HMAC-SHA1 of the name and "v2", in hexadecimal, and a bar.
+fn cookiePrefix(name: StringView, key: Slice<u8>) -> Result<String, AllocError> {
+    // RFC 2104. The keys are 16 or 32 bytes, less than a block.
+    var inner = [0x36u8; 64];
+    var outer = [0x5cu8; 64];
+    for (i in 0..key.length) {
+        inner[i] = inner[i] ^ key[i];
+        outer[i] = outer[i] ^ key[i];
+    }
+    var first = Sha1.create();
+    first.update(inner[..]);
+    first.update(name.bytes());
+    first.update("v2".bytes());
+    let digest = first.finish();
+    var second = Sha1.create();
+    second.update(outer[..]);
+    second.update(digest[..]);
+    let sum = second.finish();
+    var text = hex(sum[..])?;
+    text.append("|")?;
+    return Ok(text);
+}
+
+// `parseKey` gave each key its cipher's size, and the CBC functions get whole blocks, so none of these are null, except
+// for a ciphertext of another length.
+
+fn sealGcm(cipher: Cipher, key: Slice<u8>, nonce: [u8; 12], data: borrow mut Vector<u8>) -> [u8; 16] {
+    if (cipher.keySize() == 16) {
+        let aes = Aes128Gcm.create(key) ?? { panic("an AES-128 key is 16 bytes"); };
+        return aes.seal(nonce, "".bytes(), data.viewMut());
+    }
+    let aes = Aes256Gcm.create(key) ?? { panic("an AES-256 key is 32 bytes"); };
+    return aes.seal(nonce, "".bytes(), data.viewMut());
+}
+
+fn openedGcm(
+    cipher: Cipher,
+    key: Slice<u8>,
+    nonce: [u8; 12],
+    data: borrow mut Vector<u8>,
+    tag: [u8; 16],
+) -> bool {
+    if (cipher.keySize() == 16) {
+        let aes = Aes128Gcm.create(key) ?? { panic("an AES-128 key is 16 bytes"); };
+        return aes.open(nonce, "".bytes(), data.viewMut(), tag);
+    }
+    let aes = Aes256Gcm.create(key) ?? { panic("an AES-256 key is 32 bytes"); };
+    return aes.open(nonce, "".bytes(), data.viewMut(), tag);
+}
+
+fn encryptCbc(cipher: Cipher, key: Slice<u8>, iv: [u8; 16], data: borrow mut Vector<u8>) {
+    if (cipher.keySize() == 16) {
+        let aes = Aes128.create(key) ?? { panic("an AES-128 key is 16 bytes"); };
+        let _ = aes.cbcEncrypt(iv, data.viewMut()) ?? { panic("padded data is whole blocks"); };
+        return;
+    }
+    let aes = Aes256.create(key) ?? { panic("an AES-256 key is 32 bytes"); };
+    let _ = aes.cbcEncrypt(iv, data.viewMut()) ?? { panic("padded data is whole blocks"); };
+}
+
+/// False when `data` isn't whole blocks.
+fn decryptCbc(cipher: Cipher, key: Slice<u8>, iv: [u8; 16], data: borrow mut Vector<u8>) -> bool {
+    if (cipher.keySize() == 16) {
+        let aes = Aes128.create(key) ?? { panic("an AES-128 key is 16 bytes"); };
+        return aes.cbcDecrypt(iv, data.viewMut()).isSome();
+    }
+    let aes = Aes256.create(key) ?? { panic("an AES-256 key is 32 bytes"); };
+    return aes.cbcDecrypt(iv, data.viewMut()).isSome();
+}
+
+struct KeyGenerateCommand {}
+
+impl Command for KeyGenerateCommand {
+    fn signature(borrow this) -> StringView =>
+        "key:generate {--show : Print the key without changing `.env`.} {--force : Replace an existing key, making previously encrypted data unreadable.}";
+
+    fn description(borrow this) -> StringView => "Generate an application key.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let key = match (Encrypter.generateKey(app.config().app.cipher)) {
+            Ok(k) => k,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        if (input.flag("show")) {
+            out.line(key.view());
+            return 0;
+        }
+        match (setKey(app.basePath(), key.view(), input.flag("force"))) {
+            Ok(null) => {
+                out.success("Application key set.");
+                return 0;
+            }
+            Ok(Some(reason)) => { out.error(reason.view()); }
+            Err(_) => { out.error("out of memory"); }
+        }
+        return 1;
+    }
+}
+
+/// Sets `APP_KEY` in the `.env` file of `directory`, which starts as `.env.example` when there is none. Returns why
+/// it couldn't.
+fn setKey(directory: StringView, key: StringView, force: bool) -> Result<String?, AllocError> {
+    let path = String.format($"{directory}/.env")?;
+    let example = String.format($"{directory}/.env.example")?;
+    // Only a file that is missing falls back: another failure must not discard what the real one holds.
+    var found = readFile(path.view());
+    match (borrow found) {
+        Err(IoError.NotFound) => { found = readFile(example.view()); }
+        _ => {}
+    }
+    let contents = match (found) {
+        Ok(bytes) => bytes,
+        Err(IoError.NotFound) => Vector<u8>.create(),
+        Err(_) => { return Ok(Some(String.from("failed to read `.env`")?)); },
+    };
+    let text = StringView.fromUtf8(contents.view()) ?? {
+        return Ok(Some(String.from("failed to read `.env`: it isn't UTF-8")?));
+    };
+    let changed = match (withKey(text, key, force)?) {
+        KeyChange.To(t) => t,
+        KeyChange.Refused(reason) => { return Ok(Some(reason)); },
+    };
+    var file = match (File.create(path.view())) {
+        Ok(f) => f,
+        Err(_) => { return Ok(Some(String.from("failed to write `.env`")?)); },
+    };
+    if (file.write(changed.view().bytes()).isErr()) {
+        return Ok(Some(String.from("failed to write `.env`")?));
+    }
+    return Ok(null);
+}
+
+enum KeyChange {
+    /// The file's new contents.
+    To(String),
+    Refused(String),
+}
+
+/// `contents`, a `.env` file's, with `APP_KEY` set to `key` on the lines that assign it, else on a new first line.
+fn withKey(contents: StringView, key: StringView, force: bool) -> Result<KeyChange, AllocError> {
+    let vars = match (DotEnv.parse(contents)) {
+        Ok(v) => v,
+        Err(e) => {
+            let why = e.message()?;
+            return Ok(KeyChange.Refused(String.format($"failed to read `.env`: {why}")?));
+        },
+    };
+    let current = DotEnv.value(vars[..], "APP_KEY") ?? "";
+    if (current.length > 0 && !force) {
+        return Ok(
+            KeyChange.Refused(
+                String.from(
+                    "an application key is already set; pass `--force` to replace it, which signs out every visitor and makes existing encrypted data unreadable unless the old key is in `APP_PREVIOUS_KEYS`",
+                )?,
+            ),
+        );
+    }
+    var rest = contents;
+    if (rest.bytes().startsWith([0xEFu8, 0xBB, 0xBF][..])) {
+        rest = rest[3..];
+    }
+    var out = String.create();
+    var isSet = false;
+    // As Rust's `lines`: a last line break ends the last line, and starts no other.
+    let lines = if (rest.endsWith("\n")) rest[..rest.length - 1] else rest;
+    if (rest.length > 0) {
+        for (raw in lines.split("\n")) {
+            let line = if (raw.endsWith("\r")) raw[..raw.length - 1] else raw;
+            if (DotEnv.assigns(line, "APP_KEY")) {
+                out.append("APP_KEY=")?;
+                out.append(key)?;
+                isSet = true;
+            } else {
+                out.append(line)?;
+            }
+            out.append("\n")?;
+        }
+    }
+    if (!isSet) {
+        out = String.format($"APP_KEY={key}\n{rest}")?;
+    }
+    // A key inside quotes that span lines, say, isn't the one that is read back.
+    match (DotEnv.parse(out.view())) {
+        Ok(after) => {
+            if (DotEnv.value(after[..], "APP_KEY") == Some(key)) {
+                return Ok(KeyChange.To(out));
+            }
+        }
+        Err(_) => {}
+    }
+    return Ok(
+        KeyChange.Refused(
+            String.from("failed to set the key: write `APP_KEY=` on a line of its own in `.env`, and try again")?,
+        ),
+    );
+}

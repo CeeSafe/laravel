@@ -65,6 +65,10 @@ migrations, the query builder and models, on SQLite and PostgreSQL). The plan fo
     written, and `passwordHash(hash)` takes one that is hashed already. `app.hasher()` has `make`, `check` and
     `needsRehash`, with `BCRYPT_ROUNDS` rounds (12 by default). The hashes are Laravel's `$2y$`, and those of Laravel
     for Rust and PHP verify. The one difference from Laravel for Rust found: it accepts a cost written `+4`.
+  - Encryption: `app.encrypter()?` has `encryptString` and `decryptString`, with AES-256-CBC, or the cipher that
+    `APP_CIPHER` names, and Laravel's payloads: PHP Laravel and Laravel for Rust read them with the same `APP_KEY`.
+    Decrypting tries the keys of `APP_PREVIOUS_KEYS` too. `encryptCookie` and `decryptCookie` bind a value to its
+    cookie's name, as Laravel's cookies are. `key:generate` sets `APP_KEY` in `.env`.
   - Factories: a model's file with `impl UserFactory { public fn definition(fake: borrow mut Faker) -> UserRow … }` gets
     `User.factory()` from `laravel-gen`, with `state`, `with(User.row().name("Taylor"))` for Laravel for Rust's
     `create!(User::factory() { .. })`, `count(3)`, `sequence`, `create` and `insert`. The application's own states,
@@ -100,6 +104,7 @@ Needs ceesafec 0.95.102 or later.
 ceesafec test                          # the package's tests
 cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust's included
 ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
+out/app key:generate                   # in skeleton/: APP_KEY in .env, which encryption needs
 out/app migrate --seed && out/app migrate:status   # in skeleton/, with APP_ENV=local in .env
 LARAVEL_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:54329/laravel_test ceesafec test   # PostgreSQL too
 (cd gen/fixture && ceesafec test)      # models' queries; with LARAVEL_TEST_POSTGRES_URL, PostgreSQL too
@@ -131,6 +136,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 
 ## Not yet
 
+- Phase 4, the web stack, has encryption only: no cookies on requests and replies yet, and no sessions, CSRF protection,
+  auth, validation or error pages. `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models
+  have no encrypted columns.
 - Handlers are structs with an `impl Handler<AppState>`, not closures, and take httpserver's `(ctx, request,
   exchange)`, not extractors. See `CEESAFE_GAPS.md`.
 - No `route.fallback`: an unknown path is a file under `public/` or httpserver's 404.
