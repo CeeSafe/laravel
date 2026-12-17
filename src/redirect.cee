@@ -1,0 +1,508 @@
+// Redirects: Laravel for Rust's `Redirect` (`to`, `back`, `with`, `with_query`, `with_fragment`, `with_errors`,
+// `with_input`, `status`, `permanent`, headers) and its redirect routes, `route.redirect(from, to)` and
+// `route.permanent_redirect(from, to)`.
+import web_http;
+import json;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import httpserver.percentDecode;
+
+/// A value a redirect flashes to the session, for the page it leads to.
+struct Flashed {
+    key: String;
+    value: JsonValue;
+}
+
+/// A header a redirect sends besides `Location`.
+struct RedirectHeader {
+    name: String;
+    value: String;
+}
+
+/// A redirect a handler answers with: `await Redirect.to("/users/2").with("status", saved).send(exchange)`. Laravel for
+/// Rust's `Redirect`. Its builders never fail: one that runs out of memory makes `send` answer `500`.
+public struct Redirect {
+    target: String;
+    code: u16;
+    flashes: Vector<Flashed>;
+    headers: Vector<RedirectHeader>;
+    outOfMemory: bool;
+
+    /// A `302 Found` to `uri`, a path on this site or an absolute URL.
+    public fn to(uri: StringView) -> Redirect {
+        var redirect = Redirect {
+            target: String.create(),
+            code: 302,
+            flashes: Vector<Flashed>.create(),
+            headers: Vector<RedirectHeader>.create(),
+            outOfMemory: false,
+        };
+        if (redirect.target.append(uri).isErr()) {
+            redirect.outOfMemory = true;
+        }
+        return redirect;
+    }
+
+    /// A redirect back: to the `Referer` when it is on this site (a path, or a URL with this request's scheme, host
+    /// and port), else the page the session saw last, else this site's `/`. Laravel's `back()`.
+    public fn back(request: borrow Request) -> Redirect {
+        match (backTarget(request)) {
+            Ok(target) => { return Redirect.to(target.view()); }
+            Err(_) => { return Redirect.to("/").failing(); }
+        }
+    }
+
+    fn failing(this) -> Redirect {
+        var redirect = this;
+        redirect.outOfMemory = true;
+        return redirect;
+    }
+
+    /// Where the redirect leads, as the `Location` header will say.
+    public fn location(borrow this) -> StringView => this.target.view();
+
+    /// The redirect with the status `code` in place of `302`, such as `303 See Other`.
+    public fn status(this, code: u16) -> Redirect {
+        var redirect = this;
+        redirect.code = code;
+        return redirect;
+    }
+
+    /// The redirect as `301 Moved Permanently`.
+    public fn permanent(this) -> Redirect => this.status(301);
+
+    /// The redirect, flashing `value` under `key` to the session for the next request. Laravel's `with`.
+    public fn with(this, key: StringView, value: JsonValue) -> Redirect {
+        var redirect = this;
+        match (String.from(key)) {
+            Ok(name) => {
+                if (redirect.flashes.push(Flashed { key: name, value: value }).isErr()) {
+                    redirect.outOfMemory = true;
+                }
+            }
+            Err(_) => { redirect.outOfMemory = true; }
+        }
+        return redirect;
+    }
+
+    /// The redirect, flashing the text `value` under `key`: `.withText("status", "Profile saved.")`.
+    public fn withText(this, key: StringView, value: StringView) -> Redirect => match (JsonValue.string(value)) {
+        Ok(text) => this.with(key, text),
+        Err(_) => this.failing(),
+    };
+
+    /// The redirect with the query parameter `name=value` added, before any fragment. Laravel for Rust's `with_query`.
+    public fn withQuery(this, name: StringView, value: StringView) -> Redirect {
+        var redirect = this;
+        if (redirect.addQuery(name, value).isErr()) {
+            redirect.outOfMemory = true;
+        }
+        return redirect;
+    }
+
+    fn addQuery(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> {
+        let whole = this.target.view();
+        let cut = whole.indexOf("#") ?? whole.length;
+        var built = String.from(whole[..cut])?;
+        built.append(if (whole[..cut].contains("?")) "&" else "?")?;
+        encodeInto(mut built, name, EncodeSet.QueryValue)?;
+        built.append("=")?;
+        encodeInto(mut built, value, EncodeSet.QueryValue)?;
+        built.append(whole[cut..])?;
+        this.target = built;
+        return Ok();
+    }
+
+    /// The redirect to `fragment` of its page, in place of any fragment it had. Laravel for Rust's `with_fragment`.
+    public fn withFragment(this, fragment: StringView) -> Redirect {
+        var redirect = this;
+        if (redirect.setFragment(fragment).isErr()) {
+            redirect.outOfMemory = true;
+        }
+        return redirect;
+    }
+
+    fn setFragment(borrow mut this, fragment: StringView) -> Result<void, AllocError> {
+        let whole = this.target.view();
+        var built = String.from(whole[..whole.indexOf("#") ?? whole.length])?;
+        built.append("#")?;
+        let text = if (fragment.startsWith("#")) fragment[1..] else fragment;
+        encodeInto(mut built, text, EncodeSet.Fragment)?;
+        this.target = built;
+        return Ok();
+    }
+
+    /// The redirect with the header `name: value`.
+    public fn header(this, name: StringView, value: StringView) -> Redirect {
+        var redirect = this;
+        match (String.from(name), String.from(value)) {
+            (Ok(n), Ok(v)) => {
+                if (redirect.headers.push(RedirectHeader { name: n, value: v }).isErr()) {
+                    redirect.outOfMemory = true;
+                }
+            }
+            _ => { redirect.outOfMemory = true; }
+        }
+        return redirect;
+    }
+
+    /// The redirect, flashing `invalid`'s messages as `errors`, under its form's name. Calling it for two forms
+    /// flashes both. Laravel's `withErrors`.
+    public fn withErrors(this, invalid: borrow InvalidInput) -> Redirect => this.withErrorsOf(invalid.form(), invalid);
+
+    fn withErrorsOf(this, form: StringView, invalid: borrow InvalidInput) -> Redirect {
+        var redirect = this;
+        if (redirect.addErrors(form, invalid).isErr()) {
+            redirect.outOfMemory = true;
+        }
+        return redirect;
+    }
+
+    fn addErrors(borrow mut this, form: StringView, invalid: borrow InvalidInput) -> Result<void, AllocError> {
+        let messages = JsonValue.Object(invalid.errors().clone()?);
+        for (i in 0..this.flashes.length) {
+            if (this.flashes[i].key.view() == "errors") {
+                let bags = this.flashes[i].value.asObjectMut() ?? { break; };
+                let _ = bags.insert(form, messages)?;
+                return Ok();
+            }
+        }
+        var bags = JsonValue.object();
+        bags.insert(form, messages)?;
+        this.flashes.push(Flashed { key: String.from("errors")?, value: bags })?;
+        return Ok();
+    }
+
+    /// The redirect, flashing the request's input, without its passwords, as old input. Laravel's `withInput`.
+    public fn withInput(this, input: borrow RequestInput) -> Redirect => match (flashableInput(input.all())) {
+        Ok(kept) => this.with("_old_input", JsonValue.Object(kept)),
+        Err(_) => this.failing(),
+    };
+
+    /// Answers with the redirect: its status, `Location` and headers; the flashed values go to the request's
+    /// session, if it has one (a `web` route).
+    public async fn send(this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        if (this.outOfMemory) {
+            return Err(HandlerError.Internal);
+        }
+        let status = StatusCode.of(this.code) ?? { return Err(HandlerError.Internal); };
+        // A target that isn't a header value (a line break, a control character) can't be sent.
+        for (b in this.target.view().bytes()) {
+            if (b < 0x20 || b == 0x7F) {
+                let _ = await AsyncConsole.writeErrorLine("can't redirect: the target isn't a valid header value");
+                return Err(HandlerError.Internal);
+            }
+        }
+        match (Session.current()) {
+            Some(session) => {
+                var flashes = this.flashes;
+                while (flashes.length > 0) {
+                    let flashed = flashes.pop() ?? { break; };
+                    session.flash(flashed.key.view(), flashed.value);
+                }
+            }
+            null => {}
+        }
+        for (i in 0..this.headers.length) {
+            exchange.header(this.headers[i].name.view(), this.headers[i].value.view().bytes())?;
+        }
+        exchange.header("location", this.target.view().bytes())?;
+        return await exchange.send(status, "".bytes());
+    }
+}
+
+/// Where "back" is, for `Redirect.back`.
+fn backTarget(request: borrow Request) -> Result<String, AllocError> {
+    let referer = StringView.fromUtf8(request.headers().getNamed("referer") ?? "".bytes()) ?? "";
+    var origin = String.create();
+    origin.append(StringView.fromUtf8(request.headers().getNamed("x-forwarded-proto") ?? "http".bytes()) ?? "http")?;
+    origin.append("://")?;
+    origin.append(StringView.fromUtf8(request.headers().get(HeaderName.Host) ?? "localhost".bytes()) ?? "localhost")?;
+    if (referer.length > 0 && isSameOrigin(referer, origin.view())) {
+        return String.from(referer);
+    }
+    match (Session.current()) {
+        Some(session) => {
+            match (session.previousUrl()) {
+                Some(url) => { return Ok(url); }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    origin.append("/")?;
+    return Ok(origin);
+}
+
+/// Whether `url` is on `origin`: a path on this host, or an absolute URL whose scheme, host and port are `origin`'s.
+fn isSameOrigin(url: StringView, origin: StringView) -> bool {
+    if (url.startsWith("/")) {
+        return !url.startsWith("//") && !url.startsWith("/\\");
+    }
+    if (url.length < origin.length || !url.bytes()[..origin.length].equalsIgnoreAsciiCase(origin.bytes())) {
+        return false;
+    }
+    if (url.length == origin.length) {
+        return true;
+    }
+    let next = url.bytes()[origin.length];
+    return next == '/' || next == '?' || next == '#';
+}
+
+/// Which characters `encodeInto` leaves as they are.
+enum EncodeSet {
+    /// A path segment: unreserved characters, sub-delimiters, `:` and `@`.
+    Segment,
+    /// Several path segments: a segment's characters and `/`.
+    Path,
+    /// A query parameter's name or value: a segment's characters but `&`, `=` and `+`.
+    QueryValue,
+    /// A fragment: all but controls, space, `"`, `<`, `>` and `` ` ``, as Laravel for Rust's `FRAGMENT` set.
+    Fragment,
+}
+
+/// Appends `text` to `out`, percent-encoding the bytes `set` doesn't keep.
+fn encodeInto(out: borrow mut String, text: StringView, set: EncodeSet) -> Result<void, AllocError> {
+    let hex = "0123456789ABCDEF".bytes();
+    var start: usize = 0;
+    let bytes = text.bytes();
+    for (i in 0..bytes.length) {
+        let b = bytes[i];
+        if (keeps(set, b)) {
+            continue;
+        }
+        // What was kept is ASCII, as every byte beyond it is encoded: its bytes are whole characters.
+        let _ = out.append(bytes[start..i])?;
+        var escaped = [37u8, hex[(b >> 4) as usize], hex[(b & 15) as usize]];
+        out.append(StringView.fromUtf8(escaped[..]) ?? "")?;
+        start = i + 1;
+    }
+    let _ = out.append(bytes[start..])?;
+    return Ok();
+}
+
+/// Whether `set` keeps the byte `b`. Every byte beyond ASCII is encoded, so a multibyte character is encoded whole.
+fn keeps(set: EncodeSet, b: u8) -> bool {
+    if (set == EncodeSet.Fragment) {
+        return b > 0x20 && b < 0x7F && b != '"' && b != '<' && b != '>' && b != '`';
+    }
+    let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' ||
+        b == '.' || b == '_' || b == '~';
+    if (unreserved) {
+        return true;
+    }
+    let subDelimiter = b == '!' || b == '$' || b == '\'' || b == '(' || b == ')' || b == '*' || b == ',' || b == ';';
+    return match (set) {
+        EncodeSet.Segment => subDelimiter || b == '&' || b == '+' || b == '=' || b == ':' || b == '@',
+        EncodeSet.Path => subDelimiter || b == '&' || b == '+' || b == '=' || b == ':' || b == '@' || b == '/',
+        EncodeSet.QueryValue => subDelimiter || b == ':' || b == '@',
+        EncodeSet.Fragment => true,
+    };
+}
+
+/// A redirect route's handler: fills the destination's placeholders from the route's parameters.
+struct RedirectRoute {
+    destination: String;
+    code: u16;
+}
+
+impl Handler<AppState> for RedirectRoute {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let filled = match (fillDestination(this.destination.view(), ctx)) {
+            Ok(Some(target)) => target,
+            Ok(null) => {
+                let notFound = StatusCode.of(404) ?? { return Err(HandlerError.Internal); };
+                return await Reply.text(exchange, notFound, "Not Found");
+            }
+            Err(_) => { return Err(HandlerError.Internal); }
+        };
+        return await Redirect.to(filled.view()).status(this.code).send(exchange);
+    }
+}
+
+/// A placeholder of a redirect's destination: `{name}`, `{name?}` (empty when the request has none) or `{*name}`
+/// (the rest of the path).
+struct DestinationSlot {
+    start: usize;
+    end: usize;
+    nameStart: usize;
+    nameEnd: usize;
+    rest: bool;
+}
+
+/// The placeholder at `at` of `text`, which is a `{` not followed by another.
+fn placeholderAt(text: StringView, at: usize) -> DestinationSlot? {
+    let close = text[at..].indexOf("}") ?? { return null; };
+    let end = at + close + 1;
+    var nameStart = at + 1;
+    var nameEnd = at + close;
+    let rest = text.bytes()[nameStart] == '*';
+    if (rest) {
+        nameStart += 1;
+    }
+    if (nameEnd > nameStart && text.bytes()[nameEnd - 1] == '?') {
+        nameEnd -= 1;
+    }
+    if (nameEnd == nameStart) {
+        return null;
+    }
+    return Some(DestinationSlot { start: at, end: end, nameStart: nameStart, nameEnd: nameEnd, rest: rest });
+}
+
+/// The destination with its placeholders filled, each value decoded and encoded again for where it goes (a path
+/// segment, the rest of a path, or a query); `{{` and `}}` are a brace. Null when a value isn't UTF-8 text, which
+/// matches no page. A destination on this site stays on it: slashes that a value put at its start become one.
+fn fillDestination(destination: StringView, ctx: borrow Context<AppState>) -> Result<String?, AllocError> {
+    var out = String.create();
+    var decoded = Vector<u8>.create();
+    var inQuery = false;
+    var i: usize = 0;
+    let bytes = destination.bytes();
+    var start: usize = 0;
+    while (i < bytes.length) {
+        let b = bytes[i];
+        if ((b == '{' || b == '}') && i + 1 < bytes.length && bytes[i + 1] == b) {
+            out.append(destination[start..i + 1])?;
+            i += 2;
+            start = i;
+            continue;
+        }
+        if (b == '?' || b == '#') {
+            inQuery = true;
+        }
+        if (b != '{') {
+            i += 1;
+            continue;
+        }
+        let slot = placeholderAt(destination, i) ?? {
+            i += 1;
+            continue;
+        };
+        out.append(destination[start..i])?;
+        let raw = ctx.param(destination[slot.nameStart..slot.nameEnd]) ?? "";
+        decoded.clear();
+        if (!percentDecode(raw.bytes(), false, mut decoded)) {
+            return Ok(null);
+        }
+        let value = StringView.fromUtf8(decoded.view()) ?? { return Ok(null); };
+        let set = if (inQuery) EncodeSet.QueryValue else (if (slot.rest) EncodeSet.Path else EncodeSet.Segment);
+        encodeInto(mut out, value, set)?;
+        i = slot.end;
+        start = i;
+    }
+    out.append(destination[start..])?;
+    if (destination.contains("://")) {
+        return Ok(Some(out));
+    }
+    // A path on this site: one slash at its start, however many a value put there.
+    let text = out.view();
+    var skip: usize = 0;
+    while (skip < text.length && (text.bytes()[skip] == '/' || text.bytes()[skip] == '\\')) {
+        skip += 1;
+    }
+    var onSite = String.from("/")?;
+    onSite.append(text[skip..])?;
+    return Ok(Some(onSite));
+}
+
+/// The names of the placeholders of a route pattern or destination, without `*` and `?`.
+fn placeholderNames(text: StringView, names: borrow mut Vector<String>) -> Result<void, AllocError> {
+    let bytes = text.bytes();
+    var i: usize = 0;
+    while (i < bytes.length) {
+        if ((bytes[i] == '{' || bytes[i] == '}') && i + 1 < bytes.length && bytes[i + 1] == bytes[i]) {
+            i += 2;
+            continue;
+        }
+        if (bytes[i] != '{') {
+            i += 1;
+            continue;
+        }
+        match (placeholderAt(text, i)) {
+            Some(slot) => {
+                names.push(String.from(text[slot.nameStart..slot.nameEnd])?)?;
+                i = slot.end;
+            }
+            null => { i += 1; }
+        }
+    }
+    return Ok();
+}
+
+impl Router {
+    /// Redirects GET (and HEAD) requests for `pattern` to `destination` with `302 Found`, filling its placeholders
+    /// from the route's: `route.redirect("/docs/{*page}", "/manual/{*page}")`. A last segment `{name?}` is optional.
+    /// A destination that names a placeholder the pattern hasn't is refused (`RouteError.BadPattern`).
+    public fn redirect(borrow mut this, pattern: StringView, destination: StringView) -> Result<void, RouteError> =>
+        this.addRedirect(pattern, destination, 302);
+
+    /// As `redirect`, with `301 Moved Permanently`.
+    public fn permanentRedirect(
+        borrow mut this,
+        pattern: StringView,
+        destination: StringView,
+    ) -> Result<void, RouteError> =>
+        this.addRedirect(pattern, destination, 301);
+
+    fn addRedirect(
+        borrow mut this,
+        pattern: StringView,
+        destination: StringView,
+        code: u16,
+    ) -> Result<void, RouteError> {
+        var offered = Vector<String>.create();
+        var wanted = Vector<String>.create();
+        if (placeholderNames(pattern, mut offered).isErr() || placeholderNames(destination, mut wanted).isErr()) {
+            return Err(RouteError.OutOfMemory);
+        }
+        for (w in 0..wanted.length) {
+            var found = false;
+            for (o in 0..offered.length) {
+                if (offered[o].view() == wanted[w].view()) {
+                    found = true;
+                }
+            }
+            if (!found) {
+                // A route file only allocates, so the refusal cannot print which name it was.
+                return Err(RouteError.BadPattern);
+            }
+        }
+        // httpserver has no optional parameter: a last `{name?}` is the route with it and the route without.
+        let last = pattern.lastIndexOf("/") ?? 0;
+        let tail = pattern[last..];
+        if (tail.startsWith("/{") && tail.endsWith("?}")) {
+            var required = String.create();
+            if (required.append(pattern[..pattern.length - 2]).isErr() || required.append("}").isErr()) {
+                return Err(RouteError.OutOfMemory);
+            }
+            this.addRedirectRoute(required.view(), destination, code)?;
+            let shorter = if (last == 0) "/" else pattern[..last];
+            return this.addRedirectRoute(shorter, destination, code);
+        }
+        return this.addRedirectRoute(pattern, destination, code);
+    }
+
+    fn addRedirectRoute(
+        borrow mut this,
+        pattern: StringView,
+        destination: StringView,
+        code: u16,
+    ) -> Result<void, RouteError> {
+        let target = String.from(destination).mapErr((e) => RouteError.OutOfMemory)?;
+        var label = String.create();
+        if (label.append("redirect ").isErr() || label.append(destination).isErr()) {
+            return Err(RouteError.OutOfMemory);
+        }
+        this.add(Method.Get, pattern, RedirectRoute { destination: target, code: code })?;
+        let added = this.routes.length - 1;
+        this.routes[added].label = Some(label);
+        return Ok();
+    }
+}

@@ -7,7 +7,7 @@ Milestones 1 and 2: an application with web routes, API routes under `/api`, Lar
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
 migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
-sessions, CSRF protection, logging in and validation. The plan for the rest is in the porting plan doc.
+sessions, CSRF protection, logging in, validation and redirects. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -104,6 +104,13 @@ sessions, CSRF protection, logging in and validation. The plan for the rest is i
     the `422` page. Views have `error("email")`, `error("email", "login")` for a form named with `forForm`, and
     `old("email")`; Inertia pages get the messages as the `errors` prop. `Auth<User>.failedLogin()` is the failed
     login's message on the login field.
+  - Redirects, Laravel for Rust's `Redirect`: `await Redirect.to("/users/2").withQuery("tab", "comments")
+    .withFragment("reply").withText("status", "Saved!").send(exchange)`, with `back(request)` (the `Referer` only when
+    it is this site's, else the session's previous URL, else `/`), `with(key, json)`, `withErrors`, `withInput`,
+    `header`, `status(303)` and `permanent()`. Redirect routes fill in their destinations: `route.redirect("/docs/
+    {*page}", "/manual/{*page}")` and `route.permanentRedirect(..)`, with `{name}`, a last `{name?}` and `{*rest}`, a
+    destination's query and fragment, `{{` for a brace, and wildcard destinations kept on the site. A destination
+    that names a parameter its route hasn't fails when the application is created.
   - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
     `get`, `text`, `has`, `all` and `bytes`. CSRF protection may read a form or JSON body first, so a web route's handler
     reads it this way, not from the exchange.
@@ -175,8 +182,10 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 
 ## Not yet
 
-- Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in and validation: no
-  redirects, route model binding or error pages yet. There
+- Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in, validation and redirects:
+  no route model binding or error pages yet. There are no named routes, so no `Redirect::route` or
+  `Redirect::intended`; a redirect route answers GET and HEAD, not every method, and a parameter in its destination
+  that isn't UTF-8 is a plain `404` until error pages are ported. There
   is no `Authenticate` or `RedirectIfAuthenticated` middleware, no auth pages (`#[auth::page(login)]`) or
   `Redirect::intended`, no request guards, policies, email verification or password resets, and user IDs are
   `u64`. The skeleton's `User` doesn't implement `Authenticatable` yet.
