@@ -6,7 +6,7 @@ names and behaviour, and checks itself against what Laravel for Rust's own tests
 Milestones 1 and 2: an application with web routes, API routes under `/api`, Laravel's health route, `serve`,
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
-migrations, the query builder and models' row mapping, on SQLite and PostgreSQL). The plan for the rest is in the porting plan doc.
+migrations, the query builder and models, on SQLite and PostgreSQL). The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -54,12 +54,19 @@ migrations, the query builder and models' row mapping, on SQLite and PostgreSQL)
     which `laravel-gen` writes `User.columns()`, `User.fromRow(rows, row)`, `user.values()` and its JSON. A field is an
     `i32`, `i64`, `u64`, `f64`, `bool`, `String`, `UnixTime`, `PasswordHash` or `RememberToken`, or one of them with
     `?`; `emailVerifiedAt` holds `email_verified_at`. The two secret types are never in the JSON, nor are the columns
-    that the model's `hidden()` names.
+    that the model's `hidden()` names. `defaults()` names the columns that the database fills in.
+  - Finding and writing models, with the functions that `laravel-gen` writes on each: `User.find(mut db, 1)`,
+    `findOrFail`, `findMany`, `firstWhere`, `all`, `create`, `insert`, `upsert`, `firstOrCreate`, `updateOrCreate` and
+    `destroy`; `user.update(mut db, User.row().name("Taylor"))`, `updateValues`, `increment`, `decrement`, `delete`,
+    `fresh`, `refresh`, `replicate` and `isSame`; and `User.query()`, the query builder's clauses with rows that are
+    models. `User.row()` stands in for Laravel for Rust's `create!`, `row!` and `update!`: a function for each column.
+    An update writes only the columns that changed. Writes set `created_at` and `updated_at`.
   - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
   - Files under `public/` for any GET no route matches.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
+  `gen/fixture/` is a small package of models that tests the generated code on a database.
 - `tests/`: the package's tests.
 - `skeleton/`: laravel/rust's application skeleton, file for file where it can be: `src/app.cee`,
   `src/routes/web.cee`, `src/routes/api.cee`, `src/console/inspire.cee`, `src/console/mod.cee` (the schedule),
@@ -81,6 +88,7 @@ cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust'
 ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
 out/app migrate && out/app migrate:status   # in skeleton/, with APP_ENV=local in .env
 LARAVEL_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:54329/laravel_test ceesafec test   # PostgreSQL too
+(cd gen/fixture && ceesafec test)      # models' queries; with LARAVEL_TEST_POSTGRES_URL, PostgreSQL too
 (cd gen && ceesafec build) && gen/out/laravel_gen skeleton   # after changing a model; --check only checks
 npm install && npm run build           # in skeleton/: the React welcome page, then reload http://127.0.0.1:8000
 ```
@@ -121,7 +129,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (which need cache locks: a task that asks for
   them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
   offset or the system's (`timezone(...)`); there is no time zone database.
-- Models have no queries of their own yet (`User::find`, `create`, `save`), relations, hooks, casts or `FromJson`, and
+- Models have no relations, hooks, events, casts or `FromJson`; a create that lacks a required column is an error when
+  it runs, not when it compiles; their columns are named by text (`col("votes")`), not by typed constants; and
   a model says its table's name, where Laravel for Rust makes the plural of the struct's. Passwords can't be hashed or
   checked yet: `PasswordHash` only holds a hash. `laravel-gen` writes only models so far, not handlers' adapters,
   validators or registries.

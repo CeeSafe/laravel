@@ -1,0 +1,929 @@
+// Finding and writing models: what the methods that `laravel-gen` writes on a model call. Laravel for Rust's
+// crates/database/src/model/query.rs, create.rs, update.rs and write.rs, without relations, hooks and events.
+
+struct ModelValue {
+    column: String;
+    value: Value;
+}
+
+/// Columns of a model with the values to write. The `UserRow` that `User.row()` gives wraps one. Laravel for Rust's
+/// `Assignments`.
+public struct ModelValues {
+    cells: Vector<ModelValue>;
+    /// What was wrong with a value, which the write that gets it returns.
+    problem: DbError?;
+
+    /// No columns.
+    public fn create() -> ModelValues => ModelValues { cells: Vector<ModelValue>.create(), problem: null };
+
+    /// The column `column` with `value`, replacing the value it had.
+    public fn with(this, column: StringView, value: Result<Value, DbError>) -> ModelValues {
+        var me = this;
+        let v = match (value) {
+            Ok(v) => v,
+            Err(e) => {
+                me.problem = Some(e);
+                return me;
+            },
+        };
+        match (me.put(column, v)) {
+            Ok() => {}
+            Err(e) => { me.problem = Some(e); }
+        }
+        return me;
+    }
+
+    fn put(borrow mut this, column: StringView, value: Value) -> Result<void, DbError> {
+        for (i in 0..this.cells.length) {
+            if (this.cells[i].column.view() == column) {
+                this.cells[i].value = value;
+                return Ok();
+            }
+        }
+        let name = String.from(column).mapErr(allocFailed)?;
+        return this.cells.push(ModelValue { column: name, value: value }).mapErr(allocFailed);
+    }
+
+    /// `put`, unless the column has a value.
+    fn putMissing(borrow mut this, column: StringView, value: Value) -> Result<void, DbError> {
+        if (this.find(column).isSome()) {
+            return Ok();
+        }
+        return this.put(column, value);
+    }
+
+    /// The value of `column`; null when it isn't set.
+    public fn find(borrow this, column: StringView) -> borrow(this) Value? {
+        for (i in 0..this.cells.length) {
+            if (this.cells[i].column.view() == column) {
+                return Some(borrow this.cells[i].value);
+            }
+        }
+        return null;
+    }
+
+    /// The columns without `names`.
+    public fn without(this, names: Slice<StringView>) -> ModelValues {
+        var me = this;
+        var kept = ModelValues { cells: Vector<ModelValue>.create(), problem: me.problem };
+        for (cell in me.cells.drain()) {
+            var isNamed = false;
+            for (n in names) {
+                isNamed = isNamed || cell.column.view() == n;
+            }
+            if (!isNamed && kept.cells.push(cell).isErr()) {
+                kept.problem = Some(DbError.outOfMemory());
+            }
+        }
+        return kept;
+    }
+
+    /// The same columns with copies of the values. Fails with what was wrong with a value.
+    fn copied(borrow this) -> Result<ModelValues, DbError> {
+        var copy = ModelValues.create();
+        for (i in 0..this.cells.length) {
+            copy.put(this.cells[i].column.view(), copyOfValue(borrow this.cells[i].value).mapErr(allocFailed)?)?;
+        }
+        return Ok(copy);
+    }
+
+    /// The columns as the query builder writes them.
+    public fn intoValues(this) -> Result<Values, DbError> {
+        var me = checkedValues(this)?;
+        var values = Values.create();
+        for (cell in me.cells.drain()) {
+            values = values.set(cell.column.view(), cell.value);
+        }
+        return Ok(values);
+    }
+
+    fn sameColumns(borrow this, other: borrow ModelValues) -> bool {
+        if (this.cells.length != other.cells.length) {
+            return false;
+        }
+        for (i in 0..this.cells.length) {
+            if (other.find(this.cells[i].column.view()).isNull()) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+/// `values`, or what was wrong with one of them.
+fn checkedValues(values: ModelValues) -> Result<ModelValues, DbError> => match (values.problem) {
+    Some(e) => Err(e),
+    null => Ok(ModelValues { cells: values.cells, problem: null }),
+};
+
+/// The row type that `laravel-gen` writes for a model, such as `UserRow`.
+public interface ModelRowValues {
+    /// The name of the model it is a row of.
+    @effects() fn rowOf() -> StringView;
+
+    /// The columns it sets.
+    @effects() fn intoModelValues(this) -> ModelValues;
+}
+
+/// A value that can be a model's key.
+public interface ModelKey {
+    /// The key as a value to bind.
+    @effects(alloc) fn keyValue(this) -> Result<Value, DbError>;
+}
+
+impl ModelKey for i32 {
+    @effects(alloc) fn keyValue(this) -> Result<Value, DbError> => Ok(Value.Integer(this as i64));
+}
+
+impl ModelKey for i64 {
+    @effects(alloc) fn keyValue(this) -> Result<Value, DbError> => Ok(Value.Integer(this));
+}
+
+impl ModelKey for u64 {
+    @effects(alloc) fn keyValue(this) -> Result<Value, DbError> => this.toValue();
+}
+
+impl ModelKey for StringView {
+    @effects(alloc) fn keyValue(this) -> Result<Value, DbError> => ModelField.textValue(this);
+}
+
+/// A model that a lookup found, or that it created. Laravel for Rust's `FoundOrCreated`.
+public struct FoundOrCreated<M> {
+    public model: M;
+    /// Whether this call inserted the row.
+    public wasCreated: bool;
+}
+
+/// The error when no row is the one that was looked for.
+@effects(alloc)
+fn modelNotFound<M: ModelRow + Send>(key: (borrow Value)?) -> DbError {
+    let name = M.modelName();
+    var error = match (key) {
+        Some(k) => match (k) {
+            Value.Integer(n) => errorOf(
+                String.format($"No query results for model `{name}` with the key `{n}`."),
+            ),
+            Value.Text(t) => errorOf(
+                String.format($"No query results for model `{name}` with the key `{t}`."),
+            ),
+            _ => errorOf(String.format($"No query results for model `{name}`.")),
+        },
+        null => errorOf(String.format($"No query results for model `{name}`.")),
+    };
+    error.kind = DbErrorKind.NotFound;
+    return error;
+}
+
+/// Whether the model has the column.
+fn hasColumn<M: ModelRow + Send>(column: StringView) -> bool {
+    for (c in M.columns()) {
+        if (c == column) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `users.id`.
+fn keyName<M: ModelRow + Send>() -> Result<String, DbError> {
+    let table = M.table();
+    return String.format($"{table}.id").mapErr(allocFailed);
+}
+
+fn keyIs<M: ModelRow + Send>(key: Value) -> Result<Condition, DbError> => Ok(col(keyName<M>()?.view()).eq(key));
+
+/// A query whose rows are models: `User.query().filter(col("votes").gt(100)).latest("created_at").get(db)`. Laravel
+/// for Rust's `Builder<User>`. The clauses are the query builder's, and `scope` gives the ones that aren't here.
+public struct ModelQuery<M: ModelRow + Send> {
+    builder: Builder;
+
+    /// A query of the model's table.
+    public fn create() -> ModelQuery<M> => ModelQuery<M> { builder: DB.table(M.table()) };
+
+    /// Only the rows that meet `condition`.
+    public fn filter<C: IntoCondition>(this, condition: C) -> ModelQuery<M> =>
+        ModelQuery<M> { builder: this.builder.filter(condition) };
+
+    /// Only the rows that meet `condition`, when there is one.
+    public fn filterSome(this, condition: Condition?) -> ModelQuery<M> =>
+        ModelQuery<M> { builder: this.builder.filterSome(condition) };
+
+    /// Joins the rows of `source` that meet `on`. The models keep their own columns.
+    public fn join<S: IntoSource>(this, source: S, on: Condition) -> ModelQuery<M> =>
+        ModelQuery<M> { builder: this.builder.join(source, on) };
+
+    /// `join` that keeps the rows without a match.
+    public fn leftJoin<S: IntoSource>(this, source: S, on: Condition) -> ModelQuery<M> =>
+        ModelQuery<M> { builder: this.builder.leftJoin(source, on) };
+
+    /// Orders by `order`, after the orders it has.
+    public fn orderBy<O: IntoOrder>(this, order: O) -> ModelQuery<M> =>
+        ModelQuery<M> { builder: this.builder.orderBy(order) };
+
+    /// Newest first, by `column`.
+    public fn latest<C: IntoColumn>(this, column: C) -> ModelQuery<M> =>
+        ModelQuery<M> { builder: this.builder.latest(column) };
+
+    /// Oldest first, by `column`.
+    public fn oldest<C: IntoColumn>(this, column: C) -> ModelQuery<M> =>
+        ModelQuery<M> { builder: this.builder.oldest(column) };
+
+    /// At most `count` rows.
+    public fn limit(this, count: u64) -> ModelQuery<M> => ModelQuery<M> { builder: this.builder.limit(count) };
+
+    /// Without the first `count` rows.
+    public fn offset(this, count: u64) -> ModelQuery<M> => ModelQuery<M> { builder: this.builder.offset(count) };
+
+    /// The rows of the page `page`, from 1.
+    public fn forPage(this, page: u64, perPage: u64) -> ModelQuery<M> =>
+        ModelQuery<M> { builder: this.builder.forPage(page, perPage) };
+
+    /// Locks the rows for an update until the transaction ends.
+    public fn lockForUpdate(this) -> ModelQuery<M> => ModelQuery<M> { builder: this.builder.lockForUpdate() };
+
+    /// Locks the rows against changes until the transaction ends.
+    public fn sharedLock(this) -> ModelQuery<M> => ModelQuery<M> { builder: this.builder.sharedLock() };
+
+    /// Adds the query builder's clauses that `clauses` does.
+    public fn scope(this, clauses: fn(Builder) -> Builder) -> ModelQuery<M> =>
+        ModelQuery<M> { builder: clauses(this.builder) };
+
+    /// The query builder's query, for rows that aren't models.
+    public fn intoBuilder(this) -> Builder => this.builder;
+
+    // ---- Reading
+
+    /// The query's SQL on `driver`.
+    public fn toSql(borrow this, driver: Driver) -> Result<Sql, DbError> => this.compiled(driver, Shape.Plain);
+
+    fn compiled<region s>(borrow this, driver: Driver, shape: Shape<s>) -> Result<Sql, DbError> {
+        var compiler = Compiler.create(driver);
+        compiler.readModel(M.table(), M.columns())?;
+        compiler.select(borrow this.builder.query, shape)?;
+        return Ok(compiler.finish());
+    }
+
+    async fn read<region s>(
+        borrow this,
+        db: borrow mut Connection,
+        shape: Shape<s>,
+    ) -> Result<Vector<M>, DbError> {
+        let sql = this.compiled(db.driver(), shape)?;
+        let rows = await db.selectCompiled(borrow sql)?;
+        var models = Vector<M>.create();
+        for (r in 0..rows.count()) {
+            models.push(M.fromRow(borrow rows, r)?).mapErr(allocFailed)?;
+        }
+        return Ok(models);
+    }
+
+    /// The models. Laravel for Rust's `get`.
+    public async fn get(borrow this, db: borrow mut Connection) -> Result<Vector<M>, DbError> =>
+        await this.read(db, Shape.Plain);
+
+    /// The first model; null when there is none. Laravel for Rust's `first`.
+    public async fn first(borrow this, db: borrow mut Connection) -> Result<M?, DbError> {
+        var models = await this.read(db, Shape.Limited(1))?;
+        return Ok(models.pop());
+    }
+
+    /// The first model, or an error that is a 404. Laravel for Rust's `first_or_fail`.
+    public async fn firstOrFail(borrow this, db: borrow mut Connection) -> Result<M, DbError> {
+        let found = await this.first(db)?;
+        return match (found) {
+            Some(m) => Ok(m),
+            null => Err(modelNotFound<M>(null)),
+        };
+    }
+
+    /// The model whose key is `key`; null when there is none. Laravel for Rust's `find`.
+    public async fn find<K: ModelKey>(borrow this, db: borrow mut Connection, key: K) -> Result<M?, DbError> =>
+        await this.findValue(db, key.keyValue()?);
+
+    async fn findValue(borrow this, db: borrow mut Connection, key: Value) -> Result<M?, DbError> {
+        let condition = keyIs<M>(key)?;
+        var models = await this.read(db, Shape.Matching(borrow condition))?;
+        return Ok(models.pop());
+    }
+
+    /// The model whose key is `key`, or an error that is a 404. Laravel for Rust's `find_or_fail`.
+    public async fn findOrFail<K: ModelKey>(borrow this, db: borrow mut Connection, key: K) -> Result<M, DbError> =>
+        await this.findValueOrFail(db, key.keyValue()?);
+
+    async fn findValueOrFail(borrow this, db: borrow mut Connection, key: Value) -> Result<M, DbError> {
+        let shown = copyOfValue(borrow key).mapErr(allocFailed)?;
+        let found = await this.findValue(db, key)?;
+        return match (found) {
+            Some(m) => Ok(m),
+            null => Err(modelNotFound<M>(Some(borrow shown))),
+        };
+    }
+
+    /// The models whose keys are in `keys`. Laravel for Rust's `find_many`.
+    public async fn findMany<K: ModelKey + Copy>(
+        this,
+        db: borrow mut Connection,
+        keys: Slice<K>,
+    ) -> Result<Vector<M>, DbError> {
+        var any = Vector<Expr>.create();
+        for (k in keys) {
+            any.push(k.keyValue()?.intoExpr()).mapErr(allocFailed)?;
+        }
+        let condition = Condition.of(ConditionKind.In(col(keyName<M>()?.view()), any));
+        return await this.filter(condition).get(db);
+    }
+
+    /// The only model: an error when there is none, or more than one. Laravel for Rust's `sole`.
+    public async fn sole(borrow this, db: borrow mut Connection) -> Result<M, DbError> {
+        let most = match (this.builder.query.maxRows) {
+            Some(n) => n.min(2),
+            null => 2,
+        };
+        var models = await this.read(db, Shape.Limited(most))?;
+        if (models.length > 1) {
+            return Err(DbError.create("several records match the query"));
+        }
+        return match (models.pop()) {
+            Some(m) => Ok(m),
+            null => Err(DbError.create("No query results.")),
+        };
+    }
+
+    /// Every row's `column`. Laravel for Rust's `pluck`.
+    public async fn pluck(
+        borrow this,
+        db: borrow mut Connection,
+        column: StringView,
+    ) -> Result<Vector<Value>, DbError> => await this.builder.pluck(db, column);
+
+    /// The first row's `column`; null when there is no row. Laravel for Rust's `value`.
+    public async fn value(borrow this, db: borrow mut Connection, column: StringView) -> Result<Value?, DbError> =>
+        await this.builder.value(db, column);
+
+    /// Whether there is a row.
+    public async fn exists(borrow this, db: borrow mut Connection) -> Result<bool, DbError> =>
+        await this.builder.exists(db);
+
+    /// How many rows there are.
+    public async fn count(borrow this, db: borrow mut Connection) -> Result<u64, DbError> =>
+        await this.builder.count(db);
+
+    /// The smallest `column`; null when there are no rows.
+    public async fn min<C: IntoColumn>(borrow this, db: borrow mut Connection, column: C) -> Result<Value?, DbError> =>
+        await this.builder.min(db, column);
+
+    /// The largest `column`; null when there are no rows.
+    public async fn max<C: IntoColumn>(borrow this, db: borrow mut Connection, column: C) -> Result<Value?, DbError> =>
+        await this.builder.max(db, column);
+
+    /// The sum of `column`; null when there are no rows.
+    public async fn sum<C: IntoColumn>(borrow this, db: borrow mut Connection, column: C) -> Result<Value?, DbError> =>
+        await this.builder.sum(db, column);
+
+    /// The average of `column`; null when there are no rows.
+    public async fn avg<C: IntoColumn>(borrow this, db: borrow mut Connection, column: C) -> Result<f64?, DbError> =>
+        await this.builder.avg(db, column);
+
+    // ---- Writing
+
+    /// Changes the rows the query matches to the columns of `row`, with a new `updated_at`, and returns how many.
+    /// Laravel for Rust's `update!(query { .. })`.
+    public async fn update<R: ModelRowValues>(this, db: borrow mut Connection, row: R) -> Result<u64, DbError> {
+        let of = R.rowOf();
+        let name = M.modelName();
+        if (of != name) {
+            return Err(errorOf(String.format($"a row of `{of}` can't update a `{name}`")));
+        }
+        return await this.updateValues(db, row.intoModelValues().intoValues()?);
+    }
+
+    /// `update` with the query builder's values, which may be expressions. Laravel for Rust's `update_values`.
+    public async fn updateValues(this, db: borrow mut Connection, values: Values) -> Result<u64, DbError> {
+        if (values.isEmpty() && !values.isFailed) {
+            return Ok(0);
+        }
+        let stamped = touched<M>(values, db.now());
+        let target = ownRows(this.builder, M.table())?;
+        return await target.update(db, stamped);
+    }
+
+    /// Adds `amount` to `column` of the rows the query matches.
+    public async fn increment<T: IntoExpr>(
+        this,
+        db: borrow mut Connection,
+        column: StringView,
+        amount: T,
+    ) -> Result<u64, DbError> => await this.updateValues(db, Values.create().set(column, col(column).plus(amount)));
+
+    /// Subtracts `amount` from `column` of the rows the query matches.
+    public async fn decrement<T: IntoExpr>(
+        this,
+        db: borrow mut Connection,
+        column: StringView,
+        amount: T,
+    ) -> Result<u64, DbError> => await this.updateValues(db, Values.create().set(column, col(column).minus(amount)));
+
+    /// Deletes the rows the query matches, and returns how many. Laravel for Rust's `delete`.
+    public async fn delete(this, db: borrow mut Connection) -> Result<u64, DbError> {
+        let target = ownRows(this.builder, M.table())?;
+        return await target.delete(db);
+    }
+}
+
+/// `values` with `updated_at` now, unless they set it or the model has none.
+fn touched<M: ModelRow + Send>(values: Values, now: UnixTime) -> Values {
+    if (!hasColumn<M>("updated_at")) {
+        return values;
+    }
+    for (i in 0..values.entries.length) {
+        if (values.entries[i].target.name.view() == "updated_at") {
+            return values;
+        }
+    }
+    return values.set("updated_at", now);
+}
+
+/// A query that a write can use for the rows of `query`: itself, or when it joins, orders or limits, one that filters
+/// by the keys it reads.
+fn ownRows(query: Builder, table: StringView) -> Result<Builder, DbError> {
+    let select = borrow query.query;
+    if (select.joins.length == 0 && select.orders.length == 0 && select.maxRows.isNull() && select.skipRows.isNull()) {
+        return Ok(query);
+    }
+    let key = String.format($"{table}.id").mapErr(allocFailed)?;
+    var keys = query;
+    keys.query.columns.clear();
+    let inner = DB.sub(keys.addSelect(col(key.view()).alias("laravel_key")), "laravel_keys");
+    return Ok(DB.table(table).filter(col(key.view()).isInQuery(DB.table(inner).select(["laravel_key"][..]))));
+}
+
+/// `` `name`, `email`, and `password` ``
+fn namesText(names: borrow Vector<String>) -> Result<String, AllocError> {
+    var text = String.create();
+    for (i in 0..names.length) {
+        if (i > 0) {
+            let isLast = i + 1 == names.length;
+            text.append(if (!isLast) ", " else if (i == 1) " and " else ", and ")?;
+        }
+        text.append("`")?;
+        text.append(names[i].view())?;
+        text.append("`")?;
+    }
+    return Ok(text);
+}
+
+/// `row` as an insert writes it: with both timestamps, unless it sets them. An error when a required column is missing.
+fn completed<M: ModelRow + Send>(row: ModelValues, now: UnixTime) -> Result<ModelValues, DbError> {
+    var values = checkedValues(row)?;
+    var missing = Vector<String>.create();
+    for (c in M.columns()) {
+        if (c == "created_at" || c == "updated_at") {
+            values.putMissing(c, Value.Timestamp(now))?;
+        } else if (M.isRequired(c) && values.find(c).isNull()) {
+            missing.push(String.from(c).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        }
+    }
+    if (missing.length > 0) {
+        let names = namesText(borrow missing).mapErr(allocFailed)?;
+        let name = M.modelName();
+        return Err(errorOf(String.format($"can't create a `{name}` without {names}")));
+    }
+    return Ok(values);
+}
+
+/// The columns and values that `condition` joins with `and` as `column = value` or `column is null`, which a row
+/// created for it gets.
+fn addEqualities<M: ModelRow + Send>(
+    condition: borrow Condition,
+    into: borrow mut ModelValues,
+) -> Result<void, DbError> {
+    match (borrow condition.kind) {
+        ConditionKind.All(conditions) => {
+            for (i in 0..conditions.length) {
+                addEqualities<M>(borrow conditions[i], mut into)?;
+            }
+        }
+        ConditionKind.Compare(left, comparison, right) => {
+            match (comparison) {
+                Comparison.Equal => {
+                    let column = ownColumn<M>(left) ?? { return Ok(); };
+                    match (borrow right.kind) {
+                        ExprKind.Value(v) => { into.put(column, copyOfValue(v).mapErr(allocFailed)?)?; }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        ConditionKind.Null(e) => {
+            let column = ownColumn<M>(e) ?? { return Ok(); };
+            into.put(column, Value.Null)?;
+        }
+        _ => {}
+    }
+    return Ok();
+}
+
+/// The name of the model's column that `e` is; null when it is anything else.
+fn ownColumn<M: ModelRow + Send>(e: borrow Expr) -> StringView<static>? {
+    let column = match (borrow e.kind) {
+        ExprKind.Column(c) => c,
+        _ => { return null; },
+    };
+    if (column.isJson()) {
+        return null;
+    }
+    if (column.qualifiers.length > 0) {
+        var at: usize = 0;
+        for (part in M.table().split(".")) {
+            if (at >= column.qualifiers.length || column.qualifiers[at].view() != part) {
+                return null;
+            }
+            at += 1;
+        }
+        if (at != column.qualifiers.length) {
+            return null;
+        }
+    }
+    for (name in M.columns()) {
+        if (name == column.name.view()) {
+            return Some(name);
+        }
+    }
+    return null;
+}
+
+/// Whether both are the same value.
+fn sameValue(a: borrow Value, b: borrow Value) -> bool => match (a) {
+    Value.Null => b.isNull(),
+    Value.Integer(x) => match (b) {
+        Value.Integer(y) => x == y,
+        _ => false,
+    },
+    Value.Real(x) => match (b) {
+        Value.Real(y) => x == y,
+        _ => false,
+    },
+    Value.Text(x) => match (b) {
+        Value.Text(y) => x.view() == y.view(),
+        _ => false,
+    },
+    Value.Blob(x) => match (b) {
+        Value.Blob(y) => x.view() == y.view(),
+        _ => false,
+    },
+    Value.Boolean(x) => match (b) {
+        Value.Boolean(y) => x == y,
+        _ => false,
+    },
+    Value.Timestamp(x) => match (b) {
+        Value.Timestamp(y) => x.seconds == y.seconds && x.nanoseconds == y.nanoseconds,
+        _ => false,
+    },
+};
+
+/// The model that `values`, which are all its columns, hold.
+fn modelFrom<M: ModelRow + Send>(values: ModelValues) -> Result<M, DbError> {
+    var names = Vector<String>.create();
+    var row = Vector<Value>.create();
+    var all = values;
+    for (cell in all.cells.drain()) {
+        names.push(cell.column).mapErr(allocFailed)?;
+        row.push(cell.value).mapErr(allocFailed)?;
+    }
+    var rows = Vector<Vector<Value>>.create();
+    rows.push(row).mapErr(allocFailed)?;
+    return M.fromRow(borrow Rows { names: names, values: rows }, 0);
+}
+
+/// What the methods that `laravel-gen` writes call.
+public struct ModelWriter {
+    /// Inserts `row` and returns the model as the database stored it. Laravel for Rust's `create!`.
+    public async fn insertOne<M: ModelRow + Send>(db: borrow mut Connection, row: ModelValues) -> Result<M, DbError> {
+        let values = completed<M>(row, db.now())?;
+        let rows = oneRow(values.intoValues()?)?;
+        let target = DB.table(M.table());
+        var compiler = Compiler.create(db.driver());
+        compiler.insert(borrow target.query.source, rows.view(), false)?;
+        compiler.returningAll(M.columns())?;
+        let sql = compiler.finish();
+        let returned = await db.selectCompiled(borrow sql)?;
+        return M.fromRow(borrow returned, 0);
+    }
+
+    /// Inserts `rows` with one statement per run of rows that set the same columns, all in one transaction, and
+    /// returns how many. Laravel for Rust's `insert`.
+    public async fn insertAll<M: ModelRow + Send>(
+        db: borrow mut Connection,
+        rows: Vector<ModelValues>,
+    ) -> Result<u64, DbError> => await writeRuns<M>(db, rows, [][..], [][..]);
+
+    /// `insertAll` that gives a row whose `uniqueBy` columns are taken the `updates` columns and a new `updated_at`
+    /// instead. Laravel for Rust's `upsert`.
+    public async fn upsertAll<M: ModelRow + Send>(
+        db: borrow mut Connection,
+        rows: Vector<ModelValues>,
+        uniqueBy: Slice<StringView>,
+        updates: Slice<StringView>,
+    ) -> Result<u64, DbError> {
+        if (uniqueBy.length == 0) {
+            return Err(DbError.create("`upsert` needs at least one `unique_by` column"));
+        }
+        if (updates.length == 0) {
+            return Err(DbError.create("`upsert` needs at least one column to update"));
+        }
+        return await writeRuns<M>(db, rows, uniqueBy, updates);
+    }
+
+    /// The first row that meets `condition`, or a new one, which gets the columns that `condition` says equal a value
+    /// and those of `row`. Another connection that inserts the row meanwhile wins, when a unique index refuses this
+    /// one's. Laravel for Rust's `first_or_create`.
+    public async fn firstOrCreate<M: ModelRow + Send>(
+        db: borrow mut Connection,
+        condition: Condition,
+        row: ModelValues,
+    ) -> Result<FoundOrCreated<M>, DbError> {
+        let values = checkedValues(row)?;
+        var all = ModelValues.create();
+        addEqualities<M>(borrow condition, mut all)?;
+        let query = ModelQuery<M>.create().filter(condition);
+        let existing = await query.first(db)?;
+        match (existing) {
+            Some(m) => { return Ok(FoundOrCreated<M> { model: m, wasCreated: false }); }
+            null => {}
+        }
+        return await insertOrFirst<M>(db, merge(all, values)?, query);
+    }
+
+    /// Updates the first row that meets `condition` with `row`, or creates one as `firstOrCreate` does. Laravel for
+    /// Rust's `update_or_create`.
+    public async fn updateOrCreate<M: ModelRow + Send>(
+        db: borrow mut Connection,
+        condition: Condition,
+        row: ModelValues,
+    ) -> Result<FoundOrCreated<M>, DbError> {
+        let values = checkedValues(row)?;
+        let changes = values.copied()?;
+        var found = await ModelWriter.firstOrCreate<M>(db, condition, values)?;
+        if (!found.wasCreated) {
+            await ModelWriter.update<M>(mut found.model, db, changes)?;
+        }
+        return Ok(found);
+    }
+
+    /// Writes the columns of `row` that differ from the model's, with a new `updated_at`, and sets them on the model.
+    /// When none differ it runs no query, and when the write fails the model keeps its values. Laravel for Rust's
+    /// `update`.
+    public async fn update<M: ModelRow + Send>(
+        model: borrow mut M,
+        db: borrow mut Connection,
+        row: ModelValues,
+    ) -> Result<void, DbError> {
+        var wanted = checkedValues(row)?;
+        var next = model.values()?;
+        let key = keyOf<M>(borrow next)?;
+        var changes = ModelValues.create();
+        for (cell in wanted.cells.drain()) {
+            let current = next.find(cell.column.view()) ?? {
+                return Err(unknownColumn<M>(cell.column.view()));
+            };
+            if (sameValue(current, borrow cell.value)) {
+                continue;
+            }
+            changes.put(cell.column.view(), copyOfValue(borrow cell.value).mapErr(allocFailed)?)?;
+            next.put(cell.column.view(), cell.value)?;
+        }
+        if (changes.cells.length == 0) {
+            return Ok();
+        }
+        return await writeChanges<M>(model, db, key, next, changes.intoValues()?);
+    }
+
+    /// Adds `amount` to the integer column `column` in the database and on the model. Laravel for Rust's `increment`.
+    public async fn increment<M: ModelRow + Send>(
+        model: borrow mut M,
+        db: borrow mut Connection,
+        column: StringView,
+        amount: i64,
+    ) -> Result<void, DbError> {
+        var next = model.values()?;
+        let key = keyOf<M>(borrow next)?;
+        let current = next.find(column) ?? { return Err(unknownColumn<M>(column)); };
+        let before = match (current) {
+            Value.Integer(n) => n,
+            _ => {
+                return Err(
+                    errorOf(String.format($"`increment` and `decrement` need an integer, and `{column}` holds none")),
+                );
+            },
+        };
+        let after = before.checkedAdd(amount) ?? {
+            return Err(errorOf(String.format($"`{column}` would be out of an integer's range")));
+        };
+        if (amount == 0) {
+            return Ok();
+        }
+        next.put(column, Value.Integer(after))?;
+        return await writeChanges<M>(model, db, key, next, Values.create().set(column, col(column).plus(amount)));
+    }
+
+    /// Updates the model's row with the query builder's values, then reads the model again. Laravel for Rust's
+    /// `update_values`.
+    public async fn updateValues<M: ModelRow + Send>(
+        model: borrow mut M,
+        db: borrow mut Connection,
+        values: Values,
+    ) -> Result<void, DbError> {
+        let key = keyOf<M>(borrow model.values()?)?;
+        let _ = await ModelQuery<M>.create().filter(keyIs<M>(key)?).updateValues(db, values)?;
+        return await ModelWriter.refresh<M>(model, db);
+    }
+
+    /// Deletes the model's row. Laravel for Rust's `delete`.
+    public async fn delete<M: ModelRow + Send>(model: M, db: borrow mut Connection) -> Result<void, DbError> {
+        let key = keyOf<M>(borrow model.values()?)?;
+        let _ = await ModelQuery<M>.create().filter(keyIs<M>(key)?).delete(db)?;
+        return Ok();
+    }
+
+    /// Deletes the models whose keys are in `keys`, and returns how many there were. Laravel for Rust's `destroy`,
+    /// in one statement, as there are no hooks or events yet.
+    public async fn destroy<M: ModelRow + Send, K: ModelKey + Copy>(
+        db: borrow mut Connection,
+        keys: Slice<K>,
+    ) -> Result<u64, DbError> {
+        var any = Vector<Expr>.create();
+        for (k in keys) {
+            any.push(k.keyValue()?.intoExpr()).mapErr(allocFailed)?;
+        }
+        let condition = Condition.of(ConditionKind.In(col(keyName<M>()?.view()), any));
+        return await ModelQuery<M>.create().filter(condition).delete(db);
+    }
+
+    /// The model as the database has it now; null when its row is gone. Laravel for Rust's `fresh`.
+    public async fn fresh<M: ModelRow + Send>(model: borrow M, db: borrow mut Connection) -> Result<M?, DbError> {
+        let key = keyOf<M>(borrow model.values()?)?;
+        return await ModelQuery<M>.create().findValue(db, key);
+    }
+
+    /// Reads the model again. When its row is gone, this is an error that is a 404 and the model stays as it was.
+    /// Laravel for Rust's `refresh`.
+    public async fn refresh<M: ModelRow + Send>(
+        model: borrow mut M,
+        db: borrow mut Connection,
+    ) -> Result<void, DbError> {
+        let key = keyOf<M>(borrow model.values()?)?;
+        let found = await ModelQuery<M>.create().findValueOrFail(db, key)?;
+        model = found;
+        return Ok();
+    }
+}
+
+fn keyOf<M: ModelRow + Send>(values: borrow ModelValues) -> Result<Value, DbError> {
+    let key = values.find("id") ?? { return Err(unknownColumn<M>("id")); };
+    return copyOfValue(key).mapErr(allocFailed);
+}
+
+fn unknownColumn<M: ModelRow + Send>(column: StringView) -> DbError {
+    let name = M.modelName();
+    return errorOf(String.format($"`{column}` isn't a column of `{name}`"));
+}
+
+/// `first` with the columns of `second` set on it.
+fn merge(first: ModelValues, second: ModelValues) -> Result<ModelValues, DbError> {
+    var all = first;
+    var more = second;
+    for (cell in more.cells.drain()) {
+        all.put(cell.column.view(), cell.value)?;
+    }
+    return Ok(all);
+}
+
+/// Writes `changes` to the row whose key is `key`, then makes the model what `next` holds.
+async fn writeChanges<M: ModelRow + Send>(
+    model: borrow mut M,
+    db: borrow mut Connection,
+    key: Value,
+    next: ModelValues,
+    changes: Values,
+) -> Result<void, DbError> {
+    var all = next;
+    // The model holds the time the database stores, so that it equals what `fresh` reads.
+    let now = cutTo(db.now(), db.timePrecision());
+    var setsTime = false;
+    for (i in 0..changes.entries.length) {
+        setsTime = setsTime || changes.entries[i].target.name.view() == "updated_at";
+    }
+    if (!setsTime && hasColumn<M>("updated_at")) {
+        all.put("updated_at", Value.Timestamp(now))?;
+    }
+    let updated = modelFrom<M>(all)?;
+    let _ = await DB.table(M.table()).filter(keyIs<M>(key)?).update(db, touched<M>(changes, now))?;
+    model = updated;
+    return Ok();
+}
+
+/// Creates the row, or returns the first one of `query` when a unique index refuses it.
+async fn insertOrFirst<M: ModelRow + Send>(
+    db: borrow mut Connection,
+    row: ModelValues,
+    query: ModelQuery<M>,
+) -> Result<FoundOrCreated<M>, DbError> {
+    // A statement that fails ends a PostgreSQL transaction, so inside one the insert gets a savepoint.
+    let nested = db.inTransaction();
+    if (nested) {
+        await db.beginTransaction()?;
+    }
+    let created = await ModelWriter.insertOne<M>(db, row);
+    match (created) {
+        Ok(m) => {
+            if (nested) {
+                await db.commit()?;
+            }
+            return Ok(FoundOrCreated<M> { model: m, wasCreated: true });
+        }
+        Err(e) => {
+            if (nested) {
+                await db.rollBack()?;
+            }
+            if (!e.isUniqueViolation()) {
+                return Err(e);
+            }
+            let existing = await query.sharedLock().first(db)?;
+            return match (existing) {
+                Some(m) => Ok(FoundOrCreated<M> { model: m, wasCreated: false }),
+                null => Err(e),
+            };
+        }
+    }
+}
+
+/// Inserts `rows` in runs of the same columns; with `uniqueBy`, as an upsert of `updates`.
+async fn writeRuns<M: ModelRow + Send>(
+    db: borrow mut Connection,
+    rows: Vector<ModelValues>,
+    uniqueBy: Slice<StringView>,
+    updates: Slice<StringView>,
+) -> Result<u64, DbError> {
+    let now = db.now();
+    var all = rows;
+    var runs = Vector<Vector<Values>>.create();
+    var last: ModelValues? = null;
+    for (row in all.drain()) {
+        let values = completed<M>(row, now)?;
+        let continues = match (borrow last) {
+            Some(l) => l.sameColumns(borrow values),
+            null => false,
+        };
+        if (!continues) {
+            runs.push(Vector<Values>.create()).mapErr(allocFailed)?;
+        }
+        let at = runs.length - 1;
+        last = Some(values.copied()?);
+        runs[at].push(values.intoValues()?).mapErr(allocFailed)?;
+    }
+    let together = runs.length > 1;
+    if (together) {
+        await db.beginTransaction()?;
+    }
+    var written: u64 = 0;
+    for (run in runs.drain()) {
+        let table = DB.table(M.table());
+        let result = if (uniqueBy.length == 0) await table.insertAll(db, run)
+            else await table.upsert(db, run, uniqueBy, conflictUpdates<M>(updates));
+        match (result) {
+            Ok(n) => { written += n; }
+            Err(e) => {
+                if (together) {
+                    let _ = await db.rollBack();
+                }
+                return Err(e);
+            }
+        }
+    }
+    if (together) {
+        await db.commit()?;
+    }
+    return Ok(written);
+}
+
+/// What an upsert sets on a row that was there: `updates` and `updated_at` from the row it didn't insert.
+fn conflictUpdates<M: ModelRow + Send>(updates: Slice<StringView>) -> Values {
+    var values = Values.create();
+    for (c in updates) {
+        values = values.set(c, Expr.excluded(c));
+    }
+    if (hasColumn<M>("updated_at")) {
+        values = values.set("updated_at", Expr.excluded("updated_at"));
+    }
+    return values;
+}
+
+/// `at` cut to `precision` fractional digits, as a connection stores it.
+fn cutTo(at: UnixTime, precision: u8) -> UnixTime {
+    var step: u32 = 1;
+    for (i in 0..9 - (precision as usize).min(9)) {
+        step *= 10;
+    }
+    return UnixTime { seconds: at.seconds, nanoseconds: at.nanoseconds - at.nanoseconds % step };
+}

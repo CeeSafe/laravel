@@ -131,12 +131,13 @@ public struct Rows {
 /// one, as Laravel for Rust words it: `no such table: missing (Connection: primary, Driver: SQLite, SQL: ...)`.
 public struct DbError {
     text: String;
+    kind: DbErrorKind;
 
     /// An error with the message `reason`.
     public fn create(reason: StringView) -> DbError {
         var text = String.create();
         let _ = text.append(reason);
-        return DbError { text: text };
+        return DbError { text: text, kind: DbErrorKind.Other };
     }
 
     /// The error that memory ran out.
@@ -151,8 +152,21 @@ public struct DbError {
         let _ = text.append(context);
         let _ = text.append(": ");
         let _ = text.append(this.text.view());
-        return DbError { text: text };
+        return DbError { text: text, kind: this.kind };
     }
+
+    /// Whether a unique index refused the write. Laravel for Rust's `is_unique_violation`.
+    public fn isUniqueViolation(borrow this) -> bool => this.kind == DbErrorKind.UniqueViolation;
+
+    /// Whether a model that had to exist doesn't, which is a 404. Laravel for Rust's `ModelNotFound`.
+    public fn isNotFound(borrow this) -> bool => this.kind == DbErrorKind.NotFound;
+}
+
+@derive(Equal)
+enum DbErrorKind {
+    Other,
+    UniqueViolation,
+    NotFound,
 }
 
 /// `reason`, with where it happened: ` (Connection: name, Driver: SQLite, SQL: sql)`.
@@ -168,7 +182,7 @@ fn failure(reason: StringView, connection: StringView, driver: Driver, sql: Stri
         let _ = text.append(sql);
     }
     let _ = text.append(")");
-    return DbError { text: text };
+    return DbError { text: text, kind: DbErrorKind.Other };
 }
 
 fn allocFailed(e: AllocError) -> DbError => DbError.outOfMemory();
@@ -187,7 +201,19 @@ public struct Connection {
     kind: Driver;
     precision: u8;
     link: Link;
+    /// How many transactions are open, each but the first a savepoint in the one before it.
     transactions: u32;
+    /// The time while it is frozen.
+    frozenAt: UnixTime?;
+
+    /// Now, by which models' timestamps are set: the system's time, or the frozen time.
+    public fn now(borrow this) -> UnixTime => this.frozenAt ?? Clock.now();
+
+    /// Freezes the connection's time at `at`. A connection of `app.database()` starts with the application's time, so
+    /// this is for a test that moves on while a connection is open.
+    public fn travelTo(borrow mut this, at: UnixTime) {
+        this.frozenAt = Some(at);
+    }
 
     /// The connection's name in the configuration.
     public fn name(borrow this) -> StringView => this.connectionName.view();
@@ -302,23 +328,42 @@ public struct Connection {
         }
     }
 
-    /// Starts a transaction. Laravel for Rust's `begin`.
+    /// Starts a transaction, or inside one, a savepoint. Laravel for Rust's `begin`.
     public async fn beginTransaction(borrow mut this) -> Result<void, DbError> {
-        await this.unprepared("BEGIN")?;
+        if (this.transactions == 0) {
+            await this.unprepared("BEGIN")?;
+        } else {
+            await this.savepoint("SAVEPOINT", this.transactions)?;
+        }
         this.transactions += 1;
         return Ok();
     }
 
-    /// Commits the transaction `beginTransaction` started.
+    /// `statement` with the name of the savepoint of depth `depth`.
+    async fn savepoint(borrow mut this, statement: StringView, depth: u32) -> Result<void, DbError> {
+        let sql = String.format($"{statement} laravel_{depth}").mapErr(allocFailed)?;
+        return await this.unprepared(sql.view());
+    }
+
+    /// Commits the transaction or savepoint that the last `beginTransaction` started.
     public async fn commit(borrow mut this) -> Result<void, DbError> {
-        await this.unprepared("COMMIT")?;
+        if (this.transactions > 1) {
+            await this.savepoint("RELEASE SAVEPOINT", this.transactions - 1)?;
+        } else {
+            await this.unprepared("COMMIT")?;
+        }
         this.transactions -= 1;
         return Ok();
     }
 
-    /// Rolls back the transaction `beginTransaction` started.
+    /// Rolls back the transaction or savepoint that the last `beginTransaction` started.
     public async fn rollBack(borrow mut this) -> Result<void, DbError> {
         this.transactions -= 1;
+        if (this.transactions > 0) {
+            let depth = this.transactions;
+            await this.savepoint("ROLLBACK TO SAVEPOINT", depth)?;
+            return await this.savepoint("RELEASE SAVEPOINT", depth);
+        }
         await this.unprepared("ROLLBACK")?;
         return Ok();
     }
@@ -400,7 +445,11 @@ fn sqliteRows(result: sqlite.QueryResult) -> Result<Rows, AllocError> {
 
 fn sqliteFailure(e: borrow sqlite.SqliteError, connection: StringView, sql: StringView) -> DbError {
     let reason = e.messageText().ok() ?? String.create();
-    return failure(reason.view(), connection, Driver.Sqlite, sql);
+    var error = failure(reason.view(), connection, Driver.Sqlite, sql);
+    if (reason.view().startsWith("UNIQUE constraint failed")) {
+        error.kind = DbErrorKind.UniqueViolation;
+    }
+    return error;
 }
 
 /// `sql` with each `?` outside quotes and comments numbered as PostgreSQL's `$1`, `$2`, ...
@@ -518,7 +567,13 @@ fn postgresFailure(
     sql: StringView,
 ) -> DbError {
     match (e) {
-        postgres.PgError.Server => { return failure(c.lastError().message(), connection, Driver.Postgres, sql); }
+        postgres.PgError.Server => {
+            var error = failure(c.lastError().message(), connection, Driver.Postgres, sql);
+            if (c.lastError().code() == "23505") {
+                error.kind = DbErrorKind.UniqueViolation;
+            }
+            return error;
+        }
         _ => { return failure(postgres.PgErrors.describe(e), connection, Driver.Postgres, sql); }
     }
 }
@@ -529,6 +584,8 @@ public struct DatabaseManager {
     defaultName: String;
     connections: Vector<NamedConnection>;
     basePath: String;
+    /// The time its connections start with, when it is frozen.
+    frozenAt: UnixTime?;
 
     /// A manager for the connections `config` defines; a SQLite path that is relative is under `basePath`.
     public fn create(config: borrow DatabaseConfig, basePath: StringView) -> Result<DatabaseManager, AllocError> {
@@ -550,6 +607,7 @@ public struct DatabaseManager {
                 defaultName: String.from(config.default.view())?,
                 connections: connections,
                 basePath: String.from(basePath)?,
+                frozenAt: null,
             },
         );
     }
@@ -598,6 +656,7 @@ public struct DatabaseManager {
             let _ = reason.append("` has a URL whose scheme isn't `sqlite:`, `postgres:` or `postgresql:`");
             return Err(DbError.create(reason.view()));
         };
+        connection.frozenAt = this.frozenAt;
         for (k in 0..config.initSql.length) {
             await connection.unprepared(config.initSql[k].view())?;
         }
@@ -646,6 +705,7 @@ public struct DatabaseManager {
             precision: config.timePrecision,
             link: Link.Sqlite(c),
             transactions: 0,
+            frozenAt: null,
         };
         if (options.foreignKeys) {
             await connection.unprepared("PRAGMA foreign_keys = ON")?;
@@ -669,6 +729,7 @@ async fn openPostgres(name: StringView, config: borrow ConnectionConfig) -> Resu
         precision: config.timePrecision,
         link: Link.Postgres(c),
         transactions: 0,
+        frozenAt: null,
     };
     // As Laravel for Rust does: a column without a time zone holds UTC, whatever zone the server is in.
     await connection.unprepared("SET TIME ZONE 'UTC'")?;
@@ -763,7 +824,7 @@ fn unknownValue(value: StringView, what: StringView) -> DbError {
     let _ = text.append(value);
     let _ = text.append("\" for ");
     let _ = text.append(what);
-    return DbError { text: text };
+    return DbError { text: text, kind: DbErrorKind.Other };
 }
 
 /// `text` with each `%XX` escape decoded.

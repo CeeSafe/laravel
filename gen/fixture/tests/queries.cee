@@ -1,0 +1,476 @@
+// Finding and writing models on a database, against Laravel for Rust's tests/models.rs. Where that counts statements
+// to show that a call runs no query, these call it when the table doesn't exist. On PostgreSQL too when
+// LARAVEL_TEST_POSTGRES_URL names a database the tests may change.
+import laravel.ConnectionConfig;
+import laravel.Connection;
+import laravel.DB;
+import laravel.DatabaseConfig;
+import laravel.DatabaseManager;
+import laravel.DbError;
+import laravel.Driver;
+import laravel.Env;
+import laravel.Value;
+import laravel.Values;
+import laravel.col;
+import laravel.timestamp;
+
+fn textOf(text: Result<String, AllocError>) -> Result<String, DbError> =>
+    text.mapErr((e) => DbError.outOfMemory());
+
+/// An error that says which step went wrong.
+fn failed(step: StringView, what: StringView) -> DbError =>
+    match (String.format($"{step}: {what}")) {
+        Ok(t) => DbError.create(t.view()),
+        Err(e) => DbError.outOfMemory(),
+    };
+
+fn isSo(step: StringView, condition: bool) -> Result<void, DbError> =>
+    if (condition) Ok() else Err(failed(step, "not so"));
+
+fn same(step: StringView, expected: StringView, actual: StringView) -> Result<void, DbError> =>
+    if (expected == actual) Ok() else Err(failed(step, textOf(String.format($"expected {expected}, got {actual}"))?.view()));
+
+fn sameNumber(step: StringView, expected: i64, actual: i64) -> Result<void, DbError> =>
+    if (expected == actual) Ok() else Err(failed(step, textOf(String.format($"expected {expected}, got {actual}"))?.view()));
+
+fn sameTime(step: StringView, expected: StringView, actual: UnixTime) -> Result<void, DbError> {
+    let at = time(expected)?;
+    let seconds = actual.seconds;
+    let nanoseconds = actual.nanoseconds;
+    return if (at.seconds == seconds && at.nanoseconds == nanoseconds) Ok()
+        else Err(failed(step, textOf(String.format($"expected {expected}, got {seconds} s and {nanoseconds} ns"))?.view()));
+}
+
+fn time(text: StringView) -> Result<UnixTime, DbError> => match (timestamp(text)) {
+    Some(t) => Ok(t),
+    null => Err(failed(text, "not a timestamp")),
+};
+
+fn expectError<T>(step: StringView, expected: StringView, result: Result<T, DbError>) -> Result<DbError, DbError> {
+    match (result) {
+        Ok(_) => { return Err(failed(step, "no error")); }
+        Err(e) => {
+            same(step, expected, e.message())?;
+            return Ok(e);
+        }
+    }
+}
+
+/// Whether two models hold the same values, as Rust's derived `==` says.
+fn sameMember(step: StringView, a: borrow Member, b: borrow Member) -> Result<void, DbError> {
+    same(step, shown(a)?.view(), shown(b)?.view())?;
+    return Ok();
+}
+
+fn shown(m: borrow Member) -> Result<String, DbError> {
+    let id = m.id;
+    let name = m.name.view();
+    let email = m.email.view();
+    let votes = m.votes;
+    let nickname = match (borrow m.nickname) {
+        Some(n) => n.view(),
+        null => "-",
+    };
+    let created = m.createdAt.seconds;
+    let createdPart = m.createdAt.nanoseconds;
+    let updated = m.updatedAt.seconds;
+    let updatedPart = m.updatedAt.nanoseconds;
+    return textOf(
+        String.format(
+            $"{id} {name} {email} {votes} {nickname} {created}.{createdPart} {updated}.{updatedPart}",
+        ),
+    );
+}
+
+fn joined(values: borrow Vector<Value>) -> Result<String, DbError> {
+    var out = String.create();
+    for (i in 0..values.length) {
+        if (i > 0) {
+            out.append(",").mapErr((e) => DbError.outOfMemory())?;
+        }
+        out.append(values[i].textView() ?? "?").mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(out);
+}
+
+async fn run(db: borrow mut Connection, sql: StringView) -> Result<void, DbError> {
+    let none = Vector<Value>.create();
+    let _ = await db.statement(sql, none.view())?;
+    return Ok();
+}
+
+async fn dropTables(db: borrow mut Connection) -> Result<void, DbError> {
+    await run(db, "drop table if exists fixture_members")?;
+    await run(db, "drop table if exists fixture_posts")?;
+    return await run(db, "drop table if exists fixture_badges");
+}
+
+async fn freshTables(db: borrow mut Connection) -> Result<void, DbError> {
+    await dropTables(db)?;
+    let postgres = db.driver() == Driver.Postgres;
+    let id = if (postgres) "bigserial primary key" else "integer primary key autoincrement";
+    let at = if (postgres) "timestamp(6) with time zone" else "datetime";
+    let members = textOf(
+        String.format(
+            $"create table fixture_members (id {id}, name varchar(255) not null, email varchar(255) not null unique, votes bigint not null default 0, nickname varchar(255), created_at {at} not null, updated_at {at} not null)",
+        ),
+    )?;
+    await run(db, members.view())?;
+    let posts = textOf(
+        String.format($"create table fixture_posts (id {id}, member_id bigint not null, title varchar(255) not null)"),
+    )?;
+    await run(db, posts.view())?;
+    return await run(db, "create table fixture_badges (id varchar(255) primary key, label varchar(255) not null)");
+}
+
+fn member(name: StringView, email: StringView) -> MemberRow => Member.row().name(name).email(email);
+
+fn two(first: MemberRow, second: MemberRow) -> Result<Vector<MemberRow>, DbError> {
+    var rows = Vector<MemberRow>.create();
+    rows.push(first).mapErr((e) => DbError.outOfMemory())?;
+    rows.push(second).mapErr((e) => DbError.outOfMemory())?;
+    return Ok(rows);
+}
+
+async fn noQueries(db: borrow mut Connection) -> Result<void, DbError> {
+    await dropTables(db)?;
+    let lacking = await Member.create(db, Member.row().nickname(null));
+    let _ = expectError("missing columns", "can't create a `Member` without `name` and `email`", lacking)?;
+    let keyless = await Badge.create(db, Badge.row().label("Gold"));
+    let _ = expectError("missing text key", "can't create a `Badge` without `id`", keyless)?;
+    sameNumber("insert no rows", 0, truncate<i64>(await Member.insert(db, Vector<MemberRow>.create())?))?;
+    sameNumber("no values", 0, truncate<i64>(await Member.query().updateValues(db, Values.create())?))?;
+    return Ok();
+}
+
+async fn creates(db: borrow mut Connection) -> Result<void, DbError> {
+    await freshTables(db)?;
+    db.travelTo(time("2026-11-03T09:00:33.954321789Z")?);
+    let taylor = await Member.create(db, member("Taylor", "taylor@laravel.com"))?;
+    let abigail = await Member.create(db, member("Abigail", "abigail@laravel.com"))?;
+    sameNumber("first key", 1, taylor.id)?;
+    sameNumber("second key", 2, abigail.id)?;
+    sameNumber("the database's default", 0, taylor.votes)?;
+    isSo("no nickname", taylor.nickname.isNull())?;
+    sameTime("created_at", "2026-11-03T09:00:33.954321Z", taylor.createdAt)?;
+    sameTime("updated_at", "2026-11-03T09:00:33.954321Z", taylor.updatedAt)?;
+    let all = await Member.query().orderBy("id").get(db)?;
+    sameNumber("all", 2, truncate<i64>(all.length))?;
+    sameMember("stored", borrow taylor, borrow all[0])?;
+    sameMember("stored", borrow abigail, borrow all[1])?;
+    let given = time("2020-01-01T00:00:00Z")?;
+    let imported = await Member.create(db, member("Old", "old@laravel.com").createdAt(given))?;
+    sameTime("a created_at that is set", "2020-01-01T00:00:00Z", imported.createdAt)?;
+    let gold = await Badge.create(db, Badge.row().id("gold").label("Gold"))?;
+    same("text key", "gold", gold.id.view())?;
+    let found = await Badge.findOrFail(db, "gold")?;
+    same("found by text key", "Gold", found.label.view())?;
+    let missing = await Badge.findOrFail(db, "tin");
+    let e = expectError("text key", "No query results for model `Badge` with the key `tin`.", missing)?;
+    isSo("a 404", e.isNotFound())?;
+    return sameNumber("destroyed", 1, truncate<i64>(await Badge.destroy(db, ["gold", "tin"][..])?));
+}
+
+async fn finds(db: borrow mut Connection) -> Result<void, DbError> {
+    await freshTables(db)?;
+    for (name in ["Taylor", "Abigail", "James"]) {
+        let email = textOf(String.format($"{name}@laravel.com"))?;
+        let _ = await Member.create(db, member(name, email.view()))?;
+    }
+    same("find", "Abigail", (await Member.findOrFail(db, 2)?).name.view())?;
+    isSo("find nothing", (await Member.find(db, 9)?).isNull())?;
+    let e = expectError(
+        "findOrFail",
+        "No query results for model `Member` with the key `9`.",
+        await Member.findOrFail(db, 9),
+    )?;
+    isSo("a 404", e.isNotFound())?;
+    let none = await Member.query().filter(col("votes").gt(5)).firstOrFail(db);
+    let _ = expectError("firstOrFail", "No query results for model `Member`.", none)?;
+    let filtered = await Member.query().filter(col("name").eq("Taylor")).find(db, 2)?;
+    isSo("find keeps the query's conditions", filtered.isNull())?;
+    sameNumber("findMany", 2, truncate<i64>((await Member.findMany(db, [1 as i64, 3, 99][..])?).length))?;
+    let james = (await Member.firstWhere(db, col("email").eq("James@laravel.com"))?) ?? {
+        return Err(failed("firstWhere", "nothing found"));
+    };
+    sameNumber("firstWhere", 3, james.id)?;
+    same("first", "James", (await Member.query().orderBy(col("id").desc()).firstOrFail(db)?).name.view())?;
+    same("sole", "Taylor", (await Member.query().filter(col("id").lt(2)).sole(db)?).name.view())?;
+    let _ = expectError("sole of three", "several records match the query", await Member.query().sole(db))?;
+    let names = await Member.query().orderBy("name").pluck(db, "name")?;
+    same("pluck", "Abigail,James,Taylor", joined(borrow names)?.view())?;
+    sameNumber("count", 3, truncate<i64>(await Member.query().count(db)?))?;
+    isSo("exists", await Member.query().filter(col("id").eq(1)).exists(db)?)?;
+    return isSo("exists not", !(await Member.query().filter(col("id").eq(9)).exists(db)?));
+}
+
+async fn updates(db: borrow mut Connection) -> Result<void, DbError> {
+    await freshTables(db)?;
+    db.travelTo(time("2026-11-03T09:00:00Z")?);
+    var user = await Member.create(db, member("Taylor", "taylor@laravel.com"))?;
+    let _ = await DB.table("fixture_members").update(db, Values.create().set("email", "otwell@laravel.com"))?;
+    db.travelTo(time("2026-11-03T10:00:12.500000999Z")?);
+    await user.update(db, Member.row().name("Taylor Otwell").nickname("taylor"))?;
+    same("the model's name", "Taylor Otwell", user.name.view())?;
+    sameTime("the model's updated_at", "2026-11-03T10:00:12.5Z", user.updatedAt)?;
+    sameTime("the model's created_at", "2026-11-03T09:00:00Z", user.createdAt)?;
+    let stored = await Member.findOrFail(db, user.id)?;
+    same("the stored name", "Taylor Otwell", stored.name.view())?;
+    same("another write's email", "otwell@laravel.com", stored.email.view())?;
+    sameTime("the stored updated_at", "2026-11-03T10:00:12.5Z", stored.updatedAt)?;
+
+    await user.refresh(db)?;
+    sameMember("refreshed", borrow stored, borrow user)?;
+    db.travelTo(time("2026-11-03T11:00:00Z")?);
+    await user.update(db, Member.row().name("Taylor Otwell"))?;
+    sameTime("an update of nothing", "2026-11-03T10:00:12.5Z", (await Member.findOrFail(db, user.id)?).updatedAt)?;
+    await user.update(db, Member.row().votes(2).nickname(null))?;
+    sameMember("updated", borrow user, borrow await Member.findOrFail(db, user.id)?)?;
+    isSo("the nickname is gone", user.nickname.isNull())?;
+    sameTime("updated again", "2026-11-03T11:00:00Z", user.updatedAt)?;
+    let imported = time("2020-01-01T00:00:00Z")?;
+    await user.update(db, Member.row().name("Taylor").updatedAt(imported))?;
+    sameTime("an updated_at that is set", "2020-01-01T00:00:00Z", user.updatedAt)?;
+    sameMember("with its updated_at", borrow user, borrow await Member.findOrFail(db, user.id)?)?;
+
+    db.travelTo(time("2026-11-03T11:05:07.250000001Z")?);
+    await user.increment(db, "votes", 5)?;
+    sameNumber("incremented", 7, user.votes)?;
+    sameTime("increment's updated_at", "2026-11-03T11:05:07.25Z", user.updatedAt)?;
+    await user.decrement(db, "votes", 3)?;
+    sameMember("decremented", borrow user, borrow await Member.findOrFail(db, user.id)?)?;
+    let text = await user.increment(db, "name", 1);
+    let _ = expectError("increment a text", "`increment` and `decrement` need an integer, and `name` holds none", text)?;
+    await user.updateValues(db, Values.create().set("votes", col("votes").times(3)))?;
+    sameNumber("updateValues", 12, user.votes)?;
+
+    // A write that fails leaves the model as it was.
+    let _ = await Member.create(db, member("Jess", "jess@laravel.com"))?;
+    let before = shown(borrow user)?;
+    match (await user.update(db, Member.row().email("jess@laravel.com"))) {
+        Ok() => { return Err(failed("a taken email", "no error")); }
+        Err(e) => { isSo("a unique violation", e.isUniqueViolation())?; }
+    }
+    return same("the model after a failed update", before.view(), shown(borrow user)?.view());
+}
+
+async fn deletes(db: borrow mut Connection) -> Result<void, DbError> {
+    await freshTables(db)?;
+    let taylor = await Member.create(db, member("Taylor", "taylor@laravel.com"))?;
+    var abigail = await Member.create(db, member("Abigail", "abigail@laravel.com"))?;
+    let _ = await Member.create(db, member("James", "james@laravel.com"))?;
+    let _ = await Member.create(db, member("Jess", "jess@laravel.com"))?;
+    let id = taylor.id;
+    await taylor.delete(db)?;
+    isSo("deleted", (await Member.find(db, id)?).isNull())?;
+    sameNumber("destroy", 2, truncate<i64>(await Member.destroy(db, [3 as i64, 4, 99][..])?))?;
+    sameNumber("one is left", 1, truncate<i64>((await Member.all(db)?).length))?;
+    let copy = (await abigail.fresh(db)?) ?? { return Err(failed("fresh", "nothing found")); };
+    isSo("the same row", abigail.isSame(borrow copy))?;
+    await copy.delete(db)?;
+    isSo("fresh of a deleted row", (await abigail.fresh(db)?).isNull())?;
+    let gone = await abigail.refresh(db);
+    let e = expectError("refresh", "No query results for model `Member` with the key `2`.", gone)?;
+    return isSo("a 404", e.isNotFound());
+}
+
+async fn findsOrCreates(db: borrow mut Connection) -> Result<void, DbError> {
+    await freshTables(db)?;
+    let email = "taylor@laravel.com";
+    let first = await Member.updateOrCreate(db, col("email").eq(email), Member.row().name("Taylor"))?;
+    isSo("created", first.wasCreated)?;
+    same("the condition's email", email, first.model.email.view())?;
+    let again = await Member.firstOrCreate(db, col("email").eq(email), Member.row().name("Someone else"))?;
+    isSo("found", !again.wasCreated)?;
+    sameMember("found", borrow first.model, borrow again.model)?;
+    let renamed = await Member.updateOrCreate(db, col("email").eq(email), Member.row().name("Taylor Otwell"))?;
+    isSo("updated", !renamed.wasCreated && renamed.model.isSame(borrow first.model))?;
+    same("updated", "Taylor Otwell", renamed.model.name.view())?;
+
+    let condition = col("email").eq("jess@laravel.com").and(col("name").eq("From the condition")).and(col("votes").gt(5));
+    let jess = await Member.firstOrCreate(db, condition, Member.row().name("Jess"))?;
+    same("the values win", "Jess", jess.model.name.view())?;
+    sameNumber("a comparison only filters", 0, jess.model.votes)?;
+    let nuno = await Member.firstOrCreate(
+        db,
+        col("email").eq("nuno@laravel.com").and(col("nickname").isNull()),
+        Member.row().name("Nuno"),
+    )?;
+    isSo("no nickname", nuno.wasCreated && nuno.model.nickname.isNull())?;
+    let either = await Member.firstOrCreate(
+        db,
+        col("email").eq("a@laravel.com").or(col("email").eq("b@laravel.com")),
+        Member.row().name("Either"),
+    );
+    let _ = expectError("an or only filters", "can't create a `Member` without `email`", either)?;
+
+    // The row that a unique index refuses doesn't meet the condition: the error stays, and the transaction goes on.
+    await db.beginTransaction()?;
+    match (await Member.firstOrCreate(db, col("name").eq("New"), Member.row().email(email))) {
+        Ok(_) => { return Err(failed("a taken email", "no error")); }
+        Err(e) => { isSo("a unique violation", e.isUniqueViolation())?; }
+    }
+    let _ = await Member.create(db, member("After", "after@laravel.com"))?;
+    await db.commit()?;
+    return sameNumber("after the transaction", 4, truncate<i64>(await Member.query().count(db)?));
+}
+
+async fn insertsMany(db: borrow mut Connection) -> Result<void, DbError> {
+    await freshTables(db)?;
+    db.travelTo(time("2026-11-03T09:00:00Z")?);
+    let rows = two(member("Taylor", "taylor@laravel.com"), member("Jess", "jess@laravel.com"))?;
+    sameNumber("insert", 2, truncate<i64>(await Member.insert(db, rows)?))?;
+    db.travelTo(time("2026-11-03T11:00:00Z")?);
+    let both = two(member("Jess Archer", "jess@laravel.com").votes(9), member("James", "james@laravel.com").votes(9))?;
+    sameNumber("upsert", 2, truncate<i64>(await Member.upsert(db, both, ["email"][..], ["name"][..])?))?;
+    let names = await Member.query().orderBy("id").pluck(db, "name")?;
+    same("upserted", "Taylor,Jess Archer,James", joined(borrow names)?.view())?;
+    let jess = await Member.query().filter(col("email").eq("jess@laravel.com")).sole(db)?;
+    sameNumber("only the updates are set", 0, jess.votes)?;
+    sameTime("the conflicting row's created_at", "2026-11-03T09:00:00Z", jess.createdAt)?;
+    sameTime("the conflicting row's updated_at", "2026-11-03T11:00:00Z", jess.updatedAt)?;
+
+    // Rows with different columns are two statements, in one transaction: the second one's failure undoes the first.
+    let mixed = two(member("Nuno", "nuno@laravel.com"), member("Again", "taylor@laravel.com").votes(1))?;
+    match (await Member.insert(db, mixed)) {
+        Ok(_) => { return Err(failed("a taken email", "no error")); }
+        Err(e) => { isSo("a unique violation", e.isUniqueViolation())?; }
+    }
+    sameNumber("all or none", 3, truncate<i64>(await Member.query().count(db)?))?;
+    let apart = two(member("Nuno", "nuno@laravel.com"), member("Joe", "joe@laravel.com").votes(1))?;
+    sameNumber("different columns", 2, truncate<i64>(await Member.insert(db, apart)?))?;
+    return Ok();
+}
+
+async fn queryWrites(db: borrow mut Connection) -> Result<void, DbError> {
+    await freshTables(db)?;
+    db.travelTo(time("2026-11-03T09:00:00Z")?);
+    let user = await Member.create(db, member("Taylor", "taylor@laravel.com"))?;
+    let other = await Member.create(db, member("Other", "other@laravel.com"))?;
+    db.travelTo(time("2026-11-03T10:00:00.5Z")?);
+    let one = await Member.query().filter(col("id").eq(user.id)).update(db, Member.row().name("Taylor Otwell"))?;
+    sameNumber("update", 1, truncate<i64>(one))?;
+    sameTime("updated_at", "2026-11-03T10:00:00.5Z", (await Member.findOrFail(db, user.id)?).updatedAt)?;
+    let imported = time("2020-01-01T00:00:00Z")?;
+    let _ = await Member.query().filter(col("id").eq(user.id)).update(db, Member.row().updatedAt(imported))?;
+    sameTime("a set updated_at", "2020-01-01T00:00:00Z", (await Member.findOrFail(db, user.id)?).updatedAt)?;
+    let _ = await Member.query().filter(col("id").eq(user.id)).increment(db, "votes", 2)?;
+    let _ = await Member.query().filter(col("id").eq(user.id)).decrement(db, "votes", 1)?;
+    let counted = await Member.findOrFail(db, user.id)?;
+    sameNumber("votes", 1, counted.votes)?;
+    sameTime("increment's updated_at", "2026-11-03T10:00:00.5Z", counted.updatedAt)?;
+    sameMember("the other row", borrow other, borrow await Member.findOrFail(db, other.id)?)?;
+    let wrong = await Member.query().update(db, Post.row().title("Hello"));
+    let _ = expectError("another model's row", "a row of `Post` can't update a `Member`", wrong)?;
+
+    // A write to the first rows by an order writes only those.
+    let newest = await Member.query().latest("id").limit(1).update(db, Member.row().name("Newest"))?;
+    sameNumber("a limited update", 1, truncate<i64>(newest))?;
+    same("the newest", "Newest", (await Member.findOrFail(db, other.id)?).name.view())?;
+    let _ = await DB.table("fixture_members").update(db, Values.create().set("name", "Plain"))?;
+    sameTime(
+        "a table's query sets no timestamp",
+        "2026-11-03T10:00:00.5Z",
+        (await Member.findOrFail(db, user.id)?).updatedAt,
+    )?;
+    sameNumber("a limited delete", 1, truncate<i64>(await Member.query().orderBy("id").limit(1).delete(db)?))?;
+    return sameNumber("what is left", other.id, (await Member.query().sole(db)?).id);
+}
+
+async fn joinsAndReplicates(db: borrow mut Connection) -> Result<void, DbError> {
+    await freshTables(db)?;
+    let _ = await Member.create(db, member("Taylor", "taylor@laravel.com"))?;
+    var abigail = await Member.create(db, member("Abigail", "abigail@laravel.com").votes(4))?;
+    let post = await Post.create(db, Post.row().memberId(abigail.id).title("Hello"))?;
+    let posts = await Post.query()
+        .join("fixture_members", col("fixture_members.id").eq(col("fixture_posts.member_id")))
+        .filter(col("fixture_members.name").eq("Abigail"))
+        .get(db)?;
+    sameNumber("joined", 1, truncate<i64>(posts.length))?;
+    sameNumber("the post's own key", post.id, posts[0].id)?;
+    sameNumber("its member", abigail.id, posts[0].memberId)?;
+    let deleted = await Post.query()
+        .join("fixture_members", col("fixture_members.id").eq(col("fixture_posts.member_id")))
+        .filter(col("fixture_members.name").eq("Taylor"))
+        .delete(db)?;
+    sameNumber("a joined delete", 0, truncate<i64>(deleted))?;
+
+    db.travelTo(time("2026-11-04T09:00:00Z")?);
+    let copy = await Member.create(db, abigail.replicate()?.email("copy@laravel.com"))?;
+    isSo("a replica is a new row", !copy.isSame(borrow abigail))?;
+    sameNumber("a replica's votes", 4, copy.votes)?;
+    return sameTime("a replica's created_at", "2026-11-04T09:00:00Z", copy.createdAt);
+}
+
+async fn connect(url: StringView) -> Result<Connection, DbError> {
+    var config = DatabaseConfig.defaults().mapErr((e) => DbError.outOfMemory())?;
+    let settings = ConnectionConfig.create(url).mapErr((e) => DbError.outOfMemory())?;
+    config.addConnection("primary", settings).mapErr((e) => DbError.outOfMemory())?;
+    let manager = DatabaseManager.create(borrow config, ".").mapErr((e) => DbError.outOfMemory())?;
+    return await manager.connection("primary");
+}
+
+async fn runsOn(url: StringView) -> Result<void, DbError> {
+    var db = await connect(url)?;
+    await noQueries(mut db)?;
+    await creates(mut db)?;
+    await finds(mut db)?;
+    await updates(mut db)?;
+    await deletes(mut db)?;
+    await findsOrCreates(mut db)?;
+    await insertsMany(mut db)?;
+    await queryWrites(mut db)?;
+    await joinsAndReplicates(mut db)?;
+    await dropTables(mut db)?;
+    return await db.close();
+}
+
+async fn lateCreate(db: borrow mut Connection) -> Result<void, DbError> {
+    let found = await Member.firstOrCreate(db, col("email").eq("taylor@laravel.com"), Member.row().name("Late"))?;
+    isSo("the insert lost the race", !found.wasCreated)?;
+    return same("the committed row", "Winner", found.model.name.view());
+}
+
+async fn commitSoon(db: borrow mut Connection) -> Result<void, DbError> {
+    let slept = await Timer.sleep(400);
+    isSo("slept", slept.isOk())?;
+    return await db.commit();
+}
+
+/// Another connection holds an insert of the same email, which the lookup can't see, and commits it while this
+/// one's insert waits for the unique index.
+async fn firstOrCreateRace(url: StringView) -> Result<void, DbError> {
+    var here = await connect(url)?;
+    var there = await connect(url)?;
+    await freshTables(mut here)?;
+    await there.beginTransaction()?;
+    let _ = await Member.create(mut there, member("Winner", "taylor@laravel.com"))?;
+    await here.beginTransaction()?;
+    await Async.all(async () => await lateCreate(mut here), async () => await commitSoon(mut there))?;
+    let _ = await Member.create(mut here, member("After", "after@laravel.com"))?;
+    await here.commit()?;
+    let names = await Member.query().orderBy("id").pluck(mut there, "name")?;
+    same("the transaction went on", "Winner,After", joined(borrow names)?.view())?;
+    await dropTables(mut here)?;
+    await here.close()?;
+    return await there.close();
+}
+
+fn asFailure(e: DbError) -> TestFailure => TestFailure.create(e.message());
+
+@test
+fn modelsOnSqlite() -> Result<void, TestFailure> => Async.run(runsOn("sqlite::memory:")).mapErr(asFailure);
+
+@test
+fn modelsOnPostgres() -> Result<void, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let url = match (env.text("LARAVEL_TEST_POSTGRES_URL")) {
+        Some(u) => String.from(u).mapErr((e) => TestFailure.create("out of memory"))?,
+        null => {
+            Console.writeLine("skipped: LARAVEL_TEST_POSTGRES_URL is not set");
+            return Ok();
+        },
+    };
+    Async.run(runsOn(url.view())).mapErr(asFailure)?;
+    return Async.run(firstOrCreateRace(url.view())).mapErr(asFailure);
+}
