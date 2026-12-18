@@ -1,0 +1,1414 @@
+// Feature flags: Laravel for Rust's `laravel::feature`, its counterpart of Laravel Pennant. A flag is a type that
+// implements `Feature` (on or off) or `RichFeature` (a value, such as a button color), checked for a scope, such as a
+// user, or for the whole application. An application defines its flags with `withFeatures`, where Laravel for Rust
+// finds the functions `#[flag]` marks by itself. The first check for a scope resolves the flag and stores the value,
+// which later checks reuse.
+import json;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+
+/// Why a feature couldn't be checked or changed. Laravel for Rust's `laravel::Error` from the feature functions.
+public struct FeatureError {
+    text: String;
+    code: u16;
+
+    /// A failure a request answers with 500.
+    public fn create(reason: StringView) -> FeatureError => FeatureError.withStatus(500, reason);
+
+    /// A failure a request answers with `status`: Laravel for Rust's `abort_with(status, ..)`.
+    public fn withStatus(status: u16, reason: StringView) -> FeatureError =>
+        FeatureError { text: String.from(reason).ok() ?? String.create(), code: status };
+
+    fn outOfMemory() -> FeatureError => FeatureError.create("out of memory");
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// The status a request answers with.
+    public fn status(borrow this) -> u16 => this.code;
+
+    /// The error a handler returns for it: `features.active(NewApi {}, user).mapErr((e) => e.httpError())?`.
+    public fn httpError(borrow this) -> HandlerError => statusError(this.code);
+}
+
+fn featureMemory(e: AllocError) -> FeatureError => FeatureError.outOfMemory();
+
+fn featureDatabase(e: DbError) -> FeatureError => FeatureError.create(e.message());
+
+/// A failure whose text was formatted.
+fn featureFailure(text: Result<String, AllocError>) -> FeatureError => featureFailureWith(500, text);
+
+fn featureFailureWith(status: u16, text: Result<String, AllocError>) -> FeatureError => match (text) {
+    Ok(t) => FeatureError { text: t, code: status },
+    Err(_) => FeatureError.outOfMemory(),
+};
+
+// ---- Scopes
+
+/// A type that features are checked for, such as a user or a team: Laravel for Rust's `HasFeatures`. Its key names
+/// the scope in the store, as `ScopeKey.of("User", 1)` does: `User|1`.
+public interface HasFeatures {
+    fn featureKey(borrow this) -> Result<String, AllocError>;
+}
+
+/// A scope's key in the store: Laravel for Rust's `ScopeKey`.
+public struct ScopeKey {
+    /// `kind|id`: `ScopeKey.of("Team", 3)` is `Team|3`. Laravel for Rust keys a user as its type's name and ID.
+    public fn of(kind: StringView, id: u64) -> Result<String, AllocError> => String.format($"{kind}|{id}");
+
+    /// `kind|id` for an ID that isn't a number.
+    public fn named(kind: StringView, id: StringView) -> Result<String, AllocError> => String.format($"{kind}|{id}");
+}
+
+/// The scope of an application-wide feature, which has one value for everyone: Laravel for Rust's `Global`. Check one
+/// with a null scope: `features.active(MaintenanceBanner {}, null)`.
+public struct Global {}
+
+impl HasFeatures for Global {
+    fn featureKey(borrow this) -> Result<String, AllocError> => String.from(GLOBAL_KEY);
+}
+
+static GLOBAL: Global = Global {};
+
+/// The key of the application's one scope.
+const GLOBAL_KEY: StringView = "__laravel_global";
+
+/// The key of a guest: a null scope of a feature that isn't application-wide.
+const GUEST_KEY: StringView = "__laravel_null";
+
+/// A scope whose type is erased, so that a flag's definition can take it: its type, and the scope itself, or null for
+/// a guest.
+struct ScopeRef<region r> {
+    id: TypeId;
+    kind: StringView<static>;
+    value: (borrow(r) dyn Any)?;
+
+    /// `scope`, or the application's one scope when `S` is `Global` and `scope` is null.
+    fn of<S: HasFeatures + Any>(scope: (borrow(r) S)?) -> ScopeRef {
+        match (scope) {
+            Some(s) => {
+                let any: borrow(r) dyn Any = s;
+                return ScopeRef { id: typeId<S>(), kind: typeName<S>(), value: Some(any) };
+            }
+            null => {
+                if (typeId<S>() == typeId<Global>()) {
+                    let any: borrow(r) dyn Any = borrow GLOBAL;
+                    return ScopeRef { id: typeId<S>(), kind: typeName<S>(), value: Some(any) };
+                }
+                return ScopeRef { id: typeId<S>(), kind: typeName<S>(), value: null };
+            }
+        }
+    }
+
+    fn copy(borrow this) -> ScopeRef => ScopeRef { id: this.id, kind: this.kind, value: this.value };
+
+    /// Whether the scope is a guest.
+    fn isGuest(borrow this) -> bool => this.value.isNull();
+
+    /// The scope as an `S`; null for a guest, or when the scope isn't an `S`.
+    ///
+    /// Safety: `id` is the type of the value `of` was given, so the value is an `S` when `id` is `S`'s.
+    fn read<S: Any>(borrow this) -> (borrow(r) S)? {
+        if (this.id != typeId<S>()) {
+            return null;
+        }
+        let any = this.value ?? { return null; };
+        return Some(unsafe { Ptr.toBorrow(any as *void as *S) });
+    }
+}
+
+/// The store key of `scope`: its own, or a guest's.
+fn featureKeyOf<S: HasFeatures + Any>(scope: (borrow S)?) -> Result<String, AllocError> {
+    match (scope) {
+        Some(s) => { return s.featureKey(); }
+        null => {
+            if (typeId<S>() == typeId<Global>()) {
+                return String.from(GLOBAL_KEY);
+            }
+            return String.from(GUEST_KEY);
+        }
+    }
+}
+
+// ---- Flags
+
+/// What every flag has: its stored name, and whether it runs for guests. Laravel for Rust's `Feature::NAME` and the
+/// scope its function borrows. Implement `Feature` or `RichFeature` along with it.
+public interface Flag<S: HasFeatures> {
+    /// The stored name: `new_api`.
+    @effects() fn name() -> StringView;
+
+    /// Whether the flag resolves for a guest, a null scope: Laravel for Rust's function that takes `Option<&User>`. A
+    /// flag that doesn't is inactive for guests, and can't be changed for one. An application-wide flag's scope is
+    /// never a guest.
+    @effects() fn forGuests() -> bool => false;
+}
+
+/// A flag that is on or off: Laravel for Rust's `#[flag] fn new_api(user: &User) -> bool`. `resolve` decides its
+/// value for a scope the first time it's checked, and the store keeps that value.
+///
+/// ```
+/// struct NewApi {}
+///
+/// impl Flag<User> for NewApi {
+///     @effects() fn name() -> StringView => "new_api";
+/// }
+///
+/// impl Feature<User> for NewApi {
+///     async fn resolve(borrow this, user: (borrow User)?, app: borrow AppState) -> Result<bool, FeatureError> =>
+///         Ok((user ?? { return Ok(false); }).isAdmin);
+/// }
+/// ```
+public interface Feature<S: HasFeatures>: Flag<S> {
+    /// The value for `scope`, which is null for a guest when `forGuests` is true.
+    async fn resolve(borrow this, scope: (borrow S)?, app: borrow AppState) -> Result<bool, FeatureError>;
+
+    /// A value that overrides the stored one, checked first each time: Laravel for Rust's `#[flag(before = ..)]`.
+    /// Null falls through to the stored value.
+    fn before(borrow this, scope: (borrow S)?, app: borrow AppState) -> bool? => null;
+}
+
+/// What a rich flag's `before` hook decides: Laravel for Rust's `Option<Option<T>>`.
+public enum FeatureBefore<V> {
+    /// Use the stored value.
+    Stored,
+    /// The flag is inactive.
+    Inactive,
+    /// The flag has this value.
+    Value(V),
+}
+
+/// A flag with a value, such as a button color or an upload limit: Laravel for Rust's `#[flag] fn purchase_button(user:
+/// &User) -> Option<Color>`. Null is inactive; the store keeps a value as its JSON, which mustn't be `false`.
+public interface RichFeature<S: HasFeatures, V>: Flag<S> {
+    /// The value for `scope`, or null for inactive.
+    async fn resolve(borrow this, scope: (borrow S)?, app: borrow AppState) -> Result<V?, FeatureError>;
+
+    /// A value that overrides the stored one, checked first each time: Laravel for Rust's `#[flag(before = ..)]`.
+    fn before(borrow this, scope: (borrow S)?, app: borrow AppState) -> FeatureBefore<V> => FeatureBefore<V>.Stored;
+}
+
+/// The JSON text of an on or off value.
+fn boolText(on: bool) -> Result<String, FeatureError> => String.from(if (on) "true" else "false").mapErr(featureMemory);
+
+/// Whether `text` is JSON `false`, which is inactive.
+fn isInactiveText(text: StringView) -> bool {
+    match (Json.parse(text.bytes())) {
+        Ok(json) => { return json.asBool() == Some(false); }
+        Err(_) => { return false; }
+    }
+}
+
+/// The JSON text of a rich value, which mustn't be `false`.
+fn richText<V: ToJson>(value: borrow V) -> Result<String, FeatureError> {
+    let bytes = Json.encode(value).mapErr((e) => FeatureError.create(e.message()))?;
+    let text = StringView.fromUtf8(bytes.view()) ?? "null";
+    if (isInactiveText(text)) {
+        return Err(FeatureError.create("a rich feature value can't serialize to `false`, which is stored as inactive"));
+    }
+    return String.from(text).mapErr(featureMemory);
+}
+
+/// A defined flag, with its types erased: Laravel for Rust's hidden `Feature` methods.
+interface ErasedFeature {
+    /// The `before` hook's value, as JSON text; null to use the stored one.
+    async fn before(borrow this, scope: ScopeRef, app: borrow AppState) -> Result<String?, FeatureError>;
+
+    /// The resolved value, as JSON text.
+    async fn resolve(borrow this, scope: ScopeRef, app: borrow AppState) -> Result<String, FeatureError>;
+
+    /// Whether a stored value decodes as the flag's value; one that doesn't resolves again.
+    async fn fits(borrow this, stored: StringView) -> bool;
+
+    /// The JSON text of `value`, written by name, which must fit the flag's value exactly; a 422 error when it
+    /// doesn't.
+    async fn accepts(borrow this, name: StringView, value: borrow JsonValue) -> Result<String, FeatureError>;
+}
+
+struct OnOffFlag<S, F> {
+    flag: F;
+}
+
+impl<S: HasFeatures + Any, F: Feature<S>> ErasedFeature for OnOffFlag<S, F> {
+    async fn before(borrow this, scope: ScopeRef, app: borrow AppState) -> Result<String?, FeatureError> {
+        match (this.flag.before(scope.read<S>(), app)) {
+            Some(on) => { return Ok(Some(boolText(on)?)); }
+            null => { return Ok(null); }
+        }
+    }
+
+    async fn resolve(borrow this, scope: ScopeRef, app: borrow AppState) -> Result<String, FeatureError> =>
+        boolText(await this.flag.resolve(scope.read<S>(), app)?);
+
+    async fn fits(borrow this, stored: StringView) -> bool => Json.parse(stored.bytes()).isOk();
+
+    async fn accepts(borrow this, name: StringView, value: borrow JsonValue) -> Result<String, FeatureError> {
+        match (value.asBool()) {
+            Some(on) => { return boolText(on); }
+            null => {
+                let found = value.kind().name();
+                return Err(featureFailureWith(
+                    422,
+                    String.format($"The value doesn't fit the `{name}` flag: expected a boolean, found {found}"),
+                ));
+            }
+        }
+    }
+}
+
+struct ValueFlag<S, V, F> {
+    flag: F;
+}
+
+impl<S: HasFeatures + Any, V: ToJson + FromJson, F: RichFeature<S, V>> ErasedFeature for ValueFlag<S, V, F> {
+    async fn before(borrow this, scope: ScopeRef, app: borrow AppState) -> Result<String?, FeatureError> {
+        match (this.flag.before(scope.read<S>(), app)) {
+            FeatureBefore.Stored => { return Ok(null); }
+            FeatureBefore.Inactive => { return Ok(Some(boolText(false)?)); }
+            FeatureBefore.Value(v) => { return Ok(Some(richText(borrow v)?)); }
+        }
+    }
+
+    async fn resolve(borrow this, scope: ScopeRef, app: borrow AppState) -> Result<String, FeatureError> {
+        match (await this.flag.resolve(scope.read<S>(), app)?) {
+            Some(v) => { return richText(borrow v); }
+            null => { return boolText(false); }
+        }
+    }
+
+    async fn fits(borrow this, stored: StringView) -> bool {
+        let json = Json.parse(stored.bytes()).ok() ?? { return false; };
+        if (json.asBool() == Some(false)) {
+            return true;
+        }
+        return V.fromJson(borrow json).isOk();
+    }
+
+    async fn accepts(borrow this, name: StringView, value: borrow JsonValue) -> Result<String, FeatureError> {
+        match (V.fromJson(value)) {
+            Ok(v) => { return richText(borrow v); }
+            Err(e) => {
+                let why = e.message().mapErr(featureMemory)?;
+                let reason = why.view();
+                return Err(
+                    featureFailureWith(422, String.format($"The value doesn't fit the `{name}` flag: {reason}")),
+                );
+            }
+        }
+    }
+}
+
+/// A flag `withFeatures` defined.
+struct FeatureDefinition {
+    name: String;
+    typeName: String;
+    scope: TypeId;
+    scopeName: String;
+    rich: bool;
+    guests: bool;
+    flag: Box<dyn ErasedFeature + Send + Share>;
+}
+
+/// The application's flags, which `ApplicationBuilder.withFeatures` defines: `.withFeatures((features) => {
+/// features.define(NewApi {}); features.defineRich(PurchaseButton {}); })`. Laravel for Rust collects the functions
+/// `#[flag]` marks by itself. Two flags of one name are reported when the application runs.
+public struct FeatureRegistry {
+    list: Vector<FeatureDefinition>;
+    failed: bool;
+
+    fn create() -> FeatureRegistry => FeatureRegistry { list: Vector<FeatureDefinition>.create(), failed: false };
+
+    /// Defines the on-or-off flag `flag`.
+    public fn define<S: HasFeatures + Any, F: Feature<S> + Send + Share>(borrow mut this, flag: F) {
+        match (Box.create(OnOffFlag<S, F> { flag: flag })) {
+            Ok(b) => {
+                let erased: Box<dyn ErasedFeature + Send + Share> = b;
+                if (this.adding(F.name(), typeName<F>(), typeId<S>(), typeName<S>(), false, F.forGuests(), erased)
+                    .isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    /// Defines the flag `flag`, which has a value.
+    public fn defineRich<S: HasFeatures + Any, V: ToJson + FromJson + Send + Share, F: RichFeature<S, V> + Send + Share>(
+        borrow mut this,
+        flag: F,
+    ) {
+        match (Box.create(ValueFlag<S, V, F> { flag: flag })) {
+            Ok(b) => {
+                let erased: Box<dyn ErasedFeature + Send + Share> = b;
+                if (this.adding(F.name(), typeName<F>(), typeId<S>(), typeName<S>(), true, F.forGuests(), erased)
+                    .isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    fn adding(
+        borrow mut this,
+        name: StringView,
+        typeName: StringView,
+        scope: TypeId,
+        scopeName: StringView,
+        rich: bool,
+        guests: bool,
+        flag: Box<dyn ErasedFeature + Send + Share>,
+    ) -> Result<void, AllocError> {
+        this.list.push(FeatureDefinition {
+            name: String.from(name)?,
+            typeName: String.from(typeName)?,
+            scope: scope,
+            scopeName: String.from(scopeName)?,
+            rich: rich,
+            guests: guests,
+            flag: flag,
+        })?;
+        return Ok();
+    }
+
+    /// The number of flags.
+    public fn count(borrow this) -> usize => this.list.length;
+
+    /// Two flags defined under one name, which keeps the application from starting: Laravel for Rust's
+    /// `duplicate_names`.
+    fn problem(borrow this) -> Result<String?, AllocError> {
+        for (i in 0..this.list.length) {
+            for (j in i + 1..this.list.length) {
+                if (this.list[i].name.view() == this.list[j].name.view()) {
+                    let first = this.list[i].typeName.view();
+                    let second = this.list[j].typeName.view();
+                    let name = this.list[i].name.view();
+                    return Ok(Some(String.format(
+                        $"the features `{first}` and `{second}` are all named `{name}`: give each its own `name()`",
+                    )?));
+                }
+            }
+        }
+        return Ok(null);
+    }
+}
+
+// ---- Fakes
+
+/// What a test decides a flag's value with, its types erased.
+interface ErasedRule {
+    async fn decide(borrow this, scope: ScopeRef) -> Result<String, FeatureError>;
+}
+
+struct OnOffRule<S> {
+    rule: @effects(alloc) fn((borrow S)?) -> bool;
+}
+
+impl<S: HasFeatures + Any> ErasedRule for OnOffRule<S> {
+    async fn decide(borrow this, scope: ScopeRef) -> Result<String, FeatureError> =>
+        boolText(this.rule(scope.read<S>()));
+}
+
+struct ValueRule<S, V> {
+    rule: @effects(alloc) fn((borrow S)?) -> V?;
+}
+
+impl<S: HasFeatures + Any, V: ToJson> ErasedRule for ValueRule<S, V> {
+    async fn decide(borrow this, scope: ScopeRef) -> Result<String, FeatureError> {
+        match (this.rule(scope.read<S>())) {
+            Some(v) => { return richText(borrow v); }
+            null => { return boolText(false); }
+        }
+    }
+}
+
+/// A flag's value while a test fakes it: Laravel for Rust's `feature::fake` and `fake_using`.
+struct FeatureFake {
+    name: String;
+    value: String?;
+    rule: Box<dyn ErasedRule + Send + Share>?;
+}
+
+// ---- The manager
+
+/// The application's flags and their store, made once: Laravel for Rust's `feature::Store` and its registry.
+struct FeatureManager {
+    definitions: Vector<FeatureDefinition>;
+    store: Box<dyn FeatureStore + Send + Share>;
+    storeName: String;
+    /// Whether the store keeps its values in this process.
+    local: bool;
+    /// Why the application can't start: two flags of one name, or a store that isn't registered.
+    problem: String?;
+    fakes: Mutex<Vector<Arc<FeatureFake>>>;
+
+    fn create(
+        config: borrow Config,
+        basePath: StringView,
+        registry: FeatureRegistry,
+        registered: Vector<NamedFeatureStore>,
+        clock: Arc<AppClock>,
+    ) -> Result<FeatureManager, AllocError> {
+        let duplicate = registry.problem()?;
+        let settings = borrow config.features;
+        var store: Box<dyn FeatureStore + Send + Share>? = null;
+        var local = false;
+        var problem: String? = null;
+        let wanted = settings.store.driver();
+        var leftover = registered;
+        for (r in leftover.drain()) {
+            if (store.isNull() && r.name.view() == wanted) {
+                store = Some(r.store);
+            }
+        }
+        if (store.isNull()) {
+            match (borrow settings.store) {
+                FeatureStoreKind.Memory => {
+                    let memory: Box<dyn FeatureStore + Send + Share> = Box.create(MemoryFeatureStore.create()?)?;
+                    store = Some(memory);
+                    local = true;
+                }
+                FeatureStoreKind.Database => {
+                    let table = settings.table.view();
+                    if (!isIdentifierPath(table)) {
+                        problem = Some(String.format(
+                            $"the feature table `{table}` must be letters, digits and underscores, optionally schema-qualified",
+                        )?);
+                    } else {
+                        let database: Box<dyn FeatureStore + Send + Share> = Box.create(DatabaseFeatureStore {
+                            database: DatabaseManager.create(borrow config.database, basePath)?,
+                            connection: copiedText(borrow settings.connection)?,
+                            table: String.from(table)?,
+                            clock: clock,
+                        })?;
+                        store = Some(database);
+                    }
+                }
+                FeatureStoreKind.Custom(name) => {
+                    let n = name.view();
+                    if (n == "array") {
+                        problem = Some(String.format(
+                            $"the application's feature store is invalid: the feature store `{n}` isn't registered: the in-memory store is `memory`",
+                        )?);
+                    } else {
+                        problem = Some(String.format(
+                            $"the application's feature store is invalid: the feature store `{n}` isn't registered",
+                        )?);
+                    }
+                }
+            }
+        }
+        let kept = match (store) {
+            Some(s) => s,
+            null => {
+                let reason = match (borrow problem) {
+                    Some(p) => String.from(p.view())?,
+                    null => String.from("the feature store isn't usable")?,
+                };
+                let unusable: Box<dyn FeatureStore + Send + Share> = Box.create(
+                    UnusableFeatureStore { reason: reason },
+                )?;
+                unusable
+            },
+        };
+        return Ok(FeatureManager {
+            definitions: registry.list,
+            store: kept,
+            storeName: String.from(wanted)?,
+            local: local,
+            problem: duplicate ?? problem,
+            fakes: Mutex<Vector<Arc<FeatureFake>>>.create(Vector<Arc<FeatureFake>>.create())?,
+        });
+    }
+
+    fn find(borrow this, name: StringView) -> borrow(this) FeatureDefinition? {
+        for (i in 0..this.definitions.length) {
+            if (this.definitions[i].name.view() == name) {
+                return Some(borrow this.definitions[i]);
+            }
+        }
+        return null;
+    }
+
+    fn fake(borrow this, name: StringView) -> Arc<FeatureFake>? {
+        var guard = locked(borrow this.fakes);
+        let fakes = guard.data();
+        var i = fakes.length;
+        while (i > 0) {
+            i -= 1;
+            if (fakes[i].get().name.view() == name) {
+                return Some(fakes[i].clone());
+            }
+        }
+        return null;
+    }
+
+    fn addFake(borrow this, fake: FeatureFake) -> Result<void, AllocError> {
+        let shared = Arc<FeatureFake>.create(fake)?;
+        var guard = locked(borrow this.fakes);
+        guard.data().push(shared)?;
+        return Ok();
+    }
+}
+
+/// A store `ApplicationBuilder.withFeatureStore` registered.
+struct NamedFeatureStore {
+    name: String;
+    store: Box<dyn FeatureStore + Send + Share>;
+}
+
+/// The store of an application that can't start, whose every operation fails with the reason.
+struct UnusableFeatureStore {
+    reason: String;
+
+    fn failure(borrow this) -> FeatureError => FeatureError.create(this.reason.view());
+}
+
+impl FeatureStore for UnusableFeatureStore {
+    async fn getMany(
+        borrow this,
+        features: Slice<StringView>,
+        scopes: Slice<StringView>,
+    ) -> Result<Vector<StoredFeature>, FeatureError> => Err(this.failure());
+
+    async fn add(
+        borrow this,
+        feature: StringView,
+        scope: StringView,
+        value: StringView,
+    ) -> Result<String?, FeatureError> => Err(this.failure());
+
+    async fn set(
+        borrow this,
+        feature: StringView,
+        scope: StringView,
+        value: StringView,
+    ) -> Result<void, FeatureError> =>
+        Err(this.failure());
+
+    async fn updateAll(borrow this, feature: StringView, value: StringView) -> Result<void, FeatureError> =>
+        Err(this.failure());
+
+    async fn forget(borrow this, feature: StringView, scope: StringView) -> Result<void, FeatureError> =>
+        Err(this.failure());
+
+    async fn purge(borrow this, features: Slice<StringView>) -> Result<void, FeatureError> => Err(this.failure());
+
+    async fn storedNames(borrow this) -> Result<Vector<String>, FeatureError> => Err(this.failure());
+}
+
+// ---- The memo
+
+/// The values a request has already read, so that it checks each feature for a scope once: Laravel for Rust's
+/// per-scope memo.
+struct FeatureMemo {
+    entries: Mutex<Vector<StoredFeature>>;
+
+    fn create() -> Result<FeatureMemo, AllocError> =>
+        Ok(FeatureMemo { entries: Mutex<Vector<StoredFeature>>.create(Vector<StoredFeature>.create())? });
+
+    fn get(borrow this, name: StringView, scope: StringView) -> Result<String?, AllocError> {
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        match (findRow(entries, name, scope)) {
+            Some(i) => { return Ok(Some(String.from(entries[i].value.view())?)); }
+            null => { return Ok(null); }
+        }
+    }
+
+    /// Keeps `value` unless the memo has one for the pair, and returns the one it keeps.
+    fn remember(borrow this, name: StringView, scope: StringView, value: String) -> Result<String, AllocError> {
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        match (findRow(entries, name, scope)) {
+            Some(i) => { return String.from(entries[i].value.view()); }
+            null => {}
+        }
+        entries.push(storedFeature(name, scope, value.view())?)?;
+        return Ok(value);
+    }
+
+    fn put(borrow this, name: StringView, scope: StringView, value: StringView) -> Result<void, AllocError> {
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        match (findRow(entries, name, scope)) {
+            Some(i) => { entries[i].value = String.from(value)?; }
+            null => { entries.push(storedFeature(name, scope, value)?)?; }
+        }
+        return Ok();
+    }
+
+    fn forget(borrow this, name: StringView, scope: StringView) {
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        match (findRow(entries, name, scope)) {
+            Some(i) => { let _ = entries.remove(i); }
+            null => {}
+        }
+    }
+
+    fn forgetFeature(borrow this, name: StringView) {
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        var i: usize = 0;
+        while (i < entries.length) {
+            if (entries[i].name.view() == name) {
+                let _ = entries.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+// ---- Checking and changing
+
+fn undefinedFeature(name: StringView) -> FeatureError =>
+    featureFailure(String.format($"the `{name}` feature isn't defined: define it in `withFeatures`"));
+
+fn unknownFlag(name: StringView) -> FeatureError => featureFailureWith(404, String.format($"unknown flag `{name}`"));
+
+/// The application's features, for one request or one test: `ctx.state().features()`. Laravel for Rust's
+/// `feature::active::<F>(&scope)` and the other functions, and `scope.features()`. A request's checks share what they
+/// read, so a feature is checked once per scope.
+public struct Features<region r> {
+    state: borrow(r) AppState;
+    memo: Arc<FeatureMemo>?;
+
+    fn manager(borrow this) -> borrow(r) FeatureManager => this.state.flags.get();
+
+    fn store(borrow this) -> borrow(r) Box<dyn FeatureStore + Send + Share> => borrow this.manager().store;
+
+    /// Whether `flag` is active for `scope`: `await features.active(NewApi {}, borrow user)?`. A null scope is a
+    /// guest, or the application for an application-wide flag. Laravel for Rust's `feature::active`.
+    public async fn active<S: HasFeatures + Any, F: Flag<S>>(
+        borrow this,
+        flag: F,
+        scope: (borrow S)?,
+    ) -> Result<bool, FeatureError> {
+        let key = featureKeyOf(scope).mapErr(featureMemory)?;
+        let value = await this.check(F.name(), ScopeRef.of(scope), key.view())?;
+        return Ok(!isInactiveText(value.view()));
+    }
+
+    /// Whether `flag` is inactive for `scope`: Laravel for Rust's `feature::inactive`.
+    public async fn inactive<S: HasFeatures + Any, F: Flag<S>>(
+        borrow this,
+        flag: F,
+        scope: (borrow S)?,
+    ) -> Result<bool, FeatureError> => Ok(!await this.active(flag, scope)?);
+
+    /// The value of the rich `flag` for `scope`; null when it's inactive. Laravel for Rust's `feature::value`.
+    public async fn value<S: HasFeatures + Any, V: ToJson + FromJson, F: RichFeature<S, V>>(
+        borrow this,
+        flag: F,
+        scope: (borrow S)?,
+    ) -> Result<V?, FeatureError> {
+        let key = featureKeyOf(scope).mapErr(featureMemory)?;
+        let text = await this.check(F.name(), ScopeRef.of(scope), key.view())?;
+        let json = Json.parse(text.view().bytes()).mapErr((e) => FeatureError.create(e.message()))?;
+        if (json.asBool() == Some(false)) {
+            return Ok(null);
+        }
+        let name = F.name();
+        match (V.fromJson(borrow json)) {
+            Ok(v) => { return Ok(Some(v)); }
+            Err(e) => {
+                let why = e.message().mapErr(featureMemory)?;
+                let reason = why.view();
+                return Err(featureFailure(String.format($"the `{name}` feature's value doesn't decode: {reason}")));
+            }
+        }
+    }
+
+    /// Turns `flag` on for `scope`: Laravel for Rust's `feature::activate`.
+    public async fn activate<S: HasFeatures + Any, F: Feature<S>>(
+        borrow this,
+        flag: F,
+        scope: (borrow S)?,
+    ) -> Result<void, FeatureError> {
+        let value = boolText(true)?;
+        return await this.write(F.name(), ScopeRef.of(scope), scope, value);
+    }
+
+    /// Gives the rich `flag` the value `value` for `scope`: Laravel for Rust's `feature::activate_with`.
+    public async fn activateWith<S: HasFeatures + Any, V: ToJson + FromJson, F: RichFeature<S, V>>(
+        borrow this,
+        flag: F,
+        scope: (borrow S)?,
+        value: V,
+    ) -> Result<void, FeatureError> {
+        let text = richText(borrow value)?;
+        return await this.write(F.name(), ScopeRef.of(scope), scope, text);
+    }
+
+    /// Turns `flag` off for `scope`: Laravel for Rust's `feature::deactivate`.
+    public async fn deactivate<S: HasFeatures + Any, F: Flag<S>>(
+        borrow this,
+        flag: F,
+        scope: (borrow S)?,
+    ) -> Result<void, FeatureError> {
+        let value = boolText(false)?;
+        return await this.write(F.name(), ScopeRef.of(scope), scope, value);
+    }
+
+    /// Deletes the stored value of `flag` for `scope`, so the next check resolves it again: Laravel for Rust's
+    /// `feature::forget`.
+    public async fn forget<S: HasFeatures + Any, F: Flag<S>>(
+        borrow this,
+        flag: F,
+        scope: (borrow S)?,
+    ) -> Result<void, FeatureError> {
+        let name = F.name();
+        let key = featureKeyOf(scope).mapErr(featureMemory)?;
+        this.refuseGuest(name, ScopeRef.of(scope))?;
+        await this.store().forget(name, key.view())?;
+        match (borrow this.memo) {
+            Some(m) => { m.get().forget(name, key.view()); }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// Resolves and stores `flag` for each of `scopes` in one read of the store, so that later checks need none:
+    /// Laravel for Rust's `feature::load`. A scope that repeats resolves once.
+    public async fn load<S: HasFeatures + Any, F: Flag<S>>(
+        borrow this,
+        flag: F,
+        scopes: Slice<S>,
+    ) -> Result<void, FeatureError> {
+        let name = F.name();
+        let definition = this.manager().find(name) ?? { return Err(undefinedFeature(name)); };
+        var keys = Vector<String>.create();
+        var pending = Vector<usize>.create();
+        for (i in 0..scopes.length) {
+            let key = scopes[i].featureKey().mapErr(featureMemory)?;
+            var seen = false;
+            for (k in 0..keys.length) {
+                if (keys[k].view() == key.view()) {
+                    seen = true;
+                }
+            }
+            if (seen) {
+                continue;
+            }
+            let decided = await this.decided(definition, ScopeRef.of(Some(borrow scopes[i])), key.view())?;
+            keys.push(key).mapErr(featureMemory)?;
+            if (decided.isNull()) {
+                pending.push(i).mapErr(featureMemory)?;
+            }
+        }
+        if (pending.length == 0) {
+            return Ok();
+        }
+        var asked = Vector<String>.create();
+        for (p in 0..pending.length) {
+            asked.push(scopes[pending[p]].featureKey().mapErr(featureMemory)?).mapErr(featureMemory)?;
+        }
+        var views = Vector<StringView>.create();
+        for (k in 0..asked.length) {
+            views.push(asked[k].view()).mapErr(featureMemory)?;
+        }
+        var stored = await this.store().getMany([name][..], views.view())?;
+        for (p in 0..pending.length) {
+            let earlier = takeStored(mut stored, name, asked[p].view());
+            let _ = await this.settle(
+                definition,
+                ScopeRef.of(Some(borrow scopes[pending[p]])),
+                asked[p].view(),
+                earlier,
+            )?;
+        }
+        return Ok();
+    }
+
+    /// Every flag of `S` and its value for `scope`, by name: `true`/`false`, or a rich flag's value. The store's
+    /// flags for the scope (`FeatureStore.definedFor`) are included. Laravel for Rust's `feature::all`.
+    public async fn all<S: HasFeatures + Any>(borrow this, scope: (borrow S)?) -> Result<JsonObject, FeatureError> {
+        let key = featureKeyOf(scope).mapErr(featureMemory)?;
+        let manager = this.manager();
+        var names = Vector<StringView>.create();
+        for (i in 0..manager.definitions.length) {
+            if (manager.definitions[i].scope == typeId<S>()) {
+                names.push(manager.definitions[i].name.view()).mapErr(featureMemory)?;
+            }
+        }
+        var values = Vector<StoredFeature>.create();
+        var misses = Vector<StringView>.create();
+        for (i in 0..names.length) {
+            let definition = manager.find(names[i]) ?? { continue; };
+            match (await this.decided(definition, ScopeRef.of(scope), key.view())?) {
+                Some(v) => {
+                    values.push(storedFeature(names[i], key.view(), v.view()).mapErr(featureMemory)?)
+                        .mapErr(featureMemory)?;
+                }
+                null => { misses.push(names[i]).mapErr(featureMemory)?; }
+            }
+        }
+        if (misses.length > 0) {
+            var stored = await this.store().getMany(misses.view(), [key.view()][..])?;
+            for (i in 0..misses.length) {
+                let definition = manager.find(misses[i]) ?? { continue; };
+                let earlier = takeStored(mut stored, misses[i], key.view());
+                let v = await this.settle(definition, ScopeRef.of(scope), key.view(), earlier)?;
+                values.push(
+                    storedFeature(misses[i], key.view(), v.view()).mapErr(featureMemory)?,
+                ).mapErr(featureMemory)?;
+            }
+        }
+        let external = await this.externalNames(key.view())?;
+        if (external.length > 0) {
+            var asked = Vector<StringView>.create();
+            for (i in 0..external.length) {
+                asked.push(external[i].view()).mapErr(featureMemory)?;
+            }
+            var stored = await this.store().getMany(asked.view(), [key.view()][..])?;
+            for (i in 0..external.length) {
+                let value = match (takeStored(mut stored, external[i].view(), key.view())) {
+                    Some(v) => v,
+                    null => boolText(false)?,
+                };
+                values.push(storedFeature(external[i].view(), key.view(), value.view()).mapErr(featureMemory)?)
+                    .mapErr(featureMemory)?;
+            }
+        }
+        var order = Vector<usize>.create();
+        for (i in 0..values.length) {
+            order.push(i).mapErr(featureMemory)?;
+        }
+        order.sortStableBy((a, b) => values[*a].name.view().compare(values[*b].name.view()));
+        var object = JsonObject.create();
+        for (i in 0..order.length) {
+            let entry = borrow values[order[i]];
+            let json = Json.parse(entry.value.view().bytes()).mapErr((e) => FeatureError.create(e.message()))?;
+            let _ = object.insert(entry.name.view(), json).mapErr(featureMemory)?;
+        }
+        return Ok(object);
+    }
+
+    /// The names of the flags the application defines, in order: Laravel for Rust's `AnyFlag::defined`.
+    public fn defined(borrow this) -> Result<Vector<String>, AllocError> {
+        let manager = this.manager();
+        var names = Vector<String>.create();
+        for (i in 0..manager.definitions.length) {
+            names.push(String.from(manager.definitions[i].name.view())?)?;
+        }
+        names.sortStableBy((a, b) => a.view().compare(b.view()));
+        return Ok(names);
+    }
+
+    /// Whether the application defines a flag named `name`: Laravel for Rust's `AnyFlag::find(name).is_some()`.
+    public fn isDefined(borrow this, name: StringView) -> bool => this.manager().find(name).isSome();
+
+    /// The defined flag whose name differs from `name` only by `-` and `_`, if there is one: Laravel for Rust's
+    /// `AnyFlag::similar`.
+    public fn similar(borrow this, name: StringView) -> Result<String?, AllocError> =>
+        similarFeature(this.manager(), name);
+
+    /// Changes the flags for every scope at once: `await features.forEveryone().activate(NewApi {})?`. Laravel for
+    /// Rust's `feature::everyone()`.
+    public fn forEveryone(borrow this) -> AllScopes =>
+        AllScopes { state: this.state, memo: cloneMemo(borrow this.memo) };
+
+    // ---- By name
+
+    /// Whether the flag `name` is active for `scope`, where `name` comes from a request or a command: Laravel for Rust's
+    /// `AnyFlag::active`. A flag the store defines for the scope is included. Fails with 404 for an unknown flag, and
+    /// when the flag's scope isn't `S`.
+    public async fn activeNamed<S: HasFeatures + Any>(
+        borrow this,
+        name: StringView,
+        scope: (borrow S)?,
+    ) -> Result<bool, FeatureError> {
+        let value = await this.readNamed(name, scope)?;
+        return Ok(!isInactiveText(value.view()));
+    }
+
+    /// The value of the flag `name` for `scope`, as JSON: `false` when it's inactive. Laravel for Rust's
+    /// `AnyFlag::value`.
+    public async fn valueNamed<S: HasFeatures + Any>(
+        borrow this,
+        name: StringView,
+        scope: (borrow S)?,
+    ) -> Result<JsonValue, FeatureError> {
+        let value = await this.readNamed(name, scope)?;
+        return Json.parse(value.view().bytes()).mapErr((e) => FeatureError.create(e.message()));
+    }
+
+    /// Turns the flag `name` on for `scope`: Laravel for Rust's `AnyFlag::activate`. A rich flag takes a value
+    /// instead, with `activateNamedWith`.
+    public async fn activateNamed<S: HasFeatures + Any>(
+        borrow this,
+        name: StringView,
+        scope: (borrow S)?,
+    ) -> Result<void, FeatureError> {
+        match (this.namedDefinition<S>(name)?) {
+            Some(definition) => {
+                if (definition.rich) {
+                    return Err(featureFailure(String.format(
+                        $"the `{name}` flag has a rich value, so it activates with `activateNamedWith`",
+                    )));
+                }
+            }
+            null => { await this.refuseUnknown<S>(name, scope)?; }
+        }
+        let value = boolText(true)?;
+        return await this.write(name, ScopeRef.of(scope), scope, value);
+    }
+
+    /// Gives the flag `name` the value `value` for `scope`, which must fit the flag's value: Laravel for Rust's
+    /// `AnyFlag::activate_with`. `false` and a value that doesn't fit fail with 422.
+    public async fn activateNamedWith<S: HasFeatures + Any>(
+        borrow this,
+        name: StringView,
+        scope: (borrow S)?,
+        value: borrow JsonValue,
+    ) -> Result<void, FeatureError> {
+        if (value.asBool() == Some(false)) {
+            return Err(featureFailureWith(
+                422,
+                String.format($"The `{name}` flag's value can't be `false`. Deactivate it instead."),
+            ));
+        }
+        let text = match (this.namedDefinition<S>(name)?) {
+            Some(definition) => await definition.flag.accepts(name, value)?,
+            null => {
+                await this.refuseUnknown<S>(name, scope)?;
+                featureJsonText(value)?
+            },
+        };
+        return await this.write(name, ScopeRef.of(scope), scope, text);
+    }
+
+    /// Turns the flag `name` off for `scope`: Laravel for Rust's `AnyFlag::deactivate`.
+    public async fn deactivateNamed<S: HasFeatures + Any>(
+        borrow this,
+        name: StringView,
+        scope: (borrow S)?,
+    ) -> Result<void, FeatureError> {
+        match (this.namedDefinition<S>(name)?) {
+            Some(_) => {}
+            null => { await this.refuseUnknown<S>(name, scope)?; }
+        }
+        let value = boolText(false)?;
+        return await this.write(name, ScopeRef.of(scope), scope, value);
+    }
+
+    /// Deletes the stored value of the flag `name` for `scope`: Laravel for Rust's `AnyFlag::forget`.
+    public async fn forgetNamed<S: HasFeatures + Any>(
+        borrow this,
+        name: StringView,
+        scope: (borrow S)?,
+    ) -> Result<void, FeatureError> {
+        match (this.namedDefinition<S>(name)?) {
+            Some(_) => {}
+            null => { await this.refuseUnknown<S>(name, scope)?; }
+        }
+        let key = featureKeyOf(scope).mapErr(featureMemory)?;
+        this.refuseGuest(name, ScopeRef.of(scope))?;
+        await this.store().forget(name, key.view())?;
+        match (borrow this.memo) {
+            Some(m) => { m.get().forget(name, key.view()); }
+            null => {}
+        }
+        return Ok();
+    }
+}
+
+fn cloneMemo(memo: borrow Arc<FeatureMemo>?) -> Arc<FeatureMemo>? => match (memo) {
+    Some(m) => Some(m.clone()),
+    null => null,
+};
+
+fn similarFeature(manager: borrow FeatureManager, name: StringView) -> Result<String?, AllocError> {
+    for (i in 0..manager.definitions.length) {
+        let defined = manager.definitions[i].name.view();
+        if (defined != name && sameFlat(defined, name)) {
+            return Ok(Some(String.from(defined)?));
+        }
+    }
+    return Ok(null);
+}
+
+/// Whether `a` and `b` are the same name, where `-` and `_` are alike.
+fn sameFlat(a: StringView, b: StringView) -> bool {
+    let x = a.bytes();
+    let y = b.bytes();
+    if (x.length != y.length) {
+        return false;
+    }
+    for (i in 0..x.length) {
+        let p = if (x[i] == 45) 95u8 else x[i];
+        let q = if (y[i] == 45) 95u8 else y[i];
+        if (p != q) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn featureJsonText(value: borrow JsonValue) -> Result<String, FeatureError> {
+    let bytes = Json.encode(value).mapErr((e) => FeatureError.create(e.message()))?;
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "null").mapErr(featureMemory);
+}
+
+/// Takes the stored value of the pair out of `stored`.
+fn takeStored(stored: borrow mut Vector<StoredFeature>, name: StringView, scope: StringView) -> String? {
+    for (i in 0..stored.length) {
+        if (stored[i].name.view() == name && stored[i].scope.view() == scope) {
+            return Some(stored.remove(i).value);
+        }
+    }
+    return null;
+}
+
+impl<region r> Features<r> {
+    /// The value of the flag `name` for the scope, as JSON text.
+    async fn check(borrow this, name: StringView, scope: ScopeRef, key: StringView) -> Result<String, FeatureError> {
+        let definition = this.manager().find(name) ?? { return Err(undefinedFeature(name)); };
+        match (await this.decided(definition, scope.copy(), key)?) {
+            Some(v) => { return Ok(v); }
+            null => {}
+        }
+        var stored = await this.store().getMany([name][..], [key][..])?;
+        let earlier = takeStored(mut stored, name, key);
+        return await this.settle(definition, scope, key, earlier);
+    }
+
+    /// The value that comes before the store's: a fake's, the `before` hook's, a guest's when the flag doesn't run
+    /// for guests, or the one this request already read.
+    async fn decided(
+        borrow this,
+        definition: borrow FeatureDefinition,
+        scope: ScopeRef,
+        key: StringView,
+    ) -> Result<String?, FeatureError> {
+        let name = definition.name.view();
+        match (this.manager().fake(name)) {
+            Some(fake) => {
+                let f = fake.get();
+                match (borrow f.value) {
+                    Some(v) => { return Ok(Some(String.from(v.view()).mapErr(featureMemory)?)); }
+                    null => {}
+                }
+                match (borrow f.rule) {
+                    Some(rule) => { return Ok(Some(await rule.decide(scope.copy())?)); }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        match (await definition.flag.before(scope.copy(), this.state)?) {
+            Some(v) => { return Ok(Some(v)); }
+            null => {}
+        }
+        if (scope.isGuest() && !definition.guests) {
+            return Ok(Some(boolText(false)?));
+        }
+        match (borrow this.memo) {
+            Some(m) => { return m.get().get(name, key).mapErr(featureMemory); }
+            null => { return Ok(null); }
+        }
+    }
+
+    /// Uses the stored value when it decodes; otherwise resolves the flag and stores the value. Two processes that
+    /// resolve it at once keep the first one's value.
+    async fn settle(
+        borrow this,
+        definition: borrow FeatureDefinition,
+        scope: ScopeRef,
+        key: StringView,
+        stored: String?,
+    ) -> Result<String, FeatureError> {
+        let name = definition.name.view();
+        let store = this.store();
+        match (stored) {
+            Some(text) => {
+                if (await definition.flag.fits(text.view())) {
+                    return this.publish(name, key, text);
+                }
+                await report("A stored feature value no longer decodes, so it was resolved again", name);
+                let resolved = await definition.flag.resolve(scope, this.state)?;
+                await store.set(name, key, resolved.view())?;
+                return this.publish(name, key, resolved);
+            }
+            null => {}
+        }
+        let resolved = await definition.flag.resolve(scope, this.state)?;
+        match (await store.add(name, key, resolved.view())?) {
+            Some(earlier) => {
+                if (await definition.flag.fits(earlier.view())) {
+                    return this.publish(name, key, earlier);
+                }
+                await store.set(name, key, resolved.view())?;
+            }
+            null => {}
+        }
+        return this.publish(name, key, resolved);
+    }
+
+    /// Keeps `value` in the memo unless a check that ran at once kept one first, and returns the kept value.
+    fn publish(borrow this, name: StringView, key: StringView, value: String) -> Result<String, FeatureError> {
+        match (borrow this.memo) {
+            Some(m) => { return m.get().remember(name, key, value).mapErr(featureMemory); }
+            null => { return Ok(value); }
+        }
+    }
+
+    /// Fails for a guest when the flag `name` doesn't run for guests.
+    fn refuseGuest(borrow this, name: StringView, scope: ScopeRef) -> Result<void, FeatureError> {
+        if (!scope.isGuest()) {
+            return Ok();
+        }
+        match (this.manager().find(name)) {
+            Some(definition) => {
+                if (definition.guests) {
+                    return Ok();
+                }
+            }
+            null => {}
+        }
+        return Err(featureFailure(String.format(
+            $"can't change the `{name}` feature for a guest, since it doesn't run for guests",
+        )));
+    }
+
+    /// Stores `value` for the flag `name` and `scope`.
+    async fn write<S: HasFeatures + Any>(
+        borrow this,
+        name: StringView,
+        erased: ScopeRef,
+        scope: (borrow S)?,
+        value: String,
+    ) -> Result<void, FeatureError> {
+        this.refuseGuest(name, erased)?;
+        let key = featureKeyOf(scope).mapErr(featureMemory)?;
+        await this.store().set(name, key.view(), value.view())?;
+        match (borrow this.memo) {
+            Some(m) => { m.get().put(name, key.view(), value.view()).mapErr(featureMemory)?; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// The definition of the flag `name` when the application defines it, checked for `S`.
+    fn namedDefinition<S: Any>(borrow this, name: StringView) -> Result<(borrow(r) FeatureDefinition)?, FeatureError> {
+        let definition = this.manager().find(name) ?? { return Ok(null); };
+        if (definition.scope != typeId<S>()) {
+            let wanted = definition.scopeName.view();
+            let given = typeName<S>();
+            return Err(featureFailure(String.format($"the `{name}` flag is checked for `{wanted}`, not `{given}`")));
+        }
+        return Ok(Some(definition));
+    }
+
+    /// The flags the store defines for the scope `key` that the application doesn't.
+    async fn externalNames(borrow this, key: StringView) -> Result<Vector<String>, FeatureError> {
+        var names = await this.store().definedFor(key)?;
+        var i: usize = 0;
+        while (i < names.length) {
+            if (this.manager().find(names[i].view()).isSome()) {
+                let _ = names.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        return Ok(names);
+    }
+
+    /// Fails with 404 unless the store defines the flag `name` for the scope.
+    async fn refuseUnknown<S: HasFeatures + Any>(
+        borrow this,
+        name: StringView,
+        scope: (borrow S)?,
+    ) -> Result<void, FeatureError> {
+        let key = featureKeyOf(scope).mapErr(featureMemory)?;
+        let external = await this.externalNames(key.view())?;
+        for (i in 0..external.length) {
+            if (external[i].view() == name) {
+                return Ok();
+            }
+        }
+        return Err(unknownFlag(name));
+    }
+
+    /// The value of the flag `name` for `scope`, as JSON text, where the store may define the flag.
+    async fn readNamed<S: HasFeatures + Any>(
+        borrow this,
+        name: StringView,
+        scope: (borrow S)?,
+    ) -> Result<String, FeatureError> {
+        let key = featureKeyOf(scope).mapErr(featureMemory)?;
+        match (this.namedDefinition<S>(name)?) {
+            Some(_) => { return await this.check(name, ScopeRef.of(scope), key.view()); }
+            null => {}
+        }
+        await this.refuseUnknown<S>(name, scope)?;
+        var stored = await this.store().getMany([name][..], [key.view()][..])?;
+        return Ok(takeStored(mut stored, name, key.view()) ?? boolText(false)?);
+    }
+}
+
+/// Changes a flag for every scope at once: `features.forEveryone()`. Laravel for Rust's `feature::Everyone`.
+public struct AllScopes<region r> {
+    state: borrow(r) AppState;
+    memo: Arc<FeatureMemo>?;
+
+    fn store(borrow this) -> borrow(r) Box<dyn FeatureStore + Send + Share> => borrow this.state.flags.get().store;
+
+    async fn updateAll(borrow this, name: StringView, value: StringView) -> Result<void, FeatureError> {
+        await this.store().updateAll(name, value)?;
+        this.forgetRead(name);
+        return Ok();
+    }
+
+    fn forgetRead(borrow this, name: StringView) {
+        match (borrow this.memo) {
+            Some(m) => { m.get().forgetFeature(name); }
+            null => {}
+        }
+    }
+
+    /// Turns `flag` on for every scope that has a stored value: Laravel for Rust's `Everyone::activate`.
+    public async fn activate<S: HasFeatures + Any, F: Feature<S>>(borrow this, flag: F) -> Result<void, FeatureError> {
+        let value = boolText(true)?;
+        return await this.updateAll(F.name(), value.view());
+    }
+
+    /// Gives the rich `flag` the value `value` for every scope that has a stored value: Laravel for Rust's
+    /// `Everyone::activate_with`.
+    public async fn activateWith<S: HasFeatures + Any, V: ToJson + FromJson, F: RichFeature<S, V>>(
+        borrow this,
+        flag: F,
+        value: V,
+    ) -> Result<void, FeatureError> {
+        let text = richText(borrow value)?;
+        return await this.updateAll(F.name(), text.view());
+    }
+
+    /// Turns `flag` off for every scope that has a stored value: Laravel for Rust's `Everyone::deactivate`.
+    public async fn deactivate<S: HasFeatures + Any, F: Flag<S>>(borrow this, flag: F) -> Result<void, FeatureError> {
+        let value = boolText(false)?;
+        return await this.updateAll(F.name(), value.view());
+    }
+
+    /// Deletes every stored value of `flag`, so each scope resolves it again: Laravel for Rust's `Everyone::forget`.
+    public async fn forget<S: HasFeatures + Any, F: Flag<S>>(borrow this, flag: F) -> Result<void, FeatureError> {
+        let name = F.name();
+        await this.store().purge([name][..])?;
+        this.forgetRead(name);
+        return Ok();
+    }
+}
+
+// ---- Fakes for tests
+
+/// Fixes the value of `F` for every scope while the application lives: Laravel for Rust's `feature::fake`.
+fn fakeOnOff(manager: borrow FeatureManager, name: StringView, on: bool) -> Result<void, AllocError> =>
+    manager.addFake(FeatureFake {
+        name: String.from(name)?,
+        value: Some(String.from(if (on) "true" else "false")?),
+        rule: null,
+    });
+
+// ---- Requests
+
+/// The scope a request checks features for: Laravel for Rust's `RequireFeature`, which checks a user's feature for the
+/// request's user and an application-wide one for the application. `Global` implements it; a user type implements it
+/// with `FeatureScope.user(state)`.
+public interface RequestScope: HasFeatures {
+    /// The request's scope; null for a guest.
+    async fn fromRequest(state: borrow AppState, request: borrow Request) -> Result<Self?, FeatureError>;
+}
+
+impl RequestScope for Global {
+    async fn fromRequest(state: borrow AppState, request: borrow Request) -> Result<Global?, FeatureError> =>
+        Ok(Some(Global {}));
+}
+
+/// Helpers for `RequestScope`.
+public struct FeatureScope {
+    /// The logged-in user, or null for a guest: `impl RequestScope for User { async fn fromRequest(state, request)
+    /// -> Result<User?, FeatureError> => await FeatureScope.user<User>(state); }`.
+    public async fn user<U: Authenticatable + Send>(state: borrow AppState) -> Result<U?, FeatureError> {
+        var auth = Auth<U>.current(state).mapErr((e) => FeatureError.create(e.message()))?;
+        return (await auth.user()).mapErr((e) => FeatureError.create(e.message()));
+    }
+}
+
+/// A route's handler that answers `400 Bad Request` unless `flag` is active for the request's scope: Laravel for
+/// Rust's `RequireFeature` middleware. `web.get("/servers", RequireFeature.of(EarlyAccess {}, Servers {}))`. In
+/// debug mode, a JSON response names the feature. `.otherwise(handler)` answers with another handler instead.
+public struct RequireFeature {
+    /// `inner`, which runs while `flag` is active.
+    public fn of<S: RequestScope + Any, F: Flag<S> + Send + Share, H: Handler<AppState> + Send + Share>(
+        flag: F,
+        inner: H,
+    ) -> FeatureRoute<S, F, H, H> => FeatureRoute<S, F, H, H> { flag: flag, inner: inner, fallback: null };
+}
+
+/// The handler `RequireFeature.of` makes.
+public struct FeatureRoute<S, F, H, O> {
+    flag: F;
+    inner: H;
+    fallback: O?;
+
+    /// Answers with `handler` instead of a `400` when the feature is inactive: Laravel for Rust's
+    /// `RequireFeature::otherwise`.
+    public fn otherwise<P: Handler<AppState> + Send + Share>(this, handler: P) -> FeatureRoute<S, F, H, P> =>
+        FeatureRoute<S, F, H, P> { flag: this.flag, inner: this.inner, fallback: Some(handler) };
+}
+
+impl<S: RequestScope + Any, F: Flag<S> + Send + Share, H: Handler<AppState> + Send + Share, O: Handler<AppState> + Send + Share> Handler<AppState> for FeatureRoute<S, F, H, O> {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let active = await this.isActive(ctx.state(), request);
+        match (active) {
+            Ok(true) => { return await this.inner.handle(ctx, request, exchange); }
+            Ok(false) => {}
+            Err(e) => {
+                await report("a feature couldn't be checked", e.message());
+                return Err(e.httpError());
+            }
+        }
+        match (borrow this.fallback) {
+            Some(h) => { return await h.handle(ctx, request, exchange); }
+            null => {}
+        }
+        let status = StatusCode.of(400) ?? { return Err(HandlerError.Internal); };
+        if (ctx.state().config().app.debug) {
+            let name = F.name();
+            let message = String.format($"The `{name}` feature isn't active.").mapErr((e) => HandlerError.Internal)?;
+            return await ErrorPage.send(ctx, request, exchange, status, message.view(), false);
+        }
+        return await ErrorPage.send(ctx, request, exchange, status, "Bad Request", false);
+    }
+}
+
+impl<S: RequestScope + Any, F: Flag<S> + Send + Share, H, O> FeatureRoute<S, F, H, O> {
+    async fn isActive(borrow this, state: borrow AppState, request: borrow Request) -> Result<bool, FeatureError> {
+        let scope = await S.fromRequest(state, request)?;
+        let features = state.features();
+        match (borrow scope) {
+            Some(s) => { return await features.activeNamedFlag<S, F>(Some(s)); }
+            null => { return await features.activeNamedFlag<S, F>(null); }
+        }
+    }
+}
+
+impl<region r> Features<r> {
+    /// Whether `F` is active for `scope`, without a value of `F`.
+    async fn activeNamedFlag<S: HasFeatures + Any, F: Flag<S>>(
+        borrow this,
+        scope: (borrow S)?,
+    ) -> Result<bool, FeatureError> {
+        let key = featureKeyOf(scope).mapErr(featureMemory)?;
+        let value = await this.check(F.name(), ScopeRef.of(scope), key.view())?;
+        return Ok(!isInactiveText(value.view()));
+    }
+}

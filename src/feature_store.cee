@@ -1,0 +1,373 @@
+// Where feature flag values are kept: the `FeatureStore` interface, and its memory and database stores. Laravel for
+// Rust's `feature::FeatureStore`, `MemoryStore` and `DatabaseStore`. A store keeps each value as JSON text, under
+// the feature's name and the scope's key; `false` is inactive.
+
+/// One stored value: the feature's name, the scope's key and the value's JSON.
+public struct StoredFeature {
+    public name: String;
+    public scope: String;
+    public value: String;
+}
+
+/// Keeps feature values: Laravel for Rust's `FeatureStore`. `ApplicationBuilder.withFeatureStore(name, store)`
+/// registers one, which `FEATURE_STORE` then names, such as a feature flag service's client.
+public interface FeatureStore {
+    /// The stored values of `features` for `scopes`, in one read. The pairs without a value are left out.
+    async fn getMany(
+        borrow this,
+        features: Slice<StringView>,
+        scopes: Slice<StringView>,
+    ) -> Result<Vector<StoredFeature>, FeatureError>;
+
+    /// Keeps `value` for the pair unless it has one, and returns the value it had: null when this one was kept.
+    /// Two processes that resolve a feature at once keep the first one's value.
+    async fn add(
+        borrow this,
+        feature: StringView,
+        scope: StringView,
+        value: StringView,
+    ) -> Result<String?, FeatureError>;
+
+    /// Keeps `value` for the pair, replacing what it had.
+    async fn set(borrow this, feature: StringView, scope: StringView, value: StringView) -> Result<void, FeatureError>;
+
+    /// Replaces the value of `feature` for every scope that has one.
+    async fn updateAll(borrow this, feature: StringView, value: StringView) -> Result<void, FeatureError>;
+
+    /// Deletes the value of the pair.
+    async fn forget(borrow this, feature: StringView, scope: StringView) -> Result<void, FeatureError>;
+
+    /// Deletes the values of `features` for every scope.
+    async fn purge(borrow this, features: Slice<StringView>) -> Result<void, FeatureError>;
+
+    /// The names of the features that have a value, in any order.
+    async fn storedNames(borrow this) -> Result<Vector<String>, FeatureError>;
+
+    /// The names of flags this store defines for the scope and the application's code doesn't, such as the flags of
+    /// a feature flag service. `Features.all` and the named methods include them. None by default.
+    async fn definedFor(borrow this, scope: StringView) -> Result<Vector<String>, FeatureError> =>
+        Ok(Vector<String>.create());
+}
+
+fn storedFeature(name: StringView, scope: StringView, value: StringView) -> Result<StoredFeature, AllocError> =>
+    Ok(StoredFeature { name: String.from(name)?, scope: String.from(scope)?, value: String.from(value)? });
+
+/// Whether `items` holds `wanted`.
+fn holdsView(items: Slice<StringView>, wanted: StringView) -> bool {
+    for (item in items) {
+        if (item == wanted) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- Memory
+
+/// Keeps values in the application's memory, so they are lost when it stops, and other processes don't see them:
+/// Laravel for Rust's `MemoryStore`, the `memory` store.
+public struct MemoryFeatureStore {
+    rows: Mutex<Vector<StoredFeature>>;
+
+    /// A store without values.
+    public fn create() -> Result<MemoryFeatureStore, AllocError> =>
+        Ok(MemoryFeatureStore { rows: Mutex<Vector<StoredFeature>>.create(Vector<StoredFeature>.create())? });
+}
+
+fn findRow(rows: borrow Vector<StoredFeature>, feature: StringView, scope: StringView) -> usize? {
+    for (i in 0..rows.length) {
+        if (rows[i].name.view() == feature && rows[i].scope.view() == scope) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+impl FeatureStore for MemoryFeatureStore {
+    async fn getMany(
+        borrow this,
+        features: Slice<StringView>,
+        scopes: Slice<StringView>,
+    ) -> Result<Vector<StoredFeature>, FeatureError> {
+        var found = Vector<StoredFeature>.create();
+        var guard = locked(borrow this.rows);
+        let rows = guard.data();
+        for (i in 0..rows.length) {
+            let row = borrow rows[i];
+            if (holdsView(features, row.name.view()) && holdsView(scopes, row.scope.view())) {
+                found.push(storedFeature(row.name.view(), row.scope.view(), row.value.view()).mapErr(featureMemory)?)
+                    .mapErr(featureMemory)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    async fn add(
+        borrow this,
+        feature: StringView,
+        scope: StringView,
+        value: StringView,
+    ) -> Result<String?, FeatureError> {
+        var guard = locked(borrow this.rows);
+        let rows = guard.data();
+        match (findRow(rows, feature, scope)) {
+            Some(i) => { return Ok(Some(String.from(rows[i].value.view()).mapErr(featureMemory)?)); }
+            null => {}
+        }
+        rows.push(storedFeature(feature, scope, value).mapErr(featureMemory)?).mapErr(featureMemory)?;
+        return Ok(null);
+    }
+
+    async fn set(borrow this, feature: StringView, scope: StringView, value: StringView) -> Result<void, FeatureError> {
+        var guard = locked(borrow this.rows);
+        let rows = guard.data();
+        match (findRow(rows, feature, scope)) {
+            Some(i) => { rows[i].value = String.from(value).mapErr(featureMemory)?; }
+            null => { rows.push(storedFeature(feature, scope, value).mapErr(featureMemory)?).mapErr(featureMemory)?; }
+        }
+        return Ok();
+    }
+
+    async fn updateAll(borrow this, feature: StringView, value: StringView) -> Result<void, FeatureError> {
+        var guard = locked(borrow this.rows);
+        let rows = guard.data();
+        for (i in 0..rows.length) {
+            if (rows[i].name.view() == feature) {
+                rows[i].value = String.from(value).mapErr(featureMemory)?;
+            }
+        }
+        return Ok();
+    }
+
+    async fn forget(borrow this, feature: StringView, scope: StringView) -> Result<void, FeatureError> {
+        var guard = locked(borrow this.rows);
+        let rows = guard.data();
+        match (findRow(rows, feature, scope)) {
+            Some(i) => { let _ = rows.remove(i); }
+            null => {}
+        }
+        return Ok();
+    }
+
+    async fn purge(borrow this, features: Slice<StringView>) -> Result<void, FeatureError> {
+        var guard = locked(borrow this.rows);
+        let rows = guard.data();
+        var i: usize = 0;
+        while (i < rows.length) {
+            if (holdsView(features, rows[i].name.view())) {
+                let _ = rows.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        return Ok();
+    }
+
+    async fn storedNames(borrow this) -> Result<Vector<String>, FeatureError> {
+        var names = Vector<String>.create();
+        var guard = locked(borrow this.rows);
+        let rows = guard.data();
+        for (i in 0..rows.length) {
+            names.push(String.from(rows[i].name.view()).mapErr(featureMemory)?).mapErr(featureMemory)?;
+        }
+        return Ok(names);
+    }
+}
+
+// ---- Database
+
+/// How many times `add` inserts again when the row that won was deleted before it was read.
+const ADD_TRIES: u32 = 3;
+
+/// Keeps values in a table with `name`, `scope`, `value`, `created_at` and `updated_at` columns and a unique key on
+/// `name` and `scope`, which `FeaturesTable` creates: Laravel for Rust's `DatabaseStore`, the `database` store. Each
+/// operation opens a connection and closes it.
+struct DatabaseFeatureStore {
+    database: DatabaseManager;
+    connection: String?;
+    table: String;
+    clock: Arc<AppClock>;
+
+    async fn open(borrow this) -> Result<Connection, FeatureError> {
+        let name = labelOf(borrow this.connection) ?? this.database.defaultConnectionName();
+        return (await this.database.connection(name)).mapErr(featureDatabase);
+    }
+
+    fn rows(borrow this) -> Builder => DB.table(this.table.view());
+
+    fn now(borrow this) -> UnixTime => this.clock.get().now();
+}
+
+/// `result`, once `db` is closed.
+async fn featureClosing<T: Send>(db: Connection, result: Result<T, FeatureError>) -> Result<T, FeatureError> {
+    let closed = await db.close();
+    let value = result?;
+    closed.mapErr(featureDatabase)?;
+    return Ok(value);
+}
+
+fn rowFeatureText(value: borrow Value) -> Result<String, FeatureError> =>
+    String.from(value.textView() ?? "").mapErr(featureMemory);
+
+impl FeatureStore for DatabaseFeatureStore {
+    async fn getMany(
+        borrow this,
+        features: Slice<StringView>,
+        scopes: Slice<StringView>,
+    ) -> Result<Vector<StoredFeature>, FeatureError> {
+        var found = Vector<StoredFeature>.create();
+        if (features.length == 0 || scopes.length == 0) {
+            return Ok(found);
+        }
+        var db = await this.open()?;
+        let read = await this.rows()
+            .select(["name", "scope", "value"][..])
+            .filter(col("name").isIn(features))
+            .filter(col("scope").isIn(scopes))
+            .get(mut db);
+        let rows = await featureClosing(db, read.mapErr(featureDatabase))?;
+        for (r in 0..rows.count()) {
+            found.push(StoredFeature {
+                name: rowFeatureText(rows.at(r, 0))?,
+                scope: rowFeatureText(rows.at(r, 1))?,
+                value: rowFeatureText(rows.at(r, 2))?,
+            }).mapErr(featureMemory)?;
+        }
+        return Ok(found);
+    }
+
+    async fn add(
+        borrow this,
+        feature: StringView,
+        scope: StringView,
+        value: StringView,
+    ) -> Result<String?, FeatureError> {
+        var db = await this.open()?;
+        let result = await this.adding(mut db, feature, scope, value);
+        return await featureClosing(db, result);
+    }
+
+    async fn set(borrow this, feature: StringView, scope: StringView, value: StringView) -> Result<void, FeatureError> {
+        let now = this.now();
+        var rows = Vector<Values>.create();
+        rows.push(
+            Values.create()
+                .set("name", feature)
+                .set("scope", scope)
+                .set("value", value)
+                .set("created_at", now)
+                .set("updated_at", now),
+        ).mapErr(featureMemory)?;
+        var db = await this.open()?;
+        let written = await this.rows().upsertColumns(
+            mut db,
+            rows,
+            ["name", "scope"][..],
+            ["value", "updated_at"][..],
+        );
+        let _ = await featureClosing(db, written.mapErr(featureDatabase))?;
+        return Ok();
+    }
+
+    async fn updateAll(borrow this, feature: StringView, value: StringView) -> Result<void, FeatureError> {
+        var db = await this.open()?;
+        let changes = Values.create().set("value", value).set("updated_at", this.now());
+        let updated = await this.rows().filter(col("name").eq(feature)).update(mut db, changes);
+        let _ = await featureClosing(db, updated.mapErr(featureDatabase))?;
+        return Ok();
+    }
+
+    async fn forget(borrow this, feature: StringView, scope: StringView) -> Result<void, FeatureError> {
+        var db = await this.open()?;
+        let deleted = await this.rows().filter(col("name").eq(feature)).filter(col("scope").eq(scope)).delete(mut db);
+        let _ = await featureClosing(db, deleted.mapErr(featureDatabase))?;
+        return Ok();
+    }
+
+    async fn purge(borrow this, features: Slice<StringView>) -> Result<void, FeatureError> {
+        if (features.length == 0) {
+            return Ok();
+        }
+        var db = await this.open()?;
+        let deleted = await this.rows().filter(col("name").isIn(features)).delete(mut db);
+        let _ = await featureClosing(db, deleted.mapErr(featureDatabase))?;
+        return Ok();
+    }
+
+    async fn storedNames(borrow this) -> Result<Vector<String>, FeatureError> {
+        var db = await this.open()?;
+        let plucked = await this.rows().distinct().pluck(mut db, "name");
+        let values = await featureClosing(db, plucked.mapErr(featureDatabase))?;
+        var names = Vector<String>.create();
+        for (i in 0..values.length) {
+            names.push(rowFeatureText(borrow values[i])?).mapErr(featureMemory)?;
+        }
+        return Ok(names);
+    }
+}
+
+impl DatabaseFeatureStore {
+    /// Inserts the row unless the pair has one, then reads the row that won. The row that won can be deleted before
+    /// it's read, so the insert is tried again, a few times.
+    async fn adding(
+        borrow this,
+        db: borrow mut Connection,
+        feature: StringView,
+        scope: StringView,
+        value: StringView,
+    ) -> Result<String?, FeatureError> {
+        var tries: u32 = 0;
+        while (tries < ADD_TRIES) {
+            tries += 1;
+            let now = this.now();
+            var rows = Vector<Values>.create();
+            rows.push(
+                Values.create()
+                    .set("name", feature)
+                    .set("scope", scope)
+                    .set("value", value)
+                    .set("created_at", now)
+                    .set("updated_at", now),
+            ).mapErr(featureMemory)?;
+            if ((await this.rows().insertOrIgnore(db, rows)).mapErr(featureDatabase)? > 0) {
+                return Ok(null);
+            }
+            // A locking read sees the row that won even when it's newer than this transaction's snapshot.
+            let read = await this.rows()
+                .filter(col("name").eq(feature))
+                .filter(col("scope").eq(scope))
+                .sharedLock()
+                .value(db, "value");
+            let earlier = read.mapErr(featureDatabase)?;
+            match (earlier) {
+                Some(v) => { return Ok(Some(rowFeatureText(borrow v)?)); }
+                null => {}
+            }
+        }
+        return Err(featureFailure(String.format(
+            $"can't store the `{feature}` feature's value for `{scope}`: another process keeps deleting it",
+        )));
+    }
+}
+
+/// Creates the `database` store's table, `features`: Laravel for Rust's `create_features_table` migration, which an
+/// application adds with `migrations.add(FeaturesTable {})`. Its name is
+/// `2026_01_04_000000_create_features_table`.
+public struct FeaturesTable {}
+
+impl Migration for FeaturesTable {
+    @effects() fn name(borrow this) -> StringView => "2026_01_04_000000_create_features_table";
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.create(db, "features", (table) => {
+            table.id();
+            table.string("name");
+            table.string("scope");
+            table.text("value");
+            table.timestamps();
+            table.unique(["name", "scope"][..]);
+        });
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.dropIfExists(db, "features");
+}

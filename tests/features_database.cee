@@ -1,0 +1,157 @@
+// The `database` feature store on SQLite, against Laravel for Rust's tests/feature_database.rs: the rows it writes,
+// values that no longer decode, changes for everyone, `feature:purge`, and a missing table. The flags are
+// tests/features.cee's.
+
+/// The environment of an application whose feature store is the default, `database`, on the SQLite database at
+/// `url`.
+fn databaseFeatureEnv(url: StringView) -> Result<Env, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk();
+    Check.isTrue(set, "the environment")?;
+    return Ok(env);
+}
+
+/// An application on the database at `url`, with the `features` migration.
+fn databaseFeatureApp(url: StringView) -> Result<Application, TestFailure> {
+    let app = Application.configure()
+        .withEnv(databaseFeatureEnv(url)?)
+        .withFeatures(defineFlags)
+        .withMigrations((migrations) => { migrations.add(FeaturesTable {}); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidFeatures().isNull(), app.invalidFeatures() ?? "")?;
+    return Ok(app);
+}
+
+fn migratedFeatureApp(url: StringView) -> Result<Application, TestFailure> {
+    let app = databaseFeatureApp(url)?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    return Ok(app);
+}
+
+/// Each row of the `features` table as `name=scope=value`, between spaces, in order.
+fn featureRows(app: borrow Application) -> Result<String, TestFailure> =>
+    Async.run(firstTexts(app, "select name || '=' || scope || '=' || value from features order by name, scope"))
+        .mapErr((e) => TestFailure.create(e.message()));
+
+fn featureSql(app: borrow Application, sql: StringView) -> Result<void, TestFailure> =>
+    Async.run(statementOn(app, sql)).mapErr((e) => TestFailure.create(e.message()));
+
+/// Runs `body` with the URL of a new SQLite database, which is removed afterwards.
+fn withSqliteFeatures(body: borrow fn(StringView) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = body(url.view());
+    temp.remove();
+    return result;
+}
+
+fn featureRowsOn(url: StringView) -> Result<void, TestFailure> {
+    let app = migratedFeatureApp(url)?;
+    Check.isTrue(flags(Async.run(app.features().active(NewApi {}, borrow subscriber(2))))?, "member 2 is on")?;
+    Check.isTrue(flags(Async.run(app.features().value(PurchaseButton {}, borrow subscriber(7))))?.isNull(), "none")?;
+    Check.isTrue(flags(Async.run(app.features().active(HolidayBanner {}, null)))?, "a guest sees the banner")?;
+    Check.isTrue(flags(Async.run(app.features().active(MaintenanceBanner {}, null)))?, "the application's")?;
+    let _ = flags(Async.run(app.features().value(PurchaseButton {}, borrow subscriber(1))))?;
+    Check.equalText(
+        "holiday_banner=__laravel_null=true maintenance_banner=__laravel_global=true new_api=members|2=true purchase-button=members|1=\"seafoam-green\" purchase-button=members|7=false",
+        featureRows(borrow app)?.view(),
+    )?;
+    let stamped = Async.run(firstTexts(
+        borrow app,
+        "select cast(count(*) as text) from features where created_at is not null and updated_at is not null",
+    )).mapErr((e) => TestFailure.create(e.message()))?;
+    Check.equalText("5", stamped.view())?;
+    Check.equalI64(5, resolutions())?;
+
+    // Another process reads the stored values.
+    let other = databaseFeatureApp(url)?;
+    Check.isTrue(flags(Async.run(other.features().active(NewApi {}, borrow subscriber(2))))?, "stored")?;
+    let color = flags(Async.run(other.features().value(PurchaseButton {}, borrow subscriber(1))))? ?? {
+        return Check.fail("a stored color");
+    };
+    Check.isTrue(color.same(borrow ButtonColor.SeafoamGreen), "seafoam green")?;
+    Check.equalI64(5, resolutions())?;
+
+    flags(Async.run(other.features().activateWith(PurchaseButton {}, borrow subscriber(1), ButtonColor.TartOrange)))?;
+    flags(Async.run(other.features().forget(NewApi {}, borrow subscriber(2))))?;
+    return Check.equalText(
+        "holiday_banner=__laravel_null=true maintenance_banner=__laravel_global=true purchase-button=members|1=\"tart-orange\" purchase-button=members|7=false",
+        featureRows(borrow app)?.view(),
+    );
+}
+
+@test
+fn theDatabaseStoreKeepsOneRowPerFeatureAndScope() -> Result<void, TestFailure> => withSqliteFeatures(featureRowsOn);
+
+fn undecodableFeatureOn(url: StringView) -> Result<void, TestFailure> {
+    let app = migratedFeatureApp(url)?;
+    featureSql(
+        borrow app,
+        "insert into features (name, scope, value, created_at, updated_at) values ('purchase-button', 'members|1', '\"purple\"', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+    )?;
+    let color = flags(Async.run(app.features().value(PurchaseButton {}, borrow subscriber(1))))? ?? {
+        return Check.fail("resolved again");
+    };
+    Check.isTrue(color.same(borrow ButtonColor.SeafoamGreen), "seafoam green")?;
+    return Check.equalText("purchase-button=members|1=\"seafoam-green\"", featureRows(borrow app)?.view());
+}
+
+@test
+fn storedValuesThatNoLongerDecodeAreResolvedAgain() -> Result<void, TestFailure> => withSqliteFeatures(undecodableFeatureOn);
+
+fn everyoneFeatureOn(url: StringView) -> Result<void, TestFailure> {
+    let app = migratedFeatureApp(url)?;
+    let _ = flags(Async.run(app.features().active(NewApi {}, borrow subscriber(1))))?;
+    let _ = flags(Async.run(app.features().active(NewApi {}, borrow subscriber(2))))?;
+    let _ = flags(Async.run(app.features().active(HolidayBanner {}, borrow subscriber(1))))?;
+    flags(Async.run(app.features().forEveryone().activate(NewApi {})))?;
+    Check.equalText(
+        "holiday_banner=members|1=false new_api=members|1=true new_api=members|2=true",
+        featureRows(borrow app)?.view(),
+    )?;
+    flags(Async.run(app.features().forEveryone().forget(NewApi {})))?;
+    return Check.equalText("holiday_banner=members|1=false", featureRows(borrow app)?.view());
+}
+
+@test
+fn everyoneUpdatesAndDeletesEveryRowOfTheFeature() -> Result<void, TestFailure> => withSqliteFeatures(everyoneFeatureOn);
+
+fn purgeFeaturesOn(url: StringView) -> Result<void, TestFailure> {
+    let app = migratedFeatureApp(url)?;
+    let _ = flags(Async.run(app.features().active(NewApi {}, borrow subscriber(1))))?;
+    featureSql(
+        borrow app,
+        "insert into features (name, scope, value, created_at, updated_at) values ('retired', 'members|1', 'true', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+    )?;
+    let purged = app.command("feature:purge --except-defined");
+    Check.equalI64(0, purged.exitCode as i64)?;
+    Check.equalText("Feature `retired` purged.\n", purged.errorOutput.view())?;
+    Check.equalText("new_api=members|1=false", featureRows(borrow app)?.view())?;
+    let all = app.command("feature:purge");
+    Check.equalText("Feature `new_api` purged.\n", all.errorOutput.view())?;
+    return Check.equalText("", featureRows(borrow app)?.view());
+}
+
+@test
+fn purgeDeletesRowsAndKeepsDefinedFeaturesWhenAsked() -> Result<void, TestFailure> => withSqliteFeatures(purgeFeaturesOn);
+
+fn missingFeatureTableOn(url: StringView) -> Result<void, TestFailure> {
+    let app = databaseFeatureApp(url)?;
+    let failed = failedFeature(Async.run(app.features().active(NewApi {}, borrow subscriber(1))))?;
+    return Check.isTrue(failed.message().contains("features"), failed.message());
+}
+
+@test
+fn aMissingTableFailsTheFirstCheckRatherThanTheStart() -> Result<void, TestFailure> =>
+    withSqliteFeatures(missingFeatureTableOn);
+
+@test
+fn theDatabaseStoreIsTheDefault() -> Result<void, TestFailure> {
+    let app = Application.configure().withEnv(Env.create()).create().mapErr(
+        (e) => TestFailure.create("the application could not be created"),
+    )?;
+    Check.isTrue(app.invalidFeatures().isNull(), "the application starts")?;
+    return Check.equalText("database", app.app.state().config().features.store.driver());
+}

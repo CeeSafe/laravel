@@ -1,0 +1,814 @@
+// Feature flags, against Laravel for Rust's tests/feature.rs: stored and reused values, guests, application-wide and
+// rich flags, `before` hooks, activation for one scope and for everyone, eager loading, `all`, flags by name, fakes,
+// `RequireFeature`, `feature:purge`, duplicate names, custom stores and the configuration. The database store keeps
+// the same values in tests/features_database.cee.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+/// A member of the application, checked for its own flags.
+struct Subscriber {
+    id: u64;
+}
+
+impl HasFeatures for Subscriber {
+    fn featureKey(borrow this) -> Result<String, AllocError> => ScopeKey.of("members", this.id);
+}
+
+/// A team, a scope of its own.
+struct Squad {
+    id: u64;
+}
+
+impl HasFeatures for Squad {
+    fn featureKey(borrow this) -> Result<String, AllocError> => ScopeKey.of("teams", this.id);
+}
+
+/// A team's routes read the team from the `x-team` header.
+impl RequestScope for Squad {
+    async fn fromRequest(state: borrow AppState, request: borrow Request) -> Result<Squad?, FeatureError> {
+        let header = request.headers().getNamed("x-team") ?? { return Ok(null); };
+        var id: u64 = 0;
+        for (b in header) {
+            id = id * 10 + (b - 48) as u64;
+        }
+        return Ok(Some(Squad { id: id }));
+    }
+}
+
+/// How many times this process ran a flag's `resolve`.
+static RESOLUTIONS: AtomicU64 = AtomicU64.constant(0);
+
+/// 1 while checkouts are paused, which the `new_checkout` flag's `before` hook reads.
+static CHECKOUT_PAUSED: AtomicU64 = AtomicU64.constant(0);
+
+fn resolution() {
+    let _ = RESOLUTIONS.fetchAdd(1);
+}
+
+fn resolutions() -> i64 => truncate<i64>(RESOLUTIONS.load());
+
+struct NewApi {}
+
+impl Flag<Subscriber> for NewApi {
+    @effects() fn name() -> StringView => "new_api";
+}
+
+impl Feature<Subscriber> for NewApi {
+    async fn resolve(borrow this, member: (borrow Subscriber)?, app: borrow AppState) -> Result<bool, FeatureError> {
+        resolution();
+        let m = member ?? { return Ok(false); };
+        return Ok(m.id % 2 == 0);
+    }
+}
+
+struct HolidayBanner {}
+
+impl Flag<Subscriber> for HolidayBanner {
+    @effects() fn name() -> StringView => "holiday_banner";
+
+    @effects() fn forGuests() -> bool => true;
+}
+
+impl Feature<Subscriber> for HolidayBanner {
+    async fn resolve(borrow this, member: (borrow Subscriber)?, app: borrow AppState) -> Result<bool, FeatureError> {
+        resolution();
+        return Ok(member.isNull());
+    }
+}
+
+struct MaintenanceBanner {}
+
+impl Flag<Global> for MaintenanceBanner {
+    @effects() fn name() -> StringView => "maintenance_banner";
+}
+
+impl Feature<Global> for MaintenanceBanner {
+    async fn resolve(borrow this, scope: (borrow Global)?, app: borrow AppState) -> Result<bool, FeatureError> {
+        resolution();
+        return Ok(true);
+    }
+}
+
+struct Announcement {}
+
+impl Flag<Global> for Announcement {
+    @effects() fn name() -> StringView => "announcement";
+}
+
+impl RichFeature<Global, String> for Announcement {
+    async fn resolve(borrow this, scope: (borrow Global)?, app: borrow AppState) -> Result<String?, FeatureError> =>
+        Ok(null);
+}
+
+/// 25 while the application is in debug mode: Laravel for Rust's flag that reads a configuration section.
+struct UploadLimit {}
+
+impl Flag<Global> for UploadLimit {
+    @effects() fn name() -> StringView => "upload-limit";
+}
+
+impl RichFeature<Global, u32> for UploadLimit {
+    async fn resolve(borrow this, scope: (borrow Global)?, app: borrow AppState) -> Result<u32?, FeatureError> =>
+        Ok(if (app.config().app.debug) Some(25u32) else null);
+}
+
+enum ButtonColor {
+    BlueSapphire,
+    SeafoamGreen,
+    TartOrange,
+}
+
+impl ButtonColor {
+    fn text(borrow this) -> StringView => match (this) {
+        ButtonColor.BlueSapphire => "blue-sapphire",
+        ButtonColor.SeafoamGreen => "seafoam-green",
+        ButtonColor.TartOrange => "tart-orange",
+    };
+
+    fn same(borrow this, other: borrow ButtonColor) -> bool => this.text() == other.text();
+}
+
+impl ToJson for ButtonColor {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.string(this.text());
+}
+
+impl FromJson for ButtonColor {
+    fn fromJson(value: borrow JsonValue) -> Result<ButtonColor, DecodeError> {
+        let text = value.asStr() ?? { return Err(DecodeError.wrongType("a button color", value)); };
+        if (text == "blue-sapphire") {
+            return Ok(ButtonColor.BlueSapphire);
+        }
+        if (text == "seafoam-green") {
+            return Ok(ButtonColor.SeafoamGreen);
+        }
+        if (text == "tart-orange") {
+            return Ok(ButtonColor.TartOrange);
+        }
+        return Err(DecodeError.invalid("unknown variant"));
+    }
+}
+
+struct PurchaseButton {}
+
+impl Flag<Subscriber> for PurchaseButton {
+    @effects() fn name() -> StringView => "purchase-button";
+}
+
+impl RichFeature<Subscriber, ButtonColor> for PurchaseButton {
+    async fn resolve(
+        borrow this,
+        member: (borrow Subscriber)?,
+        app: borrow AppState,
+    ) -> Result<ButtonColor?, FeatureError> {
+        resolution();
+        let m = member ?? { return Ok(null); };
+        return Ok(if (m.id != 7) Some(ButtonColor.SeafoamGreen) else null);
+    }
+}
+
+struct NewCheckout {}
+
+impl Flag<Subscriber> for NewCheckout {
+    @effects() fn name() -> StringView => "new_checkout";
+}
+
+impl Feature<Subscriber> for NewCheckout {
+    async fn resolve(borrow this, member: (borrow Subscriber)?, app: borrow AppState) -> Result<bool, FeatureError> =>
+        Ok(true);
+
+    /// While checkouts are paused, only member 1 has the new checkout.
+    fn before(borrow this, member: (borrow Subscriber)?, app: borrow AppState) -> bool? {
+        if (CHECKOUT_PAUSED.load() == 0) {
+            return null;
+        }
+        let m = member ?? { return null; };
+        return Some(m.id == 1);
+    }
+}
+
+struct BillingV2 {}
+
+impl Flag<Squad> for BillingV2 {
+    @effects() fn name() -> StringView => "billing_v2";
+}
+
+impl Feature<Squad> for BillingV2 {
+    async fn resolve(borrow this, team: (borrow Squad)?, app: borrow AppState) -> Result<bool, FeatureError> {
+        let t = team ?? { return Ok(false); };
+        return Ok(t.id == 1);
+    }
+}
+
+/// A second flag named `new_api`, which keeps an application from starting.
+struct NewApiAgain {}
+
+impl Flag<Subscriber> for NewApiAgain {
+    @effects() fn name() -> StringView => "new_api";
+}
+
+impl Feature<Subscriber> for NewApiAgain {
+    async fn resolve(borrow this, member: (borrow Subscriber)?, app: borrow AppState) -> Result<bool, FeatureError> =>
+        Ok(true);
+}
+
+fn defineFlags(features: borrow mut FeatureRegistry) {
+    features.define(NewApi {});
+    features.define(HolidayBanner {});
+    features.define(MaintenanceBanner {});
+    features.defineRich(Announcement {});
+    features.defineRich(UploadLimit {});
+    features.defineRich(PurchaseButton {});
+    features.define(NewCheckout {});
+    features.define(BillingV2 {});
+}
+
+fn flagged(e: FeatureError) -> TestFailure => TestFailure.create(e.message());
+
+fn flags<T>(result: Result<T, FeatureError>) -> Result<T, TestFailure> => result.mapErr(flagged);
+
+fn flagMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+/// The error `result` failed with; a failure when it succeeded.
+fn failedFeature<T>(result: Result<T, FeatureError>) -> Result<FeatureError, TestFailure> => match (result) {
+    Ok(_) => Err(TestFailure.create("the call succeeded")),
+    Err(e) => Ok(e),
+};
+
+fn featureEnv(store: StringView) -> Result<Env, TestFailure> {
+    var env = Env.create();
+    env.set("FEATURE_STORE", store).mapErr(flagMemory)?;
+    return Ok(env);
+}
+
+fn featureApp() -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withEnv(featureEnv("memory")?)
+        .withFeatures(defineFlags)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+
+fn subscriber(id: u64) -> Subscriber => Subscriber { id: id };
+
+@test
+async fn storedValuesAreReusedAcrossChecks() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    Check.isTrue(app.invalidFeatures().isNull(), "the application starts")?;
+    let features = app.features();
+    Check.isTrue(flags(await features.active(NewApi {}, borrow subscriber(2)))?, "member 2 has the new API")?;
+    Check.isFalse(flags(await features.active(NewApi {}, borrow subscriber(1)))?, "member 1 doesn't")?;
+    Check.isTrue(flags(await features.inactive(NewApi {}, borrow subscriber(1)))?, "so it's inactive")?;
+    Check.equalI64(2, resolutions())?;
+
+    // Another request reads the stored values.
+    let later = app.features();
+    Check.isTrue(flags(await later.active(NewApi {}, borrow subscriber(2)))?, "the value is stored")?;
+    Check.isFalse(flags(await later.active(NewApi {}, borrow subscriber(1)))?, "so is the other")?;
+    return Check.equalI64(2, resolutions());
+}
+
+@test
+async fn guestsAreInactiveUnlessTheFlagRunsForGuests() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    let features = app.features();
+    Check.isFalse(flags(await features.active(NewApi {}, null))?, "a guest doesn't have the new API")?;
+    Check.equalI64(0, resolutions())?;
+    Check.isTrue(flags(await features.active(HolidayBanner {}, null))?, "a guest sees the holiday banner")?;
+    Check.isFalse(flags(await features.active(HolidayBanner {}, borrow subscriber(1)))?, "a member doesn't")?;
+    Check.equalI64(2, resolutions())?;
+
+    let refused = failedFeature(await features.activate(NewApi {}, null))?;
+    Check.equalText("can't change the `new_api` feature for a guest, since it doesn't run for guests", refused.message())?;
+    flags(await features.deactivate(HolidayBanner {}, null))?;
+    return Check.isFalse(flags(await features.active(HolidayBanner {}, null))?, "a guest's value changes");
+}
+
+@test
+async fn applicationWideFeaturesHaveOneValue() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    Check.isTrue(flags(await app.features().active(MaintenanceBanner {}, null))?, "the banner shows")?;
+    Check.isTrue(flags(await app.features().active(MaintenanceBanner {}, borrow Global {}))?, "for everyone")?;
+    Check.equalI64(1, resolutions())?;
+    flags(await app.features().deactivate(MaintenanceBanner {}, null))?;
+    return Check.isFalse(flags(await app.features().active(MaintenanceBanner {}, null))?, "it's deactivated");
+}
+
+@test
+async fn richFlagsHaveValues() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    let features = app.features();
+    let color = flags(await features.value(PurchaseButton {}, borrow subscriber(1)))? ?? {
+        return Check.fail("member 1 has a button color");
+    };
+    Check.isTrue(color.same(borrow ButtonColor.SeafoamGreen), "seafoam green")?;
+    Check.isTrue(flags(await features.value(PurchaseButton {}, borrow subscriber(7)))?.isNull(), "member 7 has none")?;
+    Check.isFalse(flags(await features.active(PurchaseButton {}, borrow subscriber(7)))?, "so it's inactive")?;
+    Check.isTrue(flags(await features.active(PurchaseButton {}, borrow subscriber(1)))?, "a value is active")?;
+    Check.isTrue(flags(await features.value(Announcement {}, null))?.isNull(), "no announcement")?;
+    Check.isTrue(flags(await features.value(UploadLimit {}, null))?.isNull(), "no upload limit outside debug mode")?;
+
+    flags(await features.activateWith(PurchaseButton {}, borrow subscriber(7), ButtonColor.TartOrange))?;
+    let changed = flags(await app.features().value(PurchaseButton {}, borrow subscriber(7)))? ?? {
+        return Check.fail("member 7 has a button color now");
+    };
+    Check.isTrue(changed.same(borrow ButtonColor.TartOrange), "tart orange")?;
+    let announced = String.from("Sale").mapErr(flagMemory)?;
+    flags(await features.activateWith(Announcement {}, null, announced))?;
+    let text = flags(await app.features().value(Announcement {}, null))? ?? { return Check.fail("an announcement"); };
+    return Check.equalText("Sale", text.view());
+}
+
+@test
+async fn theConfigurationReachesResolvers() -> Result<void, TestFailure> {
+    var env = featureEnv("memory")?;
+    env.set("APP_DEBUG", "true").mapErr(flagMemory)?;
+    let app = Application.configure().withEnv(env).withFeatures(defineFlags).create().mapErr(
+        (e) => TestFailure.create("the application could not be created"),
+    )?;
+    let limit = flags(await app.features().value(UploadLimit {}, null))? ?? { return Check.fail("an upload limit"); };
+    return Check.equalI64(25, limit as i64);
+}
+
+@test
+async fn forgettingAValueResolvesItAgain() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    let features = app.features();
+    flags(await features.activate(NewApi {}, borrow subscriber(1)))?;
+    Check.isTrue(flags(await app.features().active(NewApi {}, borrow subscriber(1)))?, "activated")?;
+    flags(await features.deactivate(NewApi {}, borrow subscriber(2)))?;
+    Check.isFalse(flags(await app.features().active(NewApi {}, borrow subscriber(2)))?, "deactivated")?;
+    Check.equalI64(0, resolutions())?;
+    flags(await features.forget(NewApi {}, borrow subscriber(1)))?;
+    Check.isFalse(flags(await app.features().active(NewApi {}, borrow subscriber(1)))?, "resolved again")?;
+    return Check.equalI64(1, resolutions());
+}
+
+@test
+async fn beforeHooksOverrideTheStoredValueOrFallThrough() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    Check.isTrue(flags(await app.features().active(NewCheckout {}, borrow subscriber(2)))?, "stored: on")?;
+    CHECKOUT_PAUSED.store(1);
+    Check.isTrue(flags(await app.features().active(NewCheckout {}, borrow subscriber(1)))?, "member 1 keeps it")?;
+    Check.isFalse(flags(await app.features().active(NewCheckout {}, borrow subscriber(2)))?, "member 2 doesn't")?;
+    CHECKOUT_PAUSED.store(0);
+    return Check.isTrue(flags(await app.features().active(NewCheckout {}, borrow subscriber(2)))?, "stored again");
+}
+
+@test
+async fn everyoneChangesEveryStoredValue() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    Check.isFalse(flags(await app.features().active(NewApi {}, borrow subscriber(1)))?, "member 1: off")?;
+    Check.isTrue(flags(await app.features().active(NewApi {}, borrow subscriber(2)))?, "member 2: on")?;
+    let features = app.features();
+    flags(await features.forEveryone().activate(NewApi {}))?;
+    Check.isTrue(flags(await features.active(NewApi {}, borrow subscriber(1)))?, "member 1 is on for everyone")?;
+    flags(await features.forEveryone().deactivate(NewApi {}))?;
+    Check.isFalse(flags(await features.active(NewApi {}, borrow subscriber(2)))?, "member 2 is off for everyone")?;
+    Check.equalI64(2, resolutions())?;
+    flags(await features.forEveryone().forget(NewApi {}))?;
+    Check.isTrue(flags(await features.active(NewApi {}, borrow subscriber(2)))?, "member 2 resolves again")?;
+    Check.equalI64(3, resolutions())?;
+    flags(await features.forEveryone().activateWith(PurchaseButton {}, ButtonColor.BlueSapphire))?;
+    Check.isTrue(flags(await features.value(PurchaseButton {}, borrow subscriber(4)))?.isSome(), "unstored resolves")?;
+    return Check.equalI64(4, resolutions());
+}
+
+@test
+async fn loadingResolvesEachScopeOnce() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    let members = [subscriber(1), subscriber(1), subscriber(2)];
+    flags(await app.features().load(NewApi {}, members[..]))?;
+    Check.equalI64(2, resolutions())?;
+    flags(await app.features().load(NewApi {}, members[..]))?;
+    Check.equalI64(2, resolutions())?;
+    Check.isTrue(flags(await app.features().active(NewApi {}, borrow subscriber(2)))?, "member 2 was loaded")?;
+    return Check.equalI64(2, resolutions());
+}
+
+@test
+async fn allListsTheScopesFlagsByName() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    let all = flags(await app.features().all<Subscriber>(borrow subscriber(2)))?;
+    let shown = JsonValue.Object(all);
+    let expected = Json.parse(
+        "{\"holiday_banner\":false,\"new_api\":true,\"new_checkout\":true,\"purchase-button\":\"seafoam-green\"}".bytes(),
+    ).mapErr((e) => TestFailure.create("expected JSON"))?;
+    Check.isTrue(shown.equals(borrow expected), "every member flag")?;
+    let order = shown.asObject() ?? { return Check.fail("an object"); };
+    Check.equalText("holiday_banner", order.keyAt(0))?;
+    Check.equalText("purchase-button", order.keyAt(3))?;
+    let global = JsonValue.Object(flags(await app.features().all<Global>(null))?);
+    let wide = Json.parse("{\"announcement\":false,\"maintenance_banner\":true,\"upload-limit\":false}".bytes())
+        .mapErr((e) => TestFailure.create("expected JSON"))?;
+    return Check.isTrue(global.equals(borrow wide), "every application-wide flag");
+}
+
+fn evenMembers(member: (borrow Subscriber)?) -> bool {
+    let m = member ?? { return false; };
+    return m.id == 3;
+}
+
+fn orangeForEveryone(member: (borrow Subscriber)?) -> ButtonColor? => Some(ButtonColor.TartOrange);
+
+@test
+async fn fakesFixValuesWithoutResolving() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    app.fakeFeature(NewApi {}, true).mapErr(flagMemory)?;
+    Check.isTrue(flags(await app.features().active(NewApi {}, borrow subscriber(1)))?, "faked on")?;
+    Check.isTrue(flags(await app.features().active(NewApi {}, null))?, "for a guest too")?;
+    app.fakeFeatureUsing(NewApi {}, evenMembers).mapErr(flagMemory)?;
+    Check.isTrue(flags(await app.features().active(NewApi {}, borrow subscriber(3)))?, "member 3 by the rule")?;
+    Check.isFalse(flags(await app.features().active(NewApi {}, borrow subscriber(2)))?, "member 2 isn't")?;
+    flags(app.fakeRichFeature(PurchaseButton {}, null))?;
+    Check.isTrue(flags(await app.features().value(PurchaseButton {}, borrow subscriber(1)))?.isNull(), "faked off")?;
+    app.fakeRichFeatureUsing(PurchaseButton {}, orangeForEveryone).mapErr(flagMemory)?;
+    let color = flags(await app.features().value(PurchaseButton {}, borrow subscriber(1)))? ?? {
+        return Check.fail("a faked color");
+    };
+    Check.isTrue(color.same(borrow ButtonColor.TartOrange), "tart orange")?;
+    return Check.equalI64(0, resolutions());
+}
+
+@test
+async fn flagsAreFoundByName() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    let features = app.features();
+    Check.isTrue(flags(await features.activeNamed<Subscriber>("new_api", borrow subscriber(2)))?, "by name")?;
+    Check.isTrue(features.isDefined("purchase-button"), "defined")?;
+    let similar = features.similar("new-api").mapErr(flagMemory)? ?? { return Check.fail("a similar name"); };
+    Check.equalText("new_api", similar.view())?;
+    let defined = features.defined().mapErr(flagMemory)?;
+    Check.equalI64(8, truncate<i64>(defined.length))?;
+    Check.equalText("announcement", defined[0].view())?;
+
+    let unknown = failedFeature(await features.activeNamed<Subscriber>("old_api", borrow subscriber(2)))?;
+    Check.equalI64(404, unknown.status() as i64)?;
+    Check.equalText("unknown flag `old_api`", unknown.message())?;
+    let wrongScope = failedFeature(await features.activeNamed<Squad>("new_api", borrow Squad { id: 1 }))?;
+    Check.isTrue(wrongScope.message().contains("flag is checked for"), wrongScope.message())?;
+
+    let rich = failedFeature(await features.activateNamed<Subscriber>("purchase-button", borrow subscriber(1)))?;
+    Check.equalText(
+        "the `purchase-button` flag has a rich value, so it activates with `activateNamedWith`",
+        rich.message(),
+    )?;
+    let off = failedFeature(await features.activateNamedWith<Subscriber>("purchase-button", borrow subscriber(1), borrow JsonValue.Bool(false)))?;
+    Check.equalI64(422, off.status() as i64)?;
+    Check.equalText("The `purchase-button` flag's value can't be `false`. Deactivate it instead.", off.message())?;
+    let number = JsonValue.fromU64(5);
+    let misfit = failedFeature(await features.activateNamedWith<Subscriber>("purchase-button", borrow subscriber(1), borrow number))?;
+    Check.equalI64(422, misfit.status() as i64)?;
+    Check.isTrue(misfit.message().startsWith("The value doesn't fit the `purchase-button` flag: "), misfit.message())?;
+
+    let orange = JsonValue.string("tart-orange").mapErr(flagMemory)?;
+    flags(await features.activateNamedWith<Subscriber>("purchase-button", borrow subscriber(1), borrow orange))?;
+    let value = flags(await app.features().valueNamed<Subscriber>("purchase-button", borrow subscriber(1)))?;
+    Check.isTrue(value.equals(borrow orange), "the value was written")?;
+    flags(await features.deactivateNamed<Subscriber>("new_api", borrow subscriber(2)))?;
+    Check.isFalse(flags(await app.features().activeNamed<Subscriber>("new_api", borrow subscriber(2)))?, "deactivated by name")?;
+    flags(await features.forgetNamed<Subscriber>("new_api", borrow subscriber(2)))?;
+    return Check.isTrue(flags(await app.features().activeNamed<Subscriber>("new_api", borrow subscriber(2)))?, "resolved again");
+}
+
+@test
+fn twoFlagsOfOneNameStopTheApplication() -> Result<void, TestFailure> {
+    let app = Application.configure()
+        .withEnv(featureEnv("memory")?)
+        .withFeatures((features) => {
+            features.define(NewApi {});
+            features.define(NewApiAgain {});
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let problem = app.invalidFeatures() ?? { return Check.fail("the application doesn't start"); };
+    Check.isTrue(problem.startsWith("the features `"), problem)?;
+    return Check.isTrue(problem.endsWith("are all named `new_api`: give each its own `name()`"), problem);
+}
+
+@test
+async fn anUnregisteredStoreStopsTheApplication() -> Result<void, TestFailure> {
+    let app = Application.configure().withEnv(featureEnv("Redis")?).withFeatures(defineFlags).create().mapErr(
+        (e) => TestFailure.create("the application could not be created"),
+    )?;
+    let problem = app.invalidFeatures() ?? { return Check.fail("the application doesn't start"); };
+    Check.equalText("the application's feature store is invalid: the feature store `redis` isn't registered", problem)?;
+    let failed = failedFeature(await app.features().active(NewApi {}, borrow subscriber(1)))?;
+    Check.equalText(problem, failed.message())?;
+
+    let array = Application.configure().withEnv(featureEnv("array")?).create().mapErr(
+        (e) => TestFailure.create("the application could not be created"),
+    )?;
+    return Check.equalText(
+        "the application's feature store is invalid: the feature store `array` isn't registered: the in-memory store is `memory`",
+        array.invalidFeatures() ?? "",
+    );
+}
+
+@test
+fn theFeaturesSectionReadsTheEnvironment() -> Result<void, TestFailure> {
+    var env = Env.create();
+    let defaults = FeaturesConfig.fromEnv(mut env).mapErr(flagMemory)?;
+    Check.equalText("database", defaults.store.driver())?;
+    Check.equalText("features", defaults.table.view())?;
+    Check.isTrue(defaults.connection.isNull(), "the default connection")?;
+    var custom = Env.create();
+    custom.set("FEATURE_STORE", "Memory").mapErr(flagMemory)?;
+    custom.set("DB_FEATURE_CONNECTION", "flags").mapErr(flagMemory)?;
+    custom.set("DB_FEATURE_TABLE", "app.features").mapErr(flagMemory)?;
+    let read = FeaturesConfig.fromEnv(mut custom).mapErr(flagMemory)?;
+    Check.equalText("memory", read.store.driver())?;
+    Check.equalText("app.features", read.table.view())?;
+    let connection = read.connection ?? { return Check.fail("a connection"); };
+    return Check.equalText("flags", connection.view());
+}
+
+// ---- A store of the test's own
+
+/// A memory store that the test reads too, which defines `beta-dashboard` for member 1 as a feature flag service
+/// would: Laravel for Rust's `SharedStore`.
+struct SharedStore {
+    inner: Arc<MemoryFeatureStore>;
+}
+
+impl FeatureStore for SharedStore {
+    async fn getMany(
+        borrow this,
+        features: Slice<StringView>,
+        scopes: Slice<StringView>,
+    ) -> Result<Vector<StoredFeature>, FeatureError> => await this.inner.get().getMany(features, scopes);
+
+    async fn add(
+        borrow this,
+        feature: StringView,
+        scope: StringView,
+        value: StringView,
+    ) -> Result<String?, FeatureError> => await this.inner.get().add(feature, scope, value);
+
+    async fn set(borrow this, feature: StringView, scope: StringView, value: StringView) -> Result<void, FeatureError> =>
+        await this.inner.get().set(feature, scope, value);
+
+    async fn updateAll(borrow this, feature: StringView, value: StringView) -> Result<void, FeatureError> =>
+        await this.inner.get().updateAll(feature, value);
+
+    async fn forget(borrow this, feature: StringView, scope: StringView) -> Result<void, FeatureError> =>
+        await this.inner.get().forget(feature, scope);
+
+    async fn purge(borrow this, features: Slice<StringView>) -> Result<void, FeatureError> =>
+        await this.inner.get().purge(features);
+
+    async fn storedNames(borrow this) -> Result<Vector<String>, FeatureError> => await this.inner.get().storedNames();
+
+    async fn definedFor(borrow this, scope: StringView) -> Result<Vector<String>, FeatureError> {
+        var names = Vector<String>.create();
+        if (scope == "members|1") {
+            names.push(String.from("beta-dashboard").mapErr(featureNoRoom)?).mapErr(featureNoRoom)?;
+        }
+        return Ok(names);
+    }
+}
+
+fn featureNoRoom(e: AllocError) -> FeatureError => FeatureError.create("out of memory");
+
+fn sharedApp(store: borrow Arc<MemoryFeatureStore>) -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withEnv(featureEnv("Shared")?)
+        .withFeatures(defineFlags)
+        .withFeatureStore("shared", SharedStore { inner: store.clone() })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+
+fn sharedFeatureStore() -> Result<Arc<MemoryFeatureStore>, TestFailure> =>
+    Arc<MemoryFeatureStore>.create(MemoryFeatureStore.create().mapErr(flagMemory)?).mapErr(flagMemory);
+
+/// The stored value of the pair, if any.
+async fn storedValue(store: borrow Arc<MemoryFeatureStore>, name: StringView, scope: StringView) -> Result<String?, TestFailure> {
+    var found = flags(await store.get().getMany([name][..], [scope][..]))?;
+    if (found.length == 0) {
+        return Ok(null);
+    }
+    return Ok(Some(found.remove(0).value));
+}
+
+@test
+async fn aRegisteredStoreKeepsTheValues() -> Result<void, TestFailure> {
+    let store = sharedFeatureStore()?;
+    let app = sharedApp(borrow store)?;
+    Check.isTrue(app.invalidFeatures().isNull(), "the registered store is used")?;
+    Check.isTrue(flags(await app.features().active(NewApi {}, borrow subscriber(2)))?, "on")?;
+    let stored = await storedValue(borrow store, "new_api", "members|2")? ?? { return Check.fail("a stored value"); };
+    Check.equalText("true", stored.view())?;
+    let _ = flags(await app.features().value(PurchaseButton {}, borrow subscriber(3)))?;
+    let color = await storedValue(borrow store, "purchase-button", "members|3")? ?? { return Check.fail("a color"); };
+    Check.equalText("\"seafoam-green\"", color.view())?;
+    let _ = flags(await app.features().value(PurchaseButton {}, borrow subscriber(7)))?;
+    let none = await storedValue(borrow store, "purchase-button", "members|7")? ?? { return Check.fail("stored"); };
+    Check.equalText("false", none.view())?;
+    let _ = flags(await app.features().active(HolidayBanner {}, null))?;
+    let guest = await storedValue(borrow store, "holiday_banner", "__laravel_null")? ?? { return Check.fail("a guest's"); };
+    Check.equalText("true", guest.view())?;
+    let _ = flags(await app.features().active(MaintenanceBanner {}, null))?;
+    let global = await storedValue(borrow store, "maintenance_banner", "__laravel_global")? ?? {
+        return Check.fail("the application's");
+    };
+    return Check.equalText("true", global.view());
+}
+
+@test
+async fn aStoredValueThatNoLongerDecodesIsResolvedAgain() -> Result<void, TestFailure> {
+    let store = sharedFeatureStore()?;
+    let app = sharedApp(borrow store)?;
+    flags(await store.get().set("purchase-button", "members|1", "\"purple\""))?;
+    let color = flags(await app.features().value(PurchaseButton {}, borrow subscriber(1)))? ?? {
+        return Check.fail("resolved again");
+    };
+    Check.isTrue(color.same(borrow ButtonColor.SeafoamGreen), "seafoam green")?;
+    let stored = await storedValue(borrow store, "purchase-button", "members|1")? ?? { return Check.fail("stored"); };
+    return Check.equalText("\"seafoam-green\"", stored.view());
+}
+
+@test
+async fn aStoreCanDefineFlagsOfItsOwn() -> Result<void, TestFailure> {
+    let store = sharedFeatureStore()?;
+    let app = sharedApp(borrow store)?;
+    let features = app.features();
+    Check.isFalse(flags(await features.activeNamed<Subscriber>("beta-dashboard", borrow subscriber(1)))?, "off until stored")?;
+    flags(await features.activateNamed<Subscriber>("beta-dashboard", borrow subscriber(1)))?;
+    Check.isTrue(flags(await features.activeNamed<Subscriber>("beta-dashboard", borrow subscriber(1)))?, "activated")?;
+    let all = JsonValue.Object(flags(await features.all<Subscriber>(borrow subscriber(1)))?);
+    let beta = all.get("beta-dashboard") ?? { return Check.fail("the store's flag is listed"); };
+    Check.isTrue(beta.asBool() == Some(true), "with its value")?;
+    let other = failedFeature(await features.activeNamed<Subscriber>("beta-dashboard", borrow subscriber(2)))?;
+    return Check.equalI64(404, other.status() as i64);
+}
+
+// ---- feature:purge
+
+@test
+fn purgeDeletesStoredValues() -> Result<void, TestFailure> {
+    let store = sharedFeatureStore()?;
+    let app = sharedApp(borrow store)?;
+    let _ = flags(Async.run(app.features().active(NewApi {}, borrow subscriber(1))))?;
+    let _ = flags(Async.run(app.features().active(NewApi {}, borrow subscriber(2))))?;
+    let _ = flags(Async.run(app.features().active(HolidayBanner {}, borrow subscriber(1))))?;
+    let _ = flags(Async.run(app.features().active(MaintenanceBanner {}, null)))?;
+    flags(Async.run(store.get().set("retired_flag", "members|1", "true")))?;
+
+    let one = app.command("feature:purge new_api");
+    Check.equalI64(0, one.exitCode as i64)?;
+    Check.isTrue(one.errorOutput.view().contains("Feature `new_api` purged."), one.errorOutput.view())?;
+    Check.isTrue(Async.run(storedValue(borrow store, "new_api", "members|1"))?.isNull(), "purged")?;
+
+    let unknown = app.command("feature:purge new-api missing");
+    Check.isTrue(
+        unknown.errorOutput.view().contains("Feature `new-api` isn't defined or stored. Did you mean `new_api`?"),
+        unknown.errorOutput.view(),
+    )?;
+    Check.isTrue(unknown.errorOutput.view().contains("Feature `missing` isn't defined or stored."), "")?;
+    Check.isTrue(unknown.errorOutput.view().contains("No features to purge."), unknown.errorOutput.view())?;
+
+    let keeping = app.command("feature:purge --except-defined");
+    Check.isTrue(keeping.errorOutput.view().contains("Feature `retired_flag` purged."), keeping.errorOutput.view())?;
+    Check.isTrue(Async.run(storedValue(borrow store, "holiday_banner", "members|1"))?.isSome(), "defined kept")?;
+
+    let rest = app.command("feature:purge --except=holiday_banner");
+    Check.isTrue(rest.errorOutput.view().contains("Feature `maintenance_banner` purged."), rest.errorOutput.view())?;
+    let all = app.command("feature:purge");
+    Check.isTrue(all.errorOutput.view().contains("Feature `holiday_banner` purged."), all.errorOutput.view())?;
+    let none = app.command("feature:purge");
+    return Check.isTrue(none.errorOutput.view().contains("No features to purge."), none.errorOutput.view());
+}
+
+@test
+fn purgeOnTheMemoryStoreWarnsThatItOnlyReachesThisProcess() -> Result<void, TestFailure> {
+    let app = featureApp()?;
+    let _ = flags(Async.run(app.features().active(NewApi {}, borrow subscriber(1))))?;
+    let _ = flags(Async.run(app.features().active(PurchaseButton {}, borrow subscriber(1))))?;
+    let purged = app.command("feature:purge");
+    Check.equalI64(0, purged.exitCode as i64)?;
+    return Check.equalText(
+        "Feature store `memory` only reaches this process, so other processes keep their values.\n2 features purged.\n",
+        purged.errorOutput.view(),
+    );
+}
+
+// ---- RequireFeature
+
+struct Servers {}
+
+impl Handler<AppState> for Servers {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> => await Reply.text(exchange, Status.ok(), "servers");
+}
+
+struct NotOnBilling {}
+
+impl Handler<AppState> for NotOnBilling {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let status = StatusCode.of(402) ?? { return Err(HandlerError.Internal); };
+        return await Reply.text(exchange, status, "upgrade first");
+    }
+}
+
+/// Answers whether the `x-member` header's member has the new API, as a handler reads features.
+struct ShowNewApi {}
+
+impl Handler<AppState> for ShowNewApi {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let header = request.headers().getNamed("x-member") ?? "".bytes();
+        var id: u64 = 0;
+        for (b in header) {
+            id = id * 10 + (b - 48) as u64;
+        }
+        let features = ctx.state().features();
+        let member = Subscriber { id: id };
+        let on = if (header.length == 0) (await features.active(NewApi {}, null)).mapErr((e) => e.httpError())?
+            else (await features.active(NewApi {}, borrow member)).mapErr((e) => e.httpError())?;
+        // A second check in the request reads the first one's value.
+        let again = (await features.active(NewApi {}, borrow member)).mapErr((e) => e.httpError())?;
+        let text = if (on && again) "true" else "false";
+        return await Reply.text(exchange, Status.ok(), text);
+    }
+}
+
+fn featureRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/servers", RequireFeature.of(MaintenanceBanner {}, Servers {}))?;
+    route.get("/billing", RequireFeature.of(BillingV2 {}, Servers {}))?;
+    route.post("/billing", RequireFeature.of(BillingV2 {}, Servers {}).otherwise(NotOnBilling {}))?;
+    route.get("/new-api", ShowNewApi {})?;
+    return Ok();
+}
+
+fn routedApp(debug: StringView) -> Result<Application, TestFailure> {
+    var env = featureEnv("memory")?;
+    env.set("APP_DEBUG", debug).mapErr(flagMemory)?;
+    return Application.configure()
+        .withEnv(env)
+        .withFeatures(defineFlags)
+        .withRouting((routing) => { routing.api(featureRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+@test
+async fn requireFeatureAnswers400UnlessTheFeatureIsActive() -> Result<void, TestFailure> {
+    let app = routedApp("false")?;
+    let on = await app.get("/api/servers")?;
+    on.assertOk()?;
+    on.assertSee("servers")?;
+    let team = await app.getWith("/api/billing", "x-team: 1")?;
+    team.assertOk()?;
+    let other = await app.getWith("/api/billing", "x-team: 2")?;
+    other.assertStatus(400)?;
+    other.assertSee("Bad Request")?;
+    let guest = await app.get("/api/billing")?;
+    guest.assertStatus(400)?;
+    flags(await app.features().deactivate(MaintenanceBanner {}, null))?;
+    let off = await app.get("/api/servers")?;
+    return off.assertStatus(400);
+}
+
+@test
+async fn requireFeatureNamesTheFeatureInDebugMode() -> Result<void, TestFailure> {
+    let app = routedApp("true")?;
+    let refused = await app.getWith("/api/billing", "x-team: 2\naccept: application/json")?;
+    refused.assertStatus(400)?;
+    return refused.assertSee("The `billing_v2` feature isn't active.");
+}
+
+@test
+async fn requireFeatureCanAnswerWithAnotherHandler() -> Result<void, TestFailure> {
+    let app = routedApp("false")?;
+    let team = await app.callWith("POST", "/api/billing", "x-team: 1", "".bytes())?;
+    team.assertOk()?;
+    let other = await app.callWith("POST", "/api/billing", "x-team: 2", "".bytes())?;
+    other.assertStatus(402)?;
+    return other.assertSee("upgrade first");
+}
+
+@test
+async fn handlersCheckFeaturesOncePerRequest() -> Result<void, TestFailure> {
+    let app = routedApp("false")?;
+    let member = await app.getWith("/api/new-api", "x-member: 2")?;
+    member.assertSee("true")?;
+    Check.equalI64(1, resolutions())?;
+    let guest = await app.get("/api/new-api")?;
+    guest.assertSee("false")?;
+    return Check.equalI64(2, resolutions());
+}

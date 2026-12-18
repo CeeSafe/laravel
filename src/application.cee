@@ -24,6 +24,7 @@ public struct AppState {
     queues: Arc<QueueManager>;
     mail: Arc<MailManager>;
     notifications: Arc<NotificationManager>;
+    flags: Arc<FeatureManager>;
 
     /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
     public fn name(borrow this) -> StringView => this.settings.app.name.view();
@@ -92,6 +93,21 @@ public struct AppState {
     public async fn dispatchJob<J: Job + ToJson + Send + Share>(borrow this, job: J) -> Result<String, JobError> =>
         await Queue.dispatch(job).send(this);
 
+    /// The application's feature flags: `await ctx.state().features().active(NewApi {}, borrow user)?`. Laravel for
+    /// Rust's `feature::active` and the other functions. In a request, its checks share what they read.
+    public fn features(borrow this) -> Features {
+        let shared = WEB_REQUEST.with((web) => web.features.clone());
+        match (shared) {
+            Some(memo) => { return Features { state: this, memo: Some(memo) }; }
+            null => {}
+        }
+        let memo = match (FeatureMemo.create()) {
+            Ok(m) => Arc<FeatureMemo>.create(m).ok(),
+            Err(_) => null,
+        };
+        return Features { state: this, memo: memo };
+    }
+
     /// Whether the application runs in the `testing` environment, where every job goes to the default connection.
     fn isTesting(borrow this) -> bool => this.settings.app.env == AppEnvironment.Testing;
 
@@ -153,6 +169,8 @@ public struct Application {
             sessionStores: Vector<NamedSessionStore>.create(),
             events: Events.create(),
             cacheStores: Vector<NamedCacheStore>.create(),
+            features: FeatureRegistry.create(),
+            featureStores: Vector<NamedFeatureStore>.create(),
             jobs: frameworkJobs(),
             mailDrivers: Vector<MailDriver>.create(),
             notificationChannels: Vector<NamedChannel>.create(),
@@ -212,6 +230,69 @@ public struct Application {
     /// broadcasts.
     public fn invalidBroadcasting(borrow this) -> StringView? =>
         labelOf(borrow this.app.state().events.get().broadcasts.problem);
+
+    /// When two flags have one name, or the feature store isn't registered, why: `the application's feature store is
+    /// invalid: the feature store `redis` isn't registered`. Laravel for Rust doesn't start such an application; here
+    /// `run` reports it and stops, and each check fails with the same message.
+    public fn invalidFeatures(borrow this) -> StringView? => labelOf(borrow this.app.state().flags.get().problem);
+
+    /// The application's feature flags, for a test or a command: Laravel for Rust's `feature::active` and the other
+    /// functions. Each call has its own memo of what it read.
+    public fn features(borrow this) -> Features => this.app.state().features();
+
+    /// Fixes the value of `flag` for every scope, until the application is dropped: `app.fakeFeature(NewApi {},
+    /// true)?`. Laravel for Rust's `feature::fake`. A later fake of the flag takes over.
+    public fn fakeFeature<S: HasFeatures + Any, F: Feature<S>>(
+        borrow this,
+        flag: F,
+        on: bool,
+    ) -> Result<void, AllocError> =>
+        fakeOnOff(this.app.state().flags.get(), F.name(), on);
+
+    /// Fixes the value of the rich `flag` for every scope: null is inactive. Laravel for Rust's `feature::fake`.
+    public fn fakeRichFeature<S: HasFeatures + Any, V: ToJson + FromJson, F: RichFeature<S, V>>(
+        borrow this,
+        flag: F,
+        value: V?,
+    ) -> Result<void, FeatureError> {
+        let text = match (borrow value) {
+            Some(v) => richText(v)?,
+            null => boolText(false)?,
+        };
+        return this.app.state().flags.get().addFake(FeatureFake {
+            name: String.from(F.name()).mapErr(featureMemory)?,
+            value: Some(text),
+            rule: null,
+        }).mapErr(featureMemory);
+    }
+
+    /// Decides the value of `flag` with `rule` for each scope: Laravel for Rust's `feature::fake_using`.
+    public fn fakeFeatureUsing<S: HasFeatures + Any + Send + Share, F: Feature<S>>(
+        borrow this,
+        flag: F,
+        rule: @effects(alloc) fn((borrow S)?) -> bool,
+    ) -> Result<void, AllocError> {
+        let boxed: Box<dyn ErasedRule + Send + Share> = Box.create(OnOffRule<S> { rule: rule })?;
+        return this.app.state().flags.get().addFake(FeatureFake {
+            name: String.from(F.name())?,
+            value: null,
+            rule: Some(boxed),
+        });
+    }
+
+    /// Decides the value of the rich `flag` with `rule` for each scope: Laravel for Rust's `feature::fake_using`.
+    public fn fakeRichFeatureUsing<S: HasFeatures + Any + Send + Share, V: ToJson + FromJson + Send + Share, F: RichFeature<S, V>>(
+        borrow this,
+        flag: F,
+        rule: @effects(alloc) fn((borrow S)?) -> V?,
+    ) -> Result<void, AllocError> {
+        let boxed: Box<dyn ErasedRule + Send + Share> = Box.create(ValueRule<S, V> { rule: rule })?;
+        return this.app.state().flags.get().addFake(FeatureFake {
+            name: String.from(F.name())?,
+            value: null,
+            rule: Some(boxed),
+        });
+    }
 
     /// Records the application's broadcasts instead of queueing or publishing them, until the fake is dropped:
     /// `let broadcasts = app.fakeBroadcasts()?;` then `broadcasts.assertBroadcasted<OrderShipped>()?`. Laravel for
@@ -485,6 +566,13 @@ public struct Application {
             }
             null => {}
         }
+        match (this.invalidFeatures()) {
+            Some(p) => {
+                Console.writeErrorLine(p);
+                return 1;
+            }
+            null => {}
+        }
         match (borrow this.scheduleProblem) {
             Some(p) => {
                 Console.writeErrorLine(p.view());
@@ -726,6 +814,8 @@ public struct ApplicationBuilder {
     sessionStores: Vector<NamedSessionStore>;
     events: Events;
     cacheStores: Vector<NamedCacheStore>;
+    features: FeatureRegistry;
+    featureStores: Vector<NamedFeatureStore>;
     jobs: Jobs;
     mailDrivers: Vector<MailDriver>;
     notificationChannels: Vector<NamedChannel>;
@@ -817,6 +907,39 @@ public struct ApplicationBuilder {
         declare(mut b.jobs);
         if (b.jobs.failed) {
             b.outOfMemory = true;
+        }
+        return b;
+    }
+
+    /// Defines the application's feature flags: `.withFeatures((features) => { features.define(NewApi {});
+    /// features.defineRich(PurchaseButton {}); })`. Laravel for Rust finds the functions `#[flag]` marks by itself. Two
+    /// flags of one name are reported when the application runs.
+    public fn withFeatures(this, declare: borrow @effects(alloc) fn(borrow mut FeatureRegistry)) -> ApplicationBuilder {
+        var b = this;
+        declare(mut b.features);
+        if (b.features.failed) {
+            b.outOfMemory = true;
+        }
+        return b;
+    }
+
+    /// Registers `store` as the feature store `name`, which `FEATURE_STORE` then names, in any letter case; it
+    /// replaces a built-in store of that name. Laravel for Rust's `Store::extend`.
+    public fn withFeatureStore<T: FeatureStore + Send + Share>(this, name: StringView, store: T) -> ApplicationBuilder {
+        var b = this;
+        match (lowered(name)) {
+            Ok(n) => {
+                match (Box.create(store)) {
+                    Ok(s) => {
+                        let boxed: Box<dyn FeatureStore + Send + Share> = s;
+                        if (b.featureStores.push(NamedFeatureStore { name: n, store: boxed }).isErr()) {
+                            b.outOfMemory = true;
+                        }
+                    }
+                    Err(_) => { b.outOfMemory = true; }
+                }
+            }
+            Err(_) => { b.outOfMemory = true; }
         }
         return b;
     }
@@ -1104,6 +1227,10 @@ public struct ApplicationBuilder {
         let notifications = Arc<NotificationManager>.create(
             NotificationManager.create(builder.notificationChannels).mapErr(routeMemory)?,
         ).mapErr(routeMemory)?;
+        let flags = Arc<FeatureManager>.create(
+            FeatureManager.create(borrow settings, base.view(), builder.features, builder.featureStores, clock.clone())
+                .mapErr(routeMemory)?,
+        ).mapErr(routeMemory)?;
         let inertia = builder.inertia.isSome();
         let state = AppState {
             settings: settings,
@@ -1116,6 +1243,7 @@ public struct ApplicationBuilder {
             queues: queues,
             mail: mail,
             notifications: notifications,
+            flags: flags,
         };
         var app = App<AppState>.create(state, Limits.defaults())?;
         app.use(Box.create(SaveWebRequest { inertia: inertia }).mapErr(routeMemory)?)?;
