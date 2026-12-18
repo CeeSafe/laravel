@@ -11,8 +11,8 @@ sessions, CSRF protection, logging in, validation, redirects, route model bindin
 events and listeners, the cache stores with their locks, rate limiting, the queue (jobs, the `sync` and `database`
 drivers, the worker and the failed-job commands), mail and notifications, and broadcasting (Reverb's HTTP API, the
 `log` and `discard` connections, the fake, and channel authorization). Phase 6: the Reverb server, `reverb:start`,
-which serves the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` connection publishes to.
-The plan for the rest is in the porting plan doc.
+which serves the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` connection publishes to,
+and feature flags (Laravel Pennant's counterpart). The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -264,6 +264,26 @@ The plan for the rest is in the porting plan doc.
     each signed with the application's secret within ten minutes, with Laravel's validation messages, and `/up`.
     `--debug` prints each connection, subscription and message. It is built on `httpserver_ws`'s hub and `web_ws`'s
     sessions, with TLS from `ceetls_web`.
+  - Feature flags (`laravel::feature`, Laravel Pennant's counterpart): a flag is a struct with `impl Flag<User>` (its
+    stored `name()`, and `forGuests()`) and `impl Feature<User>` (`resolve`, and an optional `before` hook), or
+    `impl RichFeature<User, Color>` for a value, such as a button color or a limit, that the store keeps as JSON;
+    `Global` is the scope of an application-wide flag. `.withFeatures((features) => { features.define(NewApi {});
+    features.defineRich(PurchaseButton {}); })` defines them. `ctx.state().features()` (or `app.features()` in a test)
+    has `active`, `inactive`, `value`, `activate`, `activateWith`, `deactivate` and `forget` for one scope (null for a
+    guest, or for the application), `load(flag, scopes)` to resolve many scopes in one read, `all(scope)`, and
+    `forEveryone()` (`activate`, `activateWith`, `deactivate`, `forget`). The first check for a scope resolves the
+    flag and stores the value, which later checks reuse; two processes that resolve at once keep the first value, and
+    a stored value that no longer decodes is resolved again. A request's checks share what they read. Flags that a
+    request or a command names go through `activeNamed`, `valueNamed`, `activateNamed`, `activateNamedWith`,
+    `deactivateNamed` and `forgetNamed`, with Laravel for Rust's 404, 422 and 500 errors, `defined()` and
+    `similar(name)`. `app.fakeFeature`, `fakeRichFeature`, `fakeFeatureUsing` and `fakeRichFeatureUsing` fix values in
+    tests. `config.features` reads `FEATURE_STORE` (`memory`, `database`, the default, or one registered with
+    `.withFeatureStore(name, store)`, which may define flags of its own), `DB_FEATURE_CONNECTION` and
+    `DB_FEATURE_TABLE`; `FeaturesTable` is the `features` table's migration. Two flags of one name, or a store that
+    isn't registered, keep the application from starting. `RequireFeature.of(flag, handler)` answers `400` unless the
+    flag is active for the request's scope (a type with `impl RequestScope`; `FeatureScope.user<U>(state)` gives the
+    logged-in user), naming the flag in debug mode, and `.otherwise(handler)` answers instead. `feature:purge
+    [features...] [--except=] [--except-defined]` deletes stored values.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
@@ -409,6 +429,15 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   whose queue of 1,024 messages is full misses the messages that don't fit, where Laravel for Rust closes it
   (CEESAFE_GAPS.md). There is no scaling across servers (Redis), as in Laravel for Rust, and `reverb:start` doesn't
   raise the process's open-file limit.
+- Feature flags are structs with `impl Feature` or `RichFeature`, defined with `withFeatures`, not functions that
+  `#[flag]` finds; a resolver takes the `AppState` where Laravel for Rust injects services (`Inject<T>`,
+  `Section<T>`). There is no `ShareFeatures` middleware or template `feature()` function (no group middleware, and
+  the template step has no `{% if %}`), no lottery values (Laravel for Rust's `Lottery`), and no blanket
+  `HasFeatures` for users: a user type implements it, as `ScopeKey.of("User", id)`. `all` checks the store once for
+  the flags it hasn't read, but an `all` of many scopes isn't one read. Methods by name and `all` take the scope's
+  type (`activeNamed<User>(..)`) (CEESAFE_GAPS.md). `RequireFeature` wraps a route's handler, as routes have no
+  middleware of their own. The `database` store opens a connection for each operation, and a value that no longer
+  decodes is reported on the standard error, as logging isn't ported.
 - Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
   per-IP keys: a handler calls the limiter with a key of its own.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key
