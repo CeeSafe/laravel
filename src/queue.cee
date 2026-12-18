@@ -262,6 +262,8 @@ enum Requested {
     Release(Span),
     Delete,
     Fail(JobError),
+    /// A failure the job has already handled itself: Laravel for Rust's `fail_settled`.
+    Settle(JobError),
 }
 
 /// One run of a job: its ID, where it came from, and the how-manyth run it is. A job's `handle` asks the queue,
@@ -315,6 +317,12 @@ public struct Attempt {
 
     /// Fails the job for good without retrying it, and runs its `failed` hook with `error`.
     public fn fail(borrow this, error: JobError) => this.request(Requested.Fail(error));
+
+    /// Fails the job for good after it has handled its own failure, as a workflow's advance does once it has
+    /// recorded its run's failure: the worker shows the failure and deletes the job, without retrying it, keeping it
+    /// with the failed jobs, running its `failed` hook or dispatching `JobFailed`. Laravel for Rust's
+    /// `fail_settled`.
+    fn failSettled(borrow this, error: JobError) => this.request(Requested.Settle(error));
 
     fn request(borrow this, requested: Requested) {
         var guard = locked(borrow this.requested);
@@ -510,6 +518,9 @@ struct JobPayload {
     job: String;
     data: JsonValue;
     dispatchedAt: i64;
+    /// What `queue:work` calls the job when its name doesn't say, such as the workflow a framework job advances:
+    /// `PendingDispatch.displayName`.
+    displayName: String?;
     /// The SQS message group the job joins: `PendingDispatch.onGroup`. Other drivers ignore it.
     group: String?;
     /// The job's deduplication ID on an SQS FIFO queue: `PendingDispatch.deduplicationId`.
@@ -525,6 +536,7 @@ struct JobPayload {
             job: String.from(J.name()).mapErr(jobMemory)?,
             data: data,
             dispatchedAt: now.seconds,
+            displayName: null,
             group: null,
             deduplicationId: null,
         });
@@ -545,6 +557,13 @@ struct JobPayload {
         w.string(this.id.view())?;
         w.key("job")?;
         w.string(this.job.view())?;
+        match (borrow this.displayName) {
+            Some(d) => {
+                w.key("display_name")?;
+                w.string(d.view())?;
+            }
+            null => {}
+        }
         w.key("data")?;
         w.json(borrow this.data)?;
         w.key("dispatched_at")?;
@@ -589,6 +608,7 @@ struct JobPayload {
             job: String.from(job.asStr() ?? { return Err(unreadablePayload("job")); }).mapErr(jobMemory)?,
             data: data.clone().mapErr(jobMemory)?,
             dispatchedAt: at.asI64() ?? { return Err(unreadablePayload("dispatched_at")); },
+            displayName: memberText(borrow value, "display_name").mapErr(jobMemory)?,
             group: memberText(borrow value, "group").mapErr(jobMemory)?,
             deduplicationId: memberText(borrow value, "deduplication_id").mapErr(jobMemory)?,
         });
@@ -732,12 +752,20 @@ enum Outcome {
     Failed(JobError),
     /// A failure that isn't retried: the job asked for it, or it can't be read back.
     FailedForGood(JobError),
+    /// A failure the job handled itself: the queue deletes the job and shows the error, and nothing else.
+    Settled(JobError),
 }
 
 /// What a run's request and result come to. Laravel for Rust's `Payload::run`.
 fn outcomeOf(requested: Requested, result: Result<void, JobError>) -> Outcome {
     match (requested) {
         Requested.Fail(error) => { return Outcome.FailedForGood(error); }
+        Requested.Settle(error) => {
+            match (result) {
+                Ok() => { return Outcome.Settled(error); }
+                Err(e) => { return failedOutcome(e); }
+            }
+        }
         Requested.Release(delay) => {
             match (result) {
                 Ok() => { return Outcome.Released(delay); }
@@ -921,6 +949,7 @@ public struct PendingDispatch<J: Job + ToJson + Send + Share> {
     delayBy: Span?;
     group: String?;
     deduplication: String?;
+    display: String?;
     outOfMemory: bool;
 
     /// Sends the job to the connection `name` instead of the default one.
@@ -966,6 +995,17 @@ public struct PendingDispatch<J: Job + ToJson + Send + Share> {
         return pending;
     }
 
+    /// What `queue:work` calls the job, in place of its name: Laravel for Rust's `display_name`, which a workflow's
+    /// advance sets to `workflow users.onboard`.
+    fn displayName(this, name: StringView) -> PendingDispatch<J> {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.display = Some(n); }
+            Err(_) => { pending.outOfMemory = true; }
+        }
+        return pending;
+    }
+
     /// Makes the job wait `by` before a worker may take it. The `sync` connection runs it at once all the same.
     public fn delay(this, by: Span) -> PendingDispatch<J> {
         var pending = this;
@@ -991,6 +1031,7 @@ public struct PendingDispatch<J: Job + ToJson + Send + Share> {
         var payload = JobPayload.of<J>(borrow this.job, id.view(), now)?;
         payload.group = this.group;
         payload.deduplicationId = this.deduplication;
+        payload.displayName = this.display;
         let text = payload.encode()?;
         let delay = this.delayBy ?? Span.zero();
         let manager = app.queues.get();
@@ -1045,6 +1086,7 @@ public struct Queue {
             delayBy: null,
             group: null,
             deduplication: null,
+            display: null,
             outOfMemory: false,
         };
 
@@ -1358,6 +1400,7 @@ public struct JobRun {
         match (borrow this.ended) {
             Outcome.Failed(e) => { return Some(e); }
             Outcome.FailedForGood(e) => { return Some(e); }
+            Outcome.Settled(e) => { return Some(e); }
             _ => { return null; }
         }
     }
@@ -1377,6 +1420,10 @@ public struct JobRun {
                 text.append(e.message())?;
             }
             Outcome.FailedForGood(e) => {
+                text.append("failed: ")?;
+                text.append(e.message())?;
+            }
+            Outcome.Settled(e) => {
                 text.append("failed: ")?;
                 text.append(e.message())?;
             }

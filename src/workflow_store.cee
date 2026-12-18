@@ -1,0 +1,1226 @@
+// Where workflow runs are kept: the `WorkflowStore` interface, the values a store saves and hands out, and the
+// `memory` store. Laravel for Rust's `laravel::workflow::store`.
+//
+// The framework replays a run, retries its steps, encodes its values and dispatches its jobs. A store only keeps
+// runs. It saves inputs, outputs and resume values as the JSON text it receives.
+//
+// A token belongs to one unfinished run at a time. A run claims a token when it starts with the token in
+// `NewRun.tokens`, or when it first waits for the token, and gives up its tokens when it completes, fails or is
+// cancelled. A resume adds its value to the list that the token's owner keeps for that token, numbered from 1 in the
+// order the values arrived. When no unfinished run owns the token, the store keeps nothing. A wait reads value 1, and
+// an inbox reads values 1, 2, 3 and so on. Reading doesn't remove a value, so a run that crashed after reading a value
+// reads it again.
+//
+// A store makes four operations atomic, and fences every write of an advance with the lease that `claim` returned:
+// of two claims of one run only one gets the lease; of two unfinished runs that claim one token only one owns it; two
+// resumes of one token give their values different numbers; and a wait and a resume of one token can't miss each
+// other.
+
+// ---- Statuses and kinds
+
+/// How far a run has come. Laravel for Rust's `workflow::Status`.
+public enum RunStatus {
+    /// The run has started and waits for its first advance.
+    Pending,
+    /// A worker is advancing the run.
+    Running,
+    /// The run sleeps, waits for a token, or waits to try a step again.
+    Waiting,
+    /// The workflow's `handle` returned its output.
+    Completed,
+    /// The workflow returned an error, or broke a rule that the runtime checks.
+    Failed,
+    /// The run was cancelled.
+    Cancelled,
+}
+
+impl RunStatus {
+    /// The status's name, as a store saves it: `pending`, `running`, `waiting`, `completed`, `failed` or
+    /// `cancelled`.
+    public fn name(this) -> StringView => match (this) {
+        RunStatus.Pending => "pending",
+        RunStatus.Running => "running",
+        RunStatus.Waiting => "waiting",
+        RunStatus.Completed => "completed",
+        RunStatus.Failed => "failed",
+        RunStatus.Cancelled => "cancelled",
+    };
+
+    /// The status `name` names, or null for an unknown name.
+    public fn named(name: StringView) -> RunStatus? {
+        if (name == "pending") {
+            return Some(RunStatus.Pending);
+        }
+        if (name == "running") {
+            return Some(RunStatus.Running);
+        }
+        if (name == "waiting") {
+            return Some(RunStatus.Waiting);
+        }
+        if (name == "completed") {
+            return Some(RunStatus.Completed);
+        }
+        if (name == "failed") {
+            return Some(RunStatus.Failed);
+        }
+        if (name == "cancelled") {
+            return Some(RunStatus.Cancelled);
+        }
+        return null;
+    }
+
+    /// Whether the run has completed, failed or been cancelled, so nothing advances it again.
+    public fn hasEnded(this) -> bool => match (this) {
+        RunStatus.Completed => true,
+        RunStatus.Failed => true,
+        RunStatus.Cancelled => true,
+        _ => false,
+    };
+}
+
+/// What a journal entry records. Laravel for Rust's `store::Kind`.
+public enum EntryKind {
+    /// A step: `run.step(..).run(..)`.
+    Step,
+    /// A sleep: `run.sleep(..)` or `run.sleepUntil(..)`.
+    Sleep,
+    /// A wait for a token: `run.waitFor(..)` or `run.wait()`.
+    Wait,
+    /// One value of an inbox, named by its token and its number, as `expenses.7.votes #2`.
+    Inbox,
+}
+
+impl EntryKind {
+    /// The kind's name, as a store saves it: `step`, `sleep`, `wait` or `inbox`.
+    public fn name(this) -> StringView => match (this) {
+        EntryKind.Step => "step",
+        EntryKind.Sleep => "sleep",
+        EntryKind.Wait => "wait",
+        EntryKind.Inbox => "inbox",
+    };
+
+    /// The kind `name` names, or null for an unknown name.
+    public fn named(name: StringView) -> EntryKind? {
+        if (name == "step") {
+            return Some(EntryKind.Step);
+        }
+        if (name == "sleep") {
+            return Some(EntryKind.Sleep);
+        }
+        if (name == "wait") {
+            return Some(EntryKind.Wait);
+        }
+        if (name == "inbox") {
+            return Some(EntryKind.Inbox);
+        }
+        return null;
+    }
+}
+
+/// How far a journal entry has come. Laravel for Rust's `store::EntryStatus`.
+public enum EntryStatus {
+    /// A step that runs or will be tried again, a sleep that hasn't ended, or a wait that nothing has resumed.
+    Pending,
+    /// A step that returned, a sleep that ended, or a wait that was resumed or timed out.
+    Completed,
+    /// A step that is out of tries.
+    Failed,
+}
+
+impl EntryStatus {
+    /// The status's name, as a store saves it: `pending`, `completed` or `failed`.
+    public fn name(this) -> StringView => match (this) {
+        EntryStatus.Pending => "pending",
+        EntryStatus.Completed => "completed",
+        EntryStatus.Failed => "failed",
+    };
+
+    /// The status `name` names, or null for an unknown name.
+    public fn named(name: StringView) -> EntryStatus? {
+        if (name == "pending") {
+            return Some(EntryStatus.Pending);
+        }
+        if (name == "completed") {
+            return Some(EntryStatus.Completed);
+        }
+        if (name == "failed") {
+            return Some(EntryStatus.Failed);
+        }
+        return null;
+    }
+}
+
+// ---- Attributes
+
+/// One of a run's labels: Laravel for Rust's attributes map holds one per name.
+public struct RunAttribute {
+    public name: String;
+    public value: String;
+
+    fn copy(borrow this) -> Result<RunAttribute, AllocError> =>
+        Ok(RunAttribute { name: String.from(this.name.view())?, value: String.from(this.value.view())? });
+}
+
+/// Sets `name` to `value` in `attributes`, which stay sorted by name, as Laravel for Rust's `BTreeMap` keeps them.
+fn putAttribute(
+    attributes: borrow mut Vector<RunAttribute>,
+    name: StringView,
+    value: StringView,
+) -> Result<void, AllocError> {
+    for (i in 0..attributes.length) {
+        let compared = attributes[i].name.view().compare(name);
+        if (compared == 0) {
+            attributes[i].value = String.from(value)?;
+            return Ok();
+        }
+        if (compared > 0) {
+            attributes.insert(i, RunAttribute { name: String.from(name)?, value: String.from(value)? })?;
+            return Ok();
+        }
+    }
+    attributes.push(RunAttribute { name: String.from(name)?, value: String.from(value)? })?;
+    return Ok();
+}
+
+/// The value of the attribute `name`, if the list has it.
+fn attributeValue<region r>(attributes: borrow(r) Vector<RunAttribute>, name: StringView) -> StringView<r>? {
+    for (i in 0..attributes.length) {
+        if (attributes[i].name.view() == name) {
+            return Some(attributes[i].value.view());
+        }
+    }
+    return null;
+}
+
+fn copiedAttributes(attributes: borrow Vector<RunAttribute>) -> Result<Vector<RunAttribute>, AllocError> {
+    var copy = Vector<RunAttribute>.create();
+    for (i in 0..attributes.length) {
+        copy.push(attributes[i].copy()?)?;
+    }
+    return Ok(copy);
+}
+
+/// Whether two lists hold the same attributes, in the same order.
+fn sameAttributes(a: borrow Vector<RunAttribute>, b: borrow Vector<RunAttribute>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (a[i].name.view() != b[i].name.view() || a[i].value.view() != b[i].value.view()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn copiedTexts(texts: borrow Vector<String>) -> Result<Vector<String>, AllocError> {
+    var copy = Vector<String>.create();
+    for (i in 0..texts.length) {
+        copy.push(String.from(texts[i].view())?)?;
+    }
+    return Ok(copy);
+}
+
+// ---- Runs and entries
+
+/// A run to save, which `WorkflowStore.create` receives. Laravel for Rust's `NewRun`.
+public struct NewRun {
+    /// The run's ID, a time-ordered UUID.
+    public id: String;
+    /// The workflow's registered name.
+    public workflow: String;
+    /// The workflow struct, as JSON.
+    public input: String;
+    /// The context values the run started with, as JSON: `{}` here, as context values aren't ported.
+    public context: String;
+    /// The queue connection the run's jobs use.
+    public connection: String;
+    /// The queue the run's jobs join.
+    public queue: String;
+    /// When the run started.
+    public createdAt: UnixTime;
+    /// When the run may first advance.
+    public wakeAt: UnixTime;
+    /// The labels the run started with.
+    public attributes: Vector<RunAttribute>;
+    /// A key that no other unfinished run may hold.
+    public unique: String?;
+    /// Whether the store deletes the run's data when it finishes.
+    public purge: bool;
+    /// The tokens the run owns from its start.
+    public tokens: Vector<String>;
+}
+
+/// The run that owns a token, as `RunCreated.Taken` names it.
+public struct TokenOwner {
+    public token: String;
+    public owner: String;
+}
+
+/// What `WorkflowStore.create` did. Laravel for Rust's `Created`.
+public enum RunCreated {
+    /// The store saved the run, which owns its tokens.
+    Saved,
+    /// An unfinished run holds the new run's unique key, so the store saved nothing: that run's ID.
+    Existing(String),
+    /// An unfinished run owns one of the new run's tokens, so the store saved nothing.
+    Taken(TokenOwner),
+}
+
+/// A run as a store keeps it, without its entries. Laravel for Rust's `RunRecord`.
+public struct RunRecord {
+    public id: String;
+    public workflow: String;
+    /// The workflow struct, as JSON: `null` once a purged run has finished.
+    public input: String;
+    public context: String;
+    public connection: String;
+    public queue: String;
+    public status: RunStatus;
+    /// What the workflow returned, as JSON, once the run has completed.
+    public output: String?;
+    /// The error the run failed with, or the reason it was cancelled.
+    public error: String?;
+    /// When the run next has something to do, or null when only a resume moves it on.
+    public wakeAt: UnixTime?;
+    public createdAt: UnixTime;
+    /// When the run completed, failed or was cancelled.
+    public finishedAt: UnixTime?;
+    /// The run's labels, sorted by name.
+    public attributes: Vector<RunAttribute>;
+    /// Whether the store deletes the run's data when it finishes.
+    public purge: bool;
+
+    /// A pending run, as `create` first saves it. Laravel for Rust's `RunRecord::new`.
+    public fn of(run: borrow NewRun) -> Result<RunRecord, AllocError> => Ok(RunRecord {
+        id: String.from(run.id.view())?,
+        workflow: String.from(run.workflow.view())?,
+        input: String.from(run.input.view())?,
+        context: String.from(run.context.view())?,
+        connection: String.from(run.connection.view())?,
+        queue: String.from(run.queue.view())?,
+        status: RunStatus.Pending,
+        output: null,
+        error: null,
+        wakeAt: Some(run.wakeAt),
+        createdAt: run.createdAt,
+        finishedAt: null,
+        attributes: copiedAttributes(borrow run.attributes)?,
+        purge: run.purge,
+    });
+
+    /// A copy.
+    public fn copy(borrow this) -> Result<RunRecord, AllocError> => Ok(RunRecord {
+        id: String.from(this.id.view())?,
+        workflow: String.from(this.workflow.view())?,
+        input: String.from(this.input.view())?,
+        context: String.from(this.context.view())?,
+        connection: String.from(this.connection.view())?,
+        queue: String.from(this.queue.view())?,
+        status: this.status,
+        output: copiedText(borrow this.output)?,
+        error: copiedText(borrow this.error)?,
+        wakeAt: this.wakeAt,
+        createdAt: this.createdAt,
+        finishedAt: this.finishedAt,
+        attributes: copiedAttributes(borrow this.attributes)?,
+        purge: this.purge,
+    });
+
+    /// Applies how an advance ended, as `release` saves it. A run that finishes with `purge` loses its data.
+    /// Laravel for Rust's `RunRecord::end`.
+    public fn end(borrow mut this, outcome: RunOutcome, now: UnixTime) -> Result<void, AllocError> {
+        match (outcome) {
+            RunOutcome.Waiting(wakeAt) => {
+                this.status = RunStatus.Waiting;
+                this.wakeAt = wakeAt;
+            }
+            RunOutcome.Completed(output) => {
+                this.status = RunStatus.Completed;
+                this.output = Some(output);
+                this.wakeAt = null;
+                this.finishedAt = Some(now);
+            }
+            RunOutcome.Failed(error) => {
+                this.status = RunStatus.Failed;
+                this.error = Some(error);
+                this.wakeAt = null;
+                this.finishedAt = Some(now);
+            }
+        }
+        if (this.purge && this.status.hasEnded()) {
+            this.forgetData()?;
+        }
+        return Ok();
+    }
+
+    /// Marks the run cancelled at `now`, with the reason, as `cancel` saves it. A purged run loses its data but
+    /// keeps the reason. Laravel for Rust's `RunRecord::cancel`.
+    public fn cancel(borrow mut this, reason: String?, now: UnixTime) -> Result<void, AllocError> {
+        this.status = RunStatus.Cancelled;
+        this.wakeAt = null;
+        this.finishedAt = Some(now);
+        if (this.purge) {
+            this.forgetData()?;
+        }
+        this.error = reason;
+        return Ok();
+    }
+
+    fn forgetData(borrow mut this) -> Result<void, AllocError> {
+        this.input = String.from(PURGED_INPUT)?;
+        this.context = String.from(PURGED_CONTEXT)?;
+        this.output = null;
+        this.error = null;
+        return Ok();
+    }
+}
+
+/// What a purged run's input reads as.
+const PURGED_INPUT: StringView = "null";
+
+/// What a purged run's context reads as.
+const PURGED_CONTEXT: StringView = "{}";
+
+/// One line of a run's journal: a step, a sleep, a wait, or an inbox's value, and how far it has come. A run's
+/// entries differ by their kind and name. Laravel for Rust's `Entry`.
+public struct RunEntry {
+    public kind: EntryKind;
+    /// The step's or sleep's name, the wait's token, or the inbox's token and the value's number.
+    public name: String;
+    public status: EntryStatus;
+    /// How many times the step has been tried.
+    public tries: u32;
+    /// What the step returned or the value that resumed the wait, as JSON. A wait that timed out has none.
+    public output: String?;
+    /// The error from the step's last failed try.
+    public error: String?;
+    /// When the sleep ends, the wait times out, or the step is tried again.
+    public wakeAt: UnixTime?;
+    /// When the run first reached the entry.
+    public startedAt: UnixTime;
+    /// When the entry completed or failed.
+    public finishedAt: UnixTime?;
+
+    /// A pending entry of `kind` and `name`, started at `startedAt`.
+    fn started(
+        kind: EntryKind,
+        name: StringView,
+        status: EntryStatus,
+        startedAt: UnixTime,
+    ) -> Result<RunEntry, AllocError> =>
+        Ok(RunEntry {
+            kind: kind,
+            name: String.from(name)?,
+            status: status,
+            tries: 0,
+            output: null,
+            error: null,
+            wakeAt: null,
+            startedAt: startedAt,
+            finishedAt: null,
+        });
+
+    /// A copy.
+    public fn copy(borrow this) -> Result<RunEntry, AllocError> => Ok(RunEntry {
+        kind: this.kind,
+        name: String.from(this.name.view())?,
+        status: this.status,
+        tries: this.tries,
+        output: copiedText(borrow this.output)?,
+        error: copiedText(borrow this.error)?,
+        wakeAt: this.wakeAt,
+        startedAt: this.startedAt,
+        finishedAt: this.finishedAt,
+    });
+}
+
+fn copiedEntries(entries: borrow Vector<RunEntry>) -> Result<Vector<RunEntry>, AllocError> {
+    var copy = Vector<RunEntry>.create();
+    for (i in 0..entries.length) {
+        copy.push(entries[i].copy()?)?;
+    }
+    return Ok(copy);
+}
+
+/// A run that `claim` gave the caller, with its entries and its lease.
+public struct ClaimedRun {
+    public run: RunRecord;
+    /// The run's entries, in the order the run first reached them.
+    public entries: Vector<RunEntry>;
+    /// The lease's fencing token, distinct for each claim.
+    public lease: String;
+}
+
+/// What `WorkflowStore.claim` found. Laravel for Rust's `Claim`.
+public enum RunClaim {
+    /// The caller holds the run's lease, and the run's status is now `running`.
+    Claimed(ClaimedRun),
+    /// Another caller holds the run's lease.
+    Held,
+    /// The run doesn't exist, or has completed, failed or been cancelled.
+    Ended,
+}
+
+/// How an advance of a run ended, which `release` saves. Laravel for Rust's `Outcome`.
+public enum RunOutcome {
+    /// The run sleeps, waits for a token or waits to try a step again: when it next has something to do, or null
+    /// when only a resume moves it on.
+    Waiting(UnixTime?),
+    /// The workflow returned this output, as JSON.
+    Completed(String),
+    /// The workflow failed with this error.
+    Failed(String),
+}
+
+/// What `WorkflowStore.wait` found. Laravel for Rust's `Waited`.
+public enum TokenWait {
+    /// The value has arrived, as JSON.
+    Value(String),
+    /// The run owns the token and waits for the value.
+    Waiting,
+    /// Another unfinished run owns the token: its ID.
+    Taken(String),
+    /// The caller no longer holds the run's lease, so the store changed nothing.
+    Lost,
+}
+
+/// What `WorkflowStore.resume` did with a value. Laravel for Rust's `Delivery`.
+public enum RunDelivery {
+    /// No unfinished run owns the token, so the store kept nothing.
+    NotFound,
+    /// The run that owns the token, whose ID this is, keeps the value for a later wait.
+    Queued(String),
+    /// The run that owns the token waits for the value, so it should advance.
+    Due(String),
+}
+
+/// Which runs `WorkflowStore.list` returns. Laravel for Rust's `Filter`.
+public struct RunFilter {
+    /// Only runs with this status.
+    public status: RunStatus?;
+    /// Only runs of the workflow with this registered name.
+    public workflow: String?;
+    /// Only runs with every one of these attributes.
+    public attributes: Vector<RunAttribute>;
+    /// At most this many runs.
+    public limit: usize;
+
+    /// Every run, up to 50.
+    public fn create() -> RunFilter =>
+        RunFilter { status: null, workflow: null, attributes: Vector<RunAttribute>.create(), limit: RUNS_LIMIT };
+
+    /// Whether `run` matches the filter's status, workflow and attributes.
+    public fn matches(borrow this, run: borrow RunRecord) -> bool {
+        match (this.status) {
+            Some(s) => {
+                if (run.status != s) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+        match (borrow this.workflow) {
+            Some(w) => {
+                if (run.workflow.view() != w.view()) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+        for (i in 0..this.attributes.length) {
+            let wanted = borrow this.attributes[i];
+            let found = attributeValue(borrow run.attributes, wanted.name.view()) ?? { return false; };
+            if (found != wanted.value.view()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn copy(borrow this) -> Result<RunFilter, AllocError> => Ok(RunFilter {
+        status: this.status,
+        workflow: copiedText(borrow this.workflow)?,
+        attributes: copiedAttributes(borrow this.attributes)?,
+        limit: this.limit,
+    });
+}
+
+/// How many runs `runs()` and `workflow:list` show unless told otherwise.
+const RUNS_LIMIT: usize = 50;
+
+// ---- The interface
+
+/// Keeps workflow runs: their input, their journal, and the values they wait for. Laravel for Rust's `Store`; the
+/// file's header says what a store must guarantee. A store reads the time for its leases from its own clock, the
+/// system's, so a test that moves the application's clock doesn't end a lease. `ApplicationBuilder.withWorkflowStore`
+/// registers one by name, which `WORKFLOW_STORE` then chooses.
+public interface WorkflowStore {
+    /// Saves a new run as pending, owning its tokens. When an unfinished run holds its unique key, or owns one of its
+    /// tokens, saves nothing and says so.
+    async fn create(borrow this, run: borrow NewRun) -> Result<RunCreated, WorkflowError>;
+
+    /// Takes the run's lease for `lease`, marks it running, and returns it with its entries and a new lease token. A
+    /// lease that has run out counts as given up. Of two calls for one run, only one may claim it.
+    async fn claim(borrow this, id: StringView, lease: Span) -> Result<RunClaim, WorkflowError>;
+
+    /// Saves `entry` in place of the run's entry of the same kind and name: false, saving nothing, when the run
+    /// isn't running or `lease` is no longer its lease.
+    async fn record(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        entry: borrow RunEntry,
+    ) -> Result<bool, WorkflowError>;
+
+    /// Claims `token` for the run, notes that the run waits for its value numbered `number`, and returns that value
+    /// if it has arrived.
+    async fn wait(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+        number: u32,
+    ) -> Result<TokenWait, WorkflowError>;
+
+    /// Notes that the run no longer waits for `token`, because its wait timed out; it still owns the token.
+    async fn stopWaiting(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+    ) -> Result<bool, WorkflowError>;
+
+    /// Adds `value` to the list the token's owner keeps for the token, numbered one past the last, and says whether
+    /// the owner waits for it.
+    async fn resume(borrow this, token: StringView, value: StringView) -> Result<RunDelivery, WorkflowError>;
+
+    /// The run that owns `token` and waits for a value of it now.
+    async fn waiting(borrow this, token: StringView) -> Result<String?, WorkflowError>;
+
+    /// Replaces the run's attributes: false, saving nothing, when `lease` is no longer its lease.
+    async fn setAttributes(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        attributes: borrow Vector<RunAttribute>,
+    ) -> Result<bool, WorkflowError>;
+
+    /// Extends the run's lease to `duration` from now, while an advance runs.
+    async fn renew(borrow this, id: StringView, lease: StringView, duration: Span) -> Result<bool, WorkflowError>;
+
+    /// Saves how an advance ended at `now` and gives up the lease. A run that ends gives up its unique key and its
+    /// tokens; a completed or purged run loses its values, and a failed one keeps them for a retry.
+    async fn release(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        outcome: RunOutcome,
+        now: UnixTime,
+    ) -> Result<bool, WorkflowError>;
+
+    /// The run with this ID.
+    async fn find(borrow this, id: StringView) -> Result<RunRecord?, WorkflowError>;
+
+    /// The run's entries, in the order the run first reached them.
+    async fn entries(borrow this, id: StringView) -> Result<Vector<RunEntry>, WorkflowError>;
+
+    /// The runs `filter` selects, newest first.
+    async fn list(borrow this, filter: borrow RunFilter) -> Result<Vector<RunRecord>, WorkflowError>;
+
+    /// Marks an unfinished run cancelled with the reason, finished at `now`: false when it doesn't exist or has
+    /// ended.
+    async fn cancel(borrow this, id: StringView, reason: StringView?, now: UnixTime) -> Result<bool, WorkflowError>;
+
+    /// Marks a failed run pending again, due at `now`, without its error and its failed entries: false when it
+    /// hasn't failed or has lost its data.
+    async fn retry(borrow this, id: StringView, now: UnixTime) -> Result<bool, WorkflowError>;
+
+    /// The runs that should have advanced by `now` and haven't: pending and waiting runs whose time has come,
+    /// waiting runs that a resume answered, and running runs whose lease has run out.
+    async fn overdue(borrow this, now: UnixTime) -> Result<Vector<RunRecord>, WorkflowError>;
+
+    /// Deletes the runs that finished before `before`, with their entries and values: how many.
+    async fn prune(borrow this, before: UnixTime) -> Result<u64, WorkflowError>;
+}
+
+// ---- Memory
+
+/// A run as the memory store keeps it.
+struct KeptRun {
+    run: RunRecord;
+    entries: Vector<RunEntry>;
+    /// Until when, on the monotonic clock, a worker holds the run.
+    leasedUntil: u64?;
+    lease: String?;
+    nextLease: u64;
+    unique: String?;
+
+    fn isLeased(borrow this) -> bool => match (this.leasedUntil) {
+        Some(until) => until > Clock.monotonicNanos(),
+        null => false,
+    };
+}
+
+/// The run that owns a token, and the number of the value it waits for now.
+struct MemoryOwner {
+    token: String;
+    run: String;
+    waiting: u32?;
+}
+
+/// The values a run keeps for one of its tokens, in the order they arrived.
+struct MemoryValues {
+    run: String;
+    token: String;
+    values: Vector<String>;
+}
+
+struct MemoryUnique {
+    key: String;
+    run: String;
+}
+
+struct MemoryWorkflowState {
+    /// Sorted by ID, which sorts by time.
+    runs: Vector<KeptRun>;
+    owners: Vector<MemoryOwner>;
+    values: Vector<MemoryValues>;
+    unique: Vector<MemoryUnique>;
+
+    fn place(borrow this, id: StringView) -> usize? {
+        for (i in 0..this.runs.length) {
+            if (this.runs[i].run.id.view() == id) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// The run, while `lease` holds it.
+    fn holding(borrow this, id: StringView, lease: StringView) -> usize? {
+        let i = this.place(id) ?? { return null; };
+        let kept = borrow this.runs[i];
+        if (kept.run.status != RunStatus.Running) {
+            return null;
+        }
+        match (borrow kept.lease) {
+            Some(l) => { return if (l.view() == lease) Some(i) else null; }
+            null => { return null; }
+        }
+    }
+
+    fn ownerOf(borrow this, token: StringView) -> usize? {
+        for (i in 0..this.owners.length) {
+            if (this.owners[i].token.view() == token) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// The unfinished run that owns `token`, other than `id`.
+    fn otherOwner(borrow this, token: StringView, id: StringView) -> Result<String?, AllocError> {
+        let i = this.ownerOf(token) ?? { return Ok(null); };
+        if (this.owners[i].run.view() == id) {
+            return Ok(null);
+        }
+        return Ok(Some(String.from(this.owners[i].run.view())?));
+    }
+
+    fn valuesOf(borrow this, run: StringView, token: StringView) -> usize? {
+        for (i in 0..this.values.length) {
+            if (this.values[i].run.view() == run && this.values[i].token.view() == token) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// How many values the run keeps for `token`.
+    fn arrived(borrow this, run: StringView, token: StringView) -> usize => match (this.valuesOf(run, token)) {
+        Some(i) => this.values[i].values.length,
+        null => 0,
+    };
+
+    fn releaseTokens(borrow mut this, id: StringView) {
+        var i: usize = 0;
+        while (i < this.owners.length) {
+            if (this.owners[i].run.view() == id) {
+                let _ = this.owners.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn forgetValues(borrow mut this, id: StringView) {
+        var i: usize = 0;
+        while (i < this.values.length) {
+            if (this.values[i].run.view() == id) {
+                let _ = this.values.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn forgetUnique(borrow mut this, key: StringView) {
+        var i: usize = 0;
+        while (i < this.unique.length) {
+            if (this.unique[i].key.view() == key) {
+                let _ = this.unique.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Gives up the run's unique key and tokens, and forgets its data and values as the way it finished requires.
+    fn finish(borrow mut this, index: usize) -> Result<void, AllocError> {
+        let id = String.from(this.runs[index].run.id.view())?;
+        var key: String? = null;
+        match (borrow this.runs[index].unique) {
+            Some(k) => { key = Some(String.from(k.view())?); }
+            null => {}
+        }
+        this.runs[index].unique = null;
+        match (borrow key) {
+            Some(k) => { this.forgetUnique(k.view()); }
+            null => {}
+        }
+        let status = this.runs[index].run.status;
+        let purge = this.runs[index].run.purge;
+        if (purge) {
+            let entries = borrow mut this.runs[index].entries;
+            for (e in 0..entries.length) {
+                entries[e].output = null;
+                entries[e].error = null;
+            }
+        }
+        this.releaseTokens(id.view());
+        if (status != RunStatus.Failed || purge) {
+            this.forgetValues(id.view());
+        }
+        return Ok();
+    }
+}
+
+/// Keeps runs in the application's memory, for tests and local experiments: Laravel for Rust's `MemoryStore`, the
+/// `memory` store. Runs don't survive a restart, and other processes don't see them.
+public struct MemoryWorkflowStore {
+    state: Mutex<MemoryWorkflowState>;
+
+    /// A store without runs.
+    public fn empty() -> Result<MemoryWorkflowStore, AllocError> => Ok(MemoryWorkflowStore {
+        state: Mutex<MemoryWorkflowState>.create(MemoryWorkflowState {
+            runs: Vector<KeptRun>.create(),
+            owners: Vector<MemoryOwner>.create(),
+            values: Vector<MemoryValues>.create(),
+            unique: Vector<MemoryUnique>.create(),
+        })?,
+    });
+}
+
+fn workflowMemory(e: AllocError) -> WorkflowError => WorkflowError.outOfMemory();
+
+impl WorkflowStore for MemoryWorkflowStore {
+    async fn create(borrow this, run: borrow NewRun) -> Result<RunCreated, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        match (borrow run.unique) {
+            Some(key) => {
+                for (i in 0..state.unique.length) {
+                    if (state.unique[i].key.view() == key.view()) {
+                        return Ok(RunCreated.Existing(String.from(state.unique[i].run.view()).mapErr(workflowMemory)?));
+                    }
+                }
+            }
+            null => {}
+        }
+        for (t in 0..run.tokens.length) {
+            match (state.otherOwner(run.tokens[t].view(), run.id.view()).mapErr(workflowMemory)?) {
+                Some(owner) => {
+                    return Ok(RunCreated.Taken(TokenOwner {
+                        token: String.from(run.tokens[t].view()).mapErr(workflowMemory)?,
+                        owner: owner,
+                    }));
+                }
+                null => {}
+            }
+        }
+        match (borrow run.unique) {
+            Some(key) => {
+                state.unique.push(MemoryUnique {
+                    key: String.from(key.view()).mapErr(workflowMemory)?,
+                    run: String.from(run.id.view()).mapErr(workflowMemory)?,
+                }).mapErr(workflowMemory)?;
+            }
+            null => {}
+        }
+        for (t in 0..run.tokens.length) {
+            match (state.ownerOf(run.tokens[t].view())) {
+                Some(i) => {
+                    state.owners[i].run = String.from(run.id.view()).mapErr(workflowMemory)?;
+                    state.owners[i].waiting = null;
+                }
+                null => {
+                    state.owners.push(MemoryOwner {
+                        token: String.from(run.tokens[t].view()).mapErr(workflowMemory)?,
+                        run: String.from(run.id.view()).mapErr(workflowMemory)?,
+                        waiting: null,
+                    }).mapErr(workflowMemory)?;
+                }
+            }
+        }
+        let kept = KeptRun {
+            run: RunRecord.of(run).mapErr(workflowMemory)?,
+            entries: Vector<RunEntry>.create(),
+            leasedUntil: null,
+            lease: null,
+            nextLease: 0,
+            unique: copiedText(borrow run.unique).mapErr(workflowMemory)?,
+        };
+        var at = state.runs.length;
+        while (at > 0 && state.runs[at - 1].run.id.view().compare(run.id.view()) > 0) {
+            at -= 1;
+        }
+        state.runs.insert(at, kept).mapErr(workflowMemory)?;
+        return Ok(RunCreated.Saved);
+    }
+
+    async fn claim(borrow this, id: StringView, lease: Span) -> Result<RunClaim, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let i = state.place(id) ?? { return Ok(RunClaim.Ended); };
+        let kept = borrow mut state.runs[i];
+        if (kept.run.status.hasEnded()) {
+            return Ok(RunClaim.Ended);
+        }
+        if (kept.isLeased()) {
+            return Ok(RunClaim.Held);
+        }
+        kept.run.status = RunStatus.Running;
+        kept.leasedUntil = Some(Clock.monotonicNanos().saturatingAdd(spanNanos(lease)));
+        kept.nextLease += 1;
+        let number = kept.nextLease;
+        let token = String.format($"{number}").mapErr(workflowMemory)?;
+        kept.lease = Some(String.from(token.view()).mapErr(workflowMemory)?);
+        return Ok(RunClaim.Claimed(ClaimedRun {
+            run: kept.run.copy().mapErr(workflowMemory)?,
+            entries: copiedEntries(borrow kept.entries).mapErr(workflowMemory)?,
+            lease: token,
+        }));
+    }
+
+    async fn record(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        entry: borrow RunEntry,
+    ) -> Result<bool, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let i = state.holding(id, lease) ?? { return Ok(false); };
+        let entries = borrow mut state.runs[i].entries;
+        for (e in 0..entries.length) {
+            if (entries[e].kind == entry.kind && entries[e].name.view() == entry.name.view()) {
+                entries[e] = entry.copy().mapErr(workflowMemory)?;
+                return Ok(true);
+            }
+        }
+        entries.push(entry.copy().mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+        return Ok(true);
+    }
+
+    async fn wait(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+        number: u32,
+    ) -> Result<TokenWait, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        if (state.holding(id, lease).isNull()) {
+            return Ok(TokenWait.Lost);
+        }
+        match (state.otherOwner(token, id).mapErr(workflowMemory)?) {
+            Some(owner) => { return Ok(TokenWait.Taken(owner)); }
+            null => {}
+        }
+        var value: String? = null;
+        match (state.valuesOf(id, token)) {
+            Some(v) => {
+                let kept = borrow state.values[v].values;
+                if (number >= 1 && (number as usize) <= kept.length) {
+                    value = Some(String.from(kept[(number - 1) as usize].view()).mapErr(workflowMemory)?);
+                }
+            }
+            null => {}
+        }
+        let waiting = if (value.isNull()) Some(number) else null;
+        match (state.ownerOf(token)) {
+            Some(o) => { state.owners[o].waiting = waiting; }
+            null => {
+                state.owners.push(MemoryOwner {
+                    token: String.from(token).mapErr(workflowMemory)?,
+                    run: String.from(id).mapErr(workflowMemory)?,
+                    waiting: waiting,
+                }).mapErr(workflowMemory)?;
+            }
+        }
+        match (value) {
+            Some(v) => { return Ok(TokenWait.Value(v)); }
+            null => { return Ok(TokenWait.Waiting); }
+        }
+    }
+
+    async fn stopWaiting(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+    ) -> Result<bool, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        if (state.holding(id, lease).isNull()) {
+            return Ok(false);
+        }
+        match (state.ownerOf(token)) {
+            Some(o) => {
+                if (state.owners[o].run.view() == id) {
+                    state.owners[o].waiting = null;
+                }
+            }
+            null => {}
+        }
+        return Ok(true);
+    }
+
+    async fn resume(borrow this, token: StringView, value: StringView) -> Result<RunDelivery, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let o = state.ownerOf(token) ?? { return Ok(RunDelivery.NotFound); };
+        let owner = String.from(state.owners[o].run.view()).mapErr(workflowMemory)?;
+        let waiting = state.owners[o].waiting;
+        match (state.valuesOf(owner.view(), token)) {
+            Some(v) => {
+                state.values[v].values.push(String.from(value).mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+            }
+            null => {
+                var values = Vector<String>.create();
+                values.push(String.from(value).mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+                state.values.push(MemoryValues {
+                    run: String.from(owner.view()).mapErr(workflowMemory)?,
+                    token: String.from(token).mapErr(workflowMemory)?,
+                    values: values,
+                }).mapErr(workflowMemory)?;
+            }
+        }
+        let arrived = state.arrived(owner.view(), token);
+        match (waiting) {
+            Some(number) => {
+                if ((number as usize) <= arrived) {
+                    return Ok(RunDelivery.Due(owner));
+                }
+            }
+            null => {}
+        }
+        return Ok(RunDelivery.Queued(owner));
+    }
+
+    async fn waiting(borrow this, token: StringView) -> Result<String?, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let o = state.ownerOf(token) ?? { return Ok(null); };
+        if (state.owners[o].waiting.isNull()) {
+            return Ok(null);
+        }
+        return Ok(Some(String.from(state.owners[o].run.view()).mapErr(workflowMemory)?));
+    }
+
+    async fn setAttributes(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        attributes: borrow Vector<RunAttribute>,
+    ) -> Result<bool, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let i = state.holding(id, lease) ?? { return Ok(false); };
+        state.runs[i].run.attributes = copiedAttributes(attributes).mapErr(workflowMemory)?;
+        return Ok(true);
+    }
+
+    async fn renew(borrow this, id: StringView, lease: StringView, duration: Span) -> Result<bool, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let i = state.holding(id, lease) ?? { return Ok(false); };
+        state.runs[i].leasedUntil = Some(Clock.monotonicNanos().saturatingAdd(spanNanos(duration)));
+        return Ok(true);
+    }
+
+    async fn release(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        outcome: RunOutcome,
+        now: UnixTime,
+    ) -> Result<bool, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let i = state.holding(id, lease) ?? { return Ok(false); };
+        state.runs[i].run.end(outcome, now).mapErr(workflowMemory)?;
+        state.runs[i].leasedUntil = null;
+        state.runs[i].lease = null;
+        if (state.runs[i].run.status.hasEnded()) {
+            state.finish(i).mapErr(workflowMemory)?;
+        }
+        return Ok(true);
+    }
+
+    async fn find(borrow this, id: StringView) -> Result<RunRecord?, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let i = state.place(id) ?? { return Ok(null); };
+        return Ok(Some(state.runs[i].run.copy().mapErr(workflowMemory)?));
+    }
+
+    async fn entries(borrow this, id: StringView) -> Result<Vector<RunEntry>, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let i = state.place(id) ?? { return Ok(Vector<RunEntry>.create()); };
+        return copiedEntries(borrow state.runs[i].entries).mapErr(workflowMemory);
+    }
+
+    async fn list(borrow this, filter: borrow RunFilter) -> Result<Vector<RunRecord>, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        var found = Vector<RunRecord>.create();
+        var i = state.runs.length;
+        while (i > 0 && found.length < filter.limit) {
+            i -= 1;
+            if (filter.matches(borrow state.runs[i].run)) {
+                found.push(state.runs[i].run.copy().mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    async fn cancel(borrow this, id: StringView, reason: StringView?, now: UnixTime) -> Result<bool, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let i = state.place(id) ?? { return Ok(false); };
+        if (state.runs[i].run.status.hasEnded()) {
+            return Ok(false);
+        }
+        let why = match (reason) {
+            Some(r) => Some(String.from(r).mapErr(workflowMemory)?),
+            null => null,
+        };
+        state.runs[i].run.cancel(why, now).mapErr(workflowMemory)?;
+        state.runs[i].leasedUntil = null;
+        state.runs[i].lease = null;
+        state.finish(i).mapErr(workflowMemory)?;
+        return Ok(true);
+    }
+
+    async fn retry(borrow this, id: StringView, now: UnixTime) -> Result<bool, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let i = state.place(id) ?? { return Ok(false); };
+        let kept = borrow mut state.runs[i];
+        if (kept.run.status != RunStatus.Failed || kept.run.purge) {
+            return Ok(false);
+        }
+        kept.run.status = RunStatus.Pending;
+        kept.run.error = null;
+        kept.run.wakeAt = Some(now);
+        kept.run.finishedAt = null;
+        var e: usize = 0;
+        while (e < kept.entries.length) {
+            if (kept.entries[e].status == EntryStatus.Failed) {
+                let _ = kept.entries.remove(e);
+            } else {
+                e += 1;
+            }
+        }
+        return Ok(true);
+    }
+
+    async fn overdue(borrow this, now: UnixTime) -> Result<Vector<RunRecord>, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        var found = Vector<RunRecord>.create();
+        for (i in 0..state.runs.length) {
+            let kept = borrow state.runs[i];
+            let due = match (kept.run.wakeAt) {
+                Some(at) => !isLater(at, now),
+                null => false,
+            };
+            let take = match (kept.run.status) {
+                RunStatus.Pending => due,
+                RunStatus.Waiting => due || memoryResumed(state, kept.run.id.view()),
+                RunStatus.Running => !kept.isLeased(),
+                _ => false,
+            };
+            if (take) {
+                found.push(kept.run.copy().mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    async fn prune(borrow this, before: UnixTime) -> Result<u64, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        var deleted: u64 = 0;
+        var i: usize = 0;
+        while (i < state.runs.length) {
+            let ended = state.runs[i].run.status.hasEnded();
+            let old = match (state.runs[i].run.finishedAt) {
+                Some(at) => isLater(before, at),
+                null => false,
+            };
+            if (ended && old) {
+                let id = String.from(state.runs[i].run.id.view()).mapErr(workflowMemory)?;
+                let _ = state.runs.remove(i);
+                state.releaseTokens(id.view());
+                state.forgetValues(id.view());
+                deleted += 1;
+            } else {
+                i += 1;
+            }
+        }
+        return Ok(deleted);
+    }
+}
+
+/// Whether a resume has answered a wait of the run `id`.
+fn memoryResumed(state: borrow MemoryWorkflowState, id: StringView) -> bool {
+    for (o in 0..state.owners.length) {
+        let owner = borrow state.owners[o];
+        if (owner.run.view() != id) {
+            continue;
+        }
+        match (owner.waiting) {
+            Some(number) => {
+                if ((number as usize) <= state.arrived(id, owner.token.view())) {
+                    return true;
+                }
+            }
+            null => {}
+        }
+    }
+    return false;
+}
+
+/// `span` in nanoseconds, at least zero.
+fn spanNanos(span: Span) -> u64 {
+    let nanos = span.inNanoseconds();
+    return if (nanos < 0) 0 else truncate<u64>(nanos);
+}
+
+/// Whether `a` is after `b`.
+fn isLater(a: UnixTime, b: UnixTime) -> bool => nanosOf(a) > nanosOf(b);

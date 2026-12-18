@@ -1,0 +1,1542 @@
+// Starting, advancing, resuming and inspecting workflow runs: Laravel for Rust's `workflow::start`, `advance`, `info`,
+// `events` and `fake`, and the functions of `laravel::workflow`, which `ctx.state().workflows()` gives here.
+import json;
+
+// ---- The manager
+
+/// How long an advance holds its run before another may take it, unless it renews the lease. Laravel for Rust's
+/// `LEASE`.
+const WORKFLOW_LEASE_SECONDS: i64 = 60;
+
+/// How often an advance renews its lease: a third of it.
+const WORKFLOW_RENEW_MS: u64 = 20000;
+
+/// How long a wake-up waits before trying again when another advance holds the run. Laravel for Rust's
+/// `HELD_RETRY`.
+const HELD_RETRY_SECONDS: i64 = 10;
+
+/// A start that a workflow fake recorded.
+struct RecordedStart {
+    workflow: String;
+    input: String;
+    connection: String;
+    queue: String;
+}
+
+struct WorkflowRecording {
+    id: u64;
+    starts: Mutex<Vector<RecordedStart>>;
+}
+
+/// The application's workflows, its workflow store and its workflow fakes, which every request, command and worker
+/// shares. Laravel for Rust's workflow `Manager`.
+struct WorkflowManager {
+    registry: WorkflowRegistry;
+    store: Box<dyn WorkflowStore + Send + Share>;
+    /// Whether the store keeps its runs in this process.
+    local: bool;
+    /// Why the application can't start: two workflows of one name, or a store that isn't registered.
+    problem: String?;
+    fakes: Mutex<Vector<Arc<WorkflowRecording>>>;
+    nextFake: AtomicU64;
+    clock: Arc<AppClock>;
+
+    fn create(
+        config: borrow Config,
+        basePath: StringView,
+        registry: WorkflowRegistry,
+        registered: Vector<NamedWorkflowStore>,
+        clock: Arc<AppClock>,
+    ) -> Result<WorkflowManager, AllocError> {
+        var problem = registry.problem()?;
+        let settings = borrow config.workflow;
+        var store: Box<dyn WorkflowStore + Send + Share>? = null;
+        var local = false;
+        let wanted = settings.store.driver();
+        var leftover = registered;
+        for (r in leftover.drain()) {
+            if (store.isNull() && r.name.view() == wanted) {
+                store = Some(r.store);
+            }
+        }
+        if (store.isNull()) {
+            match (borrow settings.store) {
+                WorkflowStoreKind.Memory => {
+                    let memory: Box<dyn WorkflowStore + Send + Share> = Box.create(MemoryWorkflowStore.empty()?)?;
+                    store = Some(memory);
+                    local = true;
+                }
+                WorkflowStoreKind.Database => {
+                    let tables = [
+                        settings.runsTable.view(),
+                        settings.stepsTable.view(),
+                        settings.waitsTable.view(),
+                        settings.resumesTable.view(),
+                        settings.attributesTable.view(),
+                    ];
+                    var invalid: StringView? = null;
+                    for (t in tables[..]) {
+                        if (invalid.isNull() && !isIdentifierPath(t)) {
+                            invalid = Some(t);
+                        }
+                    }
+                    match (invalid) {
+                        Some(t) => {
+                            if (problem.isNull()) {
+                                problem = Some(String.format(
+                                    $"the workflow table `{t}` must be letters, digits and underscores, optionally schema-qualified",
+                                )?);
+                            }
+                        }
+                        null => {
+                            let database: Box<dyn WorkflowStore + Send + Share> = Box.create(DatabaseWorkflowStore {
+                                database: DatabaseManager.create(borrow config.database, basePath)?,
+                                connection: copiedText(borrow settings.connection)?,
+                                runsTable: String.from(settings.runsTable.view())?,
+                                stepsTable: String.from(settings.stepsTable.view())?,
+                                waitsTable: String.from(settings.waitsTable.view())?,
+                                resumesTable: String.from(settings.resumesTable.view())?,
+                                attributesTable: String.from(settings.attributesTable.view())?,
+                            })?;
+                            store = Some(database);
+                        }
+                    }
+                }
+                WorkflowStoreKind.Custom(name) => {
+                    let n = name.view();
+                    if (problem.isNull()) {
+                        problem = Some(String.format(
+                            $"the application's workflow store is invalid: the workflow store `{n}` isn't registered",
+                        )?);
+                    }
+                }
+            }
+        }
+        let kept = match (store) {
+            Some(s) => s,
+            null => {
+                let reason = match (borrow problem) {
+                    Some(p) => String.from(p.view())?,
+                    null => String.from("the workflow store isn't usable")?,
+                };
+                let unusable: Box<dyn WorkflowStore + Send + Share> = Box.create(
+                    UnusableWorkflowStore { reason: reason },
+                )?;
+                unusable
+            },
+        };
+        return Ok(WorkflowManager {
+            registry: registry,
+            store: kept,
+            local: local,
+            problem: problem,
+            fakes: Mutex<Vector<Arc<WorkflowRecording>>>.create(Vector<Arc<WorkflowRecording>>.create())?,
+            nextFake: AtomicU64.create(1),
+            clock: clock,
+        });
+    }
+
+    fn now(borrow this) -> UnixTime => this.clock.get().now();
+
+    /// The newest fake, when one is active.
+    fn activeFake(borrow this) -> Arc<WorkflowRecording>? {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        if (active.length == 0) {
+            return null;
+        }
+        return Some(active[active.length - 1].clone());
+    }
+
+    fn startFake(borrow this) -> Result<Arc<WorkflowRecording>, AllocError> {
+        let recording = Arc<WorkflowRecording>.create(WorkflowRecording {
+            id: this.nextFake.fetchAdd(1),
+            starts: Mutex<Vector<RecordedStart>>.create(Vector<RecordedStart>.create())?,
+        })?;
+        var fakes = locked(borrow this.fakes);
+        fakes.data().push(recording.clone())?;
+        return Ok(recording);
+    }
+
+    fn endFake(borrow this, id: u64) {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        var i: usize = 0;
+        while (i < active.length) {
+            if (active[i].get().id == id) {
+                let _ = active.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// A store that `withWorkflowStore` registered.
+struct NamedWorkflowStore {
+    name: String;
+    store: Box<dyn WorkflowStore + Send + Share>;
+}
+
+/// The store of an application whose workflow store can't be used: each operation fails with why.
+struct UnusableWorkflowStore {
+    reason: String;
+
+    fn failure<T>(borrow this) -> Result<T, WorkflowError> => Err(WorkflowError.create(this.reason.view()));
+}
+
+impl WorkflowStore for UnusableWorkflowStore {
+    async fn create(borrow this, run: borrow NewRun) -> Result<RunCreated, WorkflowError> => this.failure<RunCreated>();
+
+    async fn claim(borrow this, id: StringView, lease: Span) -> Result<RunClaim, WorkflowError> =>
+        this.failure<RunClaim>();
+
+    async fn record(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        entry: borrow RunEntry,
+    ) -> Result<bool, WorkflowError> =>
+        this.failure<bool>();
+
+    async fn wait(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+        number: u32,
+    ) -> Result<TokenWait, WorkflowError> => this.failure<TokenWait>();
+
+    async fn stopWaiting(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+    ) -> Result<bool, WorkflowError> => this.failure<bool>();
+
+    async fn resume(borrow this, token: StringView, value: StringView) -> Result<RunDelivery, WorkflowError> =>
+        this.failure<RunDelivery>();
+
+    async fn waiting(borrow this, token: StringView) -> Result<String?, WorkflowError> => this.failure<String?>();
+
+    async fn setAttributes(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        attributes: borrow Vector<RunAttribute>,
+    ) -> Result<bool, WorkflowError> => this.failure<bool>();
+
+    async fn renew(borrow this, id: StringView, lease: StringView, duration: Span) -> Result<bool, WorkflowError> =>
+        this.failure<bool>();
+
+    async fn release(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        outcome: RunOutcome,
+        now: UnixTime,
+    ) -> Result<bool, WorkflowError> => this.failure<bool>();
+
+    async fn find(borrow this, id: StringView) -> Result<RunRecord?, WorkflowError> => this.failure<RunRecord?>();
+
+    async fn entries(borrow this, id: StringView) -> Result<Vector<RunEntry>, WorkflowError> =>
+        this.failure<Vector<RunEntry>>();
+
+    async fn list(borrow this, filter: borrow RunFilter) -> Result<Vector<RunRecord>, WorkflowError> =>
+        this.failure<Vector<RunRecord>>();
+
+    async fn cancel(borrow this, id: StringView, reason: StringView?, now: UnixTime) -> Result<bool, WorkflowError> =>
+        this.failure<bool>();
+
+    async fn retry(borrow this, id: StringView, now: UnixTime) -> Result<bool, WorkflowError> => this.failure<bool>();
+
+    async fn overdue(borrow this, now: UnixTime) -> Result<Vector<RunRecord>, WorkflowError> =>
+        this.failure<Vector<RunRecord>>();
+
+    async fn prune(borrow this, before: UnixTime) -> Result<u64, WorkflowError> => this.failure<u64>();
+}
+
+// ---- Advancing a run
+
+/// The details of an advance that left its run waiting.
+struct WaitingAdvance {
+    /// When the run next has something to do, or null until a resume.
+    wakeAt: UnixTime?;
+    /// Whether the advance must queue the wake-up, as no earlier one is queued for it.
+    schedule: bool;
+    workflow: String;
+    connection: String;
+    queue: String;
+}
+
+/// How one advance of a run ended. Laravel for Rust's `Advanced`.
+enum Advanced {
+    /// Another advance holds the run.
+    Held,
+    /// The run had ended already, or doesn't exist.
+    Ended,
+    /// The run suspended.
+    Waiting(WaitingAdvance),
+    /// The workflow returned.
+    Completed,
+    /// The run failed for good, with this error.
+    Failed(WorkflowError),
+    /// The advance lost its lease while it advanced: the run was cancelled, or another worker claimed it.
+    Lost,
+}
+
+/// How running `handle` ended.
+enum Driven {
+    /// `handle` returned its output, as JSON, or failed.
+    Returned(Result<String, WorkflowError>),
+    /// Every operation `handle` reached suspended the run: when it next has something to do.
+    Suspended(UnixTime?),
+    /// The advance ended because a rule failed, the lease was lost, or a store write failed.
+    Ended(RunEnding),
+}
+
+/// Advances the run `id` once: claims it, replays `handle` until it returns or suspends, saves how the advance ended
+/// and says so. `replacements` are step outputs a test gives in place of running the steps. Laravel for Rust's
+/// `advance_run`. An error is the store's or the queue's, which the queue retries.
+async fn advanceRun(
+    app: borrow AppState,
+    id: StringView,
+    scheduledFor: UnixTime?,
+    replacements: borrow Vector<StepReplacement>,
+) -> Result<Advanced, WorkflowError> {
+    let manager = app.workflowRuns.get();
+    let store = borrow manager.store;
+    let claimed = match (await store.claim(id, Span.seconds(WORKFLOW_LEASE_SECONDS))?) {
+        RunClaim.Claimed(c) => c,
+        RunClaim.Held => { return Ok(Advanced.Held); },
+        RunClaim.Ended => { return Ok(Advanced.Ended); },
+    };
+    let record = claimed.run;
+    let lease = claimed.lease;
+    let index = match (manager.registry.indexOf(record.workflow.view())) {
+        Some(i) => i,
+        null => {
+            let name = record.workflow.view();
+            let error = WorkflowError.owned(String.format(
+                $"no workflow named `{name}` is registered: was it renamed, or removed, after the run started?",
+            ));
+            return await failRun(app, borrow record, lease.view(), null, error);
+        },
+    };
+    let input = match (Json.parse(record.input.view().bytes())) {
+        Ok(v) => v,
+        Err(e) => {
+            let reason = e.message();
+            let error = WorkflowError.owned(String.format($"the run's input isn't JSON: {reason}"));
+            return await failRun(app, borrow record, lease.view(), Some(index), error);
+        },
+    };
+    var copies = Vector<StepReplacement>.create();
+    for (i in 0..replacements.length) {
+        copies.push(replacements[i].copy().mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+    }
+    let run = Run {
+        runId: String.from(id).mapErr(workflowMemory)?,
+        lease: String.from(lease.view()).mapErr(workflowMemory)?,
+        workflowName: String.from(record.workflow.view()).mapErr(workflowMemory)?,
+        started: record.createdAt,
+        manager: app.workflowRuns.clone(),
+        replacements: copies,
+        state: Mutex<RunState>.create(RunState {
+            journal: claimed.entries,
+            reached: Vector<ReachedOperation>.create(),
+            sleeps: 0,
+            waits: 0,
+            active: 0,
+            unnamedSleeping: 0,
+            suspended: false,
+            unwinding: false,
+            wakeAt: null,
+            passed: null,
+            ending: null,
+            attributes: copiedAttributes(borrow record.attributes).mapErr(workflowMemory)?,
+        }).mapErr(workflowMemory)?,
+    };
+    let registered = borrow manager.registry.list[index];
+    var output: Result<String, WorkflowError> = Err(WorkflowError.create("the workflow didn't run"));
+    let raced: Result<Raced<bool>, WorkflowError> = await Async.race(
+        async () => {
+            output = await registered.runner.advance(borrow input, borrow run, app);
+            return Ok(true);
+        },
+        async () => await renewing(app, borrow run),
+    );
+    match (raced) {
+        Ok(r) => {
+            if (r.winner == 1) {
+                return Ok(Advanced.Lost);
+            }
+        }
+        Err(e) => { return Err(e); }
+    }
+    var driven: Driven = Driven.Returned(output);
+    {
+        var guard = locked(borrow run.state);
+        let state = guard.data();
+        match (borrow state.ending) {
+            Some(ending) => {
+                driven = Driven.Ended(match (ending) {
+                    RunEnding.Broken(e) => RunEnding.Broken(e.clone()),
+                    RunEnding.Store(e) => RunEnding.Store(e.clone()),
+                    RunEnding.Lost => RunEnding.Lost,
+                });
+            }
+            null => {
+                if (state.suspended) {
+                    driven = Driven.Suspended(state.wakeAt);
+                }
+            }
+        }
+    }
+    let now = app.now();
+    let attributes = run.attributes().mapErr(workflowMemory)?;
+    let skipAttributes = match (borrow driven) {
+        Driven.Ended(RunEnding.Store(_)) => true,
+        Driven.Ended(RunEnding.Lost) => true,
+        _ => false,
+    };
+    if (!skipAttributes && !sameAttributes(borrow attributes, borrow record.attributes)) {
+        match (await store.setAttributes(id, lease.view(), borrow attributes)) {
+            Ok(true) => {}
+            Ok(false) => { driven = Driven.Ended(RunEnding.Lost); }
+            Err(e) => { driven = Driven.Ended(RunEnding.Store(e)); }
+        }
+    }
+    match (driven) {
+        Driven.Ended(RunEnding.Store(error)) => {
+            // Give up the lease, so that the queue's retry of this advance can take the run.
+            let _ = await store.release(id, lease.view(), RunOutcome.Waiting(Some(now)), now);
+            return Err(error);
+        }
+        Driven.Ended(RunEnding.Lost) => { return Ok(Advanced.Lost); }
+        Driven.Ended(RunEnding.Broken(error)) => {
+            return await failRun(app, borrow record, lease.view(), Some(index), error);
+        }
+        Driven.Returned(Err(error)) => {
+            return await failRun(app, borrow record, lease.view(), Some(index), error);
+        }
+        Driven.Returned(Ok(text)) => {
+            if (!await store.release(id, lease.view(), RunOutcome.Completed(text), now)?) {
+                return Ok(Advanced.Lost);
+            }
+            let event = RunCompleted {
+                runId: String.from(id).mapErr(workflowMemory)?,
+                workflowName: String.from(record.workflow.view()).mapErr(workflowMemory)?,
+            };
+            match (await app.dispatch(event)) {
+                Ok() => {}
+                Err(e) => { await report("a `RunCompleted` listener failed", e.message()); }
+            }
+            return Ok(Advanced.Completed);
+        }
+        Driven.Suspended(wakeAt) => {
+            if (!await store.release(id, lease.view(), RunOutcome.Waiting(wakeAt), now)?) {
+                return Ok(Advanced.Lost);
+            }
+            // Skip queueing when an earlier wake-up is still pending, unless this job is that wake-up arriving
+            // early.
+            var queued = false;
+            match (wakeAt) {
+                Some(at) => {
+                    let same = match (record.wakeAt) {
+                        Some(previous) => nanosOf(previous) == nanosOf(at),
+                        null => false,
+                    };
+                    let early = match (scheduledFor) {
+                        Some(s) => isLater(at, s),
+                        null => true,
+                    };
+                    queued = same && isLater(at, now) && early;
+                }
+                null => {}
+            }
+            return Ok(Advanced.Waiting(WaitingAdvance {
+                wakeAt: wakeAt,
+                schedule: wakeAt.isSome() && !queued,
+                workflow: String.from(record.workflow.view()).mapErr(workflowMemory)?,
+                connection: String.from(record.connection.view()).mapErr(workflowMemory)?,
+                queue: String.from(record.queue.view()).mapErr(workflowMemory)?,
+            }));
+        }
+    }
+}
+
+/// Renews the run's lease every 20 seconds while `handle` runs: Laravel for Rust's `renewing`. When the lease is
+/// lost because the run was cancelled, the operations that run finish and none starts after them, so this waits for
+/// `handle`; when another worker claimed the run, this returns, which stops `handle` at once.
+async fn renewing(app: borrow AppState, run: borrow Run) -> Result<bool, WorkflowError> {
+    let store = borrow app.workflowRuns.get().store;
+    var holding = true;
+    while (true) {
+        match (await Timer.sleep(WORKFLOW_RENEW_MS)) {
+            Ok() => {}
+            Err(_) => { return Ok(false); }
+        }
+        if (!holding) {
+            continue;
+        }
+        match (await store.renew(run.runId.view(), run.lease.view(), Span.seconds(WORKFLOW_LEASE_SECONDS))) {
+            Ok(true) => {}
+            Ok(false) => {
+                let cancelled = match (await store.find(run.runId.view())) {
+                    Ok(Some(found)) => found.status == RunStatus.Cancelled,
+                    Ok(null) => false,
+                    Err(e) => {
+                        await report("a workflow run couldn't be read", e.message());
+                        false
+                    },
+                };
+                if (!cancelled) {
+                    return Ok(false);
+                }
+                holding = false;
+                var guard = locked(borrow run.state);
+                let state = guard.data();
+                if (state.ending.isNull()) {
+                    state.ending = Some(RunEnding.Lost);
+                }
+            }
+            Err(e) => { await report("a workflow run's lease couldn't be renewed", e.message()); }
+        }
+    }
+    return Ok(false);
+}
+
+/// Fails the run for good, then runs the workflow's `failed` hook and dispatches `RunFailed`. Laravel for Rust's
+/// `fail`.
+async fn failRun(
+    app: borrow AppState,
+    record: borrow RunRecord,
+    lease: StringView,
+    index: usize?,
+    error: WorkflowError,
+) -> Result<Advanced, WorkflowError> {
+    let manager = app.workflowRuns.get();
+    let message = String.from(error.message()).mapErr(workflowMemory)?;
+    if (!await manager.store.release(record.id.view(), lease, RunOutcome.Failed(message), app.now())?) {
+        return Ok(Advanced.Lost);
+    }
+    let name = record.workflow.view();
+    let runId = record.id.view();
+    match (String.format($"the workflow run `{runId}` of `{name}` failed")) {
+        Ok(what) => { await report(what.view(), error.message()); }
+        Err(_) => {}
+    }
+    match (index) {
+        Some(i) => {
+            let input = Json.parse(record.input.view().bytes()).ok() ?? JsonValue.Null;
+            match (await manager.registry.list[i].runner.failed(borrow input, borrow error, app)) {
+                Ok() => {}
+                Err(e) => {
+                    match (String.format($"the `failed` hook of the workflow `{name}` failed")) {
+                        Ok(what) => { await report(what.view(), e.message()); }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        null => {}
+    }
+    let event = RunFailed {
+        runId: String.from(record.id.view()).mapErr(workflowMemory)?,
+        workflowName: String.from(name).mapErr(workflowMemory)?,
+        failure: error.clone(),
+    };
+    match (await app.dispatch(event)) {
+        Ok() => {}
+        Err(e) => { await report("a `RunFailed` listener failed", e.message()); }
+    }
+    return Ok(Advanced.Failed(error));
+}
+
+/// Whether the connection `name` runs its jobs as they are sent, as `sync` does: in the `testing` environment, the
+/// default connection's.
+fn runsInline(app: borrow AppState, name: StringView) -> bool {
+    let config = borrow app.settings.queue;
+    let target = if (app.isTesting()) config.default.view() else name;
+    let found = config.connection(target) ?? { return false; };
+    return match (borrow found.kind) {
+        QueueConnectionKind.Sync => true,
+        _ => false,
+    };
+}
+
+/// Queues an advance of the run, at `at` or now. On a connection that runs jobs as they are sent, a later advance
+/// waits for the test or `workflow:recover`, as the connection can't delay it. Laravel for Rust's `schedule`.
+async fn scheduleAdvance(
+    app: borrow AppState,
+    id: StringView,
+    workflow: StringView,
+    connection: StringView,
+    queue: StringView,
+    at: UnixTime?,
+) -> Result<void, WorkflowError> => await enqueueAdvance(app, id, workflow, connection, queue, at, at);
+
+async fn enqueueAdvance(
+    app: borrow AppState,
+    id: StringView,
+    workflow: StringView,
+    connection: StringView,
+    queue: StringView,
+    at: UnixTime?,
+    wakeAt: UnixTime?,
+) -> Result<void, WorkflowError> {
+    let now = app.now();
+    var due: UnixTime? = null;
+    match (at) {
+        Some(a) => {
+            if (isLater(a, now)) {
+                due = Some(a);
+            }
+        }
+        null => {}
+    }
+    if (due.isSome() && runsInline(app, connection)) {
+        return Ok();
+    }
+    let job = AdvanceRun {
+        runId: String.from(id).mapErr(workflowMemory)?,
+        wakeAt: wakeAt,
+    };
+    let shown = String.format($"workflow {workflow}").mapErr(workflowMemory)?;
+    var dispatch = Queue.dispatch(job).onConnection(connection).onQueue(queue).displayName(shown.view());
+    match (due) {
+        Some(d) => { dispatch = dispatch.delay(Span.nanoseconds(nanosOf(d) - nanosOf(now))); }
+        null => {}
+    }
+    let _ = (await dispatch.send(app)).mapErr(workflowJob)?;
+    return Ok();
+}
+
+/// The queued job that advances a run once: Laravel for Rust's `laravel.workflow.advance.v1`, which every
+/// application registers.
+struct AdvanceRun {
+    runId: String;
+    /// When the run was to wake, for a delayed wake-up.
+    wakeAt: UnixTime?;
+}
+
+impl ToJson for AdvanceRun {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("run_id")?;
+        w.string(this.runId.view())?;
+        match (this.wakeAt) {
+            Some(at) => {
+                w.key("wake_at")?;
+                match (jsonTimeText(at)) {
+                    Ok(text) => { w.string(text.view())?; }
+                    Err(_) => { w.nullValue()?; }
+                }
+            }
+            null => {}
+        }
+        return w.endObject();
+    }
+}
+
+impl FromJson for AdvanceRun {
+    fn fromJson(value: borrow JsonValue) -> Result<AdvanceRun, DecodeError> {
+        let id = Decode.field<String>(value, "run_id")?;
+        var wakeAt: UnixTime? = null;
+        match (value.get("wake_at")) {
+            Some(v) => {
+                match (v.asStr()) {
+                    Some(text) => { wakeAt = timestamp(text); }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        return Ok(AdvanceRun { runId: id, wakeAt: wakeAt });
+    }
+}
+
+impl Job for AdvanceRun {
+    @effects() fn name() -> StringView => "laravel.workflow.advance.v1";
+
+    fn options(options: borrow mut JobOptions) {
+        // A step may run as long as it needs, and the lease keeps other advances out.
+        options.tries(10).timeout(Span.hours(1)).backoff([Span.seconds(1), Span.seconds(10), Span.seconds(60)][..]);
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let none = Vector<StepReplacement>.create();
+        match ((await advanceRun(app, this.runId.view(), this.wakeAt, borrow none)).mapErr(jobOfWorkflow)?) {
+            Advanced.Waiting(w) => {
+                if (w.schedule) {
+                    (await scheduleAdvance(
+                        app,
+                        this.runId.view(),
+                        w.workflow.view(),
+                        w.connection.view(),
+                        w.queue.view(),
+                        w.wakeAt,
+                    )).mapErr(jobOfWorkflow)?;
+                }
+            }
+            Advanced.Held => {
+                let found = (await app.workflowRuns.get().store.find(this.runId.view())).mapErr(jobOfWorkflow)?;
+                let run = found ?? { return Ok(); };
+                let at = laterBy(app.now(), Span.seconds(HELD_RETRY_SECONDS));
+                (await enqueueAdvance(
+                    app,
+                    this.runId.view(),
+                    run.workflow.view(),
+                    run.connection.view(),
+                    run.queue.view(),
+                    Some(at),
+                    this.wakeAt,
+                )).mapErr(jobOfWorkflow)?;
+            }
+            // The run reported its failure, and `workflow:retry` retries it, so the queue mustn't.
+            Advanced.Failed(error) => { attempt.failSettled(JobError.create(error.message())); }
+            _ => {}
+        }
+        return Ok();
+    }
+}
+
+// ---- Events
+
+/// Dispatched when a run's workflow returns. Laravel for Rust's `workflow::events::RunCompleted`.
+public struct RunCompleted {
+    runId: String;
+    workflowName: String;
+
+    /// The run's ID.
+    public fn id(borrow this) -> StringView => this.runId.view();
+
+    /// The workflow's registered name.
+    public fn workflow(borrow this) -> StringView => this.workflowName.view();
+}
+
+/// Dispatched when a run is cancelled, in the context of the code that cancelled it. Laravel for Rust's
+/// `RunCancelled`.
+public struct RunCancelled {
+    runId: String;
+    workflowName: String;
+    why: String?;
+
+    /// The run's ID.
+    public fn id(borrow this) -> StringView => this.runId.view();
+
+    /// The workflow's registered name.
+    public fn workflow(borrow this) -> StringView => this.workflowName.view();
+
+    /// Why the run was cancelled: `PendingCancel.reason` or `workflow:cancel --reason`.
+    public fn reason(borrow this) -> StringView? => labelOf(borrow this.why);
+}
+
+/// Dispatched when a run fails for good, after the workflow's `failed` hook. Laravel for Rust's `RunFailed`.
+public struct RunFailed {
+    runId: String;
+    workflowName: String;
+    failure: WorkflowError;
+
+    /// The run's ID.
+    public fn id(borrow this) -> StringView => this.runId.view();
+
+    /// The workflow's registered name.
+    public fn workflow(borrow this) -> StringView => this.workflowName.view();
+
+    /// The error the run failed with, such as a step's failure.
+    public fn error(borrow this) -> borrow(this) WorkflowError => borrow this.failure;
+}
+
+// ---- What runs look like from outside
+
+/// What `Workflows.resume` did with its value. Laravel for Rust's `Resumed`.
+public enum Resumed {
+    /// The run that owns the token keeps the value, and its next advance is queued if it waited for it.
+    Delivered,
+    /// No unfinished run owns the token, so the value went nowhere.
+    NotFound,
+}
+
+/// What a start did. Laravel for Rust's `Started`.
+public enum Started {
+    /// The start saved a new run and queued its first advance.
+    New(String),
+    /// An unfinished run held the start's unique key, so the start saved nothing: that run's ID.
+    Existing(String),
+}
+
+impl Started {
+    /// The new run's ID, or the ID of the run that holds the key.
+    public fn id(borrow this) -> StringView => match (this) {
+        Started.New(id) => id.view(),
+        Started.Existing(id) => id.view(),
+    };
+
+    /// Whether the start saved a new run.
+    public fn isNew(borrow this) -> bool => match (this) {
+        Started.New(_) => true,
+        _ => false,
+    };
+}
+
+/// A run as `Workflows.runs` and `workflow:list --json` give it. Laravel for Rust's `RunSummary`.
+public struct RunSummary {
+    public id: String;
+    public workflow: String;
+    public status: RunStatus;
+    public attributes: Vector<RunAttribute>;
+    /// When the run next wakes, if it is scheduled and hasn't ended.
+    public wakeAt: UnixTime?;
+    public createdAt: UnixTime;
+    public finishedAt: UnixTime?;
+
+    fn of(run: RunRecord) -> RunSummary => RunSummary {
+        id: run.id,
+        workflow: run.workflow,
+        status: run.status,
+        attributes: run.attributes,
+        wakeAt: if (run.status.hasEnded()) null else run.wakeAt,
+        createdAt: run.createdAt,
+        finishedAt: run.finishedAt,
+    };
+}
+
+impl ToJson for RunSummary {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.string(this.id.view())?;
+        w.key("workflow")?;
+        w.string(this.workflow.view())?;
+        w.key("status")?;
+        w.string(this.status.name())?;
+        w.key("attributes")?;
+        writeAttributes(w, borrow this.attributes)?;
+        w.key("wake_at")?;
+        writeTime(w, this.wakeAt)?;
+        w.key("created_at")?;
+        writeTime(w, Some(this.createdAt))?;
+        w.key("finished_at")?;
+        writeTime(w, this.finishedAt)?;
+        return w.endObject();
+    }
+}
+
+fn writeAttributes(w: borrow mut JsonWriter, attributes: borrow Vector<RunAttribute>) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    for (i in 0..attributes.length) {
+        w.key(attributes[i].name.view())?;
+        w.string(attributes[i].value.view())?;
+    }
+    return w.endObject();
+}
+
+/// A time as Laravel for Rust's `Timestamp` writes itself, or null.
+fn writeTime(w: borrow mut JsonWriter, at: UnixTime?) -> Result<void, JsonWriteError> {
+    match (at) {
+        Some(t) => {
+            match (jsonTimeText(t)) {
+                Ok(text) => { return w.string(text.view()); }
+                Err(_) => { return Err(JsonWriteError.OutOfMemory); }
+            }
+        }
+        null => { return w.nullValue(); }
+    }
+}
+
+fn writeText(w: borrow mut JsonWriter, text: borrow String?) -> Result<void, JsonWriteError> => match (text) {
+    Some(t) => w.string(t.view()),
+    null => w.nullValue(),
+};
+
+/// One step, sleep or wait of a `RunInfo`. Laravel for Rust's `StepInfo`.
+public struct StepInfo {
+    entry: RunEntry;
+
+    /// Whether the entry is a step, a sleep, a wait or an inbox's read.
+    public fn kind(borrow this) -> EntryKind => this.entry.kind;
+
+    /// The step's or sleep's name, or the wait's token.
+    public fn name(borrow this) -> StringView => this.entry.name.view();
+
+    /// How far the entry has come.
+    public fn status(borrow this) -> EntryStatus => this.entry.status;
+
+    /// How many times the step has been tried.
+    public fn tries(borrow this) -> u32 => this.entry.tries;
+
+    /// The error from the step's last failed try.
+    public fn error(borrow this) -> StringView? => labelOf(borrow this.entry.error);
+
+    /// When the sleep ends, the wait times out, or the step is tried again.
+    public fn wakeAt(borrow this) -> UnixTime? => this.entry.wakeAt;
+
+    /// When the run first reached the entry.
+    public fn startedAt(borrow this) -> UnixTime => this.entry.startedAt;
+
+    /// When the entry completed or failed.
+    public fn finishedAt(borrow this) -> UnixTime? => this.entry.finishedAt;
+
+    /// Whether the entry is a wait that timed out before a resume gave it a value.
+    public fn timedOut(borrow this) -> bool {
+        let waits = this.entry.kind == EntryKind.Wait || this.entry.kind == EntryKind.Inbox;
+        return waits && this.entry.status == EntryStatus.Completed && this.entry.output.isNull();
+    }
+}
+
+impl ToJson for StepInfo {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("kind")?;
+        w.string(this.entry.kind.name())?;
+        w.key("name")?;
+        w.string(this.entry.name.view())?;
+        w.key("status")?;
+        w.string(this.entry.status.name())?;
+        w.key("tries")?;
+        w.u64(this.entry.tries as u64)?;
+        w.key("error")?;
+        writeText(w, borrow this.entry.error)?;
+        w.key("wake_at")?;
+        writeTime(w, this.entry.wakeAt)?;
+        w.key("started_at")?;
+        writeTime(w, Some(this.entry.startedAt))?;
+        w.key("finished_at")?;
+        writeTime(w, this.entry.finishedAt)?;
+        w.key("timed_out")?;
+        w.bool(this.timedOut())?;
+        return w.endObject();
+    }
+}
+
+/// A run's status, steps and output or error, as `Workflows.find` reads them; its JSON is what a progress page
+/// returns. Laravel for Rust's `RunInfo`.
+public struct RunInfo {
+    record: RunRecord;
+    stepList: Vector<StepInfo>;
+
+    fn of(record: RunRecord, entries: Vector<RunEntry>) -> Result<RunInfo, AllocError> {
+        var steps = Vector<StepInfo>.create();
+        var list = entries;
+        for (e in list.drain()) {
+            steps.push(StepInfo { entry: e })?;
+        }
+        return Ok(RunInfo { record: record, stepList: steps });
+    }
+
+    /// The run's ID.
+    public fn id(borrow this) -> StringView => this.record.id.view();
+
+    /// The workflow's registered name.
+    public fn workflow(borrow this) -> StringView => this.record.workflow.view();
+
+    /// How far the run has come.
+    public fn status(borrow this) -> RunStatus => this.record.status;
+
+    /// The run's steps, sleeps and waits, in the order the run first reached them.
+    public fn steps(borrow this) -> Slice<StepInfo> => this.stepList.view();
+
+    /// The step, sleep or wait named `name`.
+    public fn step(borrow this, name: StringView) -> borrow(this) StepInfo? {
+        for (i in 0..this.stepList.length) {
+            if (this.stepList[i].entry.name.view() == name) {
+                return Some(borrow this.stepList[i]);
+            }
+        }
+        return null;
+    }
+
+    /// What the workflow returned, as a `T`, or null when the run hasn't completed, or its data was deleted.
+    public fn output<T: FromJson>(borrow this) -> Result<T?, WorkflowError> {
+        let text = labelOf(borrow this.record.output) ?? { return Ok(null); };
+        match (Json.decode<T>(text.bytes())) {
+            Ok(v) => { return Ok(Some(v)); }
+            Err(e) => {
+                let reason = e.message().ok() ?? String.create();
+                return Err(WorkflowError.owned(String.format($"the run's output doesn't decode: {reason}")));
+            }
+        }
+    }
+
+    /// What the workflow returned, as JSON text.
+    public fn outputText(borrow this) -> StringView? => labelOf(borrow this.record.output);
+
+    /// The error the run failed with, or the reason it was cancelled.
+    public fn error(borrow this) -> StringView? => labelOf(borrow this.record.error);
+
+    /// The run's labels, sorted by name.
+    public fn attributes(borrow this) -> borrow(this) Vector<RunAttribute> => borrow this.record.attributes;
+
+    /// The value of the attribute `name`.
+    public fn attribute(borrow this, name: StringView) -> StringView? =>
+        attributeValue(borrow this.record.attributes, name);
+
+    /// Whether the store deleted the run's data when it finished: its output, its error, and its steps' outputs and
+    /// errors.
+    public fn purged(borrow this) -> bool => this.record.purge && this.record.status.hasEnded();
+
+    /// When the run next has something to do, or null when it has ended or waits only for a resume.
+    public fn wakeAt(borrow this) -> UnixTime? => this.record.wakeAt;
+
+    /// When the run started.
+    public fn createdAt(borrow this) -> UnixTime => this.record.createdAt;
+
+    /// When the run completed, failed or was cancelled.
+    public fn finishedAt(borrow this) -> UnixTime? => this.record.finishedAt;
+
+    /// The tokens the run waits for, with a wait or an inbox.
+    public fn waitingFor(borrow this) -> Result<Vector<String>, AllocError> {
+        var tokens = Vector<String>.create();
+        for (i in 0..this.stepList.length) {
+            let e = borrow this.stepList[i].entry;
+            if (e.status != EntryStatus.Pending) {
+                continue;
+            }
+            if (e.kind == EntryKind.Wait) {
+                tokens.push(String.from(e.name.view())?)?;
+            } else if (e.kind == EntryKind.Inbox) {
+                let name = e.name.view();
+                let cut = name.lastIndexOf(" #") ?? name.length;
+                tokens.push(String.from(name[..cut])?)?;
+            }
+        }
+        return Ok(tokens);
+    }
+}
+
+impl ToJson for RunInfo {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.string(this.record.id.view())?;
+        w.key("workflow")?;
+        w.string(this.record.workflow.view())?;
+        w.key("status")?;
+        w.string(this.record.status.name())?;
+        w.key("output")?;
+        match (borrow this.record.output) {
+            Some(o) => {
+                match (Json.parse(o.view().bytes())) {
+                    Ok(v) => { w.json(borrow v)?; }
+                    Err(_) => { w.string(o.view())?; }
+                }
+            }
+            null => { w.nullValue()?; }
+        }
+        w.key("error")?;
+        writeText(w, borrow this.record.error)?;
+        w.key("wake_at")?;
+        writeTime(w, this.record.wakeAt)?;
+        w.key("created_at")?;
+        writeTime(w, Some(this.record.createdAt))?;
+        w.key("finished_at")?;
+        writeTime(w, this.record.finishedAt)?;
+        w.key("attributes")?;
+        writeAttributes(w, borrow this.record.attributes)?;
+        w.key("purged")?;
+        w.bool(this.purged())?;
+        w.key("steps")?;
+        w.beginArray()?;
+        for (i in 0..this.stepList.length) {
+            this.stepList[i].toJson(w)?;
+        }
+        w.endArray()?;
+        return w.endObject();
+    }
+}
+
+/// The run `id` with its entries, or null.
+async fn runInfo(
+    store: borrow Box<dyn WorkflowStore + Send + Share>,
+    id: StringView,
+) -> Result<RunInfo?, WorkflowError> {
+    let found = await store.find(id)?;
+    let record = found ?? { return Ok(null); };
+    let entries = await store.entries(id)?;
+    return Ok(Some(RunInfo.of(record, entries).mapErr(workflowMemory)?));
+}
+
+// ---- The functions of `laravel::workflow`
+
+/// The application's workflow runs: `await ctx.state().workflows().start(OnboardUser { userId: 42 }).send()?`,
+/// `resume`, `find`, `waitingFor`, `runs`, `retry`, `cancel`, `resumeUrl` and `webhookUrl`. Laravel for Rust's
+/// `laravel::workflow` functions.
+public struct Workflows<region r> {
+    state: borrow(r) AppState;
+
+    fn manager(borrow this) -> borrow(r) WorkflowManager => this.state.workflowRuns.get();
+
+    fn store(borrow this) -> borrow(r) Box<dyn WorkflowStore + Send + Share> => borrow this.manager().store;
+
+    /// A start of `workflow`, to send with `send()`: `await app.workflows().start(OnboardUser { userId: 42 })
+    /// .onQueue("workflows").delay(Span.hours(1)).attribute("plan", "pro").send()?`. Laravel for Rust's
+    /// `OnboardUser { .. }.start()`.
+    public fn start<W: Workflow + ToJson>(borrow this, workflow: W) -> PendingStart<W> => PendingStart<W> {
+        state: this.state,
+        workflow: workflow,
+        connectionName: null,
+        queueName: null,
+        delayBy: null,
+        attributes: Vector<RunAttribute>.create(),
+        uniqueKey: null,
+        purge: false,
+        tokens: Vector<String>.create(),
+        outOfMemory: false,
+    };
+
+    /// Gives `value` to the run that owns `token`, and says whether one did: `await app.workflows().resume(
+    /// "users.7.subscribed", borrow subscribed)?`. A run owns a token from when it first waits for it, or from its
+    /// start when the start claims it, until it ends; it keeps the values in the order they arrived. When no
+    /// unfinished run owns the token, the value goes nowhere: `Resumed.NotFound`. Laravel for Rust's
+    /// `workflow::resume`, which waits for a database transaction to commit; transactions have no such callbacks
+    /// here.
+    public async fn resume<T: ToJson>(
+        borrow this,
+        token: StringView,
+        value: borrow T,
+    ) -> Result<Resumed, WorkflowError> {
+        let text = workflowJsonText(value)?;
+        return await this.resumeText(token, text.view());
+    }
+
+    /// `resume` with the value as JSON text.
+    async fn resumeText(borrow this, token: StringView, value: StringView) -> Result<Resumed, WorkflowError> {
+        match (await this.store().resume(token, value)?) {
+            RunDelivery.NotFound => { return Ok(Resumed.NotFound); }
+            RunDelivery.Queued(_) => { return Ok(Resumed.Delivered); }
+            RunDelivery.Due(id) => {
+                match (await this.store().find(id.view())?) {
+                    Some(run) => {
+                        await scheduleAdvance(
+                            this.state,
+                            id.view(),
+                            run.workflow.view(),
+                            run.connection.view(),
+                            run.queue.view(),
+                            null,
+                        )?;
+                    }
+                    null => {}
+                }
+                return Ok(Resumed.Delivered);
+            }
+        }
+    }
+
+    /// The run `id` with its steps, or null when no run has it: Laravel for Rust's `workflow::find`.
+    public async fn find(borrow this, id: StringView) -> Result<RunInfo?, WorkflowError> =>
+        await runInfo(this.store(), id);
+
+    /// The run that waits for a value of `token` now, with a wait or an inbox: a run that owns the token but hasn't
+    /// reached its wait isn't. A route may check the run before it resumes the token. Laravel for Rust's
+    /// `workflow::waiting_for`.
+    public async fn waitingFor(borrow this, token: StringView) -> Result<RunInfo?, WorkflowError> {
+        let found = await this.store().waiting(token)?;
+        match (found) {
+            Some(id) => { return await runInfo(this.store(), id.view()); }
+            null => { return Ok(null); }
+        }
+    }
+
+    /// The runs a filter selects, up to 50 by default, newest first: `await app.workflows().runs()
+    /// .workflow("orders.charge").status(RunStatus.Failed).attribute("tenant", "acme").limit(10).get()?`. Laravel for
+    /// Rust's `workflow::runs()`.
+    public fn runs(borrow this) -> PendingRuns =>
+        PendingRuns { state: this.state, filter: RunFilter.create(), outOfMemory: false };
+
+    /// Queues a failed run again, keeping its completed steps and dropping its failed ones: false when the run
+    /// doesn't exist, hasn't failed, or its data was deleted. Laravel for Rust's `workflow::retry`.
+    public async fn retry(borrow this, id: StringView) -> Result<bool, WorkflowError> {
+        let found = await this.store().find(id)?;
+        let run = found ?? { return Ok(false); };
+        return await retryRun(this.state, borrow run);
+    }
+
+    /// A cancel of the run `id`, to send with `send()`: `await app.workflows().cancel(id).reason("refunded")
+    /// .send()?`. Laravel for Rust's `workflow::cancel`.
+    public fn cancel(borrow this, id: StringView) -> PendingCancel =>
+        PendingCancel { state: this.state, runId: String.from(id).ok() ?? String.create(), why: null };
+}
+
+/// Queues the failed run again.
+async fn retryRun(app: borrow AppState, run: borrow RunRecord) -> Result<bool, WorkflowError> {
+    if (!await app.workflowRuns.get().store.retry(run.id.view(), app.now())?) {
+        return Ok(false);
+    }
+    await scheduleAdvance(app, run.id.view(), run.workflow.view(), run.connection.view(), run.queue.view(), null)?;
+    return Ok(true);
+}
+
+/// Cancels the run and dispatches `RunCancelled`: whether it was cancelled. Laravel for Rust's `advance::cancel`.
+async fn cancelRun(app: borrow AppState, id: StringView, reason: StringView?) -> Result<bool, WorkflowError> {
+    let store = borrow app.workflowRuns.get().store;
+    if (!await store.cancel(id, reason, app.now())?) {
+        return Ok(false);
+    }
+    let found = await store.find(id)?;
+    let workflow = match (found) {
+        Some(r) => r.workflow,
+        null => String.create(),
+    };
+    let event = RunCancelled {
+        runId: String.from(id).mapErr(workflowMemory)?,
+        workflowName: workflow,
+        why: match (reason) {
+            Some(r) => Some(String.from(r).mapErr(workflowMemory)?),
+            null => null,
+        },
+    };
+    match (await app.dispatch(event)) {
+        Ok() => {}
+        Err(e) => { await report("a `RunCancelled` listener failed", e.message()); }
+    }
+    return Ok(true);
+}
+
+/// A cancel that `Workflows.cancel` builds: `send()` cancels the run, so nothing advances it again, and dispatches
+/// `RunCancelled`. A step that runs finishes, but nothing starts after it. Laravel for Rust's `PendingCancel`.
+public struct PendingCancel<region r> {
+    state: borrow(r) AppState;
+    runId: String;
+    why: String?;
+
+    /// Why the run is cancelled, which `RunInfo.error` and `workflow:show` show.
+    public fn reason(this, reason: StringView) -> PendingCancel<r> {
+        var pending = this;
+        pending.why = String.from(reason).ok();
+        return pending;
+    }
+
+    /// Cancels the run: false when it doesn't exist or has ended already.
+    public async fn send(this) -> Result<bool, WorkflowError> =>
+        await cancelRun(this.state, this.runId.view(), labelOf(borrow this.why));
+}
+
+/// A list of runs that `Workflows.runs` builds: `get()` reads it. Laravel for Rust's `PendingRuns`.
+public struct PendingRuns<region r> {
+    state: borrow(r) AppState;
+    filter: RunFilter;
+    outOfMemory: bool;
+
+    /// Selects runs of the workflow registered as `name`.
+    public fn workflow(this, name: StringView) -> PendingRuns<r> {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.filter.workflow = Some(n); }
+            Err(_) => { pending.outOfMemory = true; }
+        }
+        return pending;
+    }
+
+    /// Selects runs with `status`.
+    public fn status(this, status: RunStatus) -> PendingRuns<r> {
+        var pending = this;
+        pending.filter.status = Some(status);
+        return pending;
+    }
+
+    /// Requires the attribute `name` to be `value`; repeat it for each name the run must match.
+    public fn attribute(this, name: StringView, value: StringView) -> PendingRuns<r> {
+        var pending = this;
+        if (putAttribute(mut pending.filter.attributes, name, value).isErr()) {
+            pending.outOfMemory = true;
+        }
+        return pending;
+    }
+
+    /// Returns at most `count` runs.
+    public fn limit(this, count: usize) -> PendingRuns<r> {
+        var pending = this;
+        pending.filter.limit = count;
+        return pending;
+    }
+
+    /// The matching runs, newest first.
+    public async fn get(this) -> Result<Vector<RunSummary>, WorkflowError> {
+        if (this.outOfMemory) {
+            return Err(WorkflowError.outOfMemory());
+        }
+        let runs = await this.state.workflowRuns.get().store.list(borrow this.filter)?;
+        var summaries = Vector<RunSummary>.create();
+        var records = runs;
+        for (run in records.drain()) {
+            summaries.push(RunSummary.of(run)).mapErr(workflowMemory)?;
+        }
+        return Ok(summaries);
+    }
+}
+
+/// A run that `Workflows.start` builds: choose where its jobs go, then `send()` saves it and queues its first
+/// advance. The run keeps its connection and queue for its whole life. Laravel for Rust's `PendingStart`, which the
+/// start's `.await` sends.
+public struct PendingStart<region r, W: Workflow + ToJson> {
+    state: borrow(r) AppState;
+    workflow: W;
+    connectionName: String?;
+    queueName: String?;
+    delayBy: Span?;
+    attributes: Vector<RunAttribute>;
+    uniqueKey: String?;
+    purge: bool;
+    tokens: Vector<String>;
+    outOfMemory: bool;
+
+    /// Sends the run's jobs to the connection `name` instead of the default one.
+    public fn onConnection(this, name: StringView) -> PendingStart<r, W> {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.connectionName = Some(n); }
+            Err(_) => { pending.outOfMemory = true; }
+        }
+        return pending;
+    }
+
+    /// Sends the run's jobs to the queue `name` instead of the workflow's or the connection's.
+    public fn onQueue(this, name: StringView) -> PendingStart<r, W> {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.queueName = Some(n); }
+            Err(_) => { pending.outOfMemory = true; }
+        }
+        return pending;
+    }
+
+    /// Starts the run after `by`.
+    public fn delay(this, by: Span) -> PendingStart<r, W> {
+        var pending = this;
+        pending.delayBy = Some(by);
+        return pending;
+    }
+
+    /// Labels the run, such as with its tenant, so that `workflow:list --attribute tenant=acme` finds it.
+    public fn attribute(this, name: StringView, value: StringView) -> PendingStart<r, W> {
+        var pending = this;
+        if (putAttribute(mut pending.attributes, name, value).isErr()) {
+            pending.outOfMemory = true;
+        }
+        return pending;
+    }
+
+    /// Starts the run only if no unfinished run holds `key`, such as `orders.42`, so that a request sent twice
+    /// starts one run: the start's result says which. A run holds its key until it ends.
+    public fn unique(this, key: StringView) -> PendingStart<r, W> {
+        var pending = this;
+        match (String.from(key)) {
+            Ok(k) => { pending.uniqueKey = Some(k); }
+            Err(_) => { pending.outOfMemory = true; }
+        }
+        return pending;
+    }
+
+    /// Makes the run own `token` from its start, so that the values resumed before the run waits for it are kept
+    /// for the run, such as a payment gateway's webhook that arrives before the step that charged returns. The start
+    /// fails when an unfinished run owns the token already.
+    public fn claim(this, token: StringView) -> PendingStart<r, W> {
+        var pending = this;
+        match (String.from(token)) {
+            Ok(t) => {
+                if (pending.tokens.push(t).isErr()) {
+                    pending.outOfMemory = true;
+                }
+            }
+            Err(_) => { pending.outOfMemory = true; }
+        }
+        return pending;
+    }
+
+    /// Deletes the run's data when it completes, fails or is cancelled: its input, output and error, and its steps'
+    /// outputs and errors. It keeps its ID, status, attributes and its steps' names and times, but a failed run can't
+    /// be retried. For a run that handles data you must not keep, such as bank details.
+    public fn purgeWhenFinished(this) -> PendingStart<r, W> {
+        var pending = this;
+        pending.purge = true;
+        return pending;
+    }
+
+    /// Saves the run and queues its first advance. While a test fakes workflows (`Application.fakeWorkflows`), the
+    /// start is recorded instead, under an ID no store knows.
+    public async fn send(this) -> Result<Started, WorkflowError> {
+        if (this.outOfMemory) {
+            return Err(WorkflowError.outOfMemory());
+        }
+        let app = this.state;
+        let route = routeOf(
+            borrow app.settings.queue,
+            labelOf(borrow this.connectionName),
+            labelOf(borrow this.queueName) ?? W.queue(),
+        ).mapErr(workflowJob)?;
+        let input = workflowJsonText(borrow this.workflow)?;
+        let id = newJobId(Clock.now()).mapErr(workflowJob)?;
+        let manager = app.workflowRuns.get();
+        match (manager.activeFake()) {
+            Some(recording) => {
+                var starts = locked(borrow recording.get().starts);
+                starts.data().push(RecordedStart {
+                    workflow: String.from(W.name()).mapErr(workflowMemory)?,
+                    input: input,
+                    connection: route.connection,
+                    queue: route.queue,
+                }).mapErr(workflowMemory)?;
+                return Ok(Started.New(id));
+            }
+            null => {}
+        }
+        let createdAt = app.now();
+        let wakeAt = match (this.delayBy) {
+            Some(d) => laterBy(createdAt, d),
+            null => createdAt,
+        };
+        let run = NewRun {
+            id: String.from(id.view()).mapErr(workflowMemory)?,
+            workflow: String.from(W.name()).mapErr(workflowMemory)?,
+            input: input,
+            context: String.from("{}").mapErr(workflowMemory)?,
+            connection: String.from(route.connection.view()).mapErr(workflowMemory)?,
+            queue: String.from(route.queue.view()).mapErr(workflowMemory)?,
+            createdAt: createdAt,
+            wakeAt: wakeAt,
+            attributes: this.attributes,
+            unique: this.uniqueKey,
+            purge: this.purge,
+            tokens: this.tokens,
+        };
+        match (await manager.store.create(borrow run)?) {
+            RunCreated.Saved => {}
+            RunCreated.Existing(existing) => { return Ok(Started.Existing(existing)); }
+            RunCreated.Taken(taken) => {
+                let name = W.name();
+                let token = taken.token.view();
+                let owner = taken.owner.view();
+                return Err(WorkflowError.owned(String.format(
+                    $"the workflow `{name}` can't claim the token `{token}`, which the unfinished run `{owner}` owns",
+                )));
+            }
+        }
+        await scheduleAdvance(
+            app,
+            id.view(),
+            W.name(),
+            route.connection.view(),
+            route.queue.view(),
+            Some(wakeAt),
+        )?;
+        return Ok(Started.New(id));
+    }
+}
+
+// ---- The fake
+
+/// An active workflow fake: the application's starts are recorded instead of saved and queued, until it is dropped.
+/// `app.fakeWorkflows()` starts one. Laravel for Rust's `WorkflowFake`, whose assertions panic; these return the
+/// failure, for `?`. A newer fake takes over until it is dropped.
+public struct WorkflowFake {
+    manager: Arc<WorkflowManager>;
+    recording: Arc<WorkflowRecording>;
+
+    drop {
+        this.manager.get().endFake(this.recording.get().id);
+    }
+
+    /// The runs of `W` that started, in order, read back from their input.
+    public fn started<W: Workflow + FromJson>(borrow this) -> Result<Vector<W>, TestFailure> {
+        var found = Vector<W>.create();
+        var starts = locked(borrow this.recording.get().starts);
+        let list = starts.data();
+        for (i in 0..list.length) {
+            if (list[i].workflow.view() != W.name()) {
+                continue;
+            }
+            match (Json.decode<W>(list[i].input.view().bytes())) {
+                Ok(w) => { found.push(w).mapErr(fakeMemory)?; }
+                Err(e) => {
+                    let name = typeName<W>();
+                    let reason = e.message().ok() ?? String.create();
+                    return Err(fakeFailure(String.format(
+                        $"the workflow `{name}` couldn't be decoded from its input: {reason}",
+                    )));
+                }
+            }
+        }
+        return Ok(found);
+    }
+
+    fn startedCount<W: Workflow>(borrow this) -> usize {
+        var starts = locked(borrow this.recording.get().starts);
+        let list = starts.data();
+        var count: usize = 0;
+        for (i in 0..list.length) {
+            if (list[i].workflow.view() == W.name()) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// The recorded starts, as `["users.onboard on sync:default"]`.
+    fn names(borrow this) -> Result<String, AllocError> {
+        var text = String.from("[")?;
+        var starts = locked(borrow this.recording.get().starts);
+        let list = starts.data();
+        for (i in 0..list.length) {
+            if (i > 0) {
+                text.append(", ")?;
+            }
+            let w = list[i].workflow.view();
+            let c = list[i].connection.view();
+            let q = list[i].queue.view();
+            text.append(String.format($"\"{w} on {c}:{q}\"")?.view())?;
+        }
+        text.append("]")?;
+        return Ok(text);
+    }
+
+    /// A run of `W` started.
+    public fn assertStarted<W: Workflow>(borrow this) -> Result<void, TestFailure> {
+        if (this.startedCount<W>() > 0) {
+            return Ok();
+        }
+        let name = typeName<W>();
+        let names = this.names().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"no run of `{name}` was started; started: {names}")));
+    }
+
+    /// Exactly `expected` runs of `W` started.
+    public fn assertStartedTimes<W: Workflow>(borrow this, expected: usize) -> Result<void, TestFailure> {
+        let actual = this.startedCount<W>();
+        if (actual == expected) {
+            return Ok();
+        }
+        let name = typeName<W>();
+        let names = this.names().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"unexpected number of runs of `{name}` started: {actual}, not {expected}; started: {names}",
+        )));
+    }
+
+    /// A run of `W` started whose input `matches`.
+    public fn assertStartedWhere<W: Workflow + FromJson>(
+        borrow this,
+        matches: borrow @effects() fn(borrow W) -> bool,
+    ) -> Result<void, TestFailure> {
+        let runs = this.started<W>()?;
+        for (i in 0..runs.length) {
+            if (matches(borrow runs[i])) {
+                return Ok();
+            }
+        }
+        let name = typeName<W>();
+        let names = this.names().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"no matching run of `{name}` was started; started: {names}")));
+    }
+
+    /// No run started.
+    public fn assertNothingStarted(borrow this) -> Result<void, TestFailure> {
+        let names = this.names().mapErr(fakeMemory)?;
+        if (names.view() == "[]") {
+            return Ok();
+        }
+        return Err(fakeFailure(String.format($"runs were started: {names}")));
+    }
+}

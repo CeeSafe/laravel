@@ -1,0 +1,388 @@
+// Running a workflow in a test, without a queue or a worker: Laravel for Rust's `testing::RunsWorkflows`,
+// `TestWorkflow` and `WorkflowTestRun`.
+import json;
+
+/// A run about to start in a test: `TestWorkflow.of(BookTrip { tripId: 2 }).withStep("book hotel", borrow
+/// NoOutput {})?.claim("trips.2.booked").start(app)?`; `app.workflow(job)` starts one with no options. The run
+/// advances until it finishes or suspends. Laravel for Rust's `TestWorkflow`.
+public struct TestWorkflow<W: Workflow + ToJson> {
+    workflow: W;
+    replacements: Vector<StepReplacement>;
+    tokens: Vector<String>;
+
+    /// A run of `workflow`, about to start.
+    public fn of(workflow: W) -> TestWorkflow<W> =>
+        TestWorkflow<W> {
+            workflow: workflow,
+            replacements: Vector<StepReplacement>.create(),
+            tokens: Vector<String>.create(),
+        };
+
+    /// Records `output` as the result of the step `name`, so that its work doesn't run: the test needn't fake the
+    /// service the step calls.
+    public fn withStep<T: ToJson>(this, name: StringView, output: borrow T) -> Result<TestWorkflow<W>, TestFailure> {
+        var test = this;
+        let text = workflowJsonText(output).mapErr((e) => TestFailure.create(e.message()))?;
+        test.replacements.push(StepReplacement { name: String.from(name).mapErr(fakeMemory)?, output: text })
+            .mapErr(fakeMemory)?;
+        return Ok(test);
+    }
+
+    /// Makes the run own `token` from its start, as `PendingStart.claim` does, so that the test can resume the
+    /// token before the run reaches its wait.
+    public fn claim(this, token: StringView) -> TestWorkflow<W> {
+        var test = this;
+        match (String.from(token)) {
+            Ok(t) => { let _ = test.tokens.push(t); }
+            Err(_) => {}
+        }
+        return test;
+    }
+
+    /// Saves the run in the application's workflow store and advances it once.
+    public fn start(this, app: borrow Application) -> Result<WorkflowTestRun, TestFailure> {
+        let state = app.app.state();
+        let route = routeOf(borrow state.settings.queue, null, W.queue()).mapErr((e) => {
+            return TestFailure.create(e.message());
+        })?;
+        let input = workflowJsonText(borrow this.workflow).mapErr((e) => TestFailure.create(e.message()))?;
+        let id = newJobId(Clock.now()).mapErr((e) => TestFailure.create(e.message()))?;
+        let now = state.now();
+        let run = NewRun {
+            id: String.from(id.view()).mapErr(fakeMemory)?,
+            workflow: String.from(W.name()).mapErr(fakeMemory)?,
+            input: input,
+            context: String.from("{}").mapErr(fakeMemory)?,
+            connection: route.connection,
+            queue: route.queue,
+            createdAt: now,
+            wakeAt: now,
+            attributes: Vector<RunAttribute>.create(),
+            unique: null,
+            purge: false,
+            tokens: this.tokens,
+        };
+        match (Async.run(state.workflowRuns.get().store.create(borrow run))) {
+            Ok(RunCreated.Saved) => {}
+            Ok(RunCreated.Taken(taken)) => {
+                let token = taken.token.view();
+                let owner = taken.owner.view();
+                return Err(fakeFailure(String.format($"the token `{token}` is owned by the unfinished run {owner}")));
+            }
+            Ok(RunCreated.Existing(_)) => { return Err(TestFailure.create("the run couldn't be saved")); }
+            Err(e) => {
+                let reason = e.message();
+                return Err(fakeFailure(String.format($"the run couldn't be saved: {reason}")));
+            }
+        }
+        var started = WorkflowTestRun { runId: id, replacements: this.replacements, latest: null };
+        started.advance(app)?;
+        return Ok(started);
+    }
+}
+
+impl Application {
+    /// Starts a run of `workflow` in the application's workflow store, and advances it once, in this process:
+    /// `let run = app.workflow(Remind { userId: 42 })?;`. Laravel for Rust's `app.workflow(..).await`;
+    /// `TestWorkflow.of(..)` gives a start options first.
+    public fn workflow<W: Workflow + ToJson>(borrow this, workflow: W) -> Result<WorkflowTestRun, TestFailure> =>
+        TestWorkflow<W>.of(workflow).start(this);
+}
+
+/// A run that a test started: it advances only when the test calls `advance` or `resume`, and its assertions check
+/// it as it was after the latest of them. Laravel for Rust's `WorkflowTestRun`, whose assertions panic; these return the
+/// failure, for `?`.
+public struct WorkflowTestRun {
+    runId: String;
+    replacements: Vector<StepReplacement>;
+    latest: RunInfo?;
+
+    /// The run's ID.
+    public fn id(borrow this) -> StringView => this.runId.view();
+
+    /// The run as it was after the latest advance, or null once its store no longer has it.
+    public fn info(borrow this) -> borrow(this) RunInfo? {
+        match (borrow this.latest) {
+            Some(i) => { return Some(i); }
+            null => { return null; }
+        }
+    }
+
+    /// Advances the run once at the application's current time, as a worker does when it wakes up.
+    public fn advance(borrow mut this, app: borrow Application) -> Result<void, TestFailure> {
+        let state = app.app.state();
+        match (Async.run(advanceRun(state, this.runId.view(), null, borrow this.replacements))) {
+            Ok(_) => {}
+            Err(e) => {
+                let reason = e.message();
+                return Err(fakeFailure(String.format($"the workflow run couldn't advance: {reason}")));
+            }
+        }
+        match (Async.run(runInfo(borrow state.workflowRuns.get().store, this.runId.view()))) {
+            Ok(info) => { this.latest = info; }
+            Err(e) => {
+                let reason = e.message();
+                return Err(fakeFailure(String.format($"the workflow run couldn't be read: {reason}")));
+            }
+        }
+        return Ok();
+    }
+
+    /// Gives `value` to the run's wait for `token`, as `Workflows.resume` does, then advances the run. Fails when
+    /// this run doesn't own the token: claim it at the start (`TestWorkflow.claim`) to resume it before the run
+    /// reaches its wait.
+    public fn resume<T: ToJson>(
+        borrow mut this,
+        app: borrow Application,
+        token: StringView,
+        value: borrow T,
+    ) -> Result<void, TestFailure> {
+        let text = workflowJsonText(value).mapErr((e) => TestFailure.create(e.message()))?;
+        let state = app.app.state();
+        let id = this.runId.view();
+        match (Async.run(state.workflowRuns.get().store.resume(token, text.view()))) {
+            Ok(RunDelivery.Due(owner)) => {
+                if (owner.view() != id) {
+                    let o = owner.view();
+                    return Err(fakeFailure(String.format($"the token `{token}` is owned by run {o}, not run {id}")));
+                }
+            }
+            Ok(RunDelivery.Queued(owner)) => {
+                if (owner.view() != id) {
+                    let o = owner.view();
+                    return Err(fakeFailure(String.format($"the token `{token}` is owned by run {o}, not run {id}")));
+                }
+            }
+            Ok(RunDelivery.NotFound) => {
+                return Err(fakeFailure(String.format(
+                    $"run {id} doesn't own the token `{token}`: it hasn't reached a wait for the token, so claim the token at the start with `TestWorkflow.claim`",
+                )));
+            }
+            Err(e) => {
+                let reason = e.message();
+                return Err(fakeFailure(String.format($"the token couldn't be resumed: {reason}")));
+            }
+        }
+        return this.advance(app);
+    }
+
+    /// The run as `workflow:show` lists it, one line per step, for assertion messages.
+    fn shown(borrow this) -> String {
+        let info = match (borrow this.latest) {
+            Some(i) => i,
+            null => {
+                let id = this.runId.view();
+                return String.format($"run {id} is gone from its store").ok() ?? String.create();
+            },
+        };
+        var text = String.create();
+        let id = info.id();
+        let workflow = info.workflow();
+        let status = info.status().name();
+        appendLine(mut text, String.format($"run {id} of `{workflow}` is {status}"));
+        match (info.error()) {
+            Some(e) => {
+                let _ = text.append(": ");
+                let _ = text.append(e);
+            }
+            null => {}
+        }
+        let steps = info.steps();
+        for (i in 0..steps.length) {
+            let kind = steps[i].kind().name();
+            let name = steps[i].name();
+            let stepStatus = steps[i].status().name();
+            appendLine(mut text, String.format($"\n  {kind} `{name}` {stepStatus}"));
+            if (steps[i].kind() == EntryKind.Step) {
+                let tries = steps[i].tries();
+                appendLine(mut text, String.format($" after {tries} tries"));
+            }
+            match (steps[i].error()) {
+                Some(e) => {
+                    let _ = text.append(": ");
+                    let _ = text.append(e);
+                }
+                null => {}
+            }
+        }
+        return text;
+    }
+
+    fn failure(borrow this, what: StringView) -> TestFailure {
+        let shown = this.shown();
+        let s = shown.view();
+        return fakeFailure(String.format($"{what}\n{s}"));
+    }
+
+    fn status(borrow this) -> RunStatus? => match (borrow this.latest) {
+        Some(i) => Some(i.status()),
+        null => null,
+    };
+
+    fn stepOf(borrow this, name: StringView) -> borrow(this) StepInfo? {
+        let info = match (borrow this.latest) {
+            Some(i) => i,
+            null => { return null; },
+        };
+        let steps = info.steps();
+        for (i in 0..steps.length) {
+            if (steps[i].kind() == EntryKind.Step && steps[i].name() == name) {
+                return Some(borrow steps[i]);
+            }
+        }
+        return null;
+    }
+
+    /// The run completed.
+    public fn assertCompleted(borrow this) -> Result<void, TestFailure> {
+        if (this.status() == Some(RunStatus.Completed)) {
+            return Ok();
+        }
+        return Err(this.failure("the run didn't complete"));
+    }
+
+    /// The run completed, and its workflow returned `expected`.
+    public fn assertCompletedWith<T: ToJson>(borrow this, expected: borrow T) -> Result<void, TestFailure> {
+        this.assertCompleted()?;
+        let wanted = workflowJsonText(expected).mapErr((e) => TestFailure.create(e.message()))?;
+        let info = match (borrow this.latest) {
+            Some(i) => i,
+            null => { return Err(this.failure("the run is gone")); },
+        };
+        let output = info.outputText() ?? "null";
+        let same = match (Json.parse(output.bytes())) {
+            Ok(got) => match (Json.parse(wanted.view().bytes())) {
+                Ok(want) => got.equals(borrow want),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        if (same) {
+            return Ok();
+        }
+        let w = wanted.view();
+        return Err(fakeFailure(String.format($"the run returned {output}, not {w}")));
+    }
+
+    /// The run failed, and won't be tried again.
+    public fn assertFailed(borrow this) -> Result<void, TestFailure> {
+        if (this.status() == Some(RunStatus.Failed)) {
+            return Ok();
+        }
+        return Err(this.failure("the run didn't fail"));
+    }
+
+    /// The run failed with an error that contains `message`.
+    public fn assertFailedWith(borrow this, message: StringView) -> Result<void, TestFailure> {
+        this.assertFailed()?;
+        let error = match (borrow this.latest) {
+            Some(i) => i.error() ?? "",
+            null => "",
+        };
+        if (error.contains(message)) {
+            return Ok();
+        }
+        return Err(fakeFailure(String.format($"the run failed with `{error}`, not `{message}`")));
+    }
+
+    /// The run sleeps.
+    public fn assertSleeping(borrow this) -> Result<void, TestFailure> {
+        var sleeping = false;
+        match (borrow this.latest) {
+            Some(info) => {
+                if (info.status() == RunStatus.Waiting) {
+                    let steps = info.steps();
+                    for (i in 0..steps.length) {
+                        if (steps[i].kind() == EntryKind.Sleep && steps[i].status() == EntryStatus.Pending) {
+                            sleeping = true;
+                        }
+                    }
+                }
+            }
+            null => {}
+        }
+        if (sleeping) {
+            return Ok();
+        }
+        return Err(this.failure("the run isn't sleeping"));
+    }
+
+    /// The run waits for `token`.
+    public fn assertWaitingFor(borrow this, token: StringView) -> Result<void, TestFailure> {
+        var waiting = false;
+        match (borrow this.latest) {
+            Some(info) => {
+                if (info.status() == RunStatus.Waiting) {
+                    let tokens = info.waitingFor().mapErr(fakeMemory)?;
+                    for (i in 0..tokens.length) {
+                        if (tokens[i].view() == token) {
+                            waiting = true;
+                        }
+                    }
+                }
+            }
+            null => {}
+        }
+        if (waiting) {
+            return Ok();
+        }
+        let what = String.format($"the run isn't waiting for `{token}`").ok() ?? String.create();
+        return Err(this.failure(what.view()));
+    }
+
+    /// The step `name` failed a try and waits for its backoff before it tries again.
+    public fn assertRetrying(borrow this, name: StringView) -> Result<void, TestFailure> {
+        let retrying = this.status() == Some(RunStatus.Waiting) && match (this.stepOf(name)) {
+            Some(step) => step.status() == EntryStatus.Pending,
+            null => false,
+        };
+        if (retrying) {
+            return Ok();
+        }
+        let what = String.format($"the step `{name}` isn't waiting to try again").ok() ?? String.create();
+        return Err(this.failure(what.view()));
+    }
+
+    /// The step `name` completed.
+    public fn assertStepRan(borrow this, name: StringView) -> Result<void, TestFailure> {
+        let ran = match (this.stepOf(name)) {
+            Some(step) => step.status() == EntryStatus.Completed,
+            null => false,
+        };
+        if (ran) {
+            return Ok();
+        }
+        let what = String.format($"the step `{name}` didn't complete").ok() ?? String.create();
+        return Err(this.failure(what.view()));
+    }
+
+    /// The step `name` wasn't tried.
+    public fn assertStepNotRan(borrow this, name: StringView) -> Result<void, TestFailure> {
+        if (this.stepOf(name).isNull()) {
+            return Ok();
+        }
+        let what = String.format($"the step `{name}` was tried").ok() ?? String.create();
+        return Err(this.failure(what.view()));
+    }
+
+    /// The step `name` was tried `count` times.
+    public fn assertStepTries(borrow this, name: StringView, count: u32) -> Result<void, TestFailure> {
+        let tries = match (this.stepOf(name)) {
+            Some(step) => step.tries(),
+            null => 0u32,
+        };
+        if (tries == count) {
+            return Ok();
+        }
+        let what = String.format($"the step `{name}` was tried {tries} times, not {count}").ok() ?? String.create();
+        return Err(this.failure(what.view()));
+    }
+}
+
+/// Appends `piece` to `text`, when it could be made.
+fn appendLine(text: borrow mut String, piece: Result<String, AllocError>) {
+    match (piece) {
+        Ok(p) => { let _ = text.append(p.view()); }
+        Err(_) => {}
+    }
+}

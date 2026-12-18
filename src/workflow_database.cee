@@ -1,0 +1,1028 @@
+// The `database` workflow store and its tables: Laravel for Rust's `store::database::DatabaseStore` and
+// `workflow::tables!()`. Each operation opens a connection of its own and closes it, as the `database` cache store
+// does, and every statement commits by itself: `wait` and `resume` depend on that, as each writes its own row and
+// then reads the other's, so at least one of them sees the other.
+
+/// How many times a resume tries to number its value while other resumes of the token take the number it read, and
+/// how many times a claim tries to take a token that changes hands.
+const WORKFLOW_RESUME_TRIES: u32 = 10;
+
+/// How many runs one prune statement deletes.
+const WORKFLOW_PRUNE_CHUNK: u64 = 200;
+
+/// The columns of a run, in the order `runRecordOf` reads them.
+const WORKFLOW_RUN_COLUMNS: [StringView; 13] = [
+    "id",
+    "workflow",
+    "input",
+    "context",
+    "connection",
+    "queue",
+    "status",
+    "output",
+    "error",
+    "wake_at",
+    "created_at",
+    "finished_at",
+    "purge_data",
+];
+
+/// Keeps runs in five tables, which `WorkflowTables` creates. A run's `unique_key` is set while it is unfinished,
+/// and a unique index on it keeps two unfinished runs from holding one key. `lease_token` holds the advance's lease
+/// while a worker holds the run, so a stale advance whose lease ran out can't write to the run. A row of the waits
+/// table means the run owns the token, and the primary key on the token keeps two runs from owning it; its `number`
+/// is the value the run waits for now, or null, and `resumed_at` is set once a resume has given that value. The
+/// resumes table numbers the values each run keeps for each token. Laravel for Rust's `DatabaseStore`.
+struct DatabaseWorkflowStore {
+    database: DatabaseManager;
+    connection: String?;
+    runsTable: String;
+    stepsTable: String;
+    waitsTable: String;
+    resumesTable: String;
+    attributesTable: String;
+
+    async fn open(borrow this) -> Result<Connection, WorkflowError> {
+        let name = labelOf(borrow this.connection) ?? this.database.defaultConnectionName();
+        return (await this.database.connection(name)).mapErr(workflowDatabase);
+    }
+
+    fn runs(borrow this) -> Builder => DB.table(this.runsTable.view());
+
+    fn run(borrow this, id: StringView) -> Builder => this.runs().filter(col("id").eq(id));
+
+    /// The run, while `lease` holds it.
+    fn holding(borrow this, id: StringView, lease: StringView) -> Builder =>
+        this.run(id).filter(col("status").eq(RunStatus.Running.name())).filter(col("lease_token").eq(lease));
+
+    fn steps(borrow this) -> Builder => DB.table(this.stepsTable.view());
+
+    fn waits(borrow this) -> Builder => DB.table(this.waitsTable.view());
+
+    fn waitRow(borrow this, token: StringView, run: StringView) -> Builder =>
+        this.waits().filter(col("token").eq(token)).filter(col("run_id").eq(run));
+
+    fn resumes(borrow this) -> Builder => DB.table(this.resumesTable.view());
+
+    fn kept(borrow this, run: StringView, token: StringView) -> Builder =>
+        this.resumes().filter(col("run_id").eq(run)).filter(col("token").eq(token));
+
+    fn attributes(borrow this) -> Builder => DB.table(this.attributesTable.view());
+}
+
+/// `result`, once `db` is closed.
+async fn workflowClosing<T: Send>(db: Connection, result: Result<T, WorkflowError>) -> Result<T, WorkflowError> {
+    let closed = await db.close();
+    let value = result?;
+    closed.mapErr(workflowDatabase)?;
+    return Ok(value);
+}
+
+/// The text `value` holds, or null.
+fn workflowText(value: borrow Value) -> Result<String?, WorkflowError> {
+    if (value.isNull()) {
+        return Ok(null);
+    }
+    match (value.textView()) {
+        Some(t) => { return Ok(Some(String.from(t).mapErr(workflowMemory)?)); }
+        null => {}
+    }
+    match (value.integer()) {
+        Some(n) => { return Ok(Some(String.format($"{n}").mapErr(workflowMemory)?)); }
+        null => { return Ok(null); }
+    }
+}
+
+fn workflowRequiredText(value: borrow Value) -> Result<String, WorkflowError> =>
+    Ok(workflowText(value)? ?? String.create());
+
+/// The time `value` holds, or null.
+fn workflowTime(value: borrow Value) -> UnixTime? {
+    if (value.isNull()) {
+        return null;
+    }
+    match (value) {
+        Value.Timestamp(at) => { return Some(*at); }
+        _ => {}
+    }
+    return UnixTime.fromValue(value).ok();
+}
+
+fn optionalTextValue(text: StringView?) -> Result<Value, WorkflowError> => match (text) {
+    Some(t) => Value.text(t).mapErr(workflowMemory),
+    null => Ok(Value.Null),
+};
+
+fn optionalTimeValue(at: UnixTime?) -> Value => match (at) {
+    Some(t) => Value.Timestamp(t),
+    null => Value.Null,
+};
+
+/// The number a wait row holds: the value the run waits for, or null.
+fn waitNumber(number: u32?) -> Value => match (number) {
+    Some(n) => Value.Integer(n as i64),
+    null => Value.Null,
+};
+
+/// The statuses of a run that hasn't finished.
+const UNFINISHED_STATUSES: [StringView; 3] = ["pending", "waiting", "running"];
+
+/// One row of the runs table, read as `WORKFLOW_RUN_COLUMNS` selects it.
+fn runRecordOf(rows: borrow Rows, r: usize) -> Result<RunRecord, WorkflowError> {
+    let id = workflowRequiredText(rows.at(r, 0))?;
+    let statusText = workflowRequiredText(rows.at(r, 6))?;
+    let status = RunStatus.named(statusText.view()) ?? {
+        let i = id.view();
+        let s = statusText.view();
+        return Err(WorkflowError.owned(String.format($"the workflow run `{i}` has an invalid status `{s}`")));
+    };
+    return Ok(RunRecord {
+        id: id,
+        workflow: workflowRequiredText(rows.at(r, 1))?,
+        input: workflowRequiredText(rows.at(r, 2))?,
+        context: workflowRequiredText(rows.at(r, 3))?,
+        connection: workflowRequiredText(rows.at(r, 4))?,
+        queue: workflowRequiredText(rows.at(r, 5))?,
+        status: status,
+        output: workflowText(rows.at(r, 7))?,
+        error: workflowText(rows.at(r, 8))?,
+        wakeAt: workflowTime(rows.at(r, 9)),
+        createdAt: workflowTime(rows.at(r, 10)) ?? UnixTime { seconds: 0, nanoseconds: 0 },
+        finishedAt: workflowTime(rows.at(r, 11)),
+        attributes: Vector<RunAttribute>.create(),
+        purge: (rows.at(r, 12).integer() ?? 0) != 0,
+    });
+}
+
+impl DatabaseWorkflowStore {
+    /// The runs `query` selects, with their attributes.
+    async fn select(
+        borrow this,
+        db: borrow mut Connection,
+        query: Builder,
+    ) -> Result<Vector<RunRecord>, WorkflowError> {
+        let rows = (await query.select(WORKFLOW_RUN_COLUMNS[..]).get(db)).mapErr(workflowDatabase)?;
+        var runs = Vector<RunRecord>.create();
+        for (r in 0..rows.count()) {
+            runs.push(runRecordOf(borrow rows, r)?).mapErr(workflowMemory)?;
+        }
+        if (runs.length == 0) {
+            return Ok(runs);
+        }
+        var ids = Vector<StringView>.create();
+        for (i in 0..runs.length) {
+            ids.push(runs[i].id.view()).mapErr(workflowMemory)?;
+        }
+        let labels = (await this.attributes()
+            .select(["run_id", "name", "value"][..])
+            .filter(col("run_id").isIn(ids.view()))
+            .get(db)).mapErr(workflowDatabase)?;
+        for (l in 0..labels.count()) {
+            let run = workflowRequiredText(labels.at(l, 0))?;
+            let name = workflowRequiredText(labels.at(l, 1))?;
+            let value = workflowRequiredText(labels.at(l, 2))?;
+            for (i in 0..runs.length) {
+                if (runs[i].id.view() == run.view()) {
+                    putAttribute(mut runs[i].attributes, name.view(), value.view()).mapErr(workflowMemory)?;
+                }
+            }
+        }
+        return Ok(runs);
+    }
+
+    async fn findOn(borrow this, db: borrow mut Connection, id: StringView) -> Result<RunRecord?, WorkflowError> {
+        var runs = await this.select(db, this.run(id))?;
+        return Ok(runs.pop());
+    }
+
+    async fn holds(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        lease: StringView,
+    ) -> Result<bool, WorkflowError> =>
+        (await this.holding(id, lease).exists(db)).mapErr(workflowDatabase);
+
+    async fn writeAttributes(
+        borrow this,
+        db: borrow mut Connection,
+        run: StringView,
+        attributes: borrow Vector<RunAttribute>,
+    ) -> Result<void, WorkflowError> {
+        if (attributes.length == 0) {
+            return Ok();
+        }
+        var rows = Vector<Values>.create();
+        for (i in 0..attributes.length) {
+            rows.push(
+                Values.create()
+                    .set("run_id", run)
+                    .set("name", attributes[i].name.view())
+                    .set("value", attributes[i].value.view()),
+            ).mapErr(workflowMemory)?;
+        }
+        let _ = (await this.attributes().insertAll(db, rows)).mapErr(workflowDatabase)?;
+        return Ok();
+    }
+
+    /// Gives up the runs' tokens.
+    async fn releaseTokens(
+        borrow this,
+        db: borrow mut Connection,
+        ids: Slice<StringView>,
+    ) -> Result<void, WorkflowError> {
+        let _ = (await this.waits().filter(col("run_id").isIn(ids)).delete(db)).mapErr(workflowDatabase)?;
+        return Ok();
+    }
+
+    /// Deletes the values the runs keep.
+    async fn forgetValues(
+        borrow this,
+        db: borrow mut Connection,
+        ids: Slice<StringView>,
+    ) -> Result<void, WorkflowError> {
+        let _ = (await this.resumes().filter(col("run_id").isIn(ids)).delete(db)).mapErr(workflowDatabase)?;
+        return Ok();
+    }
+
+    /// The unfinished run that owns `token`, taking the token from an owner that finished without giving it up.
+    async fn owner(borrow this, db: borrow mut Connection, token: StringView) -> Result<String?, WorkflowError> {
+        let found = (await this.waits().filter(col("token").eq(token)).value(db, "run_id")).mapErr(workflowDatabase)?;
+        let owner = match (found) {
+            Some(v) => workflowText(borrow v)? ?? { return Ok(null); },
+            null => { return Ok(null); },
+        };
+        let alive = (await this.run(owner.view())
+            .filter(col("status").isIn(UNFINISHED_STATUSES[..]))
+            .exists(db)).mapErr(workflowDatabase)?;
+        if (alive) {
+            return Ok(Some(owner));
+        }
+        let _ = (await this.waitRow(token, owner.view()).delete(db)).mapErr(workflowDatabase)?;
+        return Ok(null);
+    }
+
+    /// Makes the run own `token`, waiting for `number`, unless another unfinished run owns it: that run's ID then.
+    async fn take(
+        borrow this,
+        db: borrow mut Connection,
+        token: StringView,
+        run: StringView,
+        number: u32?,
+    ) -> Result<String?, WorkflowError> {
+        var tries: u32 = 0;
+        while (tries < WORKFLOW_RESUME_TRIES) {
+            tries += 1;
+            var rows = Vector<Values>.create();
+            rows.push(
+                Values.create()
+                    .set("token", token)
+                    .set("run_id", run)
+                    .set("number", waitNumber(number))
+                    .set("resumed_at", Value.Null),
+            ).mapErr(workflowMemory)?;
+            if ((await this.waits().insertOrIgnore(db, rows)).mapErr(workflowDatabase)? == 1) {
+                return Ok(null);
+            }
+            match (await this.owner(db, token)?) {
+                Some(owner) => {
+                    if (owner.view() == run) {
+                        let changes = Values.create()
+                            .set("number", waitNumber(number))
+                            .set("resumed_at", Value.Null);
+                        let _ = (await this.waitRow(token, run).update(db, changes)).mapErr(workflowDatabase)?;
+                        return Ok(null);
+                    }
+                    return Ok(Some(owner));
+                }
+                // The owner finished, so try to take the token again.
+                null => {}
+            }
+        }
+        return Err(
+            WorkflowError.owned(String.format($"the workflow token `{token}` changed hands too often to claim")),
+        );
+    }
+
+    /// Saves a finished run's fields, as `record` holds them, while its status is one of `from` and, with a lease,
+    /// while that lease holds it. Gives up the run's unique key and lease, its tokens, and its values as the way it
+    /// finished requires.
+    async fn finishOn(
+        borrow this,
+        db: borrow mut Connection,
+        record: borrow RunRecord,
+        from: Slice<StringView>,
+        lease: StringView?,
+    ) -> Result<bool, WorkflowError> {
+        let id = record.id.view();
+        var query = this.run(id).filter(col("status").isIn(from));
+        match (lease) {
+            Some(l) => { query = query.filter(col("lease_token").eq(l)); }
+            null => {}
+        }
+        let changes = Values.create()
+            .set("status", record.status.name())
+            .set("output", optionalTextValue(labelOf(borrow record.output))?)
+            .set("error", optionalTextValue(labelOf(borrow record.error))?)
+            .set("wake_at", Value.Null)
+            .set("finished_at", optionalTimeValue(record.finishedAt))
+            .set("leased_until", Value.Null)
+            .set("lease_token", Value.Null)
+            .set("unique_key", Value.Null);
+        if ((await query.update(db, changes)).mapErr(workflowDatabase)? == 0) {
+            return Ok(false);
+        }
+        if (record.purge) {
+            let data = Values.create().set("input", record.input.view()).set("context", record.context.view());
+            let _ = (await this.run(id).update(db, data)).mapErr(workflowDatabase)?;
+            let cleared = Values.create().set("output", Value.Null).set("error", Value.Null);
+            let _ = (await this.steps().filter(col("run_id").eq(id)).update(db, cleared)).mapErr(workflowDatabase)?;
+        }
+        let ids = [id];
+        await this.releaseTokens(db, ids[..])?;
+        if (record.status != RunStatus.Failed || record.purge) {
+            await this.forgetValues(db, ids[..])?;
+        }
+        return Ok(true);
+    }
+
+    async fn creating(borrow this, db: borrow mut Connection, run: borrow NewRun) -> Result<RunCreated, WorkflowError> {
+        let record = RunRecord.of(run).mapErr(workflowMemory)?;
+        let id = record.id.view();
+        var created = false;
+        var tries: u32 = 0;
+        while (!created) {
+            tries += 1;
+            let row = Values.create()
+                .set("id", id)
+                .set("workflow", record.workflow.view())
+                .set("input", record.input.view())
+                .set("context", record.context.view())
+                .set("connection", record.connection.view())
+                .set("queue", record.queue.view())
+                .set("status", record.status.name())
+                .set("wake_at", optionalTimeValue(record.wakeAt))
+                .set("created_at", record.createdAt)
+                .set("unique_key", optionalTextValue(labelOf(borrow run.unique))?)
+                .set("purge_data", record.purge);
+            match (borrow run.unique) {
+                null => {
+                    let _ = (await this.runs().insert(db, row)).mapErr(workflowDatabase)?;
+                    created = true;
+                }
+                Some(key) => {
+                    var rows = Vector<Values>.create();
+                    rows.push(row).mapErr(workflowMemory)?;
+                    if ((await this.runs().insertOrIgnore(db, rows)).mapErr(workflowDatabase)? == 1) {
+                        created = true;
+                    } else {
+                        // The run that holds the key may finish before it's read, so try again then.
+                        let holder = (await this.runs()
+                            .filter(col("unique_key").eq(key.view()))
+                            .value(db, "id")).mapErr(workflowDatabase)?;
+                        match (holder) {
+                            Some(h) => {
+                                let existing = workflowRequiredText(borrow h)?;
+                                return Ok(RunCreated.Existing(existing));
+                            }
+                            null => {}
+                        }
+                        if (tries >= WORKFLOW_RESUME_TRIES) {
+                            let k = key.view();
+                            return Err(WorkflowError.owned(String.format(
+                                $"the workflow run with the unique key `{k}` couldn't be saved",
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        for (t in 0..run.tokens.length) {
+            let token = run.tokens[t].view();
+            match (await this.take(db, token, id, null)?) {
+                Some(owner) => {
+                    let ids = [id];
+                    await this.releaseTokens(db, ids[..])?;
+                    await this.forgetValues(db, ids[..])?;
+                    let _ = (await this.run(id).delete(db)).mapErr(workflowDatabase)?;
+                    return Ok(RunCreated.Taken(TokenOwner {
+                        token: String.from(token).mapErr(workflowMemory)?,
+                        owner: owner,
+                    }));
+                }
+                null => {}
+            }
+        }
+        await this.writeAttributes(db, id, borrow record.attributes)?;
+        return Ok(RunCreated.Saved);
+    }
+
+    async fn claiming(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        lease: Span,
+    ) -> Result<RunClaim, WorkflowError> {
+        let now = Clock.now();
+        let token = newJobId(now).mapErr(workflowJob)?;
+        let free = col("leased_until").isNull().or(col("leased_until").le(now));
+        let changes = Values.create()
+            .set("status", RunStatus.Running.name())
+            .set("leased_until", laterBy(now, lease))
+            .set("lease_token", token.view());
+        let claimed = (await this.run(id)
+            .filter(col("status").isIn(UNFINISHED_STATUSES[..]))
+            .filter(free)
+            .update(db, changes)).mapErr(workflowDatabase)?;
+        if (claimed == 0) {
+            let status = (await this.run(id).value(db, "status")).mapErr(workflowDatabase)?;
+            let ended = match (status) {
+                Some(v) => match (RunStatus.named(v.textView() ?? "")) {
+                    Some(s) => s.hasEnded(),
+                    null => true,
+                },
+                null => true,
+            };
+            return Ok(if (ended) RunClaim.Ended else RunClaim.Held);
+        }
+        let found = await this.findOn(db, id)?;
+        let run = found ?? { return Ok(RunClaim.Ended); };
+        let entries = await this.entriesOn(db, id)?;
+        return Ok(RunClaim.Claimed(ClaimedRun { run: run, entries: entries, lease: token }));
+    }
+
+    async fn entriesOn(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+    ) -> Result<Vector<RunEntry>, WorkflowError> {
+        let rows = (await this.steps()
+            .select(["kind", "name", "status", "tries", "output", "error", "wake_at", "started_at", "finished_at"][..])
+            .filter(col("run_id").eq(id))
+            .oldest("id")
+            .get(db)).mapErr(workflowDatabase)?;
+        var entries = Vector<RunEntry>.create();
+        for (r in 0..rows.count()) {
+            let kindText = workflowRequiredText(rows.at(r, 0))?;
+            let statusText = workflowRequiredText(rows.at(r, 2))?;
+            let kind = EntryKind.named(kindText.view()) ?? {
+                let k = kindText.view();
+                return Err(WorkflowError.owned(String.format(
+                    $"the workflow run `{id}` has an entry with an invalid kind `{k}`",
+                )));
+            };
+            let status = EntryStatus.named(statusText.view()) ?? {
+                let s = statusText.view();
+                return Err(WorkflowError.owned(String.format(
+                    $"the workflow run `{id}` has an entry with an invalid status `{s}`",
+                )));
+            };
+            let tries = rows.at(r, 3).integer() ?? 0;
+            entries.push(RunEntry {
+                kind: kind,
+                name: workflowRequiredText(rows.at(r, 1))?,
+                status: status,
+                tries: checkedTruncate<u32>(tries) ?? 0,
+                output: workflowText(rows.at(r, 4))?,
+                error: workflowText(rows.at(r, 5))?,
+                wakeAt: workflowTime(rows.at(r, 6)),
+                startedAt: workflowTime(rows.at(r, 7)) ?? UnixTime { seconds: 0, nanoseconds: 0 },
+                finishedAt: workflowTime(rows.at(r, 8)),
+            }).mapErr(workflowMemory)?;
+        }
+        return Ok(entries);
+    }
+
+    async fn recording(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        lease: StringView,
+        entry: borrow RunEntry,
+    ) -> Result<bool, WorkflowError> {
+        if (!await this.holds(db, id, lease)?) {
+            return Ok(false);
+        }
+        var rows = Vector<Values>.create();
+        rows.push(
+            Values.create()
+                .set("run_id", id)
+                .set("kind", entry.kind.name())
+                .set("name", entry.name.view())
+                .set("status", entry.status.name())
+                .set("tries", entry.tries as i64)
+                .set("output", optionalTextValue(labelOf(borrow entry.output))?)
+                .set("error", optionalTextValue(labelOf(borrow entry.error))?)
+                .set("wake_at", optionalTimeValue(entry.wakeAt))
+                .set("started_at", entry.startedAt)
+                .set("finished_at", optionalTimeValue(entry.finishedAt)),
+        ).mapErr(workflowMemory)?;
+        let _ = (await this.steps().upsertColumns(
+            db,
+            rows,
+            ["run_id", "kind", "name"][..],
+            ["status", "tries", "output", "error", "wake_at", "finished_at"][..],
+        )).mapErr(workflowDatabase)?;
+        return Ok(true);
+    }
+
+    async fn waitingOn(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+        number: u32,
+    ) -> Result<TokenWait, WorkflowError> {
+        if (!await this.holds(db, id, lease)?) {
+            return Ok(TokenWait.Lost);
+        }
+        match (await this.take(db, token, id, Some(number))?) {
+            Some(owner) => { return Ok(TokenWait.Taken(owner)); }
+            null => {}
+        }
+        let found = (await this.kept(id, token)
+            .filter(col("number").eq(number as i64))
+            .value(db, "value")).mapErr(workflowDatabase)?;
+        let value = match (found) {
+            Some(v) => workflowText(borrow v)? ?? { return Ok(TokenWait.Waiting); },
+            null => { return Ok(TokenWait.Waiting); },
+        };
+        if (!await this.stoppingOn(db, id, lease, token)?) {
+            return Ok(TokenWait.Lost);
+        }
+        return Ok(TokenWait.Value(value));
+    }
+
+    async fn stoppingOn(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+    ) -> Result<bool, WorkflowError> {
+        if (!await this.holds(db, id, lease)?) {
+            return Ok(false);
+        }
+        let changes = Values.create().set("number", Value.Null).set("resumed_at", Value.Null);
+        let _ = (await this.waitRow(token, id).update(db, changes)).mapErr(workflowDatabase)?;
+        return Ok(true);
+    }
+
+    async fn resuming(
+        borrow this,
+        db: borrow mut Connection,
+        token: StringView,
+        value: StringView,
+    ) -> Result<RunDelivery, WorkflowError> {
+        let found = await this.owner(db, token)?;
+        let owner = found ?? { return Ok(RunDelivery.NotFound); };
+        var numbered = false;
+        var tries: u32 = 0;
+        while (!numbered && tries < WORKFLOW_RESUME_TRIES) {
+            tries += 1;
+            let last = (await this.kept(owner.view(), token).max(db, "number")).mapErr(workflowDatabase)?;
+            let next = match (last) {
+                Some(v) => (v.integer() ?? 0) + 1,
+                null => 1,
+            };
+            var rows = Vector<Values>.create();
+            rows.push(
+                Values.create()
+                    .set("run_id", owner.view())
+                    .set("token", token)
+                    .set("number", next)
+                    .set("value", value)
+                    .set("created_at", Clock.now()),
+            ).mapErr(workflowMemory)?;
+            if ((await this.resumes().insertOrIgnore(db, rows)).mapErr(workflowDatabase)? == 1) {
+                numbered = true;
+            }
+        }
+        if (!numbered) {
+            return Err(WorkflowError.owned(String.format(
+                $"the workflow token `{token}` got too many resumes at once to number its value",
+            )));
+        }
+        let arrived = (await this.kept(owner.view(), token).count(db)).mapErr(workflowDatabase)?;
+        let arrivedCount = checkedTruncate<i64>(arrived) ?? 9223372036854775807;
+        let answered = col("token").eq(token)
+            .and(col("run_id").eq(owner.view()))
+            .and(col("number").isNotNull())
+            .and(col("number").le(arrivedCount));
+        let _ = (await this.waits().filter(answered).update(
+            db,
+            Values.create().set("resumed_at", Clock.now()),
+        )).mapErr(workflowDatabase)?;
+        let again = col("token").eq(token)
+            .and(col("run_id").eq(owner.view()))
+            .and(col("number").isNotNull())
+            .and(col("number").le(arrivedCount));
+        let due = (await this.waits().filter(again).exists(db)).mapErr(workflowDatabase)?;
+        return Ok(if (due) RunDelivery.Due(owner) else RunDelivery.Queued(owner));
+    }
+
+    async fn releasing(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        lease: StringView,
+        outcome: RunOutcome,
+        now: UnixTime,
+    ) -> Result<bool, WorkflowError> {
+        match (borrow outcome) {
+            RunOutcome.Waiting(wakeAt) => {
+                let changes = Values.create()
+                    .set("status", RunStatus.Waiting.name())
+                    .set("wake_at", optionalTimeValue(*wakeAt))
+                    .set("leased_until", Value.Null)
+                    .set("lease_token", Value.Null);
+                let released = (await this.holding(id, lease).update(db, changes)).mapErr(workflowDatabase)?;
+                return Ok(released > 0);
+            }
+            _ => {}
+        }
+        let found = await this.findOn(db, id)?;
+        var record = found ?? { return Ok(false); };
+        if (record.status != RunStatus.Running) {
+            return Ok(false);
+        }
+        record.end(outcome, now).mapErr(workflowMemory)?;
+        let running = [RunStatus.Running.name()];
+        return await this.finishOn(db, borrow record, running[..], Some(lease));
+    }
+
+    async fn listing(
+        borrow this,
+        db: borrow mut Connection,
+        filter: borrow RunFilter,
+    ) -> Result<Vector<RunRecord>, WorkflowError> {
+        var query = this.runs();
+        match (filter.status) {
+            Some(s) => { query = query.filter(col("status").eq(s.name())); }
+            null => {}
+        }
+        match (borrow filter.workflow) {
+            Some(w) => { query = query.filter(col("workflow").eq(w.view())); }
+            null => {}
+        }
+        for (i in 0..filter.attributes.length) {
+            let labelled = this.attributes()
+                .filter(col("name").eq(filter.attributes[i].name.view()))
+                .filter(col("value").eq(filter.attributes[i].value.view()))
+                .select(["run_id"][..]);
+            query = query.filter(col("id").isInQuery(labelled));
+        }
+        let limit = checkedTruncate<u64>(filter.limit) ?? 18446744073709551615;
+        return await this.select(db, query.orderBy(col("id").desc()).limit(limit));
+    }
+
+    async fn cancelling(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        reason: StringView?,
+        now: UnixTime,
+    ) -> Result<bool, WorkflowError> {
+        let found = await this.findOn(db, id)?;
+        var record = found ?? { return Ok(false); };
+        if (record.status.hasEnded()) {
+            return Ok(false);
+        }
+        let why = match (reason) {
+            Some(r) => Some(String.from(r).mapErr(workflowMemory)?),
+            null => null,
+        };
+        record.cancel(why, now).mapErr(workflowMemory)?;
+        return await this.finishOn(db, borrow record, UNFINISHED_STATUSES[..], null);
+    }
+
+    async fn retrying(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        now: UnixTime,
+    ) -> Result<bool, WorkflowError> {
+        let changes = Values.create()
+            .set("status", RunStatus.Pending.name())
+            .set("error", Value.Null)
+            .set("wake_at", now)
+            .set("finished_at", Value.Null);
+        let retried = (await this.run(id)
+            .filter(col("status").eq(RunStatus.Failed.name()))
+            .filter(col("purge_data").eq(false))
+            .update(db, changes)).mapErr(workflowDatabase)?;
+        if (retried == 0) {
+            return Ok(false);
+        }
+        let _ = (await this.steps()
+            .filter(col("run_id").eq(id))
+            .filter(col("status").eq(EntryStatus.Failed.name()))
+            .delete(db)).mapErr(workflowDatabase)?;
+        return Ok(true);
+    }
+
+    async fn overdueOn(
+        borrow this,
+        db: borrow mut Connection,
+        now: UnixTime,
+    ) -> Result<Vector<RunRecord>, WorkflowError> {
+        let waiting = [RunStatus.Pending.name(), RunStatus.Waiting.name()];
+        let due = col("status").isIn(waiting[..]).and(col("wake_at").le(now));
+        let system = Clock.now();
+        let abandoned = col("status").eq(RunStatus.Running.name())
+            .and(col("leased_until").isNull().or(col("leased_until").le(system)));
+        let resumed = (await this.waits()
+            .filter(col("number").isNotNull())
+            .filter(col("resumed_at").isNotNull())
+            .pluck(db, "run_id")).mapErr(workflowDatabase)?;
+        var ids = Vector<String>.create();
+        for (i in 0..resumed.length) {
+            match (workflowText(borrow resumed[i])?) {
+                Some(t) => { ids.push(t).mapErr(workflowMemory)?; }
+                null => {}
+            }
+        }
+        var views = Vector<StringView>.create();
+        for (i in 0..ids.length) {
+            views.push(ids[i].view()).mapErr(workflowMemory)?;
+        }
+        var overdue = due.or(abandoned);
+        if (views.length > 0) {
+            overdue = overdue.or(col("status").eq(RunStatus.Waiting.name()).and(col("id").isIn(views.view())));
+        }
+        return await this.select(db, this.runs().filter(overdue).oldest("id"));
+    }
+
+    async fn pruning(borrow this, db: borrow mut Connection, before: UnixTime) -> Result<u64, WorkflowError> {
+        var deleted: u64 = 0;
+        while (true) {
+            let plucked = (await this.runs()
+                .filter(col("finished_at").lt(before))
+                .oldest("finished_at")
+                .limit(WORKFLOW_PRUNE_CHUNK)
+                .pluck(db, "id")).mapErr(workflowDatabase)?;
+            var ids = Vector<String>.create();
+            for (i in 0..plucked.length) {
+                match (workflowText(borrow plucked[i])?) {
+                    Some(t) => { ids.push(t).mapErr(workflowMemory)?; }
+                    null => {}
+                }
+            }
+            if (ids.length == 0) {
+                break;
+            }
+            var views = Vector<StringView>.create();
+            for (i in 0..ids.length) {
+                views.push(ids[i].view()).mapErr(workflowMemory)?;
+            }
+            let _ = (await this.steps().filter(col("run_id").isIn(views.view())).delete(db)).mapErr(workflowDatabase)?;
+            let _ = (await this.attributes().filter(
+                col("run_id").isIn(views.view()),
+            ).delete(db)).mapErr(workflowDatabase)?;
+            await this.releaseTokens(db, views.view())?;
+            await this.forgetValues(db, views.view())?;
+            deleted += (await this.runs().filter(col("id").isIn(views.view())).delete(db)).mapErr(workflowDatabase)?;
+        }
+        return Ok(deleted);
+    }
+}
+
+impl WorkflowStore for DatabaseWorkflowStore {
+    async fn create(borrow this, run: borrow NewRun) -> Result<RunCreated, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.creating(mut db, run);
+        return await workflowClosing(db, result);
+    }
+
+    async fn claim(borrow this, id: StringView, lease: Span) -> Result<RunClaim, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.claiming(mut db, id, lease);
+        return await workflowClosing(db, result);
+    }
+
+    async fn record(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        entry: borrow RunEntry,
+    ) -> Result<bool, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.recording(mut db, id, lease, entry);
+        return await workflowClosing(db, result);
+    }
+
+    async fn wait(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+        number: u32,
+    ) -> Result<TokenWait, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.waitingOn(mut db, id, lease, token, number);
+        return await workflowClosing(db, result);
+    }
+
+    async fn stopWaiting(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        token: StringView,
+    ) -> Result<bool, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.stoppingOn(mut db, id, lease, token);
+        return await workflowClosing(db, result);
+    }
+
+    async fn resume(borrow this, token: StringView, value: StringView) -> Result<RunDelivery, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.resuming(mut db, token, value);
+        return await workflowClosing(db, result);
+    }
+
+    async fn waiting(borrow this, token: StringView) -> Result<String?, WorkflowError> {
+        var db = await this.open()?;
+        let found = await this.waits()
+            .filter(col("token").eq(token))
+            .filter(col("number").isNotNull())
+            .value(mut db, "run_id");
+        let value = await workflowClosing(db, found.mapErr(workflowDatabase))?;
+        match (value) {
+            Some(v) => { return workflowText(borrow v); }
+            null => { return Ok(null); }
+        }
+    }
+
+    async fn setAttributes(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        attributes: borrow Vector<RunAttribute>,
+    ) -> Result<bool, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.labelling(mut db, id, lease, attributes);
+        return await workflowClosing(db, result);
+    }
+
+    async fn renew(borrow this, id: StringView, lease: StringView, duration: Span) -> Result<bool, WorkflowError> {
+        var db = await this.open()?;
+        let changes = Values.create().set("leased_until", laterBy(Clock.now(), duration));
+        let renewed = await this.holding(id, lease).update(mut db, changes);
+        let count = await workflowClosing(db, renewed.mapErr(workflowDatabase))?;
+        return Ok(count > 0);
+    }
+
+    async fn release(
+        borrow this,
+        id: StringView,
+        lease: StringView,
+        outcome: RunOutcome,
+        now: UnixTime,
+    ) -> Result<bool, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.releasing(mut db, id, lease, outcome, now);
+        return await workflowClosing(db, result);
+    }
+
+    async fn find(borrow this, id: StringView) -> Result<RunRecord?, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.findOn(mut db, id);
+        return await workflowClosing(db, result);
+    }
+
+    async fn entries(borrow this, id: StringView) -> Result<Vector<RunEntry>, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.entriesOn(mut db, id);
+        return await workflowClosing(db, result);
+    }
+
+    async fn list(borrow this, filter: borrow RunFilter) -> Result<Vector<RunRecord>, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.listing(mut db, filter);
+        return await workflowClosing(db, result);
+    }
+
+    async fn cancel(borrow this, id: StringView, reason: StringView?, now: UnixTime) -> Result<bool, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.cancelling(mut db, id, reason, now);
+        return await workflowClosing(db, result);
+    }
+
+    async fn retry(borrow this, id: StringView, now: UnixTime) -> Result<bool, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.retrying(mut db, id, now);
+        return await workflowClosing(db, result);
+    }
+
+    async fn overdue(borrow this, now: UnixTime) -> Result<Vector<RunRecord>, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.overdueOn(mut db, now);
+        return await workflowClosing(db, result);
+    }
+
+    async fn prune(borrow this, before: UnixTime) -> Result<u64, WorkflowError> {
+        var db = await this.open()?;
+        let result = await this.pruning(mut db, before);
+        return await workflowClosing(db, result);
+    }
+}
+
+impl DatabaseWorkflowStore {
+    async fn labelling(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        lease: StringView,
+        attributes: borrow Vector<RunAttribute>,
+    ) -> Result<bool, WorkflowError> {
+        if (!await this.holds(db, id, lease)?) {
+            return Ok(false);
+        }
+        let _ = (await this.attributes().filter(col("run_id").eq(id)).delete(db)).mapErr(workflowDatabase)?;
+        await this.writeAttributes(db, id, attributes)?;
+        return Ok(true);
+    }
+}
+
+/// Creates the `database` workflow store's five tables: Laravel for Rust's `laravel::workflow::tables!()`, which an
+/// application adds with `migrations.add(WorkflowTables {})`. Its name is
+/// `2026_01_01_000000_create_workflow_tables`.
+public struct WorkflowTables {}
+
+impl Migration for WorkflowTables {
+    @effects() fn name(borrow this) -> StringView => "2026_01_01_000000_create_workflow_tables";
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        await Schema.create(db, "workflow_runs", (table) => {
+            table.string("id").length(36).primary();
+            table.string("workflow");
+            table.longText("input");
+            table.longText("context");
+            table.string("connection");
+            table.string("queue");
+            table.string("status").length(16);
+            table.longText("output").nullable();
+            table.text("error").nullable();
+            table.timestamp("wake_at").nullable();
+            table.timestamp("leased_until").nullable();
+            table.string("lease_token").length(36).nullable();
+            table.timestamp("created_at");
+            table.timestamp("finished_at").nullable();
+            table.string("unique_key").nullable().unique();
+            table.boolean("purge_data").defaultBoolean(false);
+
+            table.index(["workflow", "id"][..]);
+            table.index(["status", "wake_at"][..]);
+            table.index(["finished_at"][..]);
+        })?;
+        await Schema.create(db, "workflow_steps", (table) => {
+            table.id();
+            table.string("run_id").length(36);
+            table.string("kind").length(8);
+            table.string("name");
+            table.string("status").length(16);
+            table.integer("tries");
+            table.longText("output").nullable();
+            table.text("error").nullable();
+            table.timestamp("wake_at").nullable();
+            table.timestamp("started_at");
+            table.timestamp("finished_at").nullable();
+
+            table.unique(["run_id", "kind", "name"][..]);
+        })?;
+        await Schema.create(db, "workflow_waits", (table) => {
+            table.string("token").primary();
+            table.string("run_id").length(36);
+            table.integer("number").nullable();
+            table.timestamp("resumed_at").nullable();
+
+            table.index(["run_id"][..]);
+        })?;
+        await Schema.create(db, "workflow_resumes", (table) => {
+            table.string("run_id").length(36);
+            table.string("token");
+            table.bigInteger("number");
+            table.longText("value");
+            table.timestamp("created_at");
+
+            table.primary(["run_id", "token", "number"][..]);
+        })?;
+        return await Schema.create(db, "workflow_attributes", (table) => {
+            table.string("run_id").length(36);
+            table.string("name");
+            table.string("value");
+
+            table.primary(["run_id", "name"][..]);
+            table.index(["name", "value"][..]);
+        });
+    }
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        await Schema.dropIfExists(db, "workflow_attributes")?;
+        await Schema.dropIfExists(db, "workflow_resumes")?;
+        await Schema.dropIfExists(db, "workflow_waits")?;
+        await Schema.dropIfExists(db, "workflow_steps")?;
+        return await Schema.dropIfExists(db, "workflow_runs");
+    }
+}

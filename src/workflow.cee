@@ -1,0 +1,1175 @@
+// Durable workflows: a flow of steps written as one async function, which survives deploys, worker crashes and
+// sleeps of days in between. Laravel for Rust's `laravel::workflow`, without its macros: `#[workflow]` becomes `impl
+// Workflow` (its name and queue) and `impl WorkflowHandler<O>` (its `handle` and `failed`), with `ToJson` and
+// `FromJson` for its input, and the registration that `inventory` collects becomes `withWorkflows`.
+//
+// Each advance of a run is a job on the application's queue, `laravel.workflow.advance.v1`, which claims the run,
+// calls `handle` from the top, and saves how it ended. An operation the run already recorded returns its recorded
+// result at once, and the first one that isn't recorded does its work. Laravel for Rust suspends the run by leaving
+// `handle`'s future pending and dropping it; CeeSafe has no futures to drop, so an operation that must wait returns a
+// suspension, an error that `?` carries out of `handle`, and every operation after it returns one too.
+import json;
+
+// ---- Errors
+
+/// What kind of failure a `WorkflowError` is.
+enum WorkflowErrorKind {
+    /// An ordinary failure: a step that returns it is tried again while it has tries.
+    Failed,
+    /// A failure a retry can't fix: the step fails at once. `WorkflowError.fatal`.
+    Fatal,
+    /// A failure that says when to try the step again. `WorkflowError.retryAfter`.
+    RetryAfter,
+    /// A step that failed for good: Laravel for Rust's `StepFailed`.
+    StepFailed,
+    /// The run must wait: for a sleep, a resume, a step's retry, or because its advance stopped. Not a failure.
+    Suspended,
+}
+
+/// Why a workflow, a step or an operation on runs failed. Laravel for Rust's `laravel::Error` with its `fatal`,
+/// `retry_after` and `StepFailed` marks.
+public struct WorkflowError {
+    kind: WorkflowErrorKind;
+    text: String;
+    /// The step that failed for good, and its last try's error.
+    step: String?;
+    detail: String?;
+    /// When to try the step again: a wait from when the step records the failure, or a time.
+    wait: Span?;
+    at: UnixTime?;
+
+    /// A failure with `reason`. A step that returns it is tried again while it has tries.
+    public fn create(reason: StringView) -> WorkflowError => WorkflowError.of(WorkflowErrorKind.Failed, reason);
+
+    /// A failure that a retry can't fix, such as a card the bank declined: the step fails without another try.
+    /// Laravel for Rust's `workflow::fatal`.
+    public fn fatal(reason: StringView) -> WorkflowError => WorkflowError.of(WorkflowErrorKind.Fatal, reason);
+
+    /// A failure whose step is tried again after `wait`, in place of its backoff, as when an API's rate limit says
+    /// when to come back. The failed try still counts against the step's tries. Laravel for Rust's
+    /// `workflow::retry_after` with a span.
+    public fn retryAfter(wait: Span, reason: StringView) -> WorkflowError {
+        var error = WorkflowError.of(WorkflowErrorKind.RetryAfter, reason);
+        error.wait = Some(wait);
+        return error;
+    }
+
+    /// A failure whose step is tried again at `at`. Laravel for Rust's `workflow::retry_after` with a time.
+    public fn retryAt(at: UnixTime, reason: StringView) -> WorkflowError {
+        var error = WorkflowError.of(WorkflowErrorKind.RetryAfter, reason);
+        error.at = Some(at);
+        return error;
+    }
+
+    fn of(kind: WorkflowErrorKind, reason: StringView) -> WorkflowError => WorkflowError {
+        kind: kind,
+        text: String.from(reason).ok() ?? String.create(),
+        step: null,
+        detail: null,
+        wait: null,
+        at: null,
+    };
+
+    fn owned(text: Result<String, AllocError>) -> WorkflowError => match (text) {
+        Ok(t) => WorkflowError {
+            kind: WorkflowErrorKind.Failed,
+            text: t,
+            step: null,
+            detail: null,
+            wait: null,
+            at: null,
+        },
+        Err(_) => WorkflowError.outOfMemory(),
+    };
+
+    fn outOfMemory() -> WorkflowError => WorkflowError.create("out of memory");
+
+    /// The step `name` failed for good with `error`: `the step `book hotel` failed: no rooms`.
+    fn stepFailed(name: StringView, error: StringView) -> WorkflowError {
+        var failed = WorkflowError.owned(String.format($"the step `{name}` failed: {error}"));
+        failed.kind = WorkflowErrorKind.StepFailed;
+        failed.step = String.from(name).ok();
+        failed.detail = String.from(error).ok();
+        return failed;
+    }
+
+    /// The run waits: what an operation returns when the advance ends there.
+    fn suspension() -> WorkflowError => WorkflowError.of(WorkflowErrorKind.Suspended, "the workflow run is waiting");
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// Whether this is a step's failure for good, which `run.step(..).run(..)` returns on the advance where the step
+    /// fails and on every later one: a workflow may compensate for it, such as cancelling a flight when the hotel
+    /// can't be booked, and pass every other error on with `?`. Laravel for Rust's `error.is::<StepFailed>()`.
+    public fn isStepFailure(borrow this) -> bool => this.kind == WorkflowErrorKind.StepFailed;
+
+    /// The step that failed for good, when this is a step's failure. Laravel for Rust's `StepFailed::step`.
+    public fn failedStep(borrow this) -> StringView? => labelOf(borrow this.step);
+
+    /// The error of the failed step's last try. Laravel for Rust's `StepFailed::error`.
+    public fn stepError(borrow this) -> StringView? => labelOf(borrow this.detail);
+
+    /// Whether this says that the run waits rather than that something failed: every operation of a run returns it
+    /// once the run must wait, and `handle` passes it on with `?`.
+    public fn isSuspension(borrow this) -> bool => this.kind == WorkflowErrorKind.Suspended;
+
+    /// Whether the step fails without another try.
+    fn isFatal(borrow this) -> bool => this.kind == WorkflowErrorKind.Fatal;
+
+    /// A copy.
+    public fn clone(borrow this) -> WorkflowError => WorkflowError {
+        kind: this.kind,
+        text: String.from(this.text.view()).ok() ?? String.create(),
+        step: copiedText(borrow this.step).ok() ?? null,
+        detail: copiedText(borrow this.detail).ok() ?? null,
+        wait: this.wait,
+        at: this.at,
+    };
+}
+
+fn workflowJob(e: JobError) -> WorkflowError => WorkflowError.create(e.message());
+
+fn workflowDatabase(e: DbError) -> WorkflowError => WorkflowError.create(e.message());
+
+fn jobOfWorkflow(e: WorkflowError) -> JobError => JobError.create(e.message());
+
+// ---- Defining workflows
+
+/// A workflow's name and queue: the part of Laravel for Rust's `Workflow` trait that `#[workflow(name = ..,
+/// queue = ..)]` sets. A workflow is a struct whose fields are the run's input, which the store keeps as JSON from the
+/// start of the run until it ends, so it implements `ToJson` and `FromJson` too.
+public interface Workflow {
+    /// The name the store saves runs under, and a worker finds the workflow by. Renaming it orphans the runs in
+    /// progress. Two workflows of one name keep the application from starting.
+    @effects() fn name() -> StringView;
+
+    /// The queue for the run's jobs, unless the start names another; null, the default, uses the connection's.
+    @effects() fn queue() -> StringView? => null;
+}
+
+/// What a workflow does: Laravel for Rust's `handle` and `failed` methods, which `#[workflow]` finds. `O` is what
+/// `handle` returns, the run's output, which the store keeps as JSON; `NoOutput` for none.
+///
+/// ```
+/// struct OnboardUser {
+///     userId: i64;
+/// }
+///
+/// impl Workflow for OnboardUser {
+///     @effects() fn name() -> StringView => "users.onboard";
+/// }
+///
+/// impl WorkflowHandler<NoOutput> for OnboardUser {
+///     async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<NoOutput, WorkflowError> {
+///         await run.step("send welcome email").run(async () => await sendWelcome(app, this.userId))?;
+///         await run.sleep(Span.days(3))?;
+///         await run.step("send tips").run(async () => await sendTips(app, this.userId))?;
+///         return Ok(NoOutput {});
+///     }
+/// }
+/// ```
+///
+/// Each advance calls `handle` from the top, so it must take the same path through the run's operations each time:
+/// do I/O and read the clock inside steps, and pass an operation's error on with `?` unless it is a step's failure
+/// (`WorkflowError.isStepFailure`) that the workflow compensates for.
+public interface WorkflowHandler<O>: Workflow {
+    /// Runs the workflow from the top. Each operation the run already recorded returns its recorded result.
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<O, WorkflowError>;
+
+    /// Cleans up once the run has failed for good, on a copy of the workflow read back from its input. Nothing by
+    /// default; an error is reported.
+    async fn failed(borrow this, error: borrow WorkflowError, app: borrow AppState) -> Result<void, WorkflowError> {
+        return Ok();
+    }
+}
+
+/// The output of a workflow that returns nothing: Laravel for Rust's `()`, which the store keeps as `null`.
+public struct NoOutput {}
+
+impl ToJson for NoOutput {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.nullValue();
+}
+
+impl FromJson for NoOutput {
+    fn fromJson(value: borrow JsonValue) -> Result<NoOutput, DecodeError> => Ok(NoOutput {});
+}
+
+/// A workflow type a worker can advance from its stored input.
+interface ErasedWorkflow {
+    /// Reads the workflow back from `input` and runs its `handle`: the output as JSON.
+    async fn advance(
+        borrow this,
+        input: borrow JsonValue,
+        run: borrow Run,
+        app: borrow AppState,
+    ) -> Result<String, WorkflowError>;
+
+    async fn failed(
+        borrow this,
+        input: borrow JsonValue,
+        error: borrow WorkflowError,
+        app: borrow AppState,
+    ) -> Result<void, WorkflowError>;
+}
+
+struct WorkflowType<W, O> {}
+
+impl<W: WorkflowHandler<O> + FromJson, O: ToJson> ErasedWorkflow for WorkflowType<W, O> {
+    async fn advance(
+        borrow this,
+        input: borrow JsonValue,
+        run: borrow Run,
+        app: borrow AppState,
+    ) -> Result<String, WorkflowError> {
+        let workflow = restoredWorkflow<W>(input)?;
+        let output = await workflow.handle(run, app)?;
+        return workflowJsonText(borrow output);
+    }
+
+    async fn failed(
+        borrow this,
+        input: borrow JsonValue,
+        error: borrow WorkflowError,
+        app: borrow AppState,
+    ) -> Result<void, WorkflowError> {
+        let workflow = restoredWorkflow<W>(input)?;
+        return await workflow.failed(error, app);
+    }
+}
+
+/// The workflow `W` read back from its input.
+fn restoredWorkflow<W: Workflow + FromJson>(input: borrow JsonValue) -> Result<W, WorkflowError> {
+    match (W.fromJson(input)) {
+        Ok(w) => { return Ok(w); }
+        Err(e) => {
+            let name = W.name();
+            let reason = e.message().ok() ?? String.create();
+            return Err(WorkflowError.owned(
+                String.format($"the workflow `{name}` couldn't be read back from its input: {reason}"),
+            ));
+        }
+    }
+}
+
+/// `value` as JSON text.
+fn workflowJsonText<T: ToJson>(value: borrow T) -> Result<String, WorkflowError> {
+    let bytes = Json.encode(value).mapErr((e) => WorkflowError.create("a value couldn't be encoded as JSON"))?;
+    let text = StringView.fromUtf8(bytes.view()) ?? { return Err(WorkflowError.create("a value isn't UTF-8 JSON")); };
+    return String.from(text).mapErr(workflowMemory);
+}
+
+struct RegisteredWorkflow {
+    name: String;
+    typeName: String;
+    runner: Box<dyn ErasedWorkflow + Send + Share>;
+}
+
+/// The application's workflows, which `ApplicationBuilder.withWorkflows` registers, so that a worker can find a
+/// run's workflow by its name. Laravel for Rust collects the types `#[workflow]` marks by itself.
+public struct WorkflowRegistry {
+    list: Vector<RegisteredWorkflow>;
+    failed: bool;
+
+    fn create() -> WorkflowRegistry => WorkflowRegistry { list: Vector<RegisteredWorkflow>.create(), failed: false };
+
+    /// Registers the workflow `W`, whose `handle` returns an `O`: `workflows.register<OnboardUser, NoOutput>();`.
+    public fn register<W: WorkflowHandler<O> + FromJson + Send + Share, O: ToJson + Send + Share>(borrow mut this) {
+        if (this.adding<W, O>().isErr()) {
+            this.failed = true;
+        }
+    }
+
+    fn adding<W: WorkflowHandler<O> + FromJson + Send + Share, O: ToJson + Send + Share>(
+        borrow mut this,
+    ) -> Result<void, AllocError> {
+        let runner: Box<dyn ErasedWorkflow + Send + Share> = Box.create(WorkflowType<W, O> {})?;
+        this.list.push(RegisteredWorkflow {
+            name: String.from(W.name())?,
+            typeName: String.from(typeName<W>())?,
+            runner: runner,
+        })?;
+        return Ok();
+    }
+
+    /// The number of workflows.
+    public fn count(borrow this) -> usize => this.list.length;
+
+    fn indexOf(borrow this, name: StringView) -> usize? {
+        for (i in 0..this.list.length) {
+            if (this.list[i].name.view() == name) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Two workflows of one name, which keeps the application from starting.
+    fn problem(borrow this) -> Result<String?, AllocError> {
+        for (i in 0..this.list.length) {
+            for (j in i + 1..this.list.length) {
+                if (this.list[i].name.view() == this.list[j].name.view()) {
+                    let first = this.list[i].typeName.view();
+                    let second = this.list[j].typeName.view();
+                    let name = this.list[i].name.view();
+                    return Ok(Some(String.format(
+                        $"the workflows `{first}` and `{second}` are all named `{name}`: give each its own `name()`",
+                    )?));
+                }
+            }
+        }
+        return Ok(null);
+    }
+}
+
+// ---- Steps that a test replaces, and the step whose work runs
+
+/// A step's output, as JSON, that a test gives in place of running the step.
+struct StepReplacement {
+    name: String;
+    output: String;
+
+    fn copy(borrow this) -> Result<StepReplacement, AllocError> =>
+        Ok(StepReplacement { name: String.from(this.name.view())?, output: String.from(this.output.view())? });
+}
+
+/// The step whose work runs, as `WorkflowStep.current()` returns it. Laravel for Rust's `CurrentStep`.
+public struct CurrentStep {
+    stepKey: String;
+    stepName: String;
+    number: u32;
+
+    /// A key that is the same on every try of the step and differs between steps and runs: the run's ID and the
+    /// step's name, as `0193b1a2-…:charge card`. Pass it as an API's idempotency key, so that a try that runs again
+    /// after a crash doesn't repeat the call.
+    public fn key(borrow this) -> StringView => this.stepKey.view();
+
+    /// The step's name.
+    public fn name(borrow this) -> StringView => this.stepName.view();
+
+    /// The number of this try, from 1.
+    public fn attempt(borrow this) -> u32 => this.number;
+}
+
+static CURRENT_STEP: TaskLocal<CurrentStep> = TaskLocal<CurrentStep>.create();
+
+/// The step whose work runs. Laravel for Rust's `workflow::current_step()`.
+public struct WorkflowStep {
+    /// The step whose work runs, or null outside a step's work, such as in `handle` itself, where Laravel for Rust
+    /// panics. `let key = WorkflowStep.current()?.key();` needs the key copied out, as the value is lent: see
+    /// `WorkflowStep.key()`.
+    public fn key() -> Result<String?, AllocError> {
+        let copied = CURRENT_STEP.with((step) => String.from(step.stepKey.view()));
+        match (copied) {
+            Some(Ok(k)) => { return Ok(Some(k)); }
+            Some(Err(e)) => { return Err(e); }
+            null => { return Ok(null); }
+        }
+    }
+
+    /// The number of the running step's try, from 1, or null outside a step's work.
+    public fn attempt() -> u32? => CURRENT_STEP.with((step) => step.number);
+
+    /// The running step's name, copied, or null outside a step's work.
+    public fn name() -> Result<String?, AllocError> {
+        let copied = CURRENT_STEP.with((step) => String.from(step.stepName.view()));
+        match (copied) {
+            Some(Ok(n)) => { return Ok(Some(n)); }
+            Some(Err(e)) => { return Err(e); }
+            null => { return Ok(null); }
+        }
+    }
+}
+
+// ---- The run
+
+/// How many times a step runs before it fails for good, unless it sets `tries`.
+const STEP_TRIES: u32 = 3;
+
+/// How many times a run may read one inbox. Every read replays on every advance.
+const INBOX_READS: u32 = 1000;
+
+/// Why an advance must end however `handle` goes on.
+enum RunEnding {
+    /// The run broke a rule the runtime checks, or its journal doesn't decode: it fails.
+    Broken(WorkflowError),
+    /// The store couldn't be read or written: the advance fails, and the queue retries it.
+    Store(WorkflowError),
+    /// The advance lost its lease, because the run was cancelled or another worker claimed it.
+    Lost,
+}
+
+/// An operation `handle` reached in this advance.
+struct ReachedOperation {
+    kind: EntryKind;
+    name: String;
+}
+
+struct RunState {
+    journal: Vector<RunEntry>;
+    reached: Vector<ReachedOperation>;
+    /// How many unnamed sleeps this advance has reached, which numbers them.
+    sleeps: u32;
+    /// How many waits and inboxes without a token this advance has made, which numbers their tokens.
+    waits: u32;
+    /// How many operations are doing work or talking to the store.
+    active: usize;
+    /// How many unnamed sleeps are suspended, to catch one that overlaps another operation.
+    unnamedSleeping: usize;
+    /// Whether an operation suspended the run.
+    suspended: bool;
+    /// Whether a suspension has been returned to `handle`, after which every operation returns one.
+    unwinding: bool;
+    /// The earliest time an operation that suspended the run has something to do.
+    wakeAt: UnixTime?;
+    /// The last operation that returned, which an error names.
+    passed: String?;
+    ending: RunEnding?;
+    attributes: Vector<RunAttribute>;
+
+    fn entryOf(borrow this, kind: EntryKind, name: StringView) -> usize? {
+        for (i in 0..this.journal.length) {
+            if (this.journal[i].kind == kind && this.journal[i].name.view() == name) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn breakWith(borrow mut this, error: WorkflowError) -> WorkflowError {
+        if (this.ending.isNull()) {
+            this.ending = Some(RunEnding.Broken(error.clone()));
+        }
+        return error;
+    }
+
+    fn isHalted(borrow this) -> bool => match (borrow this.ending) {
+        Some(RunEnding.Broken(_)) => false,
+        Some(_) => true,
+        null => false,
+    };
+}
+
+/// One advance of a workflow run, which the workflow's `handle` receives. Laravel for Rust's `Run`. Every durable
+/// operation is a method on the run: `step`, `sleep`, `sleepUntil`, `waitFor`, `wait`, `inboxFor` and `inbox`.
+/// Each advance calls `handle` from the top: an operation that the run already recorded returns its recorded result
+/// at once, and the first one that isn't recorded does its work. When the run must wait for a sleep, a token or a
+/// step's retry, the operation returns a suspension (`WorkflowError.isSuspension`), which `handle` passes on with `?`;
+/// a later advance continues from there.
+public struct Run {
+    runId: String;
+    lease: String;
+    workflowName: String;
+    started: UnixTime;
+    manager: Arc<WorkflowManager>;
+    replacements: Vector<StepReplacement>;
+    state: Mutex<RunState>;
+
+    /// The run's ID, which the start returned: the same in every advance, so with a step's name it makes a stable
+    /// idempotency key.
+    public fn id(borrow this) -> StringView => this.runId.view();
+
+    /// When the run started, the same in every advance.
+    public fn startedAt(borrow this) -> UnixTime => this.started;
+
+    /// The registered name of the run's workflow.
+    public fn workflow(borrow this) -> StringView => this.workflowName.view();
+
+    /// The run's labels, set with `PendingStart.attribute` and `setAttribute`, sorted by name.
+    public fn attributes(borrow this) -> Result<Vector<RunAttribute>, AllocError> {
+        var guard = locked(borrow this.state);
+        return copiedAttributes(borrow guard.data().attributes);
+    }
+
+    /// Labels the run, such as with the phase it has reached, which `workflow:list --attribute` finds runs by. The
+    /// last value of a name wins. The run saves its attributes when the advance ends, and a replay sets each again
+    /// in the same order, so it ends with the same values and writes nothing.
+    public fn setAttribute(borrow this, name: StringView, value: StringView) {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        if (putAttribute(mut state.attributes, name, value).isErr()) {
+            let _ = state.breakWith(WorkflowError.outOfMemory());
+        }
+    }
+
+    /// Runs a step: `await run.step("charge card").tries(5).backoff([Span.seconds(10), Span.minutes(1)][..])
+    /// .run(async () => await charge(app, this.orderId))?`. Laravel for Rust's `run.step(name, work)`, whose work is
+    /// given last here.
+    public fn step(borrow this, name: StringView) -> Step {
+        var backoff = Vector<Span>.create();
+        let _ = backoff.push(Span.seconds(10));
+        let _ = backoff.push(Span.seconds(60));
+        return Step {
+            owner: this,
+            stepName: String.from(name).ok() ?? String.create(),
+            maxTries: STEP_TRIES,
+            delays: backoff,
+        };
+    }
+
+    /// Suspends the run for `span`, such as `Span.days(3)`. No worker holds the run while it sleeps. The run numbers
+    /// its unnamed sleeps in the order it reaches them, `sleep 1`, `sleep 2`; a sleep that overlaps another operation
+    /// needs a name (`sleepNamed`).
+    public async fn sleep(borrow this, span: Span) -> Result<void, WorkflowError> =>
+        await this.slept(null, Some(span), null);
+
+    /// Suspends the run for `span` as the sleep `name`, which `workflow:show` lists. Laravel for Rust's
+    /// `run.sleep(..).named(name)`.
+    public async fn sleepNamed(borrow this, name: StringView, span: Span) -> Result<void, WorkflowError> =>
+        await this.slept(Some(name), Some(span), null);
+
+    /// Suspends the run until `at`.
+    public async fn sleepUntil(borrow this, at: UnixTime) -> Result<void, WorkflowError> =>
+        await this.slept(null, null, Some(at));
+
+    /// Suspends the run until `at`, as the sleep `name`.
+    public async fn sleepUntilNamed(borrow this, name: StringView, at: UnixTime) -> Result<void, WorkflowError> =>
+        await this.slept(Some(name), null, Some(at));
+
+    /// A wait for `token`'s value: `await run.waitFor("users.7.subscribed").value<Subscribed>()?`, or `.within<..>(
+    /// Span.days(11))` to stop waiting after a while. Reaching the wait claims the token, so the run owns it until it
+    /// completes, fails or is cancelled, and only it receives the token's values; another unfinished run that owns
+    /// the token fails this run. To keep the values resumed before the run reaches the wait, claim the token at the
+    /// start (`PendingStart.claim`). Laravel for Rust's `run.wait_for(token)`.
+    public fn waitFor(borrow this, token: StringView) -> Wait {
+        let name = String.from(token).ok() ?? String.create();
+        return Wait {
+            run: this,
+            tokenName: String.from(token).ok() ?? String.create(),
+            kind: EntryKind.Wait,
+            name: name,
+            number: 1,
+        };
+    }
+
+    /// A wait for a token that the run generates, its ID and a number (`0193b1a2-….1`), so that a resume URL needs no
+    /// token of your own: build the URL from the wait (`resumeUrl`), send it in a step, then await the wait. The run
+    /// numbers waits and inboxes without a token together, in the order it makes them; adding one before another
+    /// changes that one's token. Making one while another operation runs fails the run.
+    public fn wait(borrow this) -> Wait => this.waitFor(this.generatedToken("a wait", "waitFor").view());
+
+    /// An inbox for `token`: a wait that takes many values, in the order they arrived: `var votes =
+    /// run.inboxFor("expenses.7.votes");` then `await votes.next().within<Vote>(Span.days(5))?` in a loop. Its first
+    /// read claims the token, and it returns every value that arrived after that, including those that arrived
+    /// while the run wasn't reading. A run may read one inbox at most 1,000 times.
+    public fn inboxFor(borrow this, token: StringView) -> Inbox =>
+        Inbox { run: this, tokenName: String.from(token).ok() ?? String.create(), reads: 0, received: 0 };
+
+    /// An inbox for a token that the run generates, as `wait` does for one value.
+    public fn inbox(borrow this) -> Inbox => this.inboxFor(this.generatedToken("an inbox", "inboxFor").view());
+
+    /// The next generated token. Fails the run when another operation is running, as the order could change on a
+    /// replay.
+    fn generatedToken(borrow this, what: StringView, method: StringView) -> String {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        if (state.active > 0 || state.suspended) {
+            let name = this.workflowName.view();
+            let _ = state.breakWith(WorkflowError.owned(String.format(
+                $"the workflow `{name}` makes {what} without a token while another operation is running: give it a token, as in `run.{method}(\"..\")`",
+            )));
+        }
+        state.waits += 1;
+        let id = this.runId.view();
+        let number = state.waits;
+        return String.format($"{id}.{number}").ok() ?? String.create();
+    }
+
+    fn now(borrow this) -> UnixTime => this.manager.get().clock.get().now();
+
+    fn store(borrow this) -> borrow(this) Box<dyn WorkflowStore + Send + Share> => borrow this.manager.get().store;
+
+    /// Checks the operation's name and returns what the journal holds for it. Fails the run when the name was used
+    /// already, or an unnamed sleep overlaps another operation; returns a suspension when the advance has stopped.
+    fn reach(borrow this, kind: EntryKind, name: StringView, unnamedSleep: bool) -> Result<RunEntry?, WorkflowError> {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        match (borrow state.ending) {
+            Some(RunEnding.Broken(e)) => { return Err(e.clone()); }
+            Some(_) => { return Err(WorkflowError.suspension()); }
+            null => {}
+        }
+        if (state.unwinding) {
+            return Err(WorkflowError.suspension());
+        }
+        let workflow = this.workflowName.view();
+        let overlaps = if (unnamedSleep) state.active > 0 || state.suspended else state.unnamedSleeping > 0;
+        if (overlaps) {
+            return Err(state.breakWith(WorkflowError.owned(String.format(
+                $"the workflow `{workflow}` has a sleep that overlaps another operation: name it, as in `run.sleepNamed(\"..\", ..)`",
+            ))));
+        }
+        for (i in 0..state.reached.length) {
+            if (state.reached[i].kind == kind && state.reached[i].name.view() == name) {
+                let what = match (kind) {
+                    EntryKind.Step => String.format($"the step `{name}` runs twice: give each step its own name"),
+                    EntryKind.Sleep => String.format(
+                        $"the sleep `{name}` is reached twice: give each sleep its own name",
+                    ),
+                    EntryKind.Wait => String.format(
+                        $"the token `{name}` is waited for twice: give each wait its own token",
+                    ),
+                    EntryKind.Inbox => String.format(
+                        $"the inbox read `{name}` is reached twice: read each token's inbox once",
+                    ),
+                };
+                let w = what.ok() ?? String.create();
+                let text = w.view();
+                return Err(state.breakWith(
+                    WorkflowError.owned(String.format($"the workflow `{workflow}` {text}")),
+                ));
+            }
+        }
+        state.reached.push(ReachedOperation { kind: kind, name: String.from(name).mapErr(workflowMemory)? })
+            .mapErr(workflowMemory)?;
+        match (state.entryOf(kind, name)) {
+            Some(i) => { return Ok(Some(state.journal[i].copy().mapErr(workflowMemory)?)); }
+            null => { return Ok(null); }
+        }
+    }
+
+    /// Notes that an operation returned, for errors that name the last one.
+    fn pass(borrow this, kind: EntryKind, name: StringView) {
+        var guard = locked(borrow this.state);
+        let label = kind.name();
+        let state = guard.data();
+        state.passed = String.format($"{label} `{name}`").ok();
+    }
+
+    /// Fails the run for a broken rule, and returns the error for `handle` to see.
+    fn breakWith(borrow this, error: WorkflowError) -> WorkflowError {
+        var guard = locked(borrow this.state);
+        return guard.data().breakWith(error);
+    }
+
+    /// Marks an operation busy until `deactivate`, so a suspension waits for it.
+    fn activate(borrow this) {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        state.active += 1;
+    }
+
+    fn deactivate(borrow this) {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        if (state.active > 0) {
+            state.active -= 1;
+        }
+    }
+
+    /// Ends the advance, without returning to `handle` what it asked for: the operation is no longer busy, and the
+    /// advance stops once every other busy operation finishes.
+    fn halt(borrow this, ending: RunEnding) -> WorkflowError {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        if (state.active > 0) {
+            state.active -= 1;
+        }
+        if (state.ending.isNull()) {
+            state.ending = Some(ending);
+        }
+        return WorkflowError.suspension();
+    }
+
+    /// Suspends the run until `wakeAt`, or until a resume when it is null: waits for the other busy operations to
+    /// finish, then returns the suspension for `handle` to pass on.
+    async fn suspend(borrow this, wakeAt: UnixTime?, unnamedSleep: bool) -> WorkflowError {
+        {
+            var guard = locked(borrow this.state);
+            let state = guard.data();
+            state.suspended = true;
+            if (unnamedSleep) {
+                state.unnamedSleeping += 1;
+            }
+            match (wakeAt) {
+                Some(at) => {
+                    state.wakeAt = match (state.wakeAt) {
+                        Some(earliest) => Some(if (isLater(earliest, at)) at else earliest),
+                        null => Some(at),
+                    };
+                }
+                null => {}
+            }
+        }
+        // Lets the operations started beside this one reach the run first, as polling every joined future does in
+        // Laravel for Rust, so that an overlap is found whichever finishes first.
+        let _ = await Timer.sleep(1);
+        while (true) {
+            {
+                var guard = locked(borrow this.state);
+                let state = guard.data();
+                if (state.active == 0) {
+                    state.unwinding = true;
+                    break;
+                }
+            }
+            match (await Timer.sleep(2)) {
+                Ok() => {}
+                Err(_) => { break; }
+            }
+        }
+        return WorkflowError.suspension();
+    }
+
+    /// Saves `entry` under the run's lease, while the operation is busy. An error, a suspension, means the advance
+    /// stopped: the store failed or the advance lost its lease, and the operation is no longer busy.
+    async fn record(borrow this, entry: RunEntry) -> Result<void, WorkflowError> {
+        {
+            var guard = locked(borrow this.state);
+            let state = guard.data();
+            match (borrow state.ending) {
+                Some(RunEnding.Lost) => {
+                    if (state.active > 0) {
+                        state.active -= 1;
+                    }
+                    return Err(WorkflowError.suspension());
+                }
+                _ => {}
+            }
+        }
+        let written = await this.store().record(this.runId.view(), this.lease.view(), borrow entry);
+        match (written) {
+            Ok(true) => {}
+            Ok(false) => { return Err(this.halt(RunEnding.Lost)); }
+            Err(e) => { return Err(this.halt(RunEnding.Store(e))); }
+        }
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        match (state.entryOf(entry.kind, entry.name.view())) {
+            Some(i) => { state.journal[i] = entry; }
+            null => {
+                if (state.journal.push(entry).isErr()) {
+                    let _ = state.breakWith(WorkflowError.outOfMemory());
+                }
+            }
+        }
+        if (state.isHalted()) {
+            if (state.active > 0) {
+                state.active -= 1;
+            }
+            return Err(WorkflowError.suspension());
+        }
+        return Ok();
+    }
+
+    /// Checks a write under the run's lease: an error, a suspension, when the store failed or the lease was lost.
+    fn leased(borrow this, written: Result<bool, WorkflowError>) -> Result<void, WorkflowError> => match (written) {
+        Ok(true) => Ok(),
+        Ok(false) => Err(this.halt(RunEnding.Lost)),
+        Err(e) => Err(this.halt(RunEnding.Store(e))),
+    };
+
+    /// The output a test gave for the step `name`, in place of running it.
+    fn replacement(borrow this, name: StringView) -> StringView? {
+        for (i in 0..this.replacements.length) {
+            if (this.replacements[i].name.view() == name) {
+                return Some(this.replacements[i].output.view());
+            }
+        }
+        return null;
+    }
+
+    /// A step's recorded output as a `T`: a value that no longer decodes fails the run.
+    fn decodeStep<T: FromJson>(borrow this, name: StringView, output: StringView) -> Result<T, WorkflowError> {
+        match (Json.decode<T>(output.bytes())) {
+            Ok(v) => { return Ok(v); }
+            Err(e) => {
+                let workflow = this.workflowName.view();
+                let reason = e.message().ok() ?? String.create();
+                let what = typeName<T>();
+                return Err(this.breakWith(WorkflowError.owned(String.format(
+                    $"the step `{name}` of the workflow `{workflow}` recorded a value that doesn't decode as `{what}`: {reason}",
+                ))));
+            }
+        }
+    }
+
+    async fn slept(borrow this, named: StringView?, span: Span?, until: UnixTime?) -> Result<void, WorkflowError> {
+        let unnamed = named.isNull();
+        var name = String.create();
+        match (named) {
+            Some(n) => { name = String.from(n).mapErr(workflowMemory)?; }
+            null => {
+                var guard = locked(borrow this.state);
+                let state = guard.data();
+                state.sleeps += 1;
+                let number = state.sleeps;
+                name = String.format($"sleep {number}").mapErr(workflowMemory)?;
+            }
+        }
+        let recorded = this.reach(EntryKind.Sleep, name.view(), unnamed)?;
+        this.activate();
+        var wakeAt = this.now();
+        var startedAt = this.now();
+        match (borrow recorded) {
+            Some(r) => {
+                if (r.status == EntryStatus.Completed) {
+                    this.deactivate();
+                    this.pass(EntryKind.Sleep, name.view());
+                    return Ok();
+                }
+                wakeAt = r.wakeAt ?? this.now();
+                startedAt = r.startedAt;
+            }
+            null => {
+                wakeAt = match (until) {
+                    Some(at) => at,
+                    null => laterBy(startedAt, span ?? Span.zero()),
+                };
+                var entry = RunEntry.started(EntryKind.Sleep, name.view(), EntryStatus.Pending, startedAt)
+                    .mapErr(workflowMemory)?;
+                entry.wakeAt = Some(wakeAt);
+                await this.record(entry)?;
+            }
+        }
+        if (isLater(wakeAt, this.now())) {
+            this.deactivate();
+            return Err(await this.suspend(Some(wakeAt), unnamed));
+        }
+        var entry = RunEntry.started(EntryKind.Sleep, name.view(), EntryStatus.Completed, startedAt)
+            .mapErr(workflowMemory)?;
+        entry.wakeAt = Some(wakeAt);
+        entry.finishedAt = Some(this.now());
+        await this.record(entry)?;
+        this.deactivate();
+        this.pass(EntryKind.Sleep, name.view());
+        return Ok();
+    }
+}
+
+/// `at` plus `span`.
+fn laterBy(at: UnixTime, span: Span) -> UnixTime => timeOf(nanosOf(at).saturatingAdd(span.inNanoseconds()));
+
+/// A step's name and options, from `Run.step`: run its work with `run(work)`. Laravel for Rust's `Step`.
+public struct Step<region r> {
+    owner: borrow(r) Run;
+    stepName: String;
+    maxTries: u32;
+    delays: Vector<Span>;
+
+    /// Lets the step run at most `count` times, at least once; three by default.
+    public fn tries(this, count: u32) -> Step<r> {
+        var step = this;
+        step.maxTries = if (count < 1) 1 else count;
+        return step;
+    }
+
+    /// Waits these delays before each retry, in order; the last repeats. Ten seconds, then a minute, by default.
+    public fn backoff(this, delays: Slice<Span>) -> Step<r> {
+        var step = this;
+        step.delays.clear();
+        for (d in delays) {
+            let _ = step.delays.push(d);
+        }
+        return step;
+    }
+
+    /// The wait before the retry that follows try `tries`: the last delay repeats.
+    fn backoffAfter(borrow this, tries: u32) -> Span {
+        if (this.delays.length == 0) {
+            return Span.zero();
+        }
+        let index = if (tries < 1) 0usize else (tries - 1) as usize;
+        if (index >= this.delays.length) {
+            return this.delays[this.delays.length - 1];
+        }
+        return this.delays[index];
+    }
+
+    /// Runs `work`, an async closure, once, and records its result under the step's name; on a later advance,
+    /// returns the recorded result without running it. A failed try runs again after the backoff, or when the error
+    /// says (`WorkflowError.retryAfter`), while the step has tries; a `WorkflowError.fatal` error, or the last
+    /// failed try, fails the step for good with a step failure (`WorkflowError.isStepFailure`), which every later
+    /// advance returns too. Laravel for Rust awaits `run.step(name, work)`.
+    @effectsOf(work)
+    public async fn run<T: ToJson + FromJson + Send>(
+        this,
+        work: borrow mut fn() -> Result<T, WorkflowError>,
+    ) -> Result<T, WorkflowError> {
+        let run = this.owner;
+        let name = this.stepName.view();
+        let recorded = run.reach(EntryKind.Step, name, false)?;
+        var tried: u32 = 0;
+        var startedAt = run.now();
+        match (borrow recorded) {
+            Some(r) => {
+                match (r.status) {
+                    EntryStatus.Completed => {
+                        run.pass(EntryKind.Step, name);
+                        return run.decodeStep<T>(name, labelOf(borrow r.output) ?? "null");
+                    }
+                    EntryStatus.Failed => {
+                        run.pass(EntryKind.Step, name);
+                        return Err(WorkflowError.stepFailed(name, labelOf(borrow r.error) ?? ""));
+                    }
+                    EntryStatus.Pending => {
+                        match (r.wakeAt) {
+                            Some(at) => {
+                                if (isLater(at, run.now())) {
+                                    return Err(await run.suspend(Some(at), false));
+                                }
+                            }
+                            null => {}
+                        }
+                        tried = r.tries;
+                        startedAt = r.startedAt;
+                    }
+                }
+            }
+            null => {}
+        }
+        run.activate();
+        var tries = tried + 1;
+        var output: Result<T, WorkflowError> = Err(WorkflowError.create("the step didn't run"));
+        match (run.replacement(name)) {
+            Some(text) => {
+                output = run.decodeStep<T>(name, text);
+                tries = tried;
+            }
+            null => {
+                let id = run.runId.view();
+                let current = CurrentStep {
+                    stepKey: String.format($"{id}:{name}").mapErr(workflowMemory)?,
+                    stepName: String.from(name).mapErr(workflowMemory)?,
+                    number: tries,
+                };
+                output = CURRENT_STEP.scope(current, work);
+            }
+        }
+        var entry = RunEntry.started(EntryKind.Step, name, EntryStatus.Completed, startedAt).mapErr(workflowMemory)?;
+        entry.tries = tries;
+        match (output) {
+            Ok(value) => {
+                entry.output = Some(workflowJsonText(borrow value)?);
+                entry.finishedAt = Some(run.now());
+                await run.record(entry)?;
+                run.deactivate();
+                run.pass(EntryKind.Step, name);
+                return Ok(value);
+            }
+            Err(error) => {
+                entry.error = Some(String.from(error.message()).mapErr(workflowMemory)?);
+                if (error.isFatal() || tries >= this.maxTries) {
+                    entry.status = EntryStatus.Failed;
+                    entry.finishedAt = Some(run.now());
+                    await run.record(entry)?;
+                    run.deactivate();
+                    run.pass(EntryKind.Step, name);
+                    return Err(WorkflowError.stepFailed(name, error.message()));
+                }
+                let now = run.now();
+                let wakeAt = match (error.at) {
+                    Some(at) => at,
+                    null => match (error.wait) {
+                        Some(wait) => laterBy(now, wait),
+                        null => laterBy(now, this.backoffAfter(tries)),
+                    },
+                };
+                entry.status = EntryStatus.Pending;
+                entry.wakeAt = Some(wakeAt);
+                await run.record(entry)?;
+                run.deactivate();
+                let id = run.runId.view();
+                let workflow = run.workflowName.view();
+                let reason = error.message();
+                match (String.format($"run {id}, workflow `{workflow}`, step `{name}`, attempt {tries}: {reason}")) {
+                    Ok(line) => { await report("A workflow step failed, and will be tried again", line.view()); }
+                    Err(_) => {}
+                }
+                return Err(await run.suspend(Some(wakeAt), false));
+            }
+        }
+    }
+}
+
+/// A wait for a token's value, from `Run.waitFor`, `Run.wait` or `Inbox.next`: await `value<T>()`, or
+/// `within<T>(span)` to stop waiting after a while. Laravel for Rust's `Wait` and `TimedWait`.
+public struct Wait<region r> {
+    run: borrow(r) Run;
+    tokenName: String;
+    /// The journal entry: a wait's token, or an inbox's token and the read's number.
+    kind: EntryKind;
+    name: String;
+    /// Which of the token's values the wait reads, from 1.
+    number: u32;
+
+    /// The token the wait is for, which `Workflows.resume` resumes.
+    public fn token(borrow this) -> StringView => this.tokenName.view();
+
+    /// A signed URL that resumes this wait with `value` when it is requested: `Workflows.resumeUrl`.
+    public fn resumeUrl<T: ToJson>(
+        borrow this,
+        app: borrow AppState,
+        value: borrow T,
+    ) -> Result<ResumeUrl, WorkflowError> =>
+        app.workflows().resumeUrl(this.tokenName.view(), value);
+
+    /// A signed URL that resumes this wait with a request's JSON body: `Workflows.webhookUrl`.
+    public fn webhookUrl(borrow this, app: borrow AppState) -> Result<ResumeUrl, WorkflowError> =>
+        app.workflows().webhookUrl(this.tokenName.view());
+
+    /// Suspends the run until `Workflows.resume` gives the token a value, then returns the value as a `T`.
+    public async fn value<T: FromJson>(this) -> Result<T, WorkflowError> {
+        let waited = await this.waited(null)?;
+        let text = waited ?? { return Err(WorkflowError.create("the wait has no timeout, but timed out")); };
+        return this.decoded<T>(text.view());
+    }
+
+    /// Suspends the run until a resume gives the token a value, or `timeout` passes: the value, or null when the
+    /// time passed first. Laravel for Rust's `wait.timeout(span)`.
+    public async fn within<T: FromJson>(this, timeout: Span) -> Result<T?, WorkflowError> {
+        match (await this.waited(Some(timeout))?) {
+            Some(text) => { return Ok(Some(this.decoded<T>(text.view())?)); }
+            null => { return Ok(null); }
+        }
+    }
+
+    fn decoded<T: FromJson>(borrow this, text: StringView) -> Result<T, WorkflowError> {
+        match (Json.decode<T>(text.bytes())) {
+            Ok(v) => { return Ok(v); }
+            Err(e) => {
+                let token = this.tokenName.view();
+                let workflow = this.run.workflowName.view();
+                let reason = e.message().ok() ?? String.create();
+                let what = typeName<T>();
+                return Err(WorkflowError.owned(String.format(
+                    $"the value resumed for the token `{token}` of the workflow `{workflow}` doesn't decode as `{what}`: {reason}",
+                )));
+            }
+        }
+    }
+
+    /// The token's value, as JSON, or null once the timeout has passed.
+    async fn waited(borrow this, timeout: Span?) -> Result<String?, WorkflowError> {
+        let run = this.run;
+        let kind = this.kind;
+        let name = this.name.view();
+        let recorded = run.reach(kind, name, false)?;
+        match (borrow recorded) {
+            Some(r) => {
+                if (r.status == EntryStatus.Completed) {
+                    run.pass(kind, name);
+                    return Ok(copiedText(borrow r.output).mapErr(workflowMemory)?);
+                }
+            }
+            null => {}
+        }
+        run.activate();
+        var startedAt = run.now();
+        var wakeAt: UnixTime? = null;
+        match (borrow recorded) {
+            Some(r) => {
+                startedAt = r.startedAt;
+                wakeAt = r.wakeAt;
+            }
+            null => {
+                wakeAt = match (timeout) {
+                    Some(t) => Some(laterBy(startedAt, t)),
+                    null => null,
+                };
+                var entry = RunEntry.started(kind, name, EntryStatus.Pending, startedAt).mapErr(workflowMemory)?;
+                entry.wakeAt = wakeAt;
+                await run.record(entry)?;
+            }
+        }
+        let token = this.tokenName.view();
+        let waited = await run.store().wait(run.runId.view(), run.lease.view(), token, this.number);
+        var value: String? = null;
+        match (waited) {
+            Ok(TokenWait.Value(v)) => { value = Some(v); }
+            Ok(TokenWait.Waiting) => {}
+            Ok(TokenWait.Lost) => { return Err(run.halt(RunEnding.Lost)); }
+            Ok(TokenWait.Taken(owner)) => {
+                run.deactivate();
+                let workflow = run.workflowName.view();
+                let o = owner.view();
+                return Err(run.breakWith(WorkflowError.owned(String.format(
+                    $"the workflow `{workflow}` waits for the token `{token}`, which the unfinished run `{o}` owns: give each run its own token, such as one with the record's ID",
+                ))));
+            }
+            Err(e) => { return Err(run.halt(RunEnding.Store(e))); }
+        }
+        if (value.isNull()) {
+            let due = match (wakeAt) {
+                Some(at) => !isLater(at, run.now()),
+                null => false,
+            };
+            if (!due) {
+                run.deactivate();
+                return Err(await run.suspend(wakeAt, false));
+            }
+            run.leased(await run.store().stopWaiting(run.runId.view(), run.lease.view(), token))?;
+        }
+        var entry = RunEntry.started(kind, name, EntryStatus.Completed, startedAt).mapErr(workflowMemory)?;
+        entry.output = copiedText(borrow value).mapErr(workflowMemory)?;
+        entry.wakeAt = wakeAt;
+        entry.finishedAt = Some(run.now());
+        await run.record(entry)?;
+        run.deactivate();
+        run.pass(kind, name);
+        return Ok(value);
+    }
+}
+
+/// A token that takes many values, from `Run.inboxFor` or `Run.inbox`: read them in the order they arrived with
+/// `next`. Laravel for Rust's `Inbox`.
+public struct Inbox<region r> {
+    run: borrow(r) Run;
+    tokenName: String;
+    /// How many times the run has read the inbox.
+    reads: u32;
+    /// How many of those reads returned a value rather than timing out.
+    received: u32;
+
+    /// The inbox's token, which `Workflows.resume` adds values to.
+    public fn token(borrow this) -> StringView => this.tokenName.view();
+
+    /// A signed URL that adds `value` to the inbox on each request.
+    public fn resumeUrl<T: ToJson>(
+        borrow this,
+        app: borrow AppState,
+        value: borrow T,
+    ) -> Result<ResumeUrl, WorkflowError> =>
+        app.workflows().resumeUrl(this.tokenName.view(), value);
+
+    /// A signed URL that adds each request's JSON body to the inbox.
+    public fn webhookUrl(borrow this, app: borrow AppState) -> Result<ResumeUrl, WorkflowError> =>
+        app.workflows().webhookUrl(this.tokenName.view());
+
+    /// A wait for the inbox's next value: await its `value<T>()`, or `within<T>(span)` for null when no value
+    /// arrives in time. A value that arrives after a read timed out goes to the next read. The run records each read
+    /// as the token and the read's number, as `expenses.7.votes #2`; more than 1,000 reads fail the run.
+    public fn next(borrow mut this) -> Wait<r> {
+        if (this.reads > 0) {
+            let previous = readName(this.tokenName.view(), this.reads).ok() ?? String.create();
+            var guard = locked(borrow this.run.state);
+            let state = guard.data();
+            match (state.entryOf(EntryKind.Inbox, previous.view())) {
+                Some(i) => {
+                    if (state.journal[i].status == EntryStatus.Completed && state.journal[i].output.isSome()) {
+                        this.received += 1;
+                    }
+                }
+                null => {}
+            }
+        }
+        this.reads += 1;
+        if (this.reads > INBOX_READS) {
+            let workflow = this.run.workflowName.view();
+            let token = this.tokenName.view();
+            let _ = this.run.breakWith(WorkflowError.owned(String.format(
+                $"the workflow `{workflow}` reads the inbox `{token}` more than {INBOX_READS} times",
+            )));
+        }
+        return Wait {
+            run: this.run,
+            tokenName: String.from(this.tokenName.view()).ok() ?? String.create(),
+            kind: EntryKind.Inbox,
+            name: readName(this.tokenName.view(), this.reads).ok() ?? String.create(),
+            number: this.received + 1,
+        };
+    }
+}
+
+/// The journal name of an inbox's `read`th read.
+fn readName(token: StringView, read: u32) -> Result<String, AllocError> => String.format($"{token} #{read}");

@@ -1,0 +1,540 @@
+// The `workflow:*` commands: Laravel for Rust's `workflow::commands`. They list, show, retry, cancel, wake and
+// prune runs.
+import json;
+
+fn workflowCommands(commands: borrow mut Commands) {
+    commands.add(WorkflowListCommand {});
+    commands.add(WorkflowShowCommand {});
+    commands.add(WorkflowRetryCommand {});
+    commands.add(WorkflowCancelCommand {});
+    commands.add(WorkflowRecoverCommand {});
+    commands.add(WorkflowPruneCommand {});
+}
+
+/// Whether the application's workflows can't be used: says why, and true then.
+fn refusedWorkflows(app: borrow Application, out: borrow mut Output) -> bool {
+    match (app.invalidWorkflows()) {
+        Some(p) => {
+            out.error(p);
+            return true;
+        }
+        null => { return false; }
+    }
+}
+
+/// A command's run: its exit code, or the error that stopped it.
+fn workflowExit(result: Result<i32, WorkflowError>, out: borrow mut Output) -> i32 {
+    match (result) {
+        Ok(code) => { return code; }
+        Err(e) => {
+            out.error(e.message());
+            return 1;
+        }
+    }
+}
+
+fn workflowWritten(out: borrow mut Output, text: Result<String, AllocError>, success: bool) {
+    match (text) {
+        Ok(t) => {
+            if (success) {
+                out.success(t.view());
+            } else {
+                out.error(t.view());
+            }
+        }
+        Err(_) => { out.error("out of memory"); }
+    }
+}
+
+/// `no workflow run has the ID `x``.
+fn missingRun(id: StringView) -> Result<String, AllocError> => String.format($"no workflow run has the ID `{id}`");
+
+/// A time as `queue:failed` shows it: `2026-10-05 09:05:47`, in UTC.
+fn workflowShownTime(at: UnixTime) -> Result<String, AllocError> {
+    let text = secondsText(at)?;
+    var shown = String.create();
+    for (b in text.view().bytes()) {
+        shown.appendChar(if (b == 84) 32u32 else b as u32)?;
+    }
+    return Ok(shown);
+}
+
+/// The filters of `workflow:list` and `workflow:cancel`: a usage error's message when one doesn't read.
+fn selectedRuns(input: borrow Input) -> Result<Result<RunFilter, String>, AllocError> {
+    var filter = RunFilter.create();
+    match (input.option("status")) {
+        Some(s) => {
+            match (RunStatus.named(s)) {
+                Some(status) => { filter.status = Some(status); }
+                null => {
+                    return Ok(Err(String.format(
+                        $"invalid value `{s}` for `--status`: expected pending, running, waiting, completed, failed, or cancelled",
+                    )?));
+                }
+            }
+        }
+        null => {}
+    }
+    match (input.option("name")) {
+        Some(n) => { filter.workflow = Some(String.from(n)?); }
+        null => {}
+    }
+    let attributes = input.arguments("attribute")?;
+    for (a in attributes.view()) {
+        let eq = a.indexOf("=") ?? {
+            return Ok(Err(String.format($"invalid value `{a}` for `--attribute`: expected `name=value`")?));
+        };
+        putAttribute(mut filter.attributes, a[..eq], a[eq + 1..])?;
+    }
+    match (input.option("limit")) {
+        Some(l) => {
+            let limit = l.parseInt<u64>() ?? {
+                return Ok(Err(String.format($"invalid value `{l}` for `--limit`: expected a number")?));
+            };
+            filter.limit = checkedTruncate<usize>(limit) ?? RUNS_LIMIT;
+        }
+        null => {}
+    }
+    return Ok(Ok(filter));
+}
+
+/// Whether the filter selects nothing but its limit.
+fn selectsNothing(filter: borrow RunFilter) -> bool =>
+    filter.status.isNull() && filter.workflow.isNull() && filter.attributes.length == 0;
+
+/// A run's status color, as `migrate:status` colors migrations: unfinished runs amber. The output has no colors yet,
+/// so this is the word.
+fn statusWord(status: RunStatus) -> StringView => status.name();
+
+// ---- workflow:list
+
+/// `workflow:list`: lists runs, newest first. Laravel for Rust's `workflow:list`.
+struct WorkflowListCommand {}
+
+impl Command for WorkflowListCommand {
+    fn signature(borrow this) -> StringView =>
+        "workflow:list {--status= : Only runs with this status: pending, running, waiting, completed, failed, or cancelled.} {--name= : Only runs of the workflow with this registered name.} {--attribute= : Only runs with this attribute, as `name=value`. Repeat it to require several.} {--limit= : Select at most this many runs, 50 unless given.} {--json : Print the runs as JSON.}";
+
+    fn description(borrow this) -> StringView => "List workflow runs, newest first";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedWorkflows(app, out)) {
+            return 1;
+        }
+        return workflowExit(listRuns(app, input, out), out);
+    }
+}
+
+fn listRuns(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, WorkflowError> {
+    let filter = match (selectedRuns(input).mapErr(workflowMemory)?) {
+        Ok(f) => f,
+        Err(usage) => {
+            out.error(usage.view());
+            return Ok(2);
+        },
+    };
+    let state = app.app.state();
+    let runs = Async.run(state.workflowRuns.get().store.list(borrow filter))?;
+    if (input.flag("json")) {
+        var w = JsonWriter.compact();
+        let written = w.beginArray().isOk();
+        var all = written;
+        var listed = runs;
+        for (run in listed.drain()) {
+            let summary = RunSummary.of(run);
+            all = all && summary.toJson(mut w).isOk();
+        }
+        all = all && w.endArray().isOk();
+        let bytes = w.finish().mapErr((e) => WorkflowError.create("the runs couldn't be written as JSON"))?;
+        if (!all) {
+            return Err(WorkflowError.create("the runs couldn't be written as JSON"));
+        }
+        out.line(StringView.fromUtf8(bytes.view()) ?? "[]");
+        return Ok(0);
+    }
+    if (runs.length == 0) {
+        out.info("No workflow runs found.");
+        return Ok(0);
+    }
+    var rows = Vector<Vector<String>>.create();
+    for (i in 0..runs.length) {
+        var row = Vector<String>.create();
+        row.push(String.from(runs[i].id.view()).mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+        row.push(String.from(runs[i].workflow.view()).mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+        row.push(String.from(statusWord(runs[i].status)).mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+        row.push(workflowShownTime(runs[i].createdAt).mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+        rows.push(row).mapErr(workflowMemory)?;
+    }
+    out.table(["ID", "Workflow", "Status", "Started at"][..], borrow rows);
+    return Ok(0);
+}
+
+// ---- workflow:show
+
+/// `workflow:show`: shows a run with its steps. Laravel for Rust's `workflow:show`.
+struct WorkflowShowCommand {}
+
+impl Command for WorkflowShowCommand {
+    fn signature(borrow this) -> StringView =>
+        "workflow:show {id : The run's ID.} {--json : Print the run as JSON.}";
+
+    fn description(borrow this) -> StringView => "Show a workflow run with its steps";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedWorkflows(app, out)) {
+            return 1;
+        }
+        return workflowExit(showRun(app, input, out), out);
+    }
+}
+
+fn showRun(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, WorkflowError> {
+    let id = input.argument("id") ?? "";
+    let state = app.app.state();
+    let found = Async.run(runInfo(borrow state.workflowRuns.get().store, id))?;
+    let info = found ?? {
+        workflowWritten(out, missingRun(id), false);
+        return Ok(1);
+    };
+    if (input.flag("json")) {
+        let bytes = Json.encode(borrow info).mapErr(
+            (e) => WorkflowError.create("the run couldn't be written as JSON"),
+        )?;
+        out.line(StringView.fromUtf8(bytes.view()) ?? "{}");
+        return Ok(0);
+    }
+    shownRun(borrow info, out).mapErr(workflowMemory)?;
+    return Ok(0);
+}
+
+fn shownRun(info: borrow RunInfo, out: borrow mut Output) -> Result<void, AllocError> {
+    let run = borrow info.record;
+    let id = run.id.view();
+    let workflow = run.workflow.view();
+    let status = run.status.name();
+    let connection = run.connection.view();
+    let queue = run.queue.view();
+    out.line(String.format($"Run       {id}")?.view());
+    out.line(String.format($"Workflow  {workflow}")?.view());
+    out.line(String.format($"Status    {status}")?.view());
+    out.line(String.format($"Queue     {connection}:{queue}")?.view());
+    if (info.purged()) {
+        out.line("Input     <data deleted>");
+    } else {
+        let input = run.input.view();
+        out.line(String.format($"Input     {input}")?.view());
+    }
+    for (i in 0..run.attributes.length) {
+        let name = run.attributes[i].name.view();
+        let value = run.attributes[i].value.view();
+        out.line(String.format($"Attribute {name}={value}")?.view());
+    }
+    let started = workflowShownTime(run.createdAt)?;
+    let s = started.view();
+    out.line(String.format($"Started   {s}")?.view());
+    match (run.finishedAt) {
+        Some(at) => {
+            let finished = workflowShownTime(at)?;
+            let f = finished.view();
+            out.line(String.format($"Finished  {f}")?.view());
+        }
+        null => {}
+    }
+    if (!run.status.hasEnded()) {
+        match (run.wakeAt) {
+            Some(at) => {
+                let wakes = workflowShownTime(at)?;
+                let w = wakes.view();
+                out.line(String.format($"Wakes     {w}")?.view());
+            }
+            null => {}
+        }
+    }
+    match (borrow run.output) {
+        Some(o) => {
+            let output = o.view();
+            out.line(String.format($"Output    {output}")?.view());
+        }
+        null => {}
+    }
+    match (borrow run.error) {
+        Some(e) => {
+            let error = e.view();
+            if (run.status == RunStatus.Cancelled) {
+                out.line(String.format($"Reason    {error}")?.view());
+            } else {
+                out.line(String.format($"Error     {error}")?.view());
+            }
+        }
+        null => {}
+    }
+    let steps = info.steps();
+    if (steps.length == 0) {
+        return Ok();
+    }
+    out.newLine();
+    var rows = Vector<Vector<String>>.create();
+    for (i in 0..steps.length) {
+        let entry = borrow steps[i].entry;
+        var row = Vector<String>.create();
+        row.push(String.from(entry.kind.name())?)?;
+        row.push(String.from(entry.name.view())?)?;
+        row.push(String.from(entry.status.name())?)?;
+        if (entry.kind == EntryKind.Step) {
+            let tries = entry.tries;
+            row.push(String.format($"{tries}")?)?;
+        } else {
+            row.push(String.create())?;
+        }
+        var took = String.create();
+        match (entry.finishedAt) {
+            Some(at) => {
+                let nanos = nanosOf(at) - nanosOf(entry.startedAt);
+                elapsedText(mut took, if (nanos < 0) 0u64 else truncate<u64>(nanos))?;
+            }
+            null => {}
+        }
+        row.push(took)?;
+        row.push(String.from(labelOf(borrow entry.error) ?? "")?)?;
+        rows.push(row)?;
+    }
+    out.table(["Kind", "Name", "Status", "Tries", "Took", "Error"][..], borrow rows);
+    return Ok();
+}
+
+// ---- workflow:retry
+
+/// `workflow:retry`: continues failed runs from the step that failed. Laravel for Rust's `workflow:retry`.
+struct WorkflowRetryCommand {}
+
+impl Command for WorkflowRetryCommand {
+    fn signature(borrow this) -> StringView => "workflow:retry {ids* : The IDs of the failed runs.}";
+
+    fn description(borrow this) -> StringView => "Continue failed workflow runs from the step that failed";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedWorkflows(app, out)) {
+            return 1;
+        }
+        return workflowExit(retryRuns(app, input, out), out);
+    }
+}
+
+fn retryRuns(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, WorkflowError> {
+    let state = app.app.state();
+    let ids = input.arguments("ids").mapErr(workflowMemory)?;
+    var failing = false;
+    for (given in ids.view()) {
+        let found = Async.run(state.workflowRuns.get().store.find(given))?;
+        let run = found ?? {
+            workflowWritten(out, missingRun(given), false);
+            failing = true;
+            continue;
+        };
+        if (!Async.run(retryRun(state, borrow run))?) {
+            workflowWritten(
+                out,
+                String.format($"workflow run `{given}` hasn't failed, or its data was deleted"),
+                false,
+            );
+            failing = true;
+            continue;
+        }
+        workflowWritten(out, String.format($"Workflow run `{given}` retried."), true);
+    }
+    return Ok(if (failing) 1 else 0);
+}
+
+// ---- workflow:cancel
+
+/// `workflow:cancel`: cancels runs, by ID or by a filter. Laravel for Rust's `workflow:cancel`.
+struct WorkflowCancelCommand {}
+
+impl Command for WorkflowCancelCommand {
+    fn signature(borrow this) -> StringView =>
+        "workflow:cancel {ids*? : The IDs of the runs. Without IDs, cancel the unfinished runs the filters select.} {--status= : Only runs with this status.} {--name= : Only runs of the workflow with this registered name.} {--attribute= : Only runs with this attribute, as `name=value`. Repeat it to require several.} {--limit= : Select at most this many runs, 50 unless given.} {--reason= : Why the runs are cancelled, which `workflow:show` shows.} {--force : Cancel the runs a filter selects without asking.}";
+
+    fn description(borrow this) -> StringView => "Cancel workflow runs, by ID or by a filter";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedWorkflows(app, out)) {
+            return 1;
+        }
+        return workflowExit(cancelRuns(app, input, out), out);
+    }
+}
+
+fn cancelRuns(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, WorkflowError> {
+    let state = app.app.state();
+    let filter = match (selectedRuns(input).mapErr(workflowMemory)?) {
+        Ok(f) => f,
+        Err(usage) => {
+            out.error(usage.view());
+            return Ok(2);
+        },
+    };
+    let given = input.arguments("ids").mapErr(workflowMemory)?;
+    let reason = input.option("reason");
+    var failing = false;
+    var ids = Vector<String>.create();
+    if (given.length == 0) {
+        if (selectsNothing(borrow filter)) {
+            out.error(
+                "give the IDs of the runs to cancel, or select them with `--status`, `--name`, or `--attribute`",
+            );
+            out.error("Usage: workflow:cancel [OPTIONS] [IDS]...");
+            return Ok(2);
+        }
+        match (filter.status) {
+            Some(s) => {
+                if (s.hasEnded()) {
+                    out.error("a run that has completed, failed, or been cancelled can't be cancelled");
+                    return Ok(2);
+                }
+            }
+            null => {}
+        }
+        ids = Async.run(unfinishedRuns(state, borrow filter))?;
+        if (ids.length == 0) {
+            out.info("No unfinished workflow runs found.");
+            return Ok(0);
+        }
+        let count = ids.length;
+        let question = if (count == 1) String.from("Cancel 1 workflow run?").mapErr(workflowMemory)?
+            else String.format($"Cancel {count} workflow runs?").mapErr(workflowMemory)?;
+        if (!input.flag("force") && !out.confirm(question.view(), false)) {
+            out.info("Command cancelled.");
+            return Ok(1);
+        }
+    } else {
+        if (!selectsNothing(borrow filter)) {
+            out.error("give either the IDs of the runs to cancel or filters, not both");
+            return Ok(2);
+        }
+        for (id in given.view()) {
+            ids.push(String.from(id).mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+        }
+    }
+    for (i in 0..ids.length) {
+        let id = ids[i].view();
+        if (Async.run(cancelRun(state, id, reason))?) {
+            workflowWritten(out, String.format($"Workflow run `{id}` cancelled."), true);
+            continue;
+        }
+        failing = true;
+        let found = Async.run(state.workflowRuns.get().store.find(id))?;
+        if (found.isSome()) {
+            workflowWritten(out, String.format($"workflow run `{id}` has already ended"), false);
+        } else {
+            workflowWritten(out, missingRun(id), false);
+        }
+    }
+    return Ok(if (failing) 1 else 0);
+}
+
+/// The IDs of the unfinished runs `filter` selects, newest first, up to its limit.
+async fn unfinishedRuns(app: borrow AppState, filter: borrow RunFilter) -> Result<Vector<String>, WorkflowError> {
+    var statuses = Vector<RunStatus>.create();
+    match (filter.status) {
+        Some(s) => { statuses.push(s).mapErr(workflowMemory)?; }
+        null => {
+            statuses.push(RunStatus.Pending).mapErr(workflowMemory)?;
+            statuses.push(RunStatus.Running).mapErr(workflowMemory)?;
+            statuses.push(RunStatus.Waiting).mapErr(workflowMemory)?;
+        }
+    }
+    var ids = Vector<String>.create();
+    for (i in 0..statuses.length) {
+        var one = filter.copy().mapErr(workflowMemory)?;
+        one.status = Some(statuses[i]);
+        let runs = await app.workflowRuns.get().store.list(borrow one)?;
+        for (r in 0..runs.length) {
+            ids.push(String.from(runs[r].id.view()).mapErr(workflowMemory)?).mapErr(workflowMemory)?;
+        }
+    }
+    ids.sortStableBy((a, b) => b.view().compare(a.view()));
+    ids.truncate(filter.limit);
+    return Ok(ids);
+}
+
+// ---- workflow:recover
+
+/// `workflow:recover`: wakes the runs that should have advanced and haven't. Laravel for Rust's
+/// `workflow:recover`, which an application schedules.
+struct WorkflowRecoverCommand {}
+
+impl Command for WorkflowRecoverCommand {
+    fn signature(borrow this) -> StringView => "workflow:recover";
+
+    fn description(borrow this) -> StringView => "Wake overdue workflow runs";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedWorkflows(app, out)) {
+            return 1;
+        }
+        return workflowExit(recoverRuns(app, out), out);
+    }
+}
+
+fn recoverRuns(app: borrow Application, out: borrow mut Output) -> Result<i32, WorkflowError> {
+    let state = app.app.state();
+    let runs = Async.run(state.workflowRuns.get().store.overdue(state.now()))?;
+    for (i in 0..runs.length) {
+        let run = borrow runs[i];
+        Async.run(
+            scheduleAdvance(state, run.id.view(), run.workflow.view(), run.connection.view(), run.queue.view(), null),
+        )?;
+    }
+    if (runs.length == 0) {
+        out.info("No overdue workflow runs found.");
+    } else if (runs.length == 1) {
+        out.success("1 workflow run woken.");
+    } else {
+        let count = runs.length;
+        workflowWritten(out, String.format($"{count} workflow runs woken."), true);
+    }
+    return Ok(0);
+}
+
+// ---- workflow:prune
+
+/// `workflow:prune`: deletes old finished runs. Laravel for Rust's `workflow:prune`.
+struct WorkflowPruneCommand {}
+
+impl Command for WorkflowPruneCommand {
+    fn signature(borrow this) -> StringView =>
+        "workflow:prune {--hours= : Delete runs that finished more than this many hours ago, 24 unless given.}";
+
+    fn description(borrow this) -> StringView => "Delete old workflow runs";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedWorkflows(app, out)) {
+            return 1;
+        }
+        return workflowExit(pruneRuns(app, input, out), out);
+    }
+}
+
+fn pruneRuns(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, WorkflowError> {
+    var hours: i64 = 24;
+    match (input.option("hours")) {
+        Some(h) => {
+            hours = h.parseInt<i64>() ?? {
+                workflowWritten(out, String.format($"invalid value `{h}` for `--hours`: expected a number"), false);
+                return Ok(2);
+            };
+        }
+        null => {}
+    }
+    let state = app.app.state();
+    let before = laterBy(state.now(), Span.hours(-hours));
+    let deleted = Async.run(state.workflowRuns.get().store.prune(before))?;
+    if (deleted == 0) {
+        out.info("No finished workflow runs found.");
+    } else if (deleted == 1) {
+        out.success("1 workflow run deleted.");
+    } else {
+        workflowWritten(out, String.format($"{deleted} workflow runs deleted."), true);
+    }
+    return Ok(0);
+}

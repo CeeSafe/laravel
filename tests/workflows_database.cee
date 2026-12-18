@@ -1,0 +1,172 @@
+// The `database` workflow store on SQLite, against the `database` module of Laravel for Rust's tests/workflows.rs:
+// the headline flow through every store operation, claimed tokens, stale decisions, owned tokens, resumes at once,
+// inboxes, unique keys, attribute filters, cancels, purges and prunes; and `queue:work` advancing runs on the
+// `database` queue. The workflows are tests/workflows.cee's. The rolled-back resume and start aren't ported: a
+// resume or start inside a transaction isn't deferred until it commits (README.md, "Not yet").
+import json;
+
+/// An application on the SQLite database at `url`, migrated, with the `database` workflow store on `queue`.
+fn databaseWorkflowApp(url: StringView, queue: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
+        env.set("QUEUE_CONNECTION", queue).isOk() && env.set("WORKFLOW_STORE", "database").isOk() &&
+        env.set("CACHE_STORE", "memory").isOk() && env.set("APP_KEY", WORKFLOW_KEY).isOk();
+    Check.isTrue(set, "the environment")?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withMigrations((migrations) => {
+            migrations.add(CreateQueueTables {});
+            migrations.add(WorkflowTables {});
+        })
+        .withWorkflows((workflows) => registerTestWorkflows(workflows))
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidWorkflows().isNull(), app.invalidWorkflows() ?? "")?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    app.travelTo(timestamp(WORKFLOW_NOW) ?? { return Err(TestFailure.create("the time")); });
+    return Ok(app);
+}
+
+/// Runs `body` with the URL of a new SQLite database, which is removed afterwards.
+fn withSqliteWorkflows(body: borrow fn(StringView) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = body(url.view());
+    temp.remove();
+    return result;
+}
+
+@test
+fn workflowSqliteKeepsRuns() -> Result<void, TestFailure> => withSqliteWorkflows(sqliteKeepsRuns);
+
+fn sqliteKeepsRuns(url: StringView) -> Result<void, TestFailure> {
+    var app = databaseWorkflowApp(url, "sync")?;
+
+    // The headline flow, through every store operation...
+    var run = app.workflow(Onboard { userId: 1 })?;
+    run.assertSleeping()?;
+    travel(mut app, Span.days(3));
+    run.advance(app)?;
+    run.assertWaitingFor("users.1.subscribed")?;
+    run.resume(app, "users.1.subscribed", borrow planOf("pro")?)?;
+    run.assertCompletedWith(borrow text("pro")?)?;
+    Check.equalU64(6, foundRun(app, run.id())?.steps().length as u64)?;
+
+    // A claimed token keeps an early resume...
+    var early = TestWorkflow.of(Onboard { userId: 2 }).claim("users.2.subscribed").start(app)?;
+    sameResume(resumed(app, "users.2.subscribed", borrow planOf("early")?)?, Resumed.Delivered)?;
+    travel(mut app, Span.days(3));
+    early.advance(app)?;
+    early.assertCompletedWith(borrow text("early")?)?;
+
+    // A stale decision finds no run, and a later run of the same record waits for its own...
+    let token = "expenses.2.decision";
+    var first = app.workflow(callback(token)?)?;
+    {
+        let queue = app.fakeQueue().mapErr(wfMemory)?;
+        sameResume(resumed(app, token, borrow text("approved")?)?, Resumed.Delivered)?;
+        sameResume(resumed(app, token, borrow text("approved twice")?)?, Resumed.Delivered)?;
+        queue.assertPushedTimes<AdvanceRun>(2)?;
+    }
+    first.advance(app)?;
+    first.assertCompletedWith(borrow text("approved")?)?;
+    sameResume(resumed(app, token, borrow text("approved again")?)?, Resumed.NotFound)?;
+    var second = app.workflow(callback(token)?)?;
+    second.assertWaitingFor(token)?;
+
+    // ...and owns the token, so another run that waits for it fails...
+    let rival = app.workflow(callback(token)?)?;
+    let secondId = second.id();
+    let owned = String.format($"which the unfinished run `{secondId}` owns").mapErr(wfMemory)?;
+    rival.assertFailedWith(owned.view())?;
+    second.resume(app, token, borrow text("rejected")?)?;
+    second.assertCompletedWith(borrow text("rejected")?)?;
+
+    // Resumes that arrive at once all queue on the run...
+    var collecting = app.workflow(CollectAll { token: text("expenses.3.votes")?, count: 8 })?;
+    collecting.assertWaitingFor("expenses.3.votes")?;
+    let delivered = Async.run(resumeAtOnce(borrow app.workflows(), "expenses.3.votes")).mapErr(wfFailed)?;
+    Check.equalU64(8, delivered as u64)?;
+    collecting.advance(app)?;
+    collecting.assertCompleted()?;
+
+    // An inbox reads each vote by its number...
+    var votes = app.workflow(CollectVotes { token: Some(text("expenses.1.votes")?) })?;
+    votes.resume(app, "expenses.1.votes", borrow vote(1))?;
+    votes.resume(app, "expenses.1.votes", borrow vote(1))?;
+    votes.resume(app, "expenses.1.votes", borrow vote(2))?;
+    votes.assertCompletedWith(borrow text("approved")?)?;
+
+    // A unique key holds while its run is unfinished, attributes filter, and a cancel keeps its reason...
+    let charge = text(startCharge(app, 1)?.id())?;
+    let again = startCharge(app, 1)?;
+    Check.isTrue(!again.isNew(), "the key holds")?;
+    Check.equalText(charge.view(), again.id())?;
+    let listed = app.command("workflow:list --attribute tenant=acme --attribute phase=shipping --json");
+    commandRan(borrow listed, 0)?;
+    let runs = Json.parse(listed.output.view().trim().bytes()).mapErr((e) => TestFailure.create("not JSON"))?;
+    let list = runs.asArray() ?? { return Err(TestFailure.create("not an array")); };
+    Check.equalU64(1, list.length as u64)?;
+    Check.equalText(charge.view(), textAt(borrow list[0], "id").view())?;
+    Check.isTrue(
+        Async.run(app.workflows().cancel(charge.view()).reason("refunded").send()).mapErr(wfFailed)?,
+        "cancelled",
+    )?;
+    let cancelled = foundRun(app, charge.view())?;
+    Check.equalText("refunded", cancelled.error() ?? "")?;
+    let later = startCharge(app, 1)?;
+    Check.isTrue(later.isNew() && later.id() != charge.view(), "a finished run gives up its key")?;
+
+    // A purged run loses its data...
+    let started = Async.run(app.workflows().start(ReadBankDetails {}).purgeWhenFinished().send()).mapErr(wfFailed)?;
+    let purged = text(started.id())?;
+    let info = foundRun(app, purged.view())?;
+    Check.isTrue(info.purged() && info.status() == RunStatus.Completed, "purged")?;
+    let p = purged.view();
+    let show = String.format($"workflow:show {p} --json").mapErr(wfMemory)?;
+    let shown = app.command(show.view());
+    Check.isTrue(!shown.output.view().contains("DE89"), shown.output.view())?;
+
+    // ...and a prune a day later deletes the finished runs, with their steps.
+    travel(mut app, Span.hours(25));
+    let pruned = app.command("workflow:prune");
+    commandRan(borrow pruned, 0)?;
+    wfContains(pruned.errorOutput.view(), "workflow runs deleted.")?;
+    Check.isTrue(Async.run(app.workflows().find(run.id())).mapErr(wfFailed)?.isNull(), "the run was deleted")?;
+    let steps = Async.run(firstTexts(borrow app, "select cast(count(*) as text) from workflow_steps"))
+        .mapErr((e) => TestFailure.create(e.message()))?;
+    let stepsLeft = Async.run(firstTexts(
+        borrow app,
+        "select cast(count(*) as text) from workflow_steps where run_id in (select id from workflow_runs)",
+    )).mapErr((e) => TestFailure.create(e.message()))?;
+    return Check.equalText(stepsLeft.view(), steps.view());
+}
+
+@test
+fn workflowTheWorkerShowsEachAdvanceAsItsWorkflowAndAFailedRunAsFailed() -> Result<void, TestFailure> =>
+    withSqliteWorkflows(workerShowsAdvances);
+
+fn workerShowsAdvances(url: StringView) -> Result<void, TestFailure> {
+    let app = databaseWorkflowApp(url, "database")?;
+    let _ = Async.run(app.workflows().start(Onboard { userId: 3 }).send()).mapErr(wfFailed)?;
+    let _ = Async.run(app.workflows().start(TripBooking { tripId: 4 }).send()).mapErr(wfFailed)?;
+
+    let worked = app.command("queue:work --queue=workflows,default --stop-when-empty");
+    commandRan(borrow worked, 0)?;
+    let errors = worked.errorOutput.view();
+    wfContains(errors, "workflow users.onboard  ")?;
+    wfContains(errors, "workflow trips.book failed  ")?;
+    wfContains(errors, "the step `book hotel` failed: no rooms")?;
+    Check.isTrue(!errors.contains("laravel.workflow.advance.v1"), errors)?;
+
+    // The run's failure belongs to the workflow, so the queue neither retries nor keeps it...
+    wfContains(app.command("queue:failed").errorOutput.view(), "No failed jobs found.")?;
+    let records = wfRecords(app)?;
+    Check.isTrue(records.view().indexOf("| book hotel |") == records.view().lastIndexOf("| book hotel |"), records.view())?;
+    wfContains(records.view(), "failed 4: the step `book hotel` failed: no rooms")?;
+    let failed = app.command("workflow:list --status=failed --json");
+    let runs = Json.parse(failed.output.view().trim().bytes()).mapErr((e) => TestFailure.create("not JSON"))?;
+    let list = runs.asArray() ?? { return Err(TestFailure.create("not an array")); };
+    return Check.equalU64(1, list.length as u64);
+}

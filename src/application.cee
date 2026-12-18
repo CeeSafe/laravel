@@ -27,6 +27,7 @@ public struct AppState {
     flags: Arc<FeatureManager>;
     redisConnections: Arc<RedisManager>;
     storage: Arc<StorageManager>;
+    workflowRuns: Arc<WorkflowManager>;
 
     /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
     public fn name(borrow this) -> StringView => this.settings.app.name.view();
@@ -114,6 +115,10 @@ public struct AppState {
         return Features { state: this, memo: memo };
     }
 
+    /// The application's workflow runs: `await ctx.state().workflows().start(OnboardUser { userId: 42 }).send()?`,
+    /// and `resume`, `find`, `runs`, `retry` and `cancel`. Laravel for Rust's `laravel::workflow` functions.
+    public fn workflows(borrow this) -> Workflows => Workflows { state: this };
+
     /// Whether the application runs in the `testing` environment, where every job goes to the default connection.
     fn isTesting(borrow this) -> bool => this.settings.app.env == AppEnvironment.Testing;
 
@@ -177,6 +182,8 @@ public struct Application {
             cacheStores: Vector<NamedCacheStore>.create(),
             features: FeatureRegistry.create(),
             featureStores: Vector<NamedFeatureStore>.create(),
+            workflows: WorkflowRegistry.create(),
+            workflowStores: Vector<NamedWorkflowStore>.create(),
             jobs: frameworkJobs(),
             mailDrivers: Vector<MailDriver>.create(),
             notificationChannels: Vector<NamedChannel>.create(),
@@ -241,6 +248,24 @@ public struct Application {
     /// invalid: the feature store `redis` isn't registered`. Laravel for Rust doesn't start such an application; here
     /// `run` reports it and stops, and each check fails with the same message.
     public fn invalidFeatures(borrow this) -> StringView? => labelOf(borrow this.app.state().flags.get().problem);
+
+    /// When two workflows have one name, or the workflow store isn't registered or its tables are invalid, why.
+    /// Laravel for Rust doesn't start such an application; here `run` reports it and stops, the `workflow:*` commands
+    /// refuse to run, and each use of the store fails with the same message.
+    public fn invalidWorkflows(borrow this) -> StringView? =>
+        labelOf(borrow this.app.state().workflowRuns.get().problem);
+
+    /// The application's workflow runs, for a test or a command: `AppState.workflows`.
+    public fn workflows(borrow this) -> Workflows => this.app.state().workflows();
+
+    /// Records the application's workflow starts instead of saving and queueing them, until the fake is dropped:
+    /// `let workflows = app.fakeWorkflows()?;` then `workflows.assertStarted<OnboardUser>()?`. Laravel for Rust's
+    /// `workflow::fake()`. A newer fake takes over until it is dropped.
+    public fn fakeWorkflows(borrow this) -> Result<WorkflowFake, AllocError> {
+        let manager = this.app.state().workflowRuns.clone();
+        let recording = manager.get().startFake()?;
+        return Ok(WorkflowFake { manager: manager, recording: recording });
+    }
 
     /// The application's feature flags, for a test or a command: Laravel for Rust's `feature::active` and the other
     /// functions. Each call has its own memo of what it read.
@@ -590,6 +615,13 @@ public struct Application {
             }
             null => {}
         }
+        match (this.invalidWorkflows()) {
+            Some(p) => {
+                Console.writeErrorLine(p);
+                return 1;
+            }
+            null => {}
+        }
         match (borrow this.scheduleProblem) {
             Some(p) => {
                 Console.writeErrorLine(p.view());
@@ -833,6 +865,8 @@ public struct ApplicationBuilder {
     cacheStores: Vector<NamedCacheStore>;
     features: FeatureRegistry;
     featureStores: Vector<NamedFeatureStore>;
+    workflows: WorkflowRegistry;
+    workflowStores: Vector<NamedWorkflowStore>;
     jobs: Jobs;
     mailDrivers: Vector<MailDriver>;
     notificationChannels: Vector<NamedChannel>;
@@ -950,6 +984,46 @@ public struct ApplicationBuilder {
                     Ok(s) => {
                         let boxed: Box<dyn FeatureStore + Send + Share> = s;
                         if (b.featureStores.push(NamedFeatureStore { name: n, store: boxed }).isErr()) {
+                            b.outOfMemory = true;
+                        }
+                    }
+                    Err(_) => { b.outOfMemory = true; }
+                }
+            }
+            Err(_) => { b.outOfMemory = true; }
+        }
+        return b;
+    }
+
+    /// Registers the application's workflows, so that a worker can advance their runs by name: `.withWorkflows((
+    /// workflows) => { workflows.register<OnboardUser, NoOutput>(); })`. Laravel for Rust finds those `#[workflow]`
+    /// marks by itself. Two workflows of one name are reported when the application runs.
+    public fn withWorkflows(
+        this,
+        declare: borrow @effects(alloc) fn(borrow mut WorkflowRegistry),
+    ) -> ApplicationBuilder {
+        var b = this;
+        declare(mut b.workflows);
+        if (b.workflows.failed) {
+            b.outOfMemory = true;
+        }
+        return b;
+    }
+
+    /// Registers `store` as the workflow store `name`, which `WORKFLOW_STORE` then names, in any letter case; it
+    /// replaces a built-in store of that name. Laravel for Rust's `app.workflow().extend(..)`.
+    public fn withWorkflowStore<T: WorkflowStore + Send + Share>(
+        this,
+        name: StringView,
+        store: T,
+    ) -> ApplicationBuilder {
+        var b = this;
+        match (lowered(name)) {
+            Ok(n) => {
+                match (Box.create(store)) {
+                    Ok(s) => {
+                        let boxed: Box<dyn WorkflowStore + Send + Share> = s;
+                        if (b.workflowStores.push(NamedWorkflowStore { name: n, store: boxed }).isErr()) {
                             b.outOfMemory = true;
                         }
                     }
@@ -1260,6 +1334,16 @@ public struct ApplicationBuilder {
             StorageManager.create(borrow settings.filesystems).mapErr(routeMemory)?,
         )
             .mapErr(routeMemory)?;
+        let workflowRuns = Arc<WorkflowManager>.create(
+            WorkflowManager.create(
+                borrow settings,
+                base.view(),
+                builder.workflows,
+                builder.workflowStores,
+                clock.clone(),
+            )
+                .mapErr(routeMemory)?,
+        ).mapErr(routeMemory)?;
         let inertia = builder.inertia.isSome();
         let state = AppState {
             settings: settings,
@@ -1275,6 +1359,7 @@ public struct ApplicationBuilder {
             flags: flags,
             redisConnections: redisManager,
             storage: storage,
+            workflowRuns: workflowRuns,
         };
         var app = App<AppState>.create(state, Limits.defaults())?;
         app.use(Box.create(SaveWebRequest { inertia: inertia }).mapErr(routeMemory)?)?;
@@ -1301,6 +1386,16 @@ public struct ApplicationBuilder {
             }
             null => {}
         }
+        // The route that serves workflows' resume URLs, outside the `web` and `api` groups: Laravel for Rust's
+        // `workflow::routes`. `route:list` shows the application's own routes, so it leaves this one out.
+        let resumeGet: Box<dyn Handler<AppState> + Send + Share> = Box.create(
+            WorkflowResumeRoute {},
+        ).mapErr(routeMemory)?;
+        app.route(Method.Get, RESUME_PATH, resumeGet)?;
+        let resumePost: Box<dyn Handler<AppState> + Send + Share> = Box.create(
+            WorkflowResumeRoute {},
+        ).mapErr(routeMemory)?;
+        app.route(Method.Post, RESUME_PATH, resumePost)?;
         // What no route matches is a file under public/, as Laravel for Rust serves its public directory: the Vite
         // build, favicon.ico, robots.txt. A path that names no file gets the 404 error page.
         let files = match (Files<AppState>.create(publicDir.view(), FilesOptions.defaults())) {

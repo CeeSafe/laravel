@@ -1,0 +1,1685 @@
+// Workflows, against Laravel for Rust's tests/workflows.rs: steps recorded once over many advances, sleeps, waits,
+// resumes, claimed tokens, inboxes, resume and webhook URLs, retries and backoffs, fatal steps and compensation,
+// replaced steps, `retry`, the `workflow:*` commands, cancels, the determinism checks, fakes, unique starts, `runs`
+// and purged runs. The memory store keeps them here; tests/workflows_database.cee runs some on SQLite. The workflows
+// write what they did to the application's cache under `workflow records` (`note` in tests/queue.cee), where Laravel
+// for Rust's write to a `Records` service.
+import json;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+
+const WORKFLOW_RECORDS: StringView = "workflow records";
+
+/// The application's time when a workflow test starts.
+const WORKFLOW_NOW: StringView = "2026-10-05T09:00:00Z";
+
+/// A key for signing resume URLs.
+const WORKFLOW_KEY: StringView = "base64:CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=";
+
+fn wfFailed(e: WorkflowError) -> TestFailure => TestFailure.create(e.message());
+
+fn wfMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+/// Adds `line` to the workflow records, from a step's work.
+async fn wfNote(app: borrow AppState, line: Result<String, AllocError>) -> Result<NoOutput, WorkflowError> {
+    let text = line.mapErr((e) => WorkflowError.create("out of memory"))?;
+    (await note(app, WORKFLOW_RECORDS, text.view())).mapErr((e) => WorkflowError.create(e.message()))?;
+    return Ok(NoOutput {});
+}
+
+/// `wfNote` of a fixed line.
+async fn wfNoted(app: borrow AppState, line: StringView) -> Result<NoOutput, WorkflowError> =>
+    await wfNote(app, String.from(line));
+
+/// The workflow records, joined with " | ".
+fn wfRecords(app: borrow Application) -> Result<String, TestFailure> => noted(app, WORKFLOW_RECORDS);
+
+/// The first workflow record.
+fn wfFirstRecord(app: borrow Application) -> Result<String, TestFailure> {
+    let all = wfRecords(app)?;
+    let text = all.view();
+    let end = text.indexOf(" | ") ?? text.length;
+    return String.from(text[..end]).mapErr(wfMemory);
+}
+
+/// How many workflow records there are.
+fn wfRecordCount(app: borrow Application) -> Result<usize, TestFailure> {
+    let all = wfRecords(app)?;
+    if (all.view().length == 0) {
+        return Ok(0);
+    }
+    var count: usize = 1;
+    var rest = all.view();
+    while (true) {
+        let at = rest.indexOf(" | ") ?? { break; };
+        count += 1;
+        rest = rest[at + 3..];
+    }
+    return Ok(count);
+}
+
+/// An application on the `sync` queue with the memory workflow store, a key for signed URLs, and the test
+/// workflows registered; its time frozen at `WORKFLOW_NOW`.
+fn workflowApp() -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("QUEUE_CONNECTION", "sync").isOk() && env.set("WORKFLOW_STORE", "memory").isOk() &&
+        env.set("APP_KEY", WORKFLOW_KEY).isOk();
+    Check.isTrue(set, "the environment")?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withWorkflows((workflows) => registerTestWorkflows(workflows))
+        .withRouting((routing) => { routing.api(workflowRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidWorkflows().isNull(), app.invalidWorkflows() ?? "")?;
+    app.travelTo(timestamp(WORKFLOW_NOW) ?? { return Err(TestFailure.create("the time")); });
+    return Ok(app);
+}
+
+/// Laravel for Rust's `decided`: the handler a resume URL names, which answers with the value and the outcome.
+struct ExpenseDecided {}
+
+impl Handler<AppState> for ExpenseDecided {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let resume = await Resume<String>.load(ctx, request, exchange)?;
+        let expense = ctx.param("expense") ?? "";
+        let value = resume.value.view();
+        let outcome = match (resume.outcome) {
+            Resumed.Delivered => "Delivered",
+            Resumed.NotFound => "NotFound",
+        };
+        let body = String.format($"expense {expense} {value}: {outcome}").mapErr((e) => HandlerError.Internal)?;
+        return await Reply.text(exchange, Status.ok(), body.view());
+    }
+}
+
+/// A scan's total.
+struct ScanTotal {
+    total: i64;
+}
+
+impl FromJson for ScanTotal {
+    fn fromJson(value: borrow JsonValue) -> Result<ScanTotal, DecodeError> =>
+        Ok(ScanTotal { total: Decode.field<i64>(value, "total")? });
+}
+
+/// Laravel for Rust's `scanned`: a webhook's handler, which answers with the total it received.
+struct Scanned {}
+
+impl Handler<AppState> for Scanned {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let resume = await Resume<ScanTotal>.load(ctx, request, exchange)?;
+        let total = resume.value.total;
+        let body = String.format($"\{\"received\":{total}\}").mapErr((e) => HandlerError.Internal)?;
+        return await Reply.json(exchange, Status.ok(), body.view().bytes());
+    }
+}
+
+fn workflowRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/expenses/{expense}/decided", ExpenseDecided {})?;
+    route.post("/scans", Scanned {})?;
+    return Ok();
+}
+
+fn registerTestWorkflows(workflows: borrow mut WorkflowRegistry) {
+    workflows.register<Onboard, String>();
+    workflows.register<AwaitCallback, AnyJson>();
+    workflows.register<CollectAll, Collected>();
+    workflows.register<CollectVotes, String>();
+    workflows.register<ReadsForever, NoOutput>();
+    workflows.register<FlakyApi, u32>();
+    workflows.register<RateLimitedSync, u32>();
+    workflows.register<TripBooking, NoOutput>();
+    workflows.register<ReusesAName, NoOutput>();
+    workflows.register<SleepsTogether, NoOutput>();
+    workflows.register<OrderCharge, String>();
+    workflows.register<ReadBankDetails, String>();
+    workflows.register<AskManager, String>();
+}
+
+/// Moves the application's time on by `span`: Laravel for Rust's `app.travel(span)`.
+fn travel(app: borrow mut Application, span: Span) {
+    let now = app.now();
+    app.travelTo(laterBy(now, span));
+}
+
+/// The run `id`, as `Workflows.find` reads it.
+fn foundRun(app: borrow Application, id: StringView) -> Result<RunInfo, TestFailure> {
+    let found = Async.run(app.workflows().find(id)).mapErr(wfFailed)?;
+    return found.okOr(TestFailure.create("the run is missing"));
+}
+
+/// The run's output, as JSON text.
+fn runOutput(app: borrow Application, id: StringView) -> Result<String, TestFailure> {
+    let info = foundRun(app, id)?;
+    return String.from(info.outputText() ?? "").mapErr(wfMemory);
+}
+
+fn resumed<T: ToJson>(app: borrow Application, token: StringView, value: borrow T) -> Result<Resumed, TestFailure> =>
+    Async.run(app.workflows().resume(token, value)).mapErr(wfFailed);
+
+fn sameResume(actual: Resumed, expected: Resumed) -> Result<void, TestFailure> {
+    let same = match (actual, expected) {
+        (Resumed.Delivered, Resumed.Delivered) => true,
+        (Resumed.NotFound, Resumed.NotFound) => true,
+        _ => false,
+    };
+    return Check.isTrue(same, "the resume's outcome");
+}
+
+/// The path and query of a URL on `http://localhost`.
+fn localPath(url: StringView) -> StringView {
+    let prefix = "http://localhost";
+    return if (url.startsWith(prefix)) url[prefix.length..] else url;
+}
+
+fn wfContains(text: StringView, part: StringView) -> Result<void, TestFailure> {
+    if (text.contains(part)) {
+        return Ok();
+    }
+    return Err(fakeFailure(String.format($"expected `{text}` to contain `{part}`")));
+}
+
+// The onboarding workflow -----------------------------------------------------------------------------------------
+
+struct SubscribedPlan {
+    plan: String;
+}
+
+impl ToJson for SubscribedPlan {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("plan")?;
+        w.string(this.plan.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for SubscribedPlan {
+    fn fromJson(value: borrow JsonValue) -> Result<SubscribedPlan, DecodeError> =>
+        Ok(SubscribedPlan { plan: Decode.field<String>(value, "plan")? });
+}
+
+fn planOf(name: StringView) -> Result<SubscribedPlan, TestFailure> =>
+    Ok(SubscribedPlan { plan: String.from(name).mapErr(wfMemory)? });
+
+/// Laravel for Rust's `Onboard`: a welcome, three days' sleep, two counts at once, tips, then a wait of up to 11
+/// days for the user to subscribe.
+struct Onboard {
+    userId: i64;
+}
+
+impl ToJson for Onboard {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("user_id")?;
+        w.i64(this.userId)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Onboard {
+    fn fromJson(value: borrow JsonValue) -> Result<Onboard, DecodeError> =>
+        Ok(Onboard { userId: Decode.field<i64>(value, "user_id")? });
+}
+
+impl Workflow for Onboard {
+    @effects() fn name() -> StringView => "users.onboard";
+
+    @effects() fn queue() -> StringView? => "workflows";
+}
+
+/// Records `what` and counts none.
+async fn countNone(app: borrow AppState, what: StringView) -> Result<i64, WorkflowError> {
+    await wfNoted(app, what)?;
+    return Ok(0);
+}
+
+impl WorkflowHandler<String> for Onboard {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<String, WorkflowError> {
+        let user = this.userId;
+        await run.step("send welcome").run(async () => await wfNote(app, String.format($"welcome {user}")))?;
+
+        await run.sleep(Span.days(3))?;
+
+        var projects: i64 = 0;
+        var teammates: i64 = 0;
+        await Async.scope(WorkflowError.create("out of memory"), (s) => {
+            s.spawn(async () => {
+                projects = await run.step("count projects").run(async () => await countNone(app, "count projects"))?;
+                return Ok();
+            });
+            s.spawn(async () => {
+                teammates = await run.step("count teammates").run(async () => await countNone(app, "count teammates"))?;
+                return Ok();
+            });
+        })?;
+        if (projects + teammates == 0) {
+            await run.step("send tips").run(async () => await wfNoted(app, "tips"))?;
+        }
+
+        let token = String.format($"users.{user}.subscribed").mapErr((e) => WorkflowError.create("out of memory"))?;
+        match (await run.waitFor(token.view()).within<SubscribedPlan>(Span.days(11))?) {
+            Some(subscribed) => { return Ok(subscribed.plan); }
+            null => {
+                await run.step("end trial").run(async () => await wfNoted(app, "end trial"))?;
+                return String.from("free").mapErr((e) => WorkflowError.create("out of memory"));
+            }
+        }
+    }
+}
+
+@test
+fn workflowARunRecordsEachStepOnceAndSuspendsForSleepsAndWaits() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    var run = app.workflow(Onboard { userId: 7 })?;
+    run.assertStepRan("send welcome")?;
+    run.assertSleeping()?;
+
+    run.advance(app)?;
+    run.assertSleeping()?;
+    travel(mut app, Span.days(3));
+    run.advance(app)?;
+    run.assertWaitingFor("users.7.subscribed")?;
+    run.assertStepRan("count projects")?;
+    run.assertStepRan("send tips")?;
+
+    travel(mut app, Span.days(10));
+    run.advance(app)?;
+    run.assertWaitingFor("users.7.subscribed")?;
+    travel(mut app, Span.days(1));
+    run.advance(app)?;
+    run.assertCompletedWith(borrow String.from("free").mapErr(wfMemory)?)?;
+    run.assertStepRan("end trial")?;
+    let info = run.info() ?? { return Err(TestFailure.create("the run is missing")); };
+    let wait = info.step("users.7.subscribed") ?? { return Err(TestFailure.create("the wait is missing")); };
+    Check.isTrue(wait.timedOut(), "the wait timed out")?;
+
+    let records = wfRecords(app)?;
+    let counted = records.view().contains("count projects | count teammates") ||
+        records.view().contains("count teammates | count projects");
+    Check.isTrue(counted, "both counts ran")?;
+    Check.isTrue(records.view().startsWith("welcome 7 | count "), "the welcome ran first")?;
+    return Check.isTrue(records.view().endsWith(" | tips | end trial"), "each step ran once over five advances");
+}
+
+@test
+fn workflowAResumeGivesTheWaitItsValue() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    var run = app.workflow(Onboard { userId: 8 })?;
+    travel(mut app, Span.days(3));
+    run.advance(app)?;
+
+    run.resume(app, "users.8.subscribed", borrow planOf("pro")?)?;
+    sameResume(resumed(app, "users.8.subscribed", borrow planOf("late")?)?, Resumed.NotFound)?;
+
+    run.assertCompletedWith(borrow String.from("pro").mapErr(wfMemory)?)?;
+    return run.assertStepNotRan("end trial");
+}
+
+@test
+fn workflowAStartedRunAdvancesOnTheQueue() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    let started = Async.run(app.workflows().start(Onboard { userId: 9 }).send()).mapErr(wfFailed)?;
+    Check.isTrue(started.isNew(), "a new run")?;
+    let id = String.from(started.id()).mapErr(wfMemory)?;
+
+    let info = foundRun(app, id.view())?;
+    Check.isTrue(info.status() == RunStatus.Waiting, "the sync connection advanced it")?;
+    Check.equalText("users.onboard", info.workflow())?;
+
+    // The sync connection can't delay the wake-up, so `workflow:recover` sends it...
+    let none = app.command("workflow:recover");
+    commandRan(borrow none, 0)?;
+    wfContains(none.errorOutput.view(), "No overdue workflow runs found.")?;
+    travel(mut app, Span.days(3));
+    let woken = app.command("workflow:recover");
+    commandRan(borrow woken, 0)?;
+    wfContains(woken.errorOutput.view(), "1 workflow run woken.")?;
+
+    sameResume(resumed(app, "users.9.subscribed", borrow planOf("team")?)?, Resumed.Delivered)?;
+
+    let done = foundRun(app, id.view())?;
+    Check.isTrue(done.status() == RunStatus.Completed, "completed")?;
+    let output = done.output<String>().mapErr(wfFailed)? ?? String.create();
+    Check.equalText("team", output.view())?;
+    let encoded = Json.encode(borrow done).mapErr((e) => TestFailure.create("not encoded"))?;
+    let json = StringView.fromUtf8(encoded.view()) ?? "";
+    wfContains(json, "\"status\":\"completed\"")?;
+    wfContains(json, "\"output\":\"team\"")?;
+
+    var names = String.create();
+    for (step in done.steps()) {
+        if (names.view().length > 0) {
+            names.append(", ").mapErr(wfMemory)?;
+        }
+        names.append(step.name()).mapErr(wfMemory)?;
+    }
+    let ordered = names.view() ==
+        "send welcome, sleep 1, count projects, count teammates, send tips, users.9.subscribed" ||
+        names.view() == "send welcome, sleep 1, count teammates, count projects, send tips, users.9.subscribed";
+    Check.isTrue(ordered, names.view())?;
+    let records = wfRecords(app)?;
+    return Check.isTrue(records.view().endsWith(" | tips"), records.view());
+}
+
+@test
+fn workflowAResumeBeforeTheWaitFindsNoRunUnlessTheStartClaimsTheToken() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    let unclaimed = app.workflow(Onboard { userId: 10 })?;
+    sameResume(resumed(app, "users.10.subscribed", borrow planOf("early")?)?, Resumed.NotFound)?;
+    Check.isTrue(Async.run(app.workflows().cancel(unclaimed.id()).send()).mapErr(wfFailed)?, "cancelled")?;
+
+    var run = TestWorkflow.of(Onboard { userId: 10 }).claim("users.10.subscribed").start(app)?;
+    sameResume(resumed(app, "users.10.subscribed", borrow planOf("early")?)?, Resumed.Delivered)?;
+
+    // A daily prune keeps the value for the run that will wait for it...
+    travel(mut app, Span.hours(25));
+    commandRan(borrow app.command("workflow:prune"), 0)?;
+
+    travel(mut app, Span.days(2));
+    run.advance(app)?;
+    return run.assertCompletedWith(borrow String.from("early").mapErr(wfMemory)?);
+}
+
+// A callback -------------------------------------------------------------------------------------------------------
+
+/// Laravel for Rust's `AwaitCallback`: waits for `token` and returns its value, whatever JSON it is.
+struct AwaitCallback {
+    token: String;
+}
+
+impl ToJson for AwaitCallback {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("token")?;
+        w.string(this.token.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for AwaitCallback {
+    fn fromJson(value: borrow JsonValue) -> Result<AwaitCallback, DecodeError> =>
+        Ok(AwaitCallback { token: Decode.field<String>(value, "token")? });
+}
+
+impl Workflow for AwaitCallback {
+    @effects() fn name() -> StringView => "callbacks.await";
+}
+
+/// Any JSON value: Laravel for Rust's `serde_json::Value`.
+struct AnyJson {
+    value: JsonValue;
+}
+
+impl ToJson for AnyJson {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.json(borrow this.value);
+}
+
+impl FromJson for AnyJson {
+    fn fromJson(value: borrow JsonValue) -> Result<AnyJson, DecodeError> =>
+        Ok(AnyJson { value: value.clone().mapErr(decodeMemory)? });
+}
+
+impl WorkflowHandler<AnyJson> for AwaitCallback {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<AnyJson, WorkflowError> =>
+        await run.waitFor(this.token.view()).value<AnyJson>();
+}
+
+fn callback(token: StringView) -> Result<AwaitCallback, TestFailure> =>
+    Ok(AwaitCallback { token: String.from(token).mapErr(wfMemory)? });
+
+fn text(value: StringView) -> Result<String, TestFailure> => String.from(value).mapErr(wfMemory);
+
+@test
+fn workflowAStaleDecisionNeverDecidesALaterRunOfTheSameRecord() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let token = "expenses.5.decision";
+
+    // A double click, before a worker advances the run, queues both values on that run...
+    var first = app.workflow(callback(token)?)?;
+    {
+        let queue = app.fakeQueue().mapErr(wfMemory)?;
+        sameResume(resumed(app, token, borrow text("approved")?)?, Resumed.Delivered)?;
+        sameResume(resumed(app, token, borrow text("approved twice")?)?, Resumed.Delivered)?;
+        queue.assertPushedTimes<AdvanceRun>(2)?;
+    }
+    first.advance(app)?;
+    first.assertCompletedWith(borrow text("approved")?)?;
+
+    // ...and one after the run finished finds no run...
+    sameResume(resumed(app, token, borrow text("approved again")?)?, Resumed.NotFound)?;
+
+    // ...so a later run of the same record waits for a decision of its own...
+    var second = app.workflow(callback(token)?)?;
+    second.assertWaitingFor(token)?;
+    second.resume(app, token, borrow text("rejected")?)?;
+    return second.assertCompletedWith(borrow text("rejected")?);
+}
+
+@test
+fn workflowOneUnfinishedRunOwnsAToken() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let token = "expenses.6.decision";
+    var owner = app.workflow(callback(token)?)?;
+    let ownerId = text(owner.id())?;
+
+    let rival = app.workflow(callback(token)?)?;
+    let ownerText = ownerId.view();
+    let owned = String.format($"which the unfinished run `{ownerText}` owns").mapErr(wfMemory)?;
+    rival.assertFailedWith(owned.view())?;
+
+    match (Async.run(app.workflows().start(callback(token)?).claim(token).send())) {
+        Ok(_) => { return Err(TestFailure.create("the start should fail")); }
+        Err(e) => {
+            let expected = String.format($"the unfinished run `{ownerText}` owns").mapErr(wfMemory)?;
+            wfContains(e.message(), expected.view())?;
+        }
+    }
+
+    owner.resume(app, token, borrow text("approved")?)?;
+    return owner.assertCompletedWith(borrow text("approved")?);
+}
+
+// Inboxes ----------------------------------------------------------------------------------------------------------
+
+/// Laravel for Rust's `CollectAll`: reads `count` values from the inbox `token`.
+struct CollectAll {
+    token: String;
+    count: u32;
+}
+
+impl ToJson for CollectAll {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("token")?;
+        w.string(this.token.view())?;
+        w.key("count")?;
+        w.u64(this.count as u64)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for CollectAll {
+    fn fromJson(value: borrow JsonValue) -> Result<CollectAll, DecodeError> =>
+        Ok(CollectAll { token: Decode.field<String>(value, "token")?, count: Decode.field<u32>(value, "count")? });
+}
+
+impl Workflow for CollectAll {
+    @effects() fn name() -> StringView => "votes.collect";
+}
+
+/// The values a `CollectAll` read, as a JSON array.
+struct Collected {
+    values: Vector<i64>;
+}
+
+impl ToJson for Collected {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginArray()?;
+        for (value in this.values.view()) {
+            w.i64(value)?;
+        }
+        return w.endArray();
+    }
+}
+
+impl FromJson for Collected {
+    fn fromJson(value: borrow JsonValue) -> Result<Collected, DecodeError> {
+        var values = Vector<i64>.create();
+        let list = value.asArray() ?? { return Err(DecodeError.create(DecodeReason.Invalid, "expected an array")); };
+        for (item in list.view()) {
+            let number = item.asI64() ?? { return Err(DecodeError.create(DecodeReason.Invalid, "expected a number")); };
+            values.push(number).mapErr(decodeMemory)?;
+        }
+        return Ok(Collected { values: values });
+    }
+}
+
+impl WorkflowHandler<Collected> for CollectAll {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<Collected, WorkflowError> {
+        var inbox = run.inboxFor(this.token.view());
+        var values = Vector<i64>.create();
+        while (values.length < this.count as usize) {
+            let value = await inbox.next().value<i64>()?;
+            values.push(value).mapErr((e) => WorkflowError.create("out of memory"))?;
+        }
+        return Ok(Collected { values: values });
+    }
+}
+
+/// Resumes `token` with 1 to 8 at once; how many were delivered.
+async fn resumeAtOnce(workflows: borrow Workflows, token: StringView) -> Result<u32, WorkflowError> {
+    let delivered = AtomicU64.create(0);
+    let counter = borrow delivered;
+    await Async.scope(WorkflowError.create("out of memory"), (s) => {
+        for (vote in 1..9) {
+            s.spawn(async move () => {
+                let value = vote as i64;
+                match (await workflows.resume(token, borrow value)?) {
+                    Resumed.Delivered => { let _ = counter.fetchAdd(1); }
+                    Resumed.NotFound => {}
+                }
+                return Ok();
+            });
+        }
+    })?;
+    return Ok(truncate<u32>(delivered.load()));
+}
+
+@test
+fn workflowConcurrentResumesAllReachTheRun() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let token = "expenses.8.votes";
+    var run = app.workflow(CollectAll { token: text(token)?, count: 8 })?;
+    run.assertWaitingFor(token)?;
+
+    let delivered = Async.run(resumeAtOnce(borrow app.workflows(), token)).mapErr(wfFailed)?;
+    Check.equalU64(8, delivered as u64)?;
+
+    run.advance(app)?;
+    run.assertCompleted()?;
+    let info = run.info() ?? { return Err(TestFailure.create("the run is missing")); };
+    let collected = info.output<Collected>().mapErr(wfFailed)? ?? { return Err(TestFailure.create("no output")); };
+    let votes = collected.values.view();
+    Check.equalU64(8, votes.length as u64)?;
+    for (expected in 1..9) {
+        Check.isTrue(holdsValue(votes, expected as i64), "no value is lost or read twice")?;
+    }
+    return Ok();
+}
+
+/// An expense approver's vote.
+struct ExpenseVote {
+    approver: i64;
+    approve: bool;
+}
+
+impl ToJson for ExpenseVote {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("approver")?;
+        w.i64(this.approver)?;
+        w.key("approve")?;
+        w.bool(this.approve)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for ExpenseVote {
+    fn fromJson(value: borrow JsonValue) -> Result<ExpenseVote, DecodeError> =>
+        Ok(ExpenseVote { approver: Decode.field<i64>(value, "approver")?, approve: Decode.field<bool>(value, "approve")? });
+}
+
+fn vote(approver: i64) -> ExpenseVote => ExpenseVote { approver: approver, approve: true };
+
+/// Laravel for Rust's `CollectVotes`: emails a link that votes for approver 1, then reads votes until two approvers
+/// approve, one rejects, or none arrives for five days.
+struct CollectVotes {
+    token: String?;
+}
+
+impl ToJson for CollectVotes {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("token")?;
+        match (borrow this.token) {
+            Some(t) => { w.string(t.view())?; }
+            null => { w.nullValue()?; }
+        }
+        return w.endObject();
+    }
+}
+
+impl FromJson for CollectVotes {
+    fn fromJson(value: borrow JsonValue) -> Result<CollectVotes, DecodeError> =>
+        Ok(CollectVotes { token: Decode.optionalField<String>(value, "token")? });
+}
+
+impl Workflow for CollectVotes {
+    @effects() fn name() -> StringView => "expenses.votes";
+}
+
+fn holdsValue(values: Slice<i64>, value: i64) -> bool {
+    for (v in values) {
+        if (v == value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn wfOwned(text: StringView) -> Result<String, WorkflowError> =>
+    String.from(text).mapErr((e) => WorkflowError.create("out of memory"));
+
+impl WorkflowHandler<String> for CollectVotes {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<String, WorkflowError> {
+        var votes = match (borrow this.token) {
+            Some(token) => run.inboxFor(token.view()),
+            null => run.inbox(),
+        };
+        let link = votes.resumeUrl(app, borrow vote(1))?.text()?;
+        await run.step("email the approvers").run(async () => await wfNoted(app, link.view()))?;
+
+        var approvers = Vector<i64>.create();
+        while (true) {
+            let next = await votes.next().within<ExpenseVote>(Span.days(5))?;
+            let ballot = next ?? { break; };
+            if (!ballot.approve) {
+                return wfOwned("rejected");
+            }
+            if (!holdsValue(approvers.view(), ballot.approver)) {
+                approvers.push(ballot.approver).mapErr((e) => WorkflowError.create("out of memory"))?;
+            }
+            if (approvers.length == 2) {
+                return wfOwned("approved");
+            }
+        }
+        return wfOwned("expired");
+    }
+}
+
+@test
+fn workflowAnInboxReadsEveryValueInTheOrderItArrived() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let token = "expenses.7.votes";
+
+    // A vote sent before any run owns the token finds no run...
+    sameResume(resumed(app, token, borrow vote(2))?, Resumed.NotFound)?;
+    var run = app.workflow(CollectVotes { token: Some(text(token)?) })?;
+    run.assertWaitingFor(token)?;
+
+    // The emailed link sends approver 1 twice, which the loop counts once...
+    let emailed = wfFirstRecord(app)?;
+    Async.run(app.get(localPath(emailed.view())))?.assertStatus(202)?;
+    Async.run(app.get(localPath(emailed.view())))?.assertStatus(202)?;
+    run.advance(app)?;
+    run.assertWaitingFor(token)?;
+
+    sameResume(resumed(app, token, borrow vote(2))?, Resumed.Delivered)?;
+    run.advance(app)?;
+    run.assertCompletedWith(borrow text("approved")?)?;
+
+    let info = foundRun(app, run.id())?;
+    let steps = info.steps();
+    Check.equalU64(4, (steps.length) as u64)?;
+    Check.equalText("expenses.7.votes #1", steps[1].name())?;
+    Check.equalText("expenses.7.votes #2", steps[2].name())?;
+    return Check.equalText("expenses.7.votes #3", steps[3].name());
+}
+
+@test
+fn workflowAnInboxWithAGeneratedTokenEndsWhenNoValueArrivesInTime() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    var run = app.workflow(CollectVotes { token: null })?;
+    let id = run.id();
+    let token = String.format($"{id}.1").mapErr(wfMemory)?;
+    run.assertWaitingFor(token.view())?;
+
+    let emailed = wfFirstRecord(app)?;
+    Async.run(app.call("POST", localPath(emailed.view()), "".bytes()))?.assertStatus(202)?;
+    run.advance(app)?;
+    run.assertWaitingFor(token.view())?;
+
+    travel(mut app, Span.hours(121));
+    run.advance(app)?;
+    run.assertCompletedWith(borrow text("expired")?)?;
+    return Check.equalU64(1, (wfRecordCount(app)?) as u64);
+}
+
+/// Laravel for Rust's `ReadsForever`: reads the inbox `chat` with no wait, for ever.
+struct ReadsForever {}
+
+impl ToJson for ReadsForever {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.nullValue();
+}
+
+impl FromJson for ReadsForever {
+    fn fromJson(value: borrow JsonValue) -> Result<ReadsForever, DecodeError> => Ok(ReadsForever {});
+}
+
+impl Workflow for ReadsForever {
+    @effects() fn name() -> StringView => "chat.read";
+}
+
+impl WorkflowHandler<NoOutput> for ReadsForever {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<NoOutput, WorkflowError> {
+        var messages = run.inboxFor("chat");
+        while (true) {
+            let _ = await messages.next().within<String>(Span.seconds(0))?;
+        }
+        return Ok(NoOutput {});
+    }
+}
+
+@test
+fn workflowReadingAnInboxMoreThanAThousandTimesFailsTheRun() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    return app.workflow(ReadsForever {})?.assertFailedWith("reads the inbox `chat` more than 1000 times");
+}
+
+// Resume and webhook URLs ------------------------------------------------------------------------------------------
+
+@test
+fn workflowAResumeUrlResumesTheWaitWithItsValueOnAnyRequest() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    let token = "expenses/7 decision";
+    let run = app.workflow(callback(token)?)?;
+    run.assertWaitingFor(token)?;
+    let url = app.workflows().resumeUrl(token, borrow text("approved")?).mapErr(wfFailed)?.text().mapErr(wfFailed)?;
+    let expiring = app.workflows().resumeUrl(token, borrow text("approved")?).mapErr(wfFailed)?.expires(Span.hours(1))
+        .text().mapErr(wfFailed)?;
+    wfContains(url.view(), "/_workflow/resume?")?;
+
+    let path = localPath(url.view());
+    let changed = replaced(path, "approved", "rejected")?;
+    Async.run(app.get(changed.view()))?.assertStatus(403)?;
+    run.assertWaitingFor(token)?;
+
+    Async.run(app.get(path))?.assertStatus(202)?;
+    Check.equalText("\"approved\"", runOutput(app, run.id())?.view())?;
+
+    // The run has finished, so a resume finds no run, and a webhook sender would retry...
+    Async.run(app.call("POST", localPath(expiring.view()), "".bytes()))?.assertNotFound()?;
+    travel(mut app, Span.hours(2));
+    return Async.run(app.get(localPath(expiring.view())))?.assertStatus(403);
+}
+
+/// `text` with the first `from` replaced by `to`.
+fn replaced(text: StringView, from: StringView, to: StringView) -> Result<String, TestFailure> {
+    let at = text.indexOf(from) ?? { return Err(TestFailure.create("nothing to replace")); };
+    let before = text[..at];
+    let after = text[at + from.length..];
+    return String.format($"{before}{to}{after}").mapErr(wfMemory);
+}
+
+@test
+fn workflowAResumeUrlAnswersWithTheResponseOfTheHandlerItNames() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let run = app.workflow(callback("expenses.7.decision")?)?;
+    let url = app.workflows().resumeUrl("expenses.7.decision", borrow text("approved")?).mapErr(wfFailed)?
+        .respondAt("/api/expenses/7/decided").text().mapErr(wfFailed)?;
+    Check.isTrue(url.view().startsWith("http://localhost/api/expenses/7/decided?workflow_token="), url.view())?;
+
+    let path = localPath(url.view());
+    Async.run(app.get(replaced(path, "approved", "rejected")?.view()))?.assertStatus(403)?;
+    Async.run(app.get(replaced(path, "/7/", "/8/")?.view()))?.assertStatus(403)?;
+    run.assertWaitingFor("expenses.7.decision")?;
+
+    let first = Async.run(app.get(path))?;
+    first.assertOk()?;
+    first.assertSee("expense 7 approved: Delivered")?;
+    Check.equalText("\"approved\"", runOutput(app, run.id())?.view())?;
+    let again = Async.run(app.get(path))?;
+    again.assertOk()?;
+    return again.assertSee("expense 7 approved: NotFound");
+}
+
+@test
+fn workflowAWebhookUrlResumesTheWaitWithTheRequestBody() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let run = app.workflow(callback("scans.1")?)?;
+    let plain = app.workflows().webhookUrl("scans.1").mapErr(wfFailed)?.text().mapErr(wfFailed)?;
+    let typed = app.workflows().webhookUrl("scans.1").mapErr(wfFailed)?.respondAt("/api/scans").text()
+        .mapErr(wfFailed)?;
+    let json = "content-type: application/json";
+
+    Async.run(app.callWith("POST", localPath(plain.view()), json, "not json".bytes()))?.assertStatus(400)?;
+    Async.run(app.callWith("POST", localPath(typed.view()), json, "{\"total\":\"unknown\"}".bytes()))?
+        .assertStatus(400)?;
+    run.assertWaitingFor("scans.1")?;
+
+    let answered = Async.run(app.callWith("POST", localPath(typed.view()), json, "{\"total\":4200}".bytes()))?;
+    answered.assertOk()?;
+    answered.assertSee("{\"received\":4200}")?;
+    return Check.equalText("{\"total\":4200}", runOutput(app, run.id())?.view());
+}
+
+@test
+fn workflowResumeUrlsNeedAKey() -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("WORKFLOW_STORE", "memory").isOk(), "the environment")?;
+    let app = Application.configure().withEnv(env).create().mapErr((e) => TestFailure.create("not created"))?;
+    match (app.workflows().webhookUrl("scans.2.done")) {
+        Ok(_) => { return Err(TestFailure.create("the URL needs a key")); }
+        Err(e) => { return wfContains(e.message(), "APP_KEY"); }
+    }
+}
+
+/// Laravel for Rust's `AskManager`: emails a link to a wait without a token, which the run makes again on each
+/// advance. With `overlap`, a sleep is running when another wait is made, which the runtime refuses.
+struct AskManager {
+    overlap: bool;
+}
+
+impl ToJson for AskManager {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("overlap")?;
+        w.bool(this.overlap)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for AskManager {
+    fn fromJson(value: borrow JsonValue) -> Result<AskManager, DecodeError> =>
+        Ok(AskManager { overlap: Decode.field<bool>(value, "overlap")? });
+}
+
+impl Workflow for AskManager {
+    @effects() fn name() -> StringView => "expenses.ask";
+}
+
+impl WorkflowHandler<String> for AskManager {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<String, WorkflowError> {
+        if (this.overlap) {
+            await Async.scope(WorkflowError.create("out of memory"), (s) => {
+                s.spawn(async () => {
+                    await run.sleepNamed("cooling off", Span.hours(1))?;
+                    return Ok();
+                });
+                s.spawn(async () => {
+                    let _ = await run.wait().value<String>()?;
+                    return Ok();
+                });
+            })?;
+        }
+        let decision = run.wait();
+        let link = decision.resumeUrl(app, borrow wfOwned("approved")?)?.text()?;
+        await run.step("email the manager").run(async () => await wfNoted(app, link.view()))?;
+        match (await decision.within<String>(Span.days(7))?) {
+            Some(answer) => { return Ok(answer); }
+            null => { return wfOwned("expired"); }
+        }
+    }
+}
+
+@test
+fn workflowAWaitWithoutATokenGetsTheSameGeneratedTokenOnEveryAdvance() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    var run = app.workflow(AskManager { overlap: false })?;
+    let other = app.workflow(AskManager { overlap: false })?;
+    let id = run.id();
+    let token = String.format($"{id}.1").mapErr(wfMemory)?;
+    run.assertWaitingFor(token.view())?;
+    let otherId = other.id();
+    let otherToken = String.format($"{otherId}.1").mapErr(wfMemory)?;
+    other.assertWaitingFor(otherToken.view())?;
+    travel(mut app, Span.days(1));
+    run.advance(app)?;
+    run.assertWaitingFor(token.view())?;
+    run.assertStepTries("email the manager", 1)?;
+
+    // The URL the first advance emailed reaches the wait a later advance makes...
+    let emailed = wfFirstRecord(app)?;
+    Async.run(app.get(localPath(emailed.view())))?.assertStatus(202)?;
+    Check.equalText("\"approved\"", runOutput(app, run.id())?.view())?;
+    other.assertWaitingFor(otherToken.view())?;
+
+    return app.workflow(AskManager { overlap: true })?.assertFailedWith(
+        "makes a wait without a token while another operation is running",
+    );
+}
+
+// Retries ----------------------------------------------------------------------------------------------------------
+
+/// How many times each `FlakyApi` slot's step ran.
+static FLAKY_TRIES: [AtomicU64; 2] = [AtomicU64.constant(0), AtomicU64.constant(0)];
+
+/// Laravel for Rust's `Flaky`: the step fails until its `succeedOn`th try, with a backoff of one then five minutes.
+/// `slot` picks its counter, one for each test.
+struct FlakyApi {
+    succeedOn: u32;
+    slot: usize;
+}
+
+impl ToJson for FlakyApi {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("succeed_on")?;
+        w.u64(this.succeedOn as u64)?;
+        w.key("slot")?;
+        w.u64(this.slot as u64)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for FlakyApi {
+    fn fromJson(value: borrow JsonValue) -> Result<FlakyApi, DecodeError> =>
+        Ok(FlakyApi { succeedOn: Decode.field<u32>(value, "succeed_on")?, slot: Decode.field<usize>(value, "slot")? });
+}
+
+impl Workflow for FlakyApi {
+    @effects() fn name() -> StringView => "api.flaky";
+}
+
+async fn callTheApi(slot: usize, succeedOn: u32) -> Result<u32, WorkflowError> {
+    let attempt = truncate<u32>(FLAKY_TRIES[slot].fetchAdd(1) + 1);
+    if (attempt == 1) {
+        return Err(WorkflowError.create("the api is down"));
+    }
+    if (attempt < succeedOn) {
+        return Err(WorkflowError.create("still down"));
+    }
+    return Ok(attempt);
+}
+
+impl WorkflowHandler<u32> for FlakyApi {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<u32, WorkflowError> {
+        let slot = this.slot;
+        let succeedOn = this.succeedOn;
+        return await run.step("call the api").backoff([Span.minutes(1), Span.minutes(5)][..]).run(
+            async () => await callTheApi(slot, succeedOn),
+        );
+    }
+}
+
+@test
+fn workflowAFailedStepIsTriedAgainAfterItsBackoff() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    var run = app.workflow(FlakyApi { succeedOn: 3, slot: 0 })?;
+    run.assertStepTries("call the api", 1)?;
+    run.assertRetrying("call the api")?;
+    run.advance(app)?;
+    run.assertStepTries("call the api", 1)?;
+    travel(mut app, Span.minutes(1));
+    run.advance(app)?;
+    run.assertStepTries("call the api", 2)?;
+    travel(mut app, Span.minutes(4));
+    run.advance(app)?;
+    run.assertStepTries("call the api", 2)?;
+    travel(mut app, Span.minutes(1));
+    run.advance(app)?;
+
+    let three: u32 = 3;
+    run.assertCompletedWith(borrow three)?;
+    return run.assertStepTries("call the api", 3);
+}
+
+@test
+fn workflowAStepOutOfTriesFailsTheRun() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    var run = app.workflow(FlakyApi { succeedOn: 10, slot: 1 })?;
+    for (round in 0..2) {
+        travel(mut app, Span.minutes(5));
+        run.advance(app)?;
+    }
+    run.assertFailedWith("the step `call the api` failed: still down")?;
+    return run.assertStepTries("call the api", 3);
+}
+
+static RATE_LIMITED_TRIES: AtomicU64 = AtomicU64.constant(0);
+
+/// Laravel for Rust's `RateLimited`: the first try asks to be tried again in two hours.
+struct RateLimitedSync {}
+
+impl ToJson for RateLimitedSync {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.nullValue();
+}
+
+impl FromJson for RateLimitedSync {
+    fn fromJson(value: borrow JsonValue) -> Result<RateLimitedSync, DecodeError> => Ok(RateLimitedSync {});
+}
+
+impl Workflow for RateLimitedSync {
+    @effects() fn name() -> StringView => "contacts.sync";
+}
+
+async fn syncContacts() -> Result<u32, WorkflowError> {
+    let attempt = truncate<u32>(RATE_LIMITED_TRIES.fetchAdd(1) + 1);
+    if (attempt == 1) {
+        return Err(WorkflowError.retryAfter(Span.hours(2), "slow down"));
+    }
+    return Ok(attempt);
+}
+
+impl WorkflowHandler<u32> for RateLimitedSync {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<u32, WorkflowError> =>
+        await run.step("sync contacts").run(async () => await syncContacts());
+}
+
+@test
+fn workflowAStepMayChooseWhenItIsTriedAgain() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    var run = app.workflow(RateLimitedSync {})?;
+    run.assertRetrying("sync contacts")?;
+    travel(mut app, Span.hours(1));
+    run.advance(app)?;
+    run.assertStepTries("sync contacts", 1)?;
+    travel(mut app, Span.hours(1));
+    run.advance(app)?;
+
+    let two: u32 = 2;
+    run.assertCompletedWith(borrow two)?;
+    return run.assertStepTries("sync contacts", 2);
+}
+
+// Failures and compensation ----------------------------------------------------------------------------------------
+
+/// Laravel for Rust's `BookTrip`: books a flight, then a hotel, whose failure is fatal unless the records say rooms
+/// are available; a failed hotel cancels the flight. `failed` records the error.
+struct TripBooking {
+    tripId: i64;
+}
+
+impl ToJson for TripBooking {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("trip_id")?;
+        w.i64(this.tripId)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for TripBooking {
+    fn fromJson(value: borrow JsonValue) -> Result<TripBooking, DecodeError> =>
+        Ok(TripBooking { tripId: Decode.field<i64>(value, "trip_id")? });
+}
+
+impl Workflow for TripBooking {
+    @effects() fn name() -> StringView => "trips.book";
+}
+
+async fn bookFlight(app: borrow AppState, trip: i64) -> Result<String, WorkflowError> {
+    await wfNoted(app, "book flight")?;
+    return String.format($"flight {trip}").mapErr((e) => WorkflowError.create("out of memory"));
+}
+
+async fn bookHotel(app: borrow AppState) -> Result<NoOutput, WorkflowError> {
+    await wfNoted(app, "book hotel")?;
+    let cache = app.cache();
+    let records = (await cache.get<Names>(WORKFLOW_RECORDS)).mapErr((e) => WorkflowError.create(e.message()))?;
+    match (records) {
+        Some(names) => {
+            for (line in names.list.view()) {
+                if (line.view() == "rooms available") {
+                    return Ok(NoOutput {});
+                }
+            }
+        }
+        null => {}
+    }
+    return Err(WorkflowError.fatal("no rooms"));
+}
+
+impl WorkflowHandler<NoOutput> for TripBooking {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<NoOutput, WorkflowError> {
+        let trip = this.tripId;
+        let flight = await run.step("book flight").run(async () => await bookFlight(app, trip))?;
+        match (await run.step("book hotel").run(async () => await bookHotel(app))) {
+            Ok(_) => { return Ok(NoOutput {}); }
+            Err(error) => {
+                if (!error.isStepFailure()) {
+                    return Err(error);
+                }
+                let f = flight.view();
+                await run.step("cancel flight").run(async () => await wfNote(app, String.format($"cancel {f}")))?;
+                return Err(error);
+            }
+        }
+    }
+
+    async fn failed(borrow this, error: borrow WorkflowError, app: borrow AppState) -> Result<void, WorkflowError> {
+        let trip = this.tripId;
+        let message = error.message();
+        await wfNote(app, String.format($"failed {trip}: {message}"))?;
+        return Ok();
+    }
+}
+
+fn failedOnHotel(event: borrow RunFailed) -> bool =>
+    event.workflow() == "trips.book" && event.error().isStepFailure() && event.error().failedStep() == Some("book hotel");
+
+@test
+fn workflowAFatalStepFailsWithoutAnotherTryAndCompensationIsAnErrArm() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let events = app.fakeEvents().mapErr(wfMemory)?;
+
+    let run = app.workflow(TripBooking { tripId: 1 })?;
+
+    run.assertFailedWith("the step `book hotel` failed: no rooms")?;
+    run.assertStepTries("book hotel", 1)?;
+    run.assertStepRan("cancel flight")?;
+    Check.equalText(
+        "book flight | book hotel | cancel flight 1 | failed 1: the step `book hotel` failed: no rooms",
+        wfRecords(app)?.view(),
+    )?;
+    events.assertDispatchedWhere<RunFailed>(failedOnHotel)?;
+    return events.assertDispatchedTimes<RunCompleted>(0);
+}
+
+@test
+fn workflowATestMayReplaceAStepWithItsOutput() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let run = TestWorkflow.of(TripBooking { tripId: 2 }).withStep("book hotel", borrow NoOutput {})?.start(app)?;
+    run.assertCompleted()?;
+    run.assertStepTries("book hotel", 0)?;
+    return Check.equalText("book flight", wfRecords(app)?.view());
+}
+
+/// Clears the workflow records and adds `line`.
+fn resetRecords(app: borrow Application, line: StringView) -> Result<void, TestFailure> {
+    let state = app.app.state();
+    Async.run(state.cache().forget(WORKFLOW_RECORDS)).mapErr((e) => TestFailure.create(e.message()))?;
+    let _ = Async.run(wfNoted(state, line)).mapErr(wfFailed)?;
+    return Ok();
+}
+
+@test
+fn workflowRetryReusesCompletedStepsAndOnlyAcceptsFailedRuns() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let run = app.workflow(TripBooking { tripId: 4 })?;
+    run.assertFailed()?;
+    let id = run.id();
+    resetRecords(app, "rooms available")?;
+
+    Check.isTrue(Async.run(app.workflows().retry(id)).mapErr(wfFailed)?, "retried")?;
+    Check.isTrue(foundRun(app, id)?.status() == RunStatus.Completed, "completed")?;
+    Check.equalText("rooms available | book hotel", wfRecords(app)?.view())?;
+
+    Check.isTrue(!Async.run(app.workflows().retry(id)).mapErr(wfFailed)?, "a completed run")?;
+    return Check.isTrue(
+        !Async.run(app.workflows().retry("0198c3a0-7d6e-7c41-9a55-2f1f6f2f7a10")).mapErr(wfFailed)?,
+        "a missing run",
+    );
+}
+
+// Commands ---------------------------------------------------------------------------------------------------------
+
+fn commandRan(result: borrow CommandResult, code: i32) -> Result<void, TestFailure> {
+    if (result.exitCode == code) {
+        return Ok();
+    }
+    let actual = result.exitCode;
+    let out = result.output.view();
+    let errors = result.errorOutput.view();
+    return Err(fakeFailure(String.format($"expected exit code {code}, got {actual}: {out} {errors}")));
+}
+
+@test
+fn workflowCommandsListShowRetryAndPruneRuns() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    let run = app.workflow(TripBooking { tripId: 3 })?;
+    run.assertFailed()?;
+    let id = text(run.id())?;
+    let idText = id.view();
+
+    let failed = app.command("workflow:list --status=failed");
+    commandRan(borrow failed, 0)?;
+    wfContains(failed.output.view(), idText)?;
+    let completed = app.command("workflow:list --status=completed");
+    wfContains(completed.errorOutput.view(), "No workflow runs found.")?;
+    let show = String.format($"workflow:show {idText}").mapErr(wfMemory)?;
+    let shown = app.command(show.view());
+    commandRan(borrow shown, 0)?;
+    wfContains(shown.output.view(), "book hotel")?;
+    wfContains(shown.output.view(), "no rooms")?;
+
+    let missing = app.command("workflow:show nope");
+    commandRan(borrow missing, 1)?;
+    wfContains(missing.errorOutput.view(), "no workflow run has the ID `nope`")?;
+
+    let _ = Async.run(wfNoted(app.app.state(), "rooms available")).mapErr(wfFailed)?;
+    let retry = String.format($"workflow:retry nope {idText}").mapErr(wfMemory)?;
+    let retried = app.command(retry.view());
+    commandRan(borrow retried, 1)?;
+    wfContains(retried.errorOutput.view(), "no workflow run has the ID `nope`")?;
+    let said = String.format($"Workflow run `{idText}` retried.").mapErr(wfMemory)?;
+    wfContains(retried.errorOutput.view(), said.view())?;
+    Check.isTrue(foundRun(app, idText)?.status() == RunStatus.Completed, "completed")?;
+    let records = wfRecords(app)?;
+    Check.isTrue(
+        records.view().indexOf("book flight") == records.view().lastIndexOf("book flight"),
+        "the recorded step didn't run again",
+    )?;
+
+    let again = String.format($"workflow:retry {idText}").mapErr(wfMemory)?;
+    let refused = app.command(again.view());
+    commandRan(borrow refused, 1)?;
+    let notFailed = String.format($"workflow run `{idText}` hasn't failed").mapErr(wfMemory)?;
+    wfContains(refused.errorOutput.view(), notFailed.view())?;
+    wfContains(app.command("workflow:prune").errorOutput.view(), "No finished workflow runs found.")?;
+    travel(mut app, Span.hours(25));
+    wfContains(app.command("workflow:prune").errorOutput.view(), "1 workflow run deleted.")?;
+    let found = Async.run(app.workflows().find(idText)).mapErr(wfFailed)?;
+    return Check.isTrue(found.isNull(), "the run was deleted");
+}
+
+fn onboardCancelled(event: borrow RunCancelled) -> bool => event.workflow() == "users.onboard";
+
+@test
+fn workflowACancelledRunDoesntAdvanceAgain() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    var run = app.workflow(Onboard { userId: 11 })?;
+    let id = text(run.id())?;
+    let idText = id.view();
+
+    {
+        let events = app.fakeEvents().mapErr(wfMemory)?;
+        let cancel = String.format($"workflow:cancel {idText}").mapErr(wfMemory)?;
+        commandRan(borrow app.command(cancel.view()), 0)?;
+        events.assertDispatchedWhere<RunCancelled>(onboardCancelled)?;
+    }
+    travel(mut app, Span.days(3));
+    run.advance(app)?;
+
+    let info = run.info() ?? { return Err(TestFailure.create("the run is missing")); };
+    Check.isTrue(info.status() == RunStatus.Cancelled, "cancelled")?;
+    run.assertStepNotRan("count projects")?;
+    return Check.isTrue(!Async.run(app.workflows().cancel(idText).send()).mapErr(wfFailed)?, "already ended");
+}
+
+// The determinism rules --------------------------------------------------------------------------------------------
+
+/// Laravel for Rust's `ReusesAName`: two steps of one name.
+struct ReusesAName {}
+
+impl ToJson for ReusesAName {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.nullValue();
+}
+
+impl FromJson for ReusesAName {
+    fn fromJson(value: borrow JsonValue) -> Result<ReusesAName, DecodeError> => Ok(ReusesAName {});
+}
+
+impl Workflow for ReusesAName {
+    @effects() fn name() -> StringView => "names.reuse";
+}
+
+async fn nothing() -> Result<NoOutput, WorkflowError> => Ok(NoOutput {});
+
+impl WorkflowHandler<NoOutput> for ReusesAName {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<NoOutput, WorkflowError> {
+        await run.step("send").run(async () => await nothing())?;
+        return await run.step("send").run(async () => await nothing());
+    }
+}
+
+/// Laravel for Rust's `SleepsTogether`: two sleeps at once, named or not.
+struct SleepsTogether {
+    named: bool;
+}
+
+impl ToJson for SleepsTogether {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("named")?;
+        w.bool(this.named)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for SleepsTogether {
+    fn fromJson(value: borrow JsonValue) -> Result<SleepsTogether, DecodeError> =>
+        Ok(SleepsTogether { named: Decode.field<bool>(value, "named")? });
+}
+
+impl Workflow for SleepsTogether {
+    @effects() fn name() -> StringView => "sleeps.together";
+}
+
+impl WorkflowHandler<NoOutput> for SleepsTogether {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<NoOutput, WorkflowError> {
+        let named = this.named;
+        await Async.scope(WorkflowError.create("out of memory"), (s) => {
+            s.spawn(async () => {
+                if (named) {
+                    await run.sleepNamed("cooling off", Span.hours(1))?;
+                } else {
+                    await run.sleep(Span.hours(1))?;
+                }
+                return Ok();
+            });
+            s.spawn(async () => {
+                if (named) {
+                    await run.sleepNamed("settling", Span.hours(2))?;
+                } else {
+                    await run.sleep(Span.hours(2))?;
+                }
+                return Ok();
+            });
+        })?;
+        return Ok(NoOutput {});
+    }
+}
+
+@test
+fn workflowTheRuntimeChecksTheDeterminismRules() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    app.workflow(ReusesAName {})?.assertFailedWith("the step `send` runs twice: give each step its own name")?;
+    app.workflow(SleepsTogether { named: false })?.assertFailedWith(
+        "has a sleep that overlaps another operation: name it",
+    )?;
+
+    var run = app.workflow(SleepsTogether { named: true })?;
+    run.assertSleeping()?;
+    travel(mut app, Span.hours(1));
+    run.advance(app)?;
+    run.assertSleeping()?;
+    travel(mut app, Span.hours(1));
+    run.advance(app)?;
+    return run.assertCompleted();
+}
+
+// Fakes, unique starts and summaries -------------------------------------------------------------------------------
+
+fn onboards12(run: borrow Onboard) -> bool => run.userId == 12;
+
+@test
+fn workflowFakesRecordStarts() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let workflows = app.fakeWorkflows().mapErr(wfMemory)?;
+    workflows.assertNothingStarted()?;
+
+    let started = Async.run(app.workflows().start(Onboard { userId: 12 }).send()).mapErr(wfFailed)?;
+    Check.isTrue(started.isNew(), "a new run")?;
+
+    workflows.assertStarted<Onboard>()?;
+    workflows.assertStartedTimes<Onboard>(1)?;
+    workflows.assertStartedWhere<Onboard>(onboards12)?;
+    workflows.assertStartedTimes<TripBooking>(0)?;
+    return Check.equalU64(0, (wfRecordCount(app)?) as u64);
+}
+
+/// An order shipped by `carrier`.
+struct ShippedOrder {
+    carrier: String;
+}
+
+impl ToJson for ShippedOrder {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("carrier")?;
+        w.string(this.carrier.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for ShippedOrder {
+    fn fromJson(value: borrow JsonValue) -> Result<ShippedOrder, DecodeError> =>
+        Ok(ShippedOrder { carrier: Decode.field<String>(value, "carrier")? });
+}
+
+fn shippedToken(orderId: i64) -> Result<String, AllocError> => String.format($"orders.{orderId}.shipped");
+
+/// Laravel for Rust's `Charge`: sets the attribute `phase`, charges the card, then waits for the order to ship.
+struct OrderCharge {
+    orderId: i64;
+}
+
+impl ToJson for OrderCharge {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("order_id")?;
+        w.i64(this.orderId)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for OrderCharge {
+    fn fromJson(value: borrow JsonValue) -> Result<OrderCharge, DecodeError> =>
+        Ok(OrderCharge { orderId: Decode.field<i64>(value, "order_id")? });
+}
+
+impl Workflow for OrderCharge {
+    @effects() fn name() -> StringView => "orders.charge";
+}
+
+async fn chargeCard(app: borrow AppState, order: i64) -> Result<String, WorkflowError> {
+    let key = (WorkflowStep.key().mapErr((e) => WorkflowError.create("out of memory"))?) ?? String.create();
+    let attempt = WorkflowStep.attempt() ?? 0;
+    let k = key.view();
+    await wfNote(app, String.format($"{k} try {attempt}"))?;
+    return String.format($"receipt {order}").mapErr((e) => WorkflowError.create("out of memory"));
+}
+
+impl WorkflowHandler<String> for OrderCharge {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<String, WorkflowError> {
+        let order = this.orderId;
+        run.setAttribute("phase", "charging");
+        let receipt = await run.step("charge card").run(async () => await chargeCard(app, order))?;
+        run.setAttribute("phase", "shipping");
+        let token = shippedToken(order).mapErr((e) => WorkflowError.create("out of memory"))?;
+        let shipped = await run.waitFor(token.view()).value<ShippedOrder>()?;
+        let r = receipt.view();
+        let carrier = shipped.carrier.view();
+        return String.format($"{r} via {carrier}").mapErr((e) => WorkflowError.create("out of memory"));
+    }
+}
+
+fn startCharge(app: borrow Application, orderId: i64) -> Result<Started, TestFailure> {
+    let key = String.format($"orders.{orderId}").mapErr(wfMemory)?;
+    return Async.run(
+        app.workflows().start(OrderCharge { orderId: orderId }).attribute("tenant", "acme").unique(key.view()).send(),
+    ).mapErr(wfFailed);
+}
+
+@test
+fn workflowAUniqueStartStartsOneRunPerKeyUntilItFinishes() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let first = startCharge(app, 1)?;
+    Check.isTrue(first.isNew(), "the first start saves a run")?;
+    let firstId = text(first.id())?;
+    let again = startCharge(app, 1)?;
+    Check.isTrue(!again.isNew(), "the second finds the first")?;
+    Check.equalText(firstId.view(), again.id())?;
+    Check.isTrue(startCharge(app, 2)?.isNew(), "another key")?;
+
+    let token = shippedToken(1).mapErr(wfMemory)?;
+    let waiting = Async.run(app.workflows().waitingFor(token.view())).mapErr(wfFailed)? ?? {
+        return Err(TestFailure.create("no run waits"));
+    };
+    Check.equalText(firstId.view(), waiting.id())?;
+    let attributes = waiting.attributes();
+    Check.equalU64(2, (attributes.length) as u64)?;
+    Check.equalText("phase", attributes[0].name.view())?;
+    Check.equalText("shipping", attributes[0].value.view())?;
+    Check.equalText("tenant", attributes[1].name.view())?;
+    Check.equalText("acme", attributes[1].value.view())?;
+    let f = firstId.view();
+    let charged = String.format($"{f}:charge card try 1").mapErr(wfMemory)?;
+    Check.equalText(charged.view(), wfFirstRecord(app)?.view())?;
+
+    sameResume(resumed(app, token.view(), borrow ShippedOrder { carrier: text("ups")? })?, Resumed.Delivered)?;
+    let info = foundRun(app, f)?;
+    let output = info.output<String>().mapErr(wfFailed)? ?? String.create();
+    Check.equalText("receipt 1 via ups", output.view())?;
+    Check.isTrue(Async.run(app.workflows().waitingFor(token.view())).mapErr(wfFailed)?.isNull(), "none waits")?;
+    let later = startCharge(app, 1)?;
+    Check.isTrue(later.isNew(), "a finished run gives up its key")?;
+    return Check.isTrue(later.id() != f, "a new run");
+}
+
+/// Waits a millisecond of the system's clock, which run IDs are made from.
+fn pause() {
+    let start = Clock.monotonicNanos();
+    while (Clock.monotonicNanos() - start < 2000000) {}
+}
+
+fn startTenant(app: borrow Application, orderId: i64, tenant: StringView) -> Result<String, TestFailure> {
+    let started = Async.run(app.workflows().start(OrderCharge { orderId: orderId }).attribute("tenant", tenant).send())
+        .mapErr(wfFailed)?;
+    return text(started.id());
+}
+
+@test
+fn workflowRunsReturnsMatchingSummariesNewestFirst() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let first = startTenant(app, 1, "acme")?;
+    pause();
+    let second = startTenant(app, 2, "acme")?;
+    let _ = startTenant(app, 3, "globex")?;
+    pause();
+    let cancelled = startTenant(app, 4, "acme")?;
+    Check.isTrue(Async.run(app.workflows().cancel(cancelled.view()).send()).mapErr(wfFailed)?, "cancelled")?;
+
+    let runs = Async.run(app.workflows().runs().status(RunStatus.Waiting).attribute("tenant", "acme").get())
+        .mapErr(wfFailed)?;
+    Check.equalU64(2, (runs.length) as u64)?;
+    Check.equalText(second.view(), runs[0].id.view())?;
+    Check.equalText(first.view(), runs[1].id.view())?;
+    Check.equalU64(0, (Async.run(app.workflows().runs().workflow("users.onboard").get()).mapErr(wfFailed)?.length) as u64)?;
+    let latest = Async.run(app.workflows().runs().workflow("orders.charge").limit(1).get()).mapErr(wfFailed)?;
+    Check.equalU64(1, (latest.length) as u64)?;
+    Check.equalText(cancelled.view(), latest[0].id.view())?;
+    return Check.isTrue(latest[0].wakeAt.isNull(), "a cancelled run doesn't wake");
+}
+
+@test
+fn workflowCommandsFilterByAttributePrintJsonAndCancelInBulkWithAReason() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let acme = text(startCharge(app, 3)?.id())?;
+    let a = acme.view();
+    let other = startTenant(app, 4, "globex")?;
+
+    let listed = app.command("workflow:list --attribute tenant=acme --json");
+    commandRan(borrow listed, 0)?;
+    let runs = Json.parse(listed.output.view().trim().bytes()).mapErr((e) => TestFailure.create("not JSON"))?;
+    let list = runs.asArray() ?? { return Err(TestFailure.create("not an array")); };
+    Check.equalU64(1, list.length as u64)?;
+    let summary = borrow list[0];
+    Check.equalText(a, textAt(summary, "id").view())?;
+    Check.equalText("waiting", textAt(summary, "status").view())?;
+    let listedAttributes = summary.get("attributes") ?? { return Err(TestFailure.create("no attributes")); };
+    Check.equalText("shipping", textAt(listedAttributes, "phase").view())?;
+    Check.isTrue(summary.get("steps").isNull(), "a summary has no steps")?;
+
+    let show = String.format($"workflow:show {a} --json").mapErr(wfMemory)?;
+    let shown = app.command(show.view());
+    let run = Json.parse(shown.output.view().trim().bytes()).mapErr((e) => TestFailure.create("not JSON"))?;
+    let stepList = run.get("steps") ?? { return Err(TestFailure.create("no steps")); };
+    let steps = stepList.asArray() ?? { return Err(TestFailure.create("no steps")); };
+    Check.equalText("charge card", textAt(borrow steps[0], "name").view())?;
+    let shownAttributes = run.get("attributes") ?? { return Err(TestFailure.create("no attributes")); };
+    Check.equalText("acme", textAt(shownAttributes, "tenant").view())?;
+
+    let bare = app.command("workflow:cancel");
+    commandRan(borrow bare, 2)?;
+    wfContains(bare.errorOutput.view(), "give the IDs of the runs to cancel")?;
+    let finished = app.command("workflow:cancel --status=completed");
+    commandRan(borrow finished, 2)?;
+    wfContains(finished.errorOutput.view(), "can't be cancelled")?;
+    let both = String.format($"workflow:cancel {a} --name=orders").mapErr(wfMemory)?;
+    let mixed = app.command(both.view());
+    commandRan(borrow mixed, 2)?;
+    wfContains(mixed.errorOutput.view(), "give either the IDs of the runs to cancel or filters, not both")?;
+    // Without a terminal, the confirmation answers no...
+    let asked = app.command("workflow:cancel --attribute tenant=acme");
+    commandRan(borrow asked, 1)?;
+    wfContains(asked.errorOutput.view(), "Command cancelled.")?;
+
+    {
+        let events = app.fakeEvents().mapErr(wfMemory)?;
+        let forced = app.command("workflow:cancel --attribute tenant=acme --reason=refunded --force");
+        commandRan(borrow forced, 0)?;
+        let said = String.format($"Workflow run `{a}` cancelled.").mapErr(wfMemory)?;
+        wfContains(forced.errorOutput.view(), said.view())?;
+        events.assertDispatchedWhere<RunCancelled>(refunded)?;
+    }
+    let again = String.format($"workflow:show {a}").mapErr(wfMemory)?;
+    wfContains(app.command(again.view()).output.view(), "Reason    refunded")?;
+    let twice = String.format($"workflow:cancel {a}").mapErr(wfMemory)?;
+    let ended = app.command(twice.view());
+    commandRan(borrow ended, 1)?;
+    let message = String.format($"workflow run `{a}` has already ended").mapErr(wfMemory)?;
+    wfContains(ended.errorOutput.view(), message.view())?;
+
+    Check.isTrue(foundRun(app, other.view())?.status() == RunStatus.Waiting, "the filter left the other tenant's run")?;
+    Check.isTrue(
+        Async.run(app.workflows().cancel(other.view()).reason("duplicate").send()).mapErr(wfFailed)?,
+        "cancelled",
+    )?;
+    let info = foundRun(app, other.view())?;
+    Check.isTrue(info.status() == RunStatus.Cancelled, "cancelled")?;
+    return Check.equalText("duplicate", info.error() ?? "");
+}
+
+/// The text of `value`'s field `key`, or "".
+fn textAt(value: borrow JsonValue, key: StringView) -> String {
+    let field = value.get(key) ?? { return String.create(); };
+    return String.from(field.asStr() ?? "").ok() ?? String.create();
+}
+
+fn refunded(event: borrow RunCancelled) -> bool => event.reason() == Some("refunded");
+
+@test
+fn workflowCancellingByFilterLimitsTheUnfinishedRunsItSelects() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let waiting = text(startCharge(app, 21)?.id())?;
+    pause();
+    let _ = startCharge(app, 22)?;
+    let token = shippedToken(22).mapErr(wfMemory)?;
+    sameResume(resumed(app, token.view(), borrow ShippedOrder { carrier: text("ups")? })?, Resumed.Delivered)?;
+
+    let cancelled = app.command("workflow:cancel --attribute tenant=acme --limit=1 --force");
+    commandRan(borrow cancelled, 0)?;
+    let w = waiting.view();
+    let said = String.format($"Workflow run `{w}` cancelled.").mapErr(wfMemory)?;
+    return wfContains(cancelled.errorOutput.view(), said.view());
+}
+
+/// Laravel for Rust's `ReadBankDetails`: a step whose output is sensitive.
+struct ReadBankDetails {}
+
+impl ToJson for ReadBankDetails {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.nullValue();
+}
+
+impl FromJson for ReadBankDetails {
+    fn fromJson(value: borrow JsonValue) -> Result<ReadBankDetails, DecodeError> => Ok(ReadBankDetails {});
+}
+
+impl Workflow for ReadBankDetails {
+    @effects() fn name() -> StringView => "bank.read";
+}
+
+async fn readIban() -> Result<String, WorkflowError> => wfOwned("DE89 3704");
+
+impl WorkflowHandler<String> for ReadBankDetails {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<String, WorkflowError> =>
+        await run.step("read iban").run(async () => await readIban());
+}
+
+@test
+fn workflowAPurgedRunKeepsItsOutlineAndLosesItsData() -> Result<void, TestFailure> {
+    let app = workflowApp()?;
+    let started = Async.run(app.workflows().start(ReadBankDetails {}).purgeWhenFinished().send()).mapErr(wfFailed)?;
+    let id = text(started.id())?;
+
+    let info = foundRun(app, id.view())?;
+    Check.isTrue(info.status() == RunStatus.Completed, "completed")?;
+    Check.isTrue(info.purged(), "purged")?;
+    Check.isTrue(info.output<String>().mapErr(wfFailed)?.isNull(), "no output")?;
+    Check.equalText("read iban", info.steps()[0].name())?;
+    let i = id.view();
+    let show = String.format($"workflow:show {i}").mapErr(wfMemory)?;
+    let shown = app.command(show.view());
+    wfContains(shown.output.view(), "<data deleted>")?;
+    return Check.isTrue(!shown.output.view().contains("DE89"), shown.output.view());
+}
+
+@test
+fn workflowTwoWorkflowsOfOneNameAreRefused() -> Result<void, TestFailure> {
+    let app = Application.configure()
+        .withWorkflows((workflows) => {
+            workflows.register<Onboard, String>();
+            workflows.register<Onboard, String>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("not created"))?;
+    let problem = app.invalidWorkflows() ?? { return Err(TestFailure.create("the duplicate is refused")); };
+    return wfContains(problem, "users.onboard");
+}

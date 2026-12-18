@@ -1,0 +1,256 @@
+// Resume URLs: signed links that resume a run's wait when they are requested, and the route that serves them.
+// Laravel for Rust's `workflow::url`. The URLs are signed as the local disks' temporary URLs are, with `APP_KEY`
+// against `APP_URL`.
+import json;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import aws.uriEncoded;
+
+/// Where Laravel serves the resume URLs that name no route of the application's.
+const RESUME_PATH: StringView = "/_workflow/resume";
+
+/// The query parameter that holds the token.
+const RESUME_TOKEN: StringView = "workflow_token";
+
+/// The query parameter that holds the value, as JSON.
+const RESUME_VALUE: StringView = "workflow_value";
+
+/// A signed URL that resumes a wait, from `Workflows.resumeUrl` or `webhookUrl`: its `text()` is the URL, and its
+/// JSON is the URL as a string. Laravel for Rust's `ResumeUrl`.
+public struct ResumeUrl {
+    origin: String;
+    key: String;
+    path: String;
+    tokenName: String;
+    value: String?;
+    expiry: i64?;
+    now: UnixTime;
+
+    /// Makes the URL stop working after `after`, such as `Span.days(3)`.
+    public fn expires(this, after: Span) -> ResumeUrl {
+        var url = this;
+        url.expiry = Some(laterBy(url.now, after).seconds);
+        return url;
+    }
+
+    /// Makes the URL stop working at `at`.
+    public fn expiresAt(this, at: UnixTime) -> ResumeUrl {
+        var url = this;
+        url.expiry = Some(at.seconds);
+        return url;
+    }
+
+    /// Points the URL at one of the application's routes, `path`, such as `/expenses/7/decided`, so that its
+    /// handler answers: the handler calls `Resume<T>.load(ctx, request, exchange)`, which checks the signature,
+    /// resumes the run and gives the handler the value. Laravel for Rust's `respond(handler, parameters)`, which
+    /// finds the route by its handler; there are no named routes here, so the URL takes the path.
+    public fn respondAt(this, path: StringView) -> ResumeUrl {
+        var url = this;
+        match (String.from(path)) {
+            Ok(p) => { url.path = p; }
+            Err(_) => {}
+        }
+        return url;
+    }
+
+    /// The token the URL resumes.
+    public fn token(borrow this) -> StringView => this.tokenName.view();
+
+    /// The signed URL: `http://localhost/_workflow/resume?workflow_token=..&workflow_value=..&signature=..`.
+    public fn text(borrow this) -> Result<String, WorkflowError> {
+        var query = String.from(RESUME_TOKEN).mapErr(workflowMemory)?;
+        query.append("=").mapErr(workflowMemory)?;
+        query.append(uriEncoded(this.tokenName.view(), true).mapErr(workflowMemory)?.view()).mapErr(workflowMemory)?;
+        match (borrow this.value) {
+            Some(v) => {
+                query.append("&").mapErr(workflowMemory)?;
+                query.append(RESUME_VALUE).mapErr(workflowMemory)?;
+                query.append("=").mapErr(workflowMemory)?;
+                query.append(uriEncoded(v.view(), true).mapErr(workflowMemory)?.view()).mapErr(workflowMemory)?;
+            }
+            null => {}
+        }
+        match (this.expiry) {
+            Some(at) => {
+                query.append(String.format($"&expires={at}").mapErr(workflowMemory)?.view()).mapErr(workflowMemory)?;
+            }
+            null => {}
+        }
+        // A path that has a query already keeps it, and the signature covers both.
+        var path = this.path.view();
+        var signedQuery = String.create();
+        match (path.indexOf("?")) {
+            Some(at) => {
+                signedQuery.append(path[at + 1..]).mapErr(workflowMemory)?;
+                signedQuery.append("&").mapErr(workflowMemory)?;
+                path = path[..at];
+            }
+            null => {}
+        }
+        signedQuery.append(query.view()).mapErr(workflowMemory)?;
+        let payload = signedPayload(this.origin.view(), path, signedQuery.view()).mapErr(workflowMemory)?;
+        let signature = signedWith(this.key.view().bytes(), payload.view().bytes()).mapErr(workflowMemory)?;
+        let o = trimmedOrigin(this.origin.view());
+        let q = signedQuery.view();
+        let s = signature.view();
+        return String.format($"{o}{path}?{q}&signature={s}").mapErr(workflowMemory);
+    }
+}
+
+impl ToJson for ResumeUrl {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        match (this.text()) {
+            Ok(t) => { return w.string(t.view()); }
+            Err(_) => { return Err(JsonWriteError.OutOfMemory); }
+        }
+    }
+}
+
+/// `origin` without a trailing `/`.
+fn trimmedOrigin(origin: StringView) -> StringView {
+    var o = origin;
+    while (o.endsWith("/")) {
+        o = o[..o.length - 1];
+    }
+    return o;
+}
+
+impl<region r> Workflows<r> {
+    /// A signed URL that resumes the run that owns `token` with `value` when anyone requests it with `GET` or
+    /// `POST`, as `resume` does: an "Approve" link in an email. Building it reads nothing and records nothing, so a
+    /// run that builds it again on a replay changes nothing. Laravel's route answers `202 Accepted`, or `404` when no
+    /// unfinished run owns the token. Fails without an `APP_KEY` to sign with. Laravel for Rust's
+    /// `workflow::resume_url`.
+    public fn resumeUrl<T: ToJson>(
+        borrow this,
+        token: StringView,
+        value: borrow T,
+    ) -> Result<ResumeUrl, WorkflowError> {
+        let text = workflowJsonText(value)?;
+        return this.signedUrl(token, Some(text));
+    }
+
+    /// A signed URL that resumes the run that owns `token` with a request's JSON body, for a service that calls back
+    /// when it finishes: a request without a body resumes it with `null`, and one whose body isn't JSON gets a `400`.
+    /// Laravel for Rust's `workflow::webhook_url`.
+    public fn webhookUrl(borrow this, token: StringView) -> Result<ResumeUrl, WorkflowError> =>
+        this.signedUrl(token, null);
+
+    fn signedUrl(borrow this, token: StringView, value: String?) -> Result<ResumeUrl, WorkflowError> {
+        let app = borrow this.state.settings.app;
+        let key = match (borrow app.key) {
+            Some(k) => k.view(),
+            null => "",
+        };
+        if (key.length == 0) {
+            return Err(WorkflowError.create("URLs can't be signed without an `APP_KEY`: run `key:generate`"));
+        }
+        return Ok(ResumeUrl {
+            origin: String.from(app.url.view()).mapErr(workflowMemory)?,
+            key: String.from(key).mapErr(workflowMemory)?,
+            path: String.from(RESUME_PATH).mapErr(workflowMemory)?,
+            tokenName: String.from(token).mapErr(workflowMemory)?,
+            value: value,
+            expiry: null,
+            now: this.state.now(),
+        });
+    }
+}
+
+/// What a resume URL gave a handler of the application's: the value that resumed the run, and whether a run took it.
+/// Laravel for Rust's `Resume<T>`, a handler's last argument; here the handler calls `Resume<T>.load`.
+public struct Resume<T: FromJson> {
+    /// The value that resumed the run.
+    public value: T;
+    /// Whether a run took the value: `Resumed.NotFound` when someone follows the link after the run finished.
+    public outcome: Resumed;
+
+    /// Checks the request's signature, resumes the run that owns its token, and gives the value: `let resume = await
+    /// Resume<Decision>.load(ctx, request, exchange)?;`. Fails with a `403` when the signature is wrong or has
+    /// expired, a `405` for a `HEAD` request (so a link checker resumes nothing), and a `400` when a webhook's body
+    /// isn't JSON or doesn't decode as `T`, resuming nothing.
+    public async fn load(
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Resume<T>, HandlerError> {
+        if (request.method() == Method.Head) {
+            return Err(statusError(405));
+        }
+        let state = ctx.state();
+        let now = state.now().seconds;
+        // The signature covers the query as it arrived.
+        let parameters = storageParameters(request.query() ?? "").mapErr((e) => HandlerError.Internal)?;
+        let valid = storageSignatureValid(borrow state.settings.app, request.path(), borrow parameters, now)
+            .mapErr((e) => HandlerError.Internal)?;
+        if (!valid) {
+            return Err(statusError(403));
+        }
+        var token: StringView? = null;
+        var given: StringView? = null;
+        for (i in 0..parameters.length) {
+            if (parameters[i].name.view() == RESUME_TOKEN) {
+                token = Some(parameters[i].value.view());
+            } else if (parameters[i].name.view() == RESUME_VALUE) {
+                given = Some(parameters[i].value.view());
+            }
+        }
+        let tokenText = token ?? { return Err(statusError(400)); };
+        var text = String.create();
+        match (given) {
+            Some(v) => { text = String.from(v).mapErr((e) => HandlerError.Internal)?; }
+            null => {
+                let body = await loadedBody(request, exchange)?;
+                if (body.length == 0) {
+                    text = String.from("null").mapErr((e) => HandlerError.Internal)?;
+                } else {
+                    if (Json.parse(body.view()).isErr()) {
+                        return Err(statusError(400));
+                    }
+                    let b = StringView.fromUtf8(body.view()) ?? { return Err(statusError(400)); };
+                    text = String.from(b).mapErr((e) => HandlerError.Internal)?;
+                }
+            }
+        }
+        let value = match (Json.decode<T>(text.view().bytes())) {
+            Ok(v) => v,
+            Err(_) => {
+                if (given.isSome()) {
+                    return Err(HandlerError.Internal);
+                }
+                return Err(statusError(400));
+            },
+        };
+        match (await state.workflows().resumeText(tokenText, text.view())) {
+            Ok(outcome) => { return Ok(Resume<T> { value: value, outcome: outcome }); }
+            Err(e) => {
+                await report("a workflow resume URL couldn't resume its run", e.message());
+                return Err(HandlerError.Internal);
+            }
+        }
+    }
+}
+
+/// The route that serves resume URLs that name no route of the application's: `202 Accepted` when a run took the
+/// value, else `404 Not Found`, so that a webhook's sender tries again. Laravel for Rust's `workflow::routes`.
+struct WorkflowResumeRoute {}
+
+impl Handler<AppState> for WorkflowResumeRoute {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let resumed = await Resume<JsonValue>.load(ctx, request, exchange)?;
+        match (resumed.outcome) {
+            Resumed.NotFound => { return Err(statusError(404)); }
+            Resumed.Delivered => {
+                let accepted = StatusCode.of(202) ?? { return Err(HandlerError.Internal); };
+                return await Reply.text(exchange, accepted, "");
+            }
+        }
+    }
+}
