@@ -1,0 +1,220 @@
+// `reverb:start`: runs the Reverb server until Ctrl+C. Laravel for Rust's `reverb::commands`, registered by
+// `reverbCommands` as `queueCommands` registers the queue's.
+import web_core;
+import web_transport;
+import ceetls_web.TlsConfig;
+import ceetls_web.TlsAcceptor;
+import ceetls_web.TlsSetupError;
+
+/// Adds the Reverb server's commands: `reverb:start`.
+fn reverbCommands(commands: borrow mut Commands) {
+    commands.add(ReverbStartCommand {});
+}
+
+/// `reverb:start`: Laravel for Rust's `reverb:start`.
+struct ReverbStartCommand {}
+
+impl Command for ReverbStartCommand {
+    fn signature(borrow this) -> StringView =>
+        "reverb:start {--host= : The address to listen on, instead of the Reverb configuration's.} {--port= : The port to listen on, instead of the Reverb configuration's.} {--path= : A path to prefix every route with, instead of the Reverb configuration's.} {--debug : Show each connection, subscription, and message.}";
+
+    fn description(borrow this) -> StringView => "Start the Reverb server";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (out.isCaptured()) {
+            out.error("the `reverb:start` command requires the application's binary");
+            return 1;
+        }
+        match (reverbStart(app, input, out)) {
+            Ok(code) => { return code; }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+    }
+}
+
+/// Why the configured certificate can't be served, in words.
+fn reverbTlsProblem(path: StringView, e: IoError) -> Result<String, AllocError> {
+    let reason = ioMessage(e);
+    return String.format($"failed to read the TLS file `{path}`: {reason}");
+}
+
+/// `path` resolved against `base` unless it's absolute.
+fn reverbFilePath(base: StringView, path: StringView) -> Result<String, AllocError> {
+    if (path.startsWith("/") || base.length == 0) {
+        return String.from(path);
+    }
+    return String.format($"{base}/{path}");
+}
+
+/// The acceptor that serves `tls`'s certificate, its files resolved against `base`, or why it can't.
+fn reverbTlsAcceptor(
+    tls: borrow ReverbTlsConfig,
+    base: StringView,
+) -> Result<Result<Box<dyn Acceptor + Send + Share>, String>, AllocError> {
+    let certificate = reverbFilePath(base, tls.certificate.view())?;
+    let chain = match (readFile(certificate.view())) {
+        Ok(bytes) => bytes,
+        Err(e) => { return Ok(Err(reverbTlsProblem(certificate.view(), e)?)); },
+    };
+    let key = match (borrow tls.key) {
+        Some(k) => {
+            let keyPath = reverbFilePath(base, k.view())?;
+            match (readFile(keyPath.view())) {
+                Ok(bytes) => bytes,
+                Err(e) => { return Ok(Err(reverbTlsProblem(keyPath.view(), e)?)); },
+            }
+        },
+        null => copiedBytes(chain.view())?,
+    };
+    let config = match (TlsConfig.server(chain.view(), key.view())) {
+        Ok(c) => c,
+        Err(TlsSetupError.BadCertificate) => {
+            let shown = certificate.view();
+            return Ok(Err(String.format(
+                $"the TLS certificate `{shown}` and its private key can't be read or don't belong together; set `REVERB_SERVER_TLS_KEY` to the key's file",
+            )?));
+        },
+        Err(_) => { return Ok(Err(String.from("the TLS configuration couldn't be made")?)); },
+    };
+    let acceptor = match (TlsAcceptor.create(config)) {
+        Ok(a) => a,
+        Err(_) => { return Ok(Err(String.from("the TLS configuration couldn't be made")?)); },
+    };
+    let boxed: Box<dyn Acceptor + Send + Share> = Box.create(acceptor)?;
+    return Ok(Ok(boxed));
+}
+
+fn reverbStart(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, AllocError> {
+    let settings = borrow app.config().reverb;
+    var host = settings.host.view();
+    match (input.option("host")) {
+        Some(h) => { host = h; }
+        null => {}
+    }
+    var port = settings.port;
+    match (input.option("port")) {
+        Some(text) => {
+            port = parsePort(text) ?? {
+                out.error("the option `--port` needs a number from 1 to 65535");
+                return Ok(2);
+            };
+        }
+        null => {}
+    }
+    var path = settings.path.view();
+    match (input.option("path")) {
+        Some(p) => { path = p; }
+        null => {}
+    }
+    if (settings.apps.length == 0) {
+        out.error(
+            "no Reverb application is configured; set `REVERB_APP_ID`, `REVERB_APP_KEY`, and `REVERB_APP_SECRET`",
+        );
+        return Ok(1);
+    }
+    for (i in 0..settings.apps.length) {
+        let each = borrow settings.apps[i];
+        if (each.id.length == 0 || each.key.length == 0 || each.secret.length == 0) {
+            out.error("each Reverb application needs an ID, a key, and a secret");
+            return Ok(1);
+        }
+    }
+    let address = addressOf(host, port) ?? {
+        written(out, "■", String.format($"the host `{host}` isn't an IP address, such as 127.0.0.1 or ::"));
+        return Ok(2);
+    };
+    let secure = settings.tls.isSome();
+    let acceptor: Box<dyn Acceptor + Send + Share> = match (borrow settings.tls) {
+        Some(tls) => {
+            match (reverbTlsAcceptor(tls, app.basePath())?) {
+                Ok(a) => a,
+                Err(problem) => {
+                    out.error(problem.view());
+                    return Ok(1);
+                },
+            }
+        },
+        null => Box.create(PlainAcceptor {})?,
+    };
+    let options = ListenOptions { backlog: 0, reuseAddress: true, reusePort: false, v6Only: false };
+    let listener = match (Listener.bindWith(address, options)) {
+        Ok(l) => l,
+        Err(e) => {
+            let reason = NetErrors.describe(e);
+            written(out, "■", String.format($"failed to listen on `{host}:{port}`: {reason}"));
+            return Ok(1);
+        },
+    };
+    let bound = listener.port().ok() ?? port;
+    let debug = input.flag("debug");
+    let log = if (debug) ReverbLog.recording()? else ReverbLog.off()?;
+    let shared = Arc<ReverbShared>.create(ReverbShared.create(settings, path, log, secure)?)?;
+    let scheme = if (secure) "wss" else "ws";
+    let shown = if (host.contains(":")) "[" else "";
+    let closing = if (host.contains(":")) "]" else "";
+    let prefix = shared.get().prefix.view();
+    written(
+        out,
+        "●",
+        String.format($"Reverb running at `{scheme}://{shown}{host}{closing}:{bound}{prefix}`. Press Ctrl+C to stop."),
+    );
+    out.flush();
+    let signals = ProcessSignals.subscribe().ok();
+    let marks = Console.isTerminal(ConsoleStream.Error);
+    match (Async.run(
+        runReverbServer(shared, settings.maxRequestSize, borrow listener, acceptor, borrow signals, marks),
+    )) {
+        Ok() => { return Ok(0); }
+        Err(e) => {
+            out.error(NetErrors.describe(e));
+            return Ok(1);
+        }
+    }
+}
+
+/// Serves until Ctrl+C, printing what the log records meanwhile. The watcher polls for the signal every 100 ms, as
+/// `queue:work` does, because nothing waits on a signal and the drain at once.
+async fn runReverbServer(
+    shared: Arc<ReverbShared>,
+    maxRequestSize: usize,
+    listener: borrow Listener,
+    acceptor: Box<dyn Acceptor + Send + Share>,
+    signals: borrow ProcessSignals?,
+    marks: bool,
+) -> Result<void, NetError> {
+    let drain = Drain.create()?;
+    let printing = shared.clone();
+    let serving = borrow drain;
+    return await Async.scope(NetError.OutOfMemory, (s) => {
+        s.spawn(async move () => await serveReverb(shared, maxRequestSize, listener, acceptor, serving));
+        s.spawn(async () => {
+            let log = borrow printing.get().log;
+            loop {
+                if (stopRequested(signals)) {
+                    drain.start();
+                }
+                let stopping = drain.isDraining();
+                if (log.isOn()) {
+                    let activities = log.take();
+                    for (a in activities) {
+                        let marker = if (!marks) "" else if (a.failure) "▲ " else "● ";
+                        match (String.format($"{marker}{a.line}")) {
+                            Ok(line) => { let _ = await AsyncConsole.writeErrorLine(line.view()); }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                if (stopping) {
+                    return Ok();
+                }
+                match (await Timer.sleep(100)) {
+                    Ok() => {}
+                    Err(_) => { return Ok(); }
+                }
+            }
+        });
+    });
+}

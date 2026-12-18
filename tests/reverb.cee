@@ -1,0 +1,1206 @@
+// The Reverb server, against Laravel for Rust's `reverb` tests: the frames, the messages, the channels and the
+// applications on their own, then the server end to end on 127.0.0.1, with browsers on real WebSocket connections
+// and the application publishing through the signed HTTP API and through `Broadcasting`.
+import web_core;
+import web_http;
+import web_transport;
+import web_ws;
+import json;
+import ceetls_web.TlsConfig;
+import ceetls_web.TlsTransport;
+
+// The frames the server sends.
+
+fn sameFrame(expected: StringView, frame: Result<Vector<u8>, AllocError>) -> Result<void, TestFailure> {
+    let bytes = frame.mapErr(castMemory)?;
+    return Check.equalText(expected, frameText(bytes.view()));
+}
+
+/// Laravel for Rust's `encodes_data_as_a_json_string_and_omits_empty_fields`.
+@test
+fn framesEncodeDataAsAJsonStringAndOmitEmptyFields() -> Result<void, TestFailure> {
+    sameFrame(
+        "{\"event\":\"pusher:connection_established\",\"data\":\"{\\\"socket_id\\\":\\\"1.2\\\",\\\"activity_timeout\\\":30}\"}",
+        connectionEstablishedFrame("1.2", 30),
+    )?;
+    sameFrame("{\"event\":\"pusher:pong\"}", pongFrame())?;
+    sameFrame("{\"event\":\"pusher:cache_miss\",\"channel\":\"cache-prices\"}", cacheMissFrame("cache-prices"))?;
+    sameFrame(
+        "{\"event\":\"pusher:error\",\"data\":\"{\\\"code\\\":4200,\\\"message\\\":\\\"Invalid message format\\\"}\"}",
+        PusherError.InvalidMessage.frame(),
+    )?;
+    return sameFrame(
+        "{\"event\":\"OrderShipped\",\"data\":\"{\\\"id\\\":1}\",\"channel\":\"orders\"}",
+        eventFrame("OrderShipped", "{\"id\":1}", "orders"),
+    );
+}
+
+// The messages browsers send.
+
+/// Laravel for Rust's `parses_subscriptions_with_their_authorization`.
+@test
+fn messagesParseSubscriptionsWithTheirAuthorization() -> Result<void, TestFailure> {
+    let text =
+        "{\"event\":\"pusher:subscribe\",\"data\":{\"channel\":\"presence-team.1\",\"auth\":\"key:abc\",\"channel_data\":\"{\\\"user_id\\\":1}\"}}";
+    match (parsePusherMessage(text.bytes())) {
+        Ok(PusherMessage.Subscribe(subscription)) => {
+            Check.equalText("presence-team.1", subscription.channel.view())?;
+            Check.equalText("key:abc", match (borrow subscription.auth) {
+                Some(a) => a.view(),
+                null => "(none)",
+            })?;
+            return Check.equalText("{\"user_id\":1}", match (borrow subscription.channelData) {
+                Some(d) => d.view(),
+                null => "(none)",
+            });
+        }
+        _ => { return Check.fail("expected a subscription"); }
+    }
+}
+
+/// Laravel for Rust's `decodes_data_sent_as_a_json_string`.
+@test
+fn messagesDecodeDataSentAsAJsonString() -> Result<void, TestFailure> {
+    let text = "{\"event\":\"client-typing\",\"channel\":\"private-chat\",\"data\":\"{\\\"name\\\":\\\"Taylor\\\"}\"}";
+    match (parsePusherMessage(text.bytes())) {
+        Ok(PusherMessage.ClientEvent(event)) => {
+            Check.equalText("client-typing", event.event.view())?;
+            Check.equalText("private-chat", event.channel.view())?;
+            return sameJson("{\"name\": \"Taylor\"}", event.message.get("data") ?? { return Check.fail("data"); });
+        }
+        _ => { return Check.fail("expected a client event"); }
+    }
+}
+
+/// Laravel for Rust's `rejects_malformed_messages_and_ignores_unknown_events`.
+@test
+fn messagesRejectMalformedOnesAndIgnoreUnknownEvents() -> Result<void, TestFailure> {
+    let malformed = [
+        "\"ping\"",
+        "{\"data\":{}}",
+        "{\"event\":\"pusher:subscribe\"}",
+        "{\"event\":\"pusher:subscribe\",\"data\":{\"channel\":5}}",
+        "{\"event\":\"pusher:subscribe\",\"data\":{\"channel\":\"presence-a\",\"channel_data\":5}}",
+        "{\"event\":\"pusher:unknown\"}",
+        "{\"event\":\"client-typing\"}",
+        "{\"event\":\"client-typing\",\"channel\":\"private-a\",\"data\":5}",
+        "not json",
+    ];
+    for (text in malformed) {
+        match (parsePusherMessage(text.bytes())) {
+            Err(PusherError.InvalidMessage) => {}
+            _ => { return Check.fail(text); }
+        }
+    }
+    match (parsePusherMessage("{\"event\":\"typing\",\"channel\":\"a\"}".bytes())) {
+        Ok(PusherMessage.Ignored) => {}
+        _ => { return Check.fail("an unknown event is ignored"); }
+    }
+    match (parsePusherMessage("{\"event\":\"pusher:ping\",\"data\":{}}".bytes())) {
+        Ok(PusherMessage.Ping) => { return Ok(); }
+        _ => { return Check.fail("a ping"); }
+    }
+}
+
+// A session's own frames, through a browser link that records what the session writes.
+
+/// A browser that sends nothing and, after a pause in which the session writes what is queued, ends the stream.
+struct ReverbRecorder {
+    written: Vector<u8>;
+}
+
+impl RawLink for ReverbRecorder {
+    async fn readSome(borrow mut this, into: SliceMut<u8>) -> Result<usize, HandlerError> {
+        match (await Timer.sleep(30)) {
+            Ok() => { return Ok(0); }
+            Err(_) => { return Err(HandlerError.Internal); }
+        }
+    }
+
+    async fn writeAll(borrow mut this, bytes: Slice<u8>) -> Result<void, HandlerError> {
+        match (this.written.extend(bytes)) {
+            Ok() => { return Ok(); }
+            Err(_) => { return Err(HandlerError.Internal); }
+        }
+    }
+}
+
+fn reverbRecorder() -> ReverbRecorder => ReverbRecorder { written: Vector<u8>.create() };
+
+fn quietOptions() -> WebSocketOptions {
+    var o = WebSocketOptions.defaults();
+    o.pingIntervalMs = 0;
+    o.deflate = false;
+    o.queueLength = 64;
+    return o;
+}
+
+fn recordingSocket(link: borrow mut ReverbRecorder) -> Result<WebSocket<ReverbRecorder>, TestFailure> {
+    let options = quietOptions();
+    match (open(link, Role.Server, options, null, null)) {
+        Ok(ws) => { return Ok(ws); }
+        Err(_) => { return Err(castFailure("the session didn't open")); }
+    }
+}
+
+/// Runs the session until its browser ends the stream, which writes what was queued for it.
+async fn flushed(ws: borrow mut WebSocket<ReverbRecorder>) -> Result<void, TestFailure> {
+    var message = Vector<u8>.create();
+    match (await ws.receive(mut message)) {
+        Ok(Received.Closed(_)) => { return Ok(); }
+        Ok(Received.Message(_)) => { return Check.fail("a message from a browser that sent none"); }
+        Err(_) => { return Check.fail("the session failed"); }
+    }
+}
+
+/// The text messages in what a server's session wrote: unmasked frames of 0x81, a length, and the bytes.
+fn writtenTexts(bytes: Slice<u8>) -> Result<Vector<String>, TestFailure> {
+    var texts = Vector<String>.create();
+    var at: usize = 0;
+    while (at + 2 <= bytes.length) {
+        let opcode = bytes[at] & 0x0F;
+        var length = (bytes[at + 1] & 0x7F) as usize;
+        at += 2;
+        if (length == 126) {
+            length = ((bytes[at] as usize) << 8) | (bytes[at + 1] as usize);
+            at += 2;
+        } else if (length == 127) {
+            return Err(castFailure("a frame too long for the test"));
+        }
+        if (at + length > bytes.length) {
+            return Err(castFailure("a frame cut short"));
+        }
+        if (opcode == 1) {
+            texts.push(String.from(frameText(bytes[at..at + length])).mapErr(castMemory)?).mapErr(castMemory)?;
+        }
+        at += length;
+    }
+    return Ok(texts);
+}
+
+// Channels.
+
+fn subscriberWith(socket: StringView, sender: WebSocketSender, data: StringView) -> Result<ReverbSubscriber, TestFailure> {
+    let value = castJson(data)?;
+    return ReverbSubscriber.create(socket, sender, value).mapErr(castMemory);
+}
+
+fn channelJoined(
+    channel: borrow mut ReverbChannel,
+    socket: StringView,
+    sender: WebSocketSender,
+    data: StringView,
+) -> Result<bool, TestFailure> => channel.subscribe(subscriberWith(socket, sender, data)?).mapErr(castMemory);
+
+fn sameRoster(expected: StringView, channel: borrow ReverbChannel) -> Result<void, TestFailure> {
+    let data = channel.subscriptionData().mapErr(castMemory)?;
+    return sameJson(expected, borrow castJson(data.view())?);
+}
+
+/// Laravel for Rust's `names_choose_the_kind_and_cache`.
+@test
+fn channelNamesChooseTheKindAndCache() -> Result<void, TestFailure> {
+    let names = ["orders", "private-orders.1", "presence-team.1", "cache-prices", "private-cache-prices", "presence-cache-room"];
+    let kinds = [
+        ReverbChannelKind.Public,
+        ReverbChannelKind.Private,
+        ReverbChannelKind.Presence,
+        ReverbChannelKind.Public,
+        ReverbChannelKind.Private,
+        ReverbChannelKind.Presence,
+    ];
+    let cached = [false, false, false, true, true, true];
+    for (i in 0..names.length) {
+        let channel = ReverbChannel.create(names[i]).mapErr(castMemory)?;
+        Check.isTrue(channel.kind == kinds[i], names[i])?;
+        Check.isTrue(channel.replay().mapErr(castMemory)?.isSome() == cached[i], names[i])?;
+    }
+    return Ok();
+}
+
+/// Laravel for Rust's `presence_lists_each_user_once_by_their_first_subscription`.
+@test
+fn presenceListsEachUserOnceByTheirFirstSubscription() -> Result<void, TestFailure> {
+    var link = reverbRecorder();
+    let ws = recordingSocket(mut link)?;
+    var channel = ReverbChannel.create("presence-team.1").mapErr(castMemory)?;
+    Check.isTrue(channelJoined(mut channel, "1.1", ws.sender(), "{\"user_id\": 7, \"user_info\": {\"name\": \"Taylor\"}}")?, "7 joins")?;
+    Check.isTrue(channelJoined(mut channel, "2.2", ws.sender(), "{\"user_id\": \"9\"}")?, "9 joins")?;
+    Check.isTrue(
+        !channelJoined(mut channel, "3.3", ws.sender(), "{\"user_id\": \"7\", \"user_info\": {\"name\": \"Other tab\"}}")?,
+        "7's second tab doesn't join again",
+    )?;
+
+    sameRoster(
+        "{\"presence\": {\"count\": 2, \"ids\": [7, \"9\"], \"hash\": {\"7\": {\"name\": \"Taylor\"}, \"9\": {}}}}",
+        borrow channel,
+    )?;
+    let info = ReverbInfo.parse("user_count,subscription_count").mapErr(castMemory)?;
+    let details = JsonValue.Object(channel.info(borrow info).mapErr(castMemory)?);
+    return sameJson("{\"user_count\": 2}", borrow details);
+}
+
+/// Laravel for Rust's `a_member_leaves_with_their_last_connection_and_their_next_one_stands_for_them`.
+@test
+fn aMemberLeavesWithTheirLastConnection() -> Result<void, TestFailure> {
+    var link = reverbRecorder();
+    let ws = recordingSocket(mut link)?;
+    var channel = ReverbChannel.create("presence-team.1").mapErr(castMemory)?;
+    let _ = channelJoined(mut channel, "1.1", ws.sender(), "{\"user_id\": 7, \"user_info\": {\"tab\": 1}}")?;
+    let _ = channelJoined(mut channel, "2.2", ws.sender(), "{\"user_id\": 9}")?;
+    let _ = channelJoined(mut channel, "3.3", ws.sender(), "{\"user_id\": \"7\", \"user_info\": {\"tab\": 2}}")?;
+
+    match (channel.unsubscribe("1.1").mapErr(castMemory)?) {
+        ReverbLeave.Left => {}
+        _ => { return Check.fail("7 stays while their second tab does"); }
+    }
+    sameRoster(
+        "{\"presence\": {\"count\": 2, \"ids\": [\"7\", 9], \"hash\": {\"7\": {\"tab\": 2}, \"9\": {}}}}",
+        borrow channel,
+    )?;
+    match (channel.unsubscribe("3.3").mapErr(castMemory)?) {
+        ReverbLeave.MemberLeft(user) => { sameJson("\"7\"", borrow user)?; }
+        _ => { return Check.fail("7 leaves with their last tab"); }
+    }
+    match (channel.unsubscribe("3.3").mapErr(castMemory)?) {
+        ReverbLeave.NotSubscribed => {}
+        _ => { return Check.fail("a second leave finds nothing"); }
+    }
+    var ids = JsonValue.array();
+    var listed = channel.userIds().mapErr(castMemory)?;
+    while (listed.length > 0) {
+        ids.push(listed.remove(0)).mapErr(castMemory)?;
+    }
+    return sameJson("[9]", borrow ids);
+}
+
+/// Laravel for Rust's `a_subscriber_without_a_user_id_empties_the_member_list`.
+@test
+fn aSubscriberWithoutAUserIdEmptiesTheMemberList() -> Result<void, TestFailure> {
+    var link = reverbRecorder();
+    let ws = recordingSocket(mut link)?;
+    var channel = ReverbChannel.create("presence-team.1").mapErr(castMemory)?;
+    let _ = channelJoined(mut channel, "1.1", ws.sender(), "{\"user_id\": 7}")?;
+    let _ = channelJoined(mut channel, "2.2", ws.sender(), "{}")?;
+    sameRoster("{\"presence\": {\"count\": 0, \"ids\": [], \"hash\": {}}}", borrow channel)?;
+
+    let _ = channel.unsubscribe("2.2").mapErr(castMemory)?;
+    return sameRoster("{\"presence\": {\"count\": 1, \"ids\": [7], \"hash\": {\"7\": {}}}}", borrow channel);
+}
+
+// Applications and their sessions.
+
+fn reverbFault(e: ReverbFault) -> TestFailure => match (e) {
+    ReverbFault.Refused(error) => TestFailure.create(error.message()),
+    ReverbFault.OutOfMemory(_) => TestFailure.create("out of memory"),
+};
+
+fn testApp() -> Result<ReverbApp, TestFailure> =>
+    ReverbApp.create(ReverbAppConfig.create("app", "key", "secret").mapErr(castMemory)?).mapErr(castMemory);
+
+fn subscriptionTo(channel: StringView, auth: StringView?, data: StringView?) -> Result<PusherSubscription, TestFailure> {
+    let a: String? = match (auth) {
+        Some(text) => Some(String.from(text).mapErr(castMemory)?),
+        null => null,
+    };
+    let d: String? = match (data) {
+        Some(text) => Some(String.from(text).mapErr(castMemory)?),
+        null => null,
+    };
+    return Ok(PusherSubscription { channel: String.from(channel).mapErr(castMemory)?, auth: a, channelData: d });
+}
+
+/// Laravel for Rust's `public_subscriptions_discard_untrusted_channel_data`.
+@test
+fn publicSubscriptionsDiscardUntrustedChannelData() -> Result<void, TestFailure> {
+    let app = testApp()?;
+    let log = ReverbLog.off().mapErr(castMemory)?;
+    var link = reverbRecorder();
+    let ws = recordingSocket(mut link)?;
+    var session = app.open(ws.sender(), borrow log).mapErr(reverbFault)?;
+    session.subscribe(
+        borrow app,
+        borrow log,
+        subscriptionTo("orders", null, Some("{\"user_id\":1,\"extra\":{\"nested\":\"big\"}}"))?,
+    ).mapErr(reverbFault)?;
+
+    Check.equalU64(1, session.channels.length as u64)?;
+    Check.isTrue(session.channels[0].userId.isNull(), "a public subscription has no user")?;
+    match (app.users("orders").mapErr(castMemory)?) {
+        ReverbUsers.NotPresence => {}
+        _ => { return Check.fail("orders is a public channel with a subscriber"); }
+    }
+    session.close(borrow app, borrow log);
+    return Ok();
+}
+
+/// Laravel for Rust's `unauthorized_presence_subscription_rejects_before_parsing_channel_data`.
+@test
+fn unauthorizedPresenceSubscriptionsAreRejectedBeforeParsingChannelData() -> Result<void, TestFailure> {
+    let app = testApp()?;
+    let log = ReverbLog.off().mapErr(castMemory)?;
+    var link = reverbRecorder();
+    let ws = recordingSocket(mut link)?;
+    var session = app.open(ws.sender(), borrow log).mapErr(reverbFault)?;
+
+    match (session.subscribe(borrow app, borrow log, subscriptionTo("presence-chat", Some("key:bad"), Some("not-json"))?)) {
+        Err(ReverbFault.Refused(PusherError.Unauthorized)) => {}
+        _ => { return Check.fail("a bad signature is refused first"); }
+    }
+    let socket = session.id.view();
+    let signed = String.format($"{socket}:presence-chat:not-json").mapErr(castMemory)?;
+    let signature = signedWith("secret".bytes(), signed.view().bytes()).mapErr(castMemory)?;
+    let s = signature.view();
+    let auth = String.format($"key:{s}").mapErr(castMemory)?;
+    match (session.subscribe(borrow app, borrow log, subscriptionTo("presence-chat", Some(auth.view()), Some("not-json"))?)) {
+        Err(ReverbFault.Refused(PusherError.InvalidMessage)) => {}
+        _ => { return Check.fail("channel data that isn't JSON is invalid"); }
+    }
+    session.close(borrow app, borrow log);
+    return Ok();
+}
+
+/// Laravel for Rust's `a_late_leave_from_an_emptied_channel_keeps_its_replacement`. One lock holds all of an
+/// application's channels here, so a leave can't interleave with a subscription; what's left to check is that a
+/// connection's leave from a channel it already left takes nothing from the channel's next subscriber.
+@test
+async fn aLateLeaveFromAnEmptiedChannelKeepsItsReplacement() -> Result<void, TestFailure> {
+    let app = testApp()?;
+    let log = ReverbLog.off().mapErr(castMemory)?;
+    var firstLink = reverbRecorder();
+    var secondLink = reverbRecorder();
+    {
+        let firstSocket = recordingSocket(mut firstLink)?;
+        var second = recordingSocket(mut secondLink)?;
+        var first = app.open(firstSocket.sender(), borrow log).mapErr(reverbFault)?;
+        first.subscribe(borrow app, borrow log, subscriptionTo("orders", null, null)?).mapErr(reverbFault)?;
+        first.unsubscribe(borrow app, borrow log, "orders").mapErr(castMemory)?;
+
+        var replacement = app.open(second.sender(), borrow log).mapErr(reverbFault)?;
+        replacement.subscribe(borrow app, borrow log, subscriptionTo("orders", null, null)?).mapErr(reverbFault)?;
+        // The first connection leaves again, after the channel came back...
+        app.leave(first.id.view(), "orders").mapErr(castMemory)?;
+
+        var names = Vector<String>.create();
+        names.push(String.from("orders").mapErr(castMemory)?).mapErr(castMemory)?;
+        app.publish(borrow log, "OrderShipped", "{}", names.view(), null).mapErr(castMemory)?;
+        await flushed(mut second)?;
+        first.close(borrow app, borrow log);
+        replacement.close(borrow app, borrow log);
+    }
+    let received = writtenTexts(secondLink.written.view())?;
+    Check.equalU64(3, received.length as u64)?;
+    Check.isTrue(received[0].view().contains("pusher:connection_established"), received[0].view())?;
+    Check.isTrue(received[1].view().contains("pusher_internal:subscription_succeeded"), received[1].view())?;
+    return Check.isTrue(received[2].view().contains("OrderShipped"), received[2].view());
+}
+
+/// Each session queues its own `pusher:connection_established` behind the others, and a session over the
+/// application's quota is refused.
+@test
+async fn sessionsAreEstablishedUntilTheQuota() -> Result<void, TestFailure> {
+    var settings = ReverbAppConfig.create("app", "key", "secret").mapErr(castMemory)?;
+    settings.maxConnections = Some(1u64);
+    let app = ReverbApp.create(settings).mapErr(castMemory)?;
+    let log = ReverbLog.recording().mapErr(castMemory)?;
+    var link = reverbRecorder();
+    {
+        var ws = recordingSocket(mut link)?;
+        var session = app.open(ws.sender(), borrow log).mapErr(reverbFault)?;
+        match (app.open(ws.sender(), borrow log)) {
+            Err(ReverbFault.Refused(PusherError.OverConnectionQuota)) => {}
+            _ => { return Check.fail("a second connection is over the quota"); }
+        }
+        await flushed(mut ws)?;
+        session.close(borrow app, borrow log);
+        var again = app.open(ws.sender(), borrow log).mapErr(reverbFault)?;
+        again.close(borrow app, borrow log);
+    }
+    let texts = writtenTexts(link.written.view())?;
+    Check.equalU64(1, texts.length as u64)?;
+    let established = castJson(texts[0].view())?;
+    Check.equalText("pusher:connection_established", castText(borrow established, "event")?.view())?;
+    let activities = log.take();
+    Check.equalU64(4, activities.length as u64)?;
+    Check.isTrue(activities[0].line.view().endsWith("opened."), activities[0].line.view())?;
+    return Check.isTrue(activities[1].line.view().endsWith("closed."), activities[1].line.view());
+}
+
+// The HTTP API's signature, origins and rate limits.
+
+/// The `auth_*` query of a signed API request, as the application's broadcaster sends it. Laravel for Rust's
+/// `signed_query`.
+fn signedQuery(
+    secret: StringView,
+    method: StringView,
+    path: StringView,
+    body: StringView,
+    timestamp: i64,
+) -> Result<String, TestFailure> {
+    var canonical = String.format($"auth_key=key&auth_timestamp={timestamp}&auth_version=1.0").mapErr(castMemory)?;
+    if (body.length > 0) {
+        let digest = Md5.of(body.bytes());
+        let md5 = hex(digest[..]).mapErr(castMemory)?;
+        canonical.append("&body_md5=").mapErr(castMemory)?;
+        canonical.append(md5.view()).mapErr(castMemory)?;
+    }
+    let c = canonical.view();
+    let signed = String.format($"{method}\n{path}\n{c}").mapErr(castMemory)?;
+    let signature = signedWith(secret.bytes(), signed.view().bytes()).mapErr(castMemory)?;
+    let s = signature.view();
+    return String.format($"{c}&auth_signature={s}").mapErr(castMemory);
+}
+
+fn queryObject(query: StringView) -> Result<JsonObject, TestFailure> => formFields(query.bytes()).mapErr(castMemory);
+
+fn verifies(secret: StringView, method: StringView, query: borrow JsonObject, body: StringView, now: i64) -> Result<bool, TestFailure> =>
+    verifyReverbSignature(secret, method, "/apps/app/events", query, body.bytes(), now).mapErr(castMemory);
+
+/// Laravel for Rust's `verifies_the_signature_and_its_timestamp`.
+@test
+fn theApiVerifiesTheSignatureAndItsTimestamp() -> Result<void, TestFailure> {
+    let body = "{\"name\":\"OrderShipped\"}";
+    let text = signedQuery("secret", "POST", "/apps/app/events", body, 1000)?;
+    let query = queryObject(text.view())?;
+
+    Check.isTrue(verifies("secret", "POST", borrow query, body, 1000)?, "signed now")?;
+    Check.isTrue(verifies("secret", "POST", borrow query, body, 1600)?, "ten minutes later")?;
+    Check.isTrue(!verifies("secret", "POST", borrow query, body, 1601)?, "too late")?;
+    Check.isTrue(!verifies("other", "POST", borrow query, body, 1000)?, "another secret")?;
+    Check.isTrue(!verifies("secret", "POST", borrow query, "{}", 1000)?, "another body")?;
+    return Check.isTrue(!verifies("secret", "GET", borrow query, body, 1000)?, "another method");
+}
+
+fn originsOf(patterns: Slice<StringView>) -> Result<Vector<String>, TestFailure> {
+    var origins = Vector<String>.create();
+    for (p in patterns) {
+        origins.push(String.from(p).mapErr(castMemory)?).mapErr(castMemory)?;
+    }
+    return Ok(origins);
+}
+
+/// Origins match the application's hosts, with `*` for any part, and `*` alone for any origin.
+@test
+fn originsMatchTheAllowedHosts() -> Result<void, TestFailure> {
+    let hosts = originsOf(["laravel.com", "*.example.com"][..])?;
+    Check.isTrue(reverbOriginAllowed(borrow hosts, Some("https://laravel.com")).mapErr(castMemory)?, "laravel.com")?;
+    Check.isTrue(reverbOriginAllowed(borrow hosts, Some("http://app.example.com:5173")).mapErr(castMemory)?, "a subdomain")?;
+    Check.isTrue(!reverbOriginAllowed(borrow hosts, Some("https://evil.com")).mapErr(castMemory)?, "evil.com")?;
+    Check.isTrue(!reverbOriginAllowed(borrow hosts, null).mapErr(castMemory)?, "no origin")?;
+    let any = originsOf(["*"][..])?;
+    return Check.isTrue(reverbOriginAllowed(borrow any, null).mapErr(castMemory)?, "any origin");
+}
+
+/// A rate limit lets a connection send its attempts in each window, and starts counting again after the decay.
+@test
+fn rateWindowsAllowTheirAttempts() -> Result<void, TestFailure> {
+    var window = ReverbWindow.create(ReverbRateLimit { maxAttempts: 2, decay: Span.seconds(1), terminate: false }, 0);
+    Check.isTrue(window.allows(10), "the first")?;
+    Check.isTrue(window.allows(20), "the second")?;
+    Check.isTrue(!window.allows(30), "the third")?;
+    return Check.isTrue(window.allows(1000), "the next window");
+}
+
+/// The configuration reads one application from the environment the `reverb` broadcast connection uses.
+@test
+fn theReverbConfigurationIsReadFromTheEnvironment() -> Result<void, TestFailure> {
+    var env = Env.create();
+    env.set("REVERB_APP_ID", "app").mapErr(castMemory)?;
+    env.set("REVERB_APP_KEY", "key").mapErr(castMemory)?;
+    env.set("REVERB_APP_SECRET", "secret").mapErr(castMemory)?;
+    env.set("REVERB_SERVER_PORT", "6001").mapErr(castMemory)?;
+    env.set("REVERB_SERVER_PATH", "/reverb/").mapErr(castMemory)?;
+    env.set("REVERB_APP_MAX_CONNECTIONS", "5").mapErr(castMemory)?;
+    let config = ReverbConfig.fromEnv(mut env).mapErr((e) => castFailure("the configuration"))?;
+    Check.equalText("0.0.0.0", config.host.view())?;
+    Check.equalU64(6001, config.port as u64)?;
+    Check.equalText("/reverb", reverbPrefix(config.path.view()).mapErr(castMemory)?.view())?;
+    Check.equalU64(1, config.apps.length as u64)?;
+    Check.equalText("key", config.apps[0].key.view())?;
+    Check.equalU64(5, config.apps[0].maxConnections ?? 0)?;
+    Check.isTrue(config.tls.isNull(), "no certificate")?;
+    var empty = Env.create();
+    let none = ReverbConfig.fromEnv(mut empty).mapErr((e) => castFailure("the configuration"))?;
+    return Check.equalU64(0, none.apps.length as u64);
+}
+
+// The server end to end.
+
+/// A Reverb server on 127.0.0.1 for one application: `app`, with the key `key` and the secret `secret`.
+struct ReverbTestServer {
+    listener: Listener;
+    shared: Arc<ReverbShared>;
+    drain: Drain;
+    port: u16;
+}
+
+fn reverbTestServer(settings: ReverbAppConfig, secure: bool) -> Result<ReverbTestServer, TestFailure> {
+    var config = ReverbConfig.defaults().mapErr(castMemory)?;
+    config.apps.push(settings).mapErr(castMemory)?;
+    let log = ReverbLog.off().mapErr(castMemory)?;
+    let state = ReverbShared.create(borrow config, "", log, secure).mapErr(castMemory)?;
+    let shared = Arc<ReverbShared>.create(state).mapErr(castMemory)?;
+    let listener = Listener.bind("127.0.0.1", 0).mapErr((e) => castFailure("the test server couldn't listen"))?;
+    let port = listener.port().mapErr((e) => castFailure("the test server has no port"))?;
+    let drain = Drain.create().mapErr((e) => castFailure("no drain"))?;
+    return Ok(ReverbTestServer { listener: listener, shared: shared, drain: drain, port: port });
+}
+
+fn plainServer() -> Result<ReverbTestServer, TestFailure> =>
+    reverbTestServer(ReverbAppConfig.create("app", "key", "secret").mapErr(castMemory)?, false);
+
+/// What a test does with its server.
+enum ReverbScenario {
+    Publishes,
+    Private,
+    Presence,
+    Whispers,
+    Cache,
+    Refuses,
+    Api,
+    Broadcasting,
+    /// A browser that trusts the test CA.
+    Secure(TlsConfig),
+}
+
+/// Runs `scenario` against `server`, serving connections with `acceptor` until the scenario ends.
+async fn withReverb(
+    server: borrow ReverbTestServer,
+    acceptor: Box<dyn Acceptor + Send + Share>,
+    scenario: ReverbScenario,
+) -> Result<void, TestFailure> {
+    let shared = server.shared.clone();
+    let listener = borrow server.listener;
+    let drain = borrow server.drain;
+    return await Async.scope(castFailure("out of memory"), (s) => {
+        s.spawn(async move () => {
+            match (await serveReverb(shared, 10000, listener, acceptor, drain)) {
+                Ok() => { return Ok(); }
+                Err(_) => { return Err(castFailure("the Reverb server failed")); }
+            }
+        });
+        s.spawn(async () => {
+            let outcome = await playReverb(server, borrow scenario);
+            drain.start();
+            return outcome;
+        });
+    });
+}
+
+fn plainAcceptor() -> Result<Box<dyn Acceptor + Send + Share>, TestFailure> {
+    let acceptor: Box<dyn Acceptor + Send + Share> = Box.create(PlainAcceptor {}).mapErr(castMemory)?;
+    return Ok(acceptor);
+}
+
+fn reverbServed(scenario: ReverbScenario) -> Result<void, TestFailure> {
+    let server = plainServer()?;
+    return Async.run(withReverb(borrow server, plainAcceptor()?, scenario));
+}
+
+async fn playReverb(server: borrow ReverbTestServer, scenario: borrow ReverbScenario) -> Result<void, TestFailure> {
+    match (scenario) {
+        ReverbScenario.Publishes => { return await playPublishesToSubscribersExceptTheSender(server.port); }
+        ReverbScenario.Private => { return await playPrivateChannelsNeedASignature(server.port); }
+        ReverbScenario.Presence => { return await playPresenceTracksMembersAcrossTabs(server.port); }
+        ReverbScenario.Whispers => { return await playWhispersReachOtherMembers(server.port); }
+        ReverbScenario.Cache => { return await playCacheChannelsReplayTheirLatestEvent(server.port); }
+        ReverbScenario.Refuses => { return await playRefusesUnknownKeysAndConnectionsOverTheLimit(server.port); }
+        ReverbScenario.Api => { return await playTheApiRejectsBadSignaturesAndInvalidEvents(server.port); }
+        ReverbScenario.Broadcasting => { return await playBroadcastingReachesTheBrowser(server.port); }
+        ReverbScenario.Secure(config) => { return await playSecureBrowsersAreEstablished(server.port, config); }
+    }
+}
+
+/// A browser's connection: any transport, as a WebSocket link.
+struct ReverbLink<T: Transport> {
+    transport: T;
+}
+
+impl<T: Transport> RawLink for ReverbLink<T> {
+    async fn readSome(borrow mut this, into: SliceMut<u8>) -> Result<usize, HandlerError> {
+        // A cancelled read must come back as `NetError.Cancelled`, which the session takes as a cancelled wait
+        // rather than a broken connection.
+        match (await this.transport.read(into)) {
+            Ok(n) => { return Ok(n); }
+            Err(e) => { return Err(HandlerError.Io(e)); }
+        }
+    }
+
+    async fn writeAll(borrow mut this, bytes: Slice<u8>) -> Result<void, HandlerError> {
+        match (await this.transport.write(bytes)) {
+            Ok() => { return Ok(); }
+            Err(e) => { return Err(HandlerError.Io(e)); }
+        }
+    }
+}
+
+/// Asks to open a WebSocket to `/app/{key}`, and reads the answer byte by byte, so no frame after it is lost.
+async fn reverbHandshake<T: Transport>(transport: borrow mut T, key: StringView) -> Result<void, TestFailure> {
+    let request = String.format(
+        $"GET /app/{key}?protocol=7 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    ).mapErr(castMemory)?;
+    (await transport.write(request.view().bytes())).mapErr((e) => castFailure("the handshake couldn't be sent"))?;
+    var head = Vector<u8>.create();
+    var one = [0u8; 1];
+    while (!head.view().endsWith("\r\n\r\n".bytes())) {
+        let read = (await transport.read(mut one[..])).mapErr((e) => castFailure("the handshake's answer"))?;
+        if (read == 0) {
+            return Err(castFailure("the server closed the connection during the handshake"));
+        }
+        head.push(one[0]).mapErr(castMemory)?;
+    }
+    let text = frameText(head.view());
+    return Check.isTrue(text.startsWith("HTTP/1.1 101"), text);
+}
+
+async fn plainLink(port: u16, key: StringView) -> Result<ReverbLink<TcpTransport>, TestFailure> {
+    var transport = (await TcpTransport.connect("127.0.0.1", port)).mapErr((e) => castFailure("couldn't connect"))?;
+    await reverbHandshake(mut transport, key)?;
+    return Ok(ReverbLink { transport: transport });
+}
+
+fn browserSocket<L: RawLink>(link: borrow mut L) -> Result<WebSocket<L>, TestFailure> {
+    var options = WebSocketOptions.defaults();
+    options.pingIntervalMs = 0;
+    options.deflate = false;
+    match (open(link, Role.Client, options, null, null)) {
+        Ok(ws) => { return Ok(ws); }
+        Err(_) => { return Err(castFailure("the WebSocket didn't open")); }
+    }
+}
+
+enum ReverbWait {
+    TimedOut,
+    Closed,
+    Failed,
+}
+
+/// Waits up to `ms` for the next message into `message`.
+async fn waitFor<L: RawLink>(ws: borrow mut WebSocket<L>, message: borrow mut Vector<u8>, ms: u64) -> Result<void, ReverbWait> =>
+    await Async.timeout(ms, ReverbWait.TimedOut, async () => {
+        match (await ws.receive(mut message)) {
+            Ok(Received.Message(_)) => { return Ok(); }
+            Ok(Received.Closed(_)) => { return Err(ReverbWait.Closed); }
+            Err(_) => { return Err(ReverbWait.Failed); }
+        }
+    });
+
+/// The next message, with its `data` decoded when it's a JSON string, as `pusher-js` reads it.
+async fn received<L: RawLink>(ws: borrow mut WebSocket<L>) -> Result<JsonValue, TestFailure> {
+    var message = Vector<u8>.create();
+    match (await waitFor(ws, mut message, 5000)) {
+        Ok() => {}
+        Err(ReverbWait.TimedOut) => { return Err(castFailure("no message within five seconds")); }
+        Err(ReverbWait.Closed) => { return Err(castFailure("the connection closed")); }
+        Err(ReverbWait.Failed) => { return Err(castFailure("the connection failed")); }
+    }
+    var value = Json.parse(message.view()).mapErr((e) => castFailure("a message that isn't JSON"))?;
+    var decoded: JsonValue? = null;
+    match (value.get("data")) {
+        Some(JsonValue.String(text)) => { decoded = Json.parse(text.view().bytes()).ok(); }
+        _ => {}
+    }
+    match (decoded) {
+        Some(d) => { value.insert("data", d).mapErr(castMemory)?; }
+        null => {}
+    }
+    return Ok(value);
+}
+
+/// No message comes within 200 ms.
+async fn receivesNothing<L: RawLink>(ws: borrow mut WebSocket<L>) -> Result<void, TestFailure> {
+    var message = Vector<u8>.create();
+    match (await waitFor(ws, mut message, 200)) {
+        Err(ReverbWait.TimedOut) => { return Ok(); }
+        Ok() => { return Check.equalText("no message", frameText(message.view())); }
+        Err(_) => { return Check.fail("the connection ended"); }
+    }
+}
+
+async fn browserSent<L: RawLink>(ws: borrow mut WebSocket<L>, message: StringView) -> Result<void, TestFailure> =>
+    (await ws.send(MessageKind.Text, message.bytes())).mapErr((e) => castFailure("the message couldn't be sent"));
+
+/// Closes the connection and waits for the server to close its side.
+async fn closed<L: RawLink>(ws: borrow mut WebSocket<L>) -> Result<void, TestFailure> {
+    (await ws.close(1000)).mapErr((e) => castFailure("the close couldn't be sent"))?;
+    var message = Vector<u8>.create();
+    loop {
+        match (await waitFor(ws, mut message, 5000)) {
+            Ok() => {}
+            Err(ReverbWait.Closed) => { return Ok(); }
+            Err(_) => { return Check.fail("the server didn't close the connection"); }
+        }
+    }
+}
+
+/// The text field `name` of `value`'s object field `field`.
+fn nestedText(value: borrow JsonValue, field: StringView, name: StringView) -> Result<String, TestFailure> =>
+    castText(value.get(field) ?? { return Err(castFailure(field)); }, name);
+
+fn sameField(expected: StringView, value: borrow JsonValue, field: StringView) -> Result<void, TestFailure> =>
+    sameJson(expected, value.get(field) ?? { return Err(castFailure(field)); });
+
+/// Waits for `pusher:connection_established`, and returns the socket ID it gives.
+async fn established<L: RawLink>(ws: borrow mut WebSocket<L>) -> Result<String, TestFailure> {
+    let message = await received(ws)?;
+    Check.equalText("pusher:connection_established", castText(borrow message, "event")?.view())?;
+    return nestedText(borrow message, "data", "socket_id");
+}
+
+/// The `auth` a channel authorization endpoint gives `socket` for `channel`.
+fn authFor(socket: StringView, channel: StringView, data: StringView?) -> Result<String, TestFailure> {
+    var message = String.format($"{socket}:{channel}").mapErr(castMemory)?;
+    match (data) {
+        Some(d) => {
+            message.append(":").mapErr(castMemory)?;
+            message.append(d).mapErr(castMemory)?;
+        }
+        null => {}
+    }
+    let signature = signedWith("secret".bytes(), message.view().bytes()).mapErr(castMemory)?;
+    let s = signature.view();
+    return String.format($"key:{s}").mapErr(castMemory);
+}
+
+fn jsonString(text: StringView) -> Result<JsonValue, TestFailure> =>
+    Ok(JsonValue.String(String.from(text).mapErr(castMemory)?));
+
+fn subscribeMessage(channel: StringView, auth: StringView?, data: StringView?) -> Result<Vector<u8>, TestFailure> {
+    var fields = JsonValue.object();
+    fields.insert("channel", jsonString(channel)?).mapErr(castMemory)?;
+    match (auth) {
+        Some(a) => { fields.insert("auth", jsonString(a)?).mapErr(castMemory)?; }
+        null => {}
+    }
+    match (data) {
+        Some(d) => { fields.insert("channel_data", jsonString(d)?).mapErr(castMemory)?; }
+        null => {}
+    }
+    var message = JsonValue.object();
+    message.insert("event", jsonString("pusher:subscribe")?).mapErr(castMemory)?;
+    message.insert("data", fields).mapErr(castMemory)?;
+    return message.toBytes().mapErr((e) => castFailure("out of memory"));
+}
+
+/// Subscribes to `channel`, as `member` on a presence channel, signed when the channel needs it, and returns the
+/// server's answer.
+async fn subscribed<L: RawLink>(
+    ws: borrow mut WebSocket<L>,
+    socket: StringView,
+    channel: StringView,
+    member: StringView?,
+) -> Result<JsonValue, TestFailure> {
+    let signed = !channel.startsWith("cache") && channel.contains("-");
+    let auth: String? = if (signed) Some(authFor(socket, channel, member)?) else null;
+    let a: StringView? = match (borrow auth) {
+        Some(text) => Some(text.view()),
+        null => null,
+    };
+    let message = subscribeMessage(channel, a, member)?;
+    await browserSent(ws, frameText(message.view()))?;
+    return await received(ws);
+}
+
+/// An answer of the HTTP API.
+struct ReverbResponse {
+    status: u16;
+    body: String;
+}
+
+impl ReverbResponse {
+    fn json(borrow this) -> JsonValue => Json.parse(this.body.view().bytes()).ok() ?? JsonValue.Null;
+}
+
+/// Sends `method path?query` with `body`, and reads the whole answer.
+async fn rawRequest(
+    port: u16,
+    method: StringView,
+    path: StringView,
+    query: StringView,
+    body: StringView,
+) -> Result<ReverbResponse, TestFailure> {
+    var transport = (await TcpTransport.connect("127.0.0.1", port)).mapErr((e) => castFailure("couldn't connect"))?;
+    let length = body.length;
+    let request = String.format(
+        $"{method} {path}?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
+    ).mapErr(castMemory)?;
+    (await transport.write(request.view().bytes())).mapErr((e) => castFailure("the request couldn't be sent"))?;
+    (await transport.write(body.bytes())).mapErr((e) => castFailure("the body couldn't be sent"))?;
+    var answer = Vector<u8>.create();
+    var piece = [0u8; 4096];
+    var headEnd: usize? = null;
+    var wanted: usize = 0;
+    while (true) {
+        let read = (await transport.read(mut piece[..])).mapErr((e) => castFailure("the answer couldn't be read"))?;
+        if (read == 0) {
+            break;
+        }
+        answer.extend(piece[0..read]).mapErr(castMemory)?;
+        if (headEnd.isNull()) {
+            let text = frameText(answer.view());
+            match (text.indexOf("\r\n\r\n")) {
+                Some(at) => {
+                    headEnd = Some(at + 4);
+                    wanted = at + 4 + contentLengthOf(text[0..at]);
+                }
+                null => {}
+            }
+        }
+        if (headEnd.isSome() && answer.length >= wanted) {
+            break;
+        }
+    }
+    let text = frameText(answer.view());
+    if (text.length < 12) {
+        return Err(castFailure("no answer"));
+    }
+    let status = text[9..12].parseInt<u16>() ?? 0;
+    let start = headEnd ?? text.length;
+    return Ok(ReverbResponse { status: status, body: String.from(text[start..]).mapErr(castMemory)? });
+}
+
+/// A request signed with the application's secret, as the broadcaster sends one.
+async fn signedRequest(port: u16, method: StringView, path: StringView, body: StringView) -> Result<ReverbResponse, TestFailure> {
+    let query = signedQuery("secret", method, path, body, Clock.now().seconds)?;
+    return await rawRequest(port, method, path, query.view(), body);
+}
+
+async fn published(port: u16, event: StringView) -> Result<ReverbResponse, TestFailure> =>
+    await signedRequest(port, "POST", "/apps/app/events", event);
+
+/// Laravel for Rust's `publishes_events_to_subscribers_except_the_sender`.
+async fn playPublishesToSubscribersExceptTheSender(port: u16) -> Result<void, TestFailure> {
+    var senderLink = await plainLink(port, "key")?;
+    var sender = browserSocket(mut senderLink)?;
+    let senderId = await established(mut sender)?;
+    var otherLink = await plainLink(port, "key")?;
+    var other = browserSocket(mut otherLink)?;
+    let otherId = await established(mut other)?;
+    let succeeded = await subscribed(mut sender, senderId.view(), "orders", null)?;
+    Check.equalText("pusher_internal:subscription_succeeded", castText(borrow succeeded, "event")?.view())?;
+    Check.equalText("orders", castText(borrow succeeded, "channel")?.view())?;
+    let also = await subscribed(mut other, otherId.view(), "orders", null)?;
+    Check.equalText("pusher_internal:subscription_succeeded", castText(borrow also, "event")?.view())?;
+
+    let s = senderId.view();
+    let event = String.format(
+        $"\{\"name\":\"OrderShipped\",\"channels\":[\"orders\",\"nobody-listens\"],\"data\":\"\{\\\"order_id\\\":42\}\",\"socket_id\":\"{s}\",\"info\":\"subscription_count\"\}",
+    ).mapErr(castMemory)?;
+    let answer = await published(port, event.view())?;
+    Check.equalU64(200, answer.status as u64)?;
+    sameJson(
+        "{\"channels\": {\"orders\": {\"subscription_count\": 2}, \"nobody-listens\": {}}}",
+        borrow answer.json(),
+    )?;
+    sameJson(
+        "{\"event\": \"OrderShipped\", \"channel\": \"orders\", \"data\": {\"order_id\": 42}}",
+        borrow await received(mut other)?,
+    )?;
+    await receivesNothing(mut sender)?;
+
+    let connections = await signedRequest(port, "GET", "/apps/app/connections", "")?;
+    Check.equalU64(200, connections.status as u64)?;
+    return sameJson("{\"connections\": 2}", borrow connections.json());
+}
+
+@test
+fn publishesEventsToSubscribersExceptTheSender() -> Result<void, TestFailure> => reverbServed(ReverbScenario.Publishes);
+
+/// Laravel for Rust's `private_channels_need_a_signature_for_this_socket`.
+async fn playPrivateChannelsNeedASignature(port: u16) -> Result<void, TestFailure> {
+    var browserLink = await plainLink(port, "key")?;
+    var browser = browserSocket(mut browserLink)?;
+    let browserId = await established(mut browser)?;
+    var thiefLink = await plainLink(port, "key")?;
+    var thief = browserSocket(mut thiefLink)?;
+    let _ = await established(mut thief)?;
+
+    let stolen = authFor(browserId.view(), "private-orders.1", null)?;
+    let message = subscribeMessage("private-orders.1", Some(stolen.view()), null)?;
+    await browserSent(mut thief, frameText(message.view()))?;
+    let refused = await received(mut thief)?;
+    Check.equalText("pusher:error", castText(borrow refused, "event")?.view())?;
+    sameField("{\"code\": 4009, \"message\": \"Connection is unauthorized\"}", borrow refused, "data")?;
+
+    let succeeded = await subscribed(mut browser, browserId.view(), "private-orders.1", null)?;
+    Check.equalText("pusher_internal:subscription_succeeded", castText(borrow succeeded, "event")?.view())?;
+
+    let channels = await signedRequest(port, "GET", "/apps/app/channels", "")?;
+    return sameJson("{\"channels\": {\"private-orders.1\": {}}}", borrow channels.json());
+}
+
+@test
+fn privateChannelsNeedASignatureForThisSocket() -> Result<void, TestFailure> => reverbServed(ReverbScenario.Private);
+
+/// Laravel for Rust's `presence_channels_track_members_across_their_tabs`.
+async fn playPresenceTracksMembersAcrossTabs(port: u16) -> Result<void, TestFailure> {
+    let taylor = "{\"user_id\":1,\"user_info\":{\"name\":\"Taylor\"}}";
+    var firstLink = await plainLink(port, "key")?;
+    var first = browserSocket(mut firstLink)?;
+    let firstId = await established(mut first)?;
+    var secondLink = await plainLink(port, "key")?;
+    var secondTab = browserSocket(mut secondLink)?;
+    let secondId = await established(mut secondTab)?;
+    var jessLink = await plainLink(port, "key")?;
+    var jess = browserSocket(mut jessLink)?;
+    let jessId = await established(mut jess)?;
+
+    let _ = await subscribed(mut first, firstId.view(), "presence-team.1", Some(taylor))?;
+    let here = await subscribed(mut secondTab, secondId.view(), "presence-team.1", Some(taylor))?;
+    sameField(
+        "{\"presence\": {\"count\": 1, \"ids\": [1], \"hash\": {\"1\": {\"name\": \"Taylor\"}}}}",
+        borrow here,
+        "data",
+    )?;
+    await receivesNothing(mut first)?;
+
+    let jessData = "{\"user_id\":\"2\",\"user_info\":{\"name\":\"Jess\"}}";
+    let withJess = await subscribed(mut jess, jessId.view(), "presence-team.1", Some(jessData))?;
+    let roster = withJess.get("data") ?? { return Check.fail("data"); };
+    sameField("[1, \"2\"]", roster.get("presence") ?? { return Check.fail("presence"); }, "ids")?;
+    for (tab in 0..2) {
+        let added = if (tab == 0) await received(mut first)? else await received(mut secondTab)?;
+        Check.equalText("pusher_internal:member_added", castText(borrow added, "event")?.view())?;
+        sameField("{\"user_id\": \"2\", \"user_info\": {\"name\": \"Jess\"}}", borrow added, "data")?;
+    }
+
+    let users = await signedRequest(port, "GET", "/apps/app/channels/presence-team.1/users", "")?;
+    sameJson("{\"users\": [{\"id\": 1}, {\"id\": \"2\"}]}", borrow users.json())?;
+
+    // Taylor's first tab leaving doesn't remove them while their second tab stays...
+    await closed(mut first)?;
+    await receivesNothing(mut jess)?;
+    await closed(mut secondTab)?;
+    let removed = await received(mut jess)?;
+    Check.equalText("pusher_internal:member_removed", castText(borrow removed, "event")?.view())?;
+    return sameField("{\"user_id\": 1}", borrow removed, "data");
+}
+
+@test
+fn presenceChannelsTrackMembersAcrossTheirTabs() -> Result<void, TestFailure> => reverbServed(ReverbScenario.Presence);
+
+/// Laravel for Rust's `whispers_reach_other_members_with_the_senders_user_id`.
+async fn playWhispersReachOtherMembers(port: u16) -> Result<void, TestFailure> {
+    var taylorLink = await plainLink(port, "key")?;
+    var taylor = browserSocket(mut taylorLink)?;
+    let taylorId = await established(mut taylor)?;
+    var jessLink = await plainLink(port, "key")?;
+    var jess = browserSocket(mut jessLink)?;
+    let jessId = await established(mut jess)?;
+    var outsiderLink = await plainLink(port, "key")?;
+    var outsider = browserSocket(mut outsiderLink)?;
+    let _ = await established(mut outsider)?;
+    let _ = await subscribed(mut taylor, taylorId.view(), "presence-chat", Some("{\"user_id\":1}"))?;
+    let _ = await subscribed(mut jess, jessId.view(), "presence-chat", Some("{\"user_id\":2}"))?;
+    let _ = await received(mut taylor)?;
+
+    await browserSent(
+        mut taylor,
+        "{\"event\":\"client-typing\",\"channel\":\"presence-chat\",\"data\":{\"name\":\"Taylor\"},\"user_id\":2}",
+    )?;
+    sameJson(
+        "{\"event\": \"client-typing\", \"channel\": \"presence-chat\", \"data\": {\"name\": \"Taylor\"}, \"user_id\": 1}",
+        borrow await received(mut jess)?,
+    )?;
+    await receivesNothing(mut taylor)?;
+
+    await browserSent(mut outsider, "{\"event\":\"client-typing\",\"channel\":\"presence-chat\",\"data\":{}}")?;
+    let refused = await received(mut outsider)?;
+    let data = refused.get("data") ?? { return Check.fail("data"); };
+    sameField("4009", data, "code")?;
+    return await receivesNothing(mut jess);
+}
+
+@test
+fn whispersReachOtherMembersWithTheSendersUserId() -> Result<void, TestFailure> => reverbServed(ReverbScenario.Whispers);
+
+/// Laravel for Rust's `cache_channels_replay_their_latest_event`.
+async fn playCacheChannelsReplayTheirLatestEvent(port: u16) -> Result<void, TestFailure> {
+    var earlyLink = await plainLink(port, "key")?;
+    var early = browserSocket(mut earlyLink)?;
+    let earlyId = await established(mut early)?;
+    let _ = await subscribed(mut early, earlyId.view(), "cache-prices", null)?;
+    sameJson("{\"event\": \"pusher:cache_miss\", \"channel\": \"cache-prices\"}", borrow await received(mut early)?)?;
+
+    let answer = await published(port, "{\"name\":\"PriceChanged\",\"channel\":\"cache-prices\",\"data\":\"{\\\"price\\\":10}\"}")?;
+    Check.equalU64(200, answer.status as u64)?;
+    let _ = await received(mut early)?;
+
+    var lateLink = await plainLink(port, "key")?;
+    var late = browserSocket(mut lateLink)?;
+    let lateId = await established(mut late)?;
+    let _ = await subscribed(mut late, lateId.view(), "cache-prices", null)?;
+    return sameJson(
+        "{\"event\": \"PriceChanged\", \"channel\": \"cache-prices\", \"data\": {\"price\": 10}}",
+        borrow await received(mut late)?,
+    );
+}
+
+@test
+fn cacheChannelsReplayTheirLatestEvent() -> Result<void, TestFailure> => reverbServed(ReverbScenario.Cache);
+
+/// Laravel for Rust's `refuses_unknown_keys_and_connections_over_the_limit`.
+async fn playRefusesUnknownKeysAndConnectionsOverTheLimit(port: u16) -> Result<void, TestFailure> {
+    var unknownLink = await plainLink(port, "wrong")?;
+    var unknown = browserSocket(mut unknownLink)?;
+    let refused = await received(mut unknown)?;
+    let data = refused.get("data") ?? { return Check.fail("data"); };
+    sameField("4001", data, "code")?;
+
+    var firstLink = await plainLink(port, "key")?;
+    var first = browserSocket(mut firstLink)?;
+    let _ = await established(mut first)?;
+    var secondLink = await plainLink(port, "key")?;
+    var second = browserSocket(mut secondLink)?;
+    return sameField(
+        "{\"code\": 4004, \"message\": \"Application is over connection quota\"}",
+        borrow await received(mut second)?,
+        "data",
+    );
+}
+
+@test
+fn refusesUnknownKeysAndConnectionsOverTheLimit() -> Result<void, TestFailure> {
+    var settings = ReverbAppConfig.create("app", "key", "secret").mapErr(castMemory)?;
+    settings.maxConnections = Some(1u64);
+    let server = reverbTestServer(settings, false)?;
+    return Async.run(withReverb(borrow server, plainAcceptor()?, ReverbScenario.Refuses));
+}
+
+/// Laravel for Rust's `the_api_rejects_bad_signatures_and_invalid_events`.
+async fn playTheApiRejectsBadSignaturesAndInvalidEvents(port: u16) -> Result<void, TestFailure> {
+    let forged = await rawRequest(port, "POST", "/apps/app/events", "auth_key=key&auth_timestamp=1&auth_signature=nope", "{}")?;
+    Check.equalU64(401, forged.status as u64)?;
+
+    let invalid = await published(port, "{\"name\":\"OrderShipped\",\"data\":5}")?;
+    Check.equalU64(422, invalid.status as u64)?;
+    sameJson(
+        "{\"data\": [\"The data field must be a string.\"], \"channels\": [\"The channels field is required when channel is not present.\"], \"channel\": [\"The channel field is required when channels is not present.\"]}",
+        borrow invalid.json(),
+    )?;
+
+    let other = await signedRequest(port, "GET", "/apps/other/connections", "")?;
+    Check.equalU64(404, other.status as u64)?;
+    let health = await rawRequest(port, "GET", "/up", "", "")?;
+    Check.equalU64(200, health.status as u64)?;
+    return sameJson("{\"health\": \"OK\"}", borrow health.json());
+}
+
+@test
+fn theApiRejectsBadSignaturesAndInvalidEvents() -> Result<void, TestFailure> => reverbServed(ReverbScenario.Api);
+
+/// The application publishes through `Broadcasting` on its `reverb` connection, and the browser subscribed to the
+/// channel receives the event.
+async fn playBroadcastingReachesTheBrowser(port: u16) -> Result<void, TestFailure> {
+    let endpoint = String.format($"http://127.0.0.1:{port}").mapErr(castMemory)?;
+    let app = broadcastingApp(Env.create(), (config) => {
+        publishingAt(config, endpoint.view(), endpoint.view());
+    }, noListeners)?;
+
+    var browserLink = await plainLink(port, "key")?;
+    var browser = browserSocket(mut browserLink)?;
+    let browserId = await established(mut browser)?;
+    let _ = await subscribed(mut browser, browserId.view(), "orders", null)?;
+    let members = "{\"user_id\":42,\"user_info\":{\"name\":\"Taylor\"}}";
+    let _ = await subscribed(mut browser, browserId.view(), "presence-rooms.9", Some(members))?;
+
+    let payload = castJson("{\"order_id\": 42, \"status\": \"shipped\"}")?;
+    (await Broadcasting.publicChannel("orders").send("order.shipped", payload).dispatch(app.app.state()))
+        .mapErr(castError)?;
+    sameJson(
+        "{\"event\": \"order.shipped\", \"channel\": \"orders\", \"data\": {\"order_id\": 42, \"status\": \"shipped\"}}",
+        borrow await received(mut browser)?,
+    )?;
+
+    // A registered event, on its four channels, reaches the one the browser is on.
+    (await Broadcasting.event(parcelShipped()).dispatch(app.app.state())).mapErr(castEvent)?;
+    let shipped = await received(mut browser)?;
+    Check.equalText("order.shipped", castText(borrow shipped, "event")?.view())?;
+    Check.equalText("presence-rooms.9", castText(borrow shipped, "channel")?.view())?;
+    sameField("{\"order_id\": 42, \"status\": \"shipped\"}", borrow shipped, "data")?;
+    return await receivesNothing(mut browser);
+}
+
+@test
+fn broadcastingPublishesThroughTheReverbServer() -> Result<void, TestFailure> => reverbServed(ReverbScenario.Broadcasting);
+
+// The server over TLS.
+
+fn fixtureTls(key: StringView?) -> Result<ReverbTlsConfig, TestFailure> {
+    let k: String? = match (key) {
+        Some(path) => Some(String.from(path).mapErr(castMemory)?),
+        null => null,
+    };
+    return Ok(ReverbTlsConfig { certificate: String.from("localhost.pem").mapErr(castMemory)?, key: k });
+}
+
+/// A certificate without its key, or with another one, can't be served.
+@test
+fn theCertificateNeedsItsKey() -> Result<void, TestFailure> {
+    let alone = fixtureTls(null)?;
+    match (reverbTlsAcceptor(borrow alone, "tests/fixtures/reverb").mapErr(castMemory)?) {
+        Ok(_) => { return Check.fail("a certificate without its key"); }
+        Err(problem) => { Check.isTrue(problem.view().contains("REVERB_SERVER_TLS_KEY"), problem.view())?; }
+    }
+    let missing = fixtureTls(Some("no-such-key.pem"))?;
+    match (reverbTlsAcceptor(borrow missing, "tests/fixtures/reverb").mapErr(castMemory)?) {
+        Ok(_) => { return Check.fail("a key that isn't there"); }
+        Err(problem) => { Check.isTrue(problem.view().contains("no-such-key.pem"), problem.view())?; }
+    }
+    let paired = fixtureTls(Some("localhost-key.pem"))?;
+    match (reverbTlsAcceptor(borrow paired, "tests/fixtures/reverb").mapErr(castMemory)?) {
+        Ok(_) => { return Ok(); }
+        Err(problem) => { return Check.fail(problem.view()); }
+    }
+}
+
+/// Laravel for Rust's `serves_secure_websockets_with_the_configured_certificate`.
+async fn playSecureBrowsersAreEstablished(port: u16, config: borrow TlsConfig) -> Result<void, TestFailure> {
+    let tcp = (await TcpTransport.connect("127.0.0.1", port)).mapErr((e) => castFailure("couldn't connect"))?;
+    var transport = (await TlsTransport.connect(PlainStream.tcp(tcp), config, "localhost", Deadline.after(5000)))
+        .mapErr((e) => castFailure("the TLS handshake failed"))?;
+    await reverbHandshake(mut transport, "key")?;
+    var link = ReverbLink { transport: transport };
+    var browser = browserSocket(mut link)?;
+    let _ = await established(mut browser)?;
+
+    // The port speaks only TLS...
+    var plain = (await TcpTransport.connect("127.0.0.1", port)).mapErr((e) => castFailure("couldn't connect"))?;
+    match (await reverbHandshake(mut plain, "key")) {
+        Ok() => { return Check.fail("a plain handshake on the TLS port"); }
+        Err(_) => { return Ok(); }
+    }
+}
+
+@test
+fn servesSecureWebSocketsWithTheConfiguredCertificate() -> Result<void, TestFailure> {
+    let tls = fixtureTls(Some("localhost-key.pem"))?;
+    let acceptor = match (reverbTlsAcceptor(borrow tls, "tests/fixtures/reverb").mapErr(castMemory)?) {
+        Ok(a) => a,
+        Err(problem) => { return Check.fail(problem.view()); },
+    };
+    let ca = readFile("tests/fixtures/reverb/ca.pem").mapErr((e) => castFailure("the test CA"))?;
+    var config = TlsConfig.client().mapErr((e) => castFailure("the TLS client"))?;
+    config.trustPem(ca.view()).mapErr((e) => castFailure("the test CA"))?;
+    let server = reverbTestServer(ReverbAppConfig.create("app", "key", "secret").mapErr(castMemory)?, true)?;
+    return Async.run(withReverb(borrow server, acceptor, ReverbScenario.Secure(config)));
+}
+
+// The command.
+
+/// `reverb:start` needs the application's own binary, as `serve` does, and lists its options.
+@test
+fn reverbStartNeedsTheProgram() -> Result<void, TestFailure> {
+    let app = withCommands()?;
+    let result = app.command("reverb:start --port=6001");
+    Check.equalI64(1, result.exitCode as i64)?;
+    Check.isTrue(result.errorOutput.view().contains("the `reverb:start` command requires the application's binary"), result.errorOutput.view())?;
+    let help = app.command("help reverb:start");
+    Check.equalI64(0, help.exitCode as i64)?;
+    let text = help.output.view();
+    Check.isTrue(text.contains("Start the Reverb server"), text)?;
+    Check.isTrue(text.contains("--host=HOST"), text)?;
+    Check.isTrue(text.contains("--port=PORT"), text)?;
+    Check.isTrue(text.contains("--path=PATH"), text)?;
+    return Check.isTrue(text.contains("--debug"), text);
+}

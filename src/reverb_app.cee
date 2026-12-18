@@ -1,0 +1,582 @@
+// One Reverb application's open connections and channels, and each connection's place in them. Laravel for Rust's
+// `reverb::app`.
+//
+// The channels are behind one lock, held only to change subscribers and queue their messages, never across a wait.
+// Holding it while queueing keeps each change atomic: a new presence member either appears in a subscriber's member
+// list or reaches it as `member_added`, never both, and the subscribers of a channel receive its messages in the order
+// the server handled them. Laravel for Rust gives each channel its own lock and shards the names; one lock is enough
+// for the one event loop a CeeSafe server runs on.
+import json;
+import web_ws.WebSocketSender;
+import web_ws.Outbound;
+
+/// The longest channel name a connection may subscribe to.
+const REVERB_MAX_CHANNEL_NAME: usize = 164;
+
+/// The next socket ID's sequence number, which keeps every ID the process hands out unique.
+static REVERB_SOCKETS: AtomicU64 = AtomicU64.constant(1);
+
+/// Why the server couldn't handle a message: an error to report to the connection, or no memory.
+enum ReverbFault {
+    @from Refused(PusherError),
+    @from OutOfMemory(AllocError),
+}
+
+/// Something that happened on the server, as `reverb:start --debug` prints it.
+struct ReverbActivity {
+    line: String;
+    /// Whether it's an error a connection was told about.
+    failure: bool;
+}
+
+/// How many activity lines may wait to be printed before the server drops new ones.
+const REVERB_LOG_CAPACITY: usize = 1024;
+
+/// Where the server reports what happens on its connections, when `--debug` asks for it. Laravel for Rust's `Log`,
+/// which is a channel; here `reverb:start` takes the lines that wait every tenth of a second, since the package's
+/// `Channel` hides lib/core's (CEESAFE_GAPS.md).
+struct ReverbLog {
+    on: bool;
+    waiting: Mutex<Vector<ReverbActivity>>;
+}
+
+impl ReverbLog {
+    /// A log that records nothing.
+    fn off() -> Result<ReverbLog, AllocError> =>
+        Ok(ReverbLog { on: false, waiting: Mutex<Vector<ReverbActivity>>.create(Vector<ReverbActivity>.create())? });
+
+    /// A log that keeps what happens until `take` takes it.
+    fn recording() -> Result<ReverbLog, AllocError> =>
+        Ok(ReverbLog { on: true, waiting: Mutex<Vector<ReverbActivity>>.create(Vector<ReverbActivity>.create())? });
+
+    /// Whether the log records activity, so that a caller builds a line only when it's read.
+    fn isOn(borrow this) -> bool => this.on;
+
+    /// Records `line`. A full log drops it.
+    fn record(borrow this, line: Result<String, AllocError>, failure: bool) {
+        if (!this.on) {
+            return;
+        }
+        let text = match (line) {
+            Ok(t) => t,
+            Err(_) => { return; },
+        };
+        var guard = locked(borrow this.waiting);
+        let waiting = guard.data();
+        if (waiting.length < REVERB_LOG_CAPACITY) {
+            let _ = waiting.push(ReverbActivity { line: text, failure: failure });
+        }
+    }
+
+    /// The lines recorded since the last `take`, oldest first.
+    fn take(borrow this) -> Vector<ReverbActivity> {
+        var guard = locked(borrow this.waiting);
+        let waiting = guard.data();
+        var taken = Vector<ReverbActivity>.create();
+        while (waiting.length > 0) {
+            if (taken.push(waiting.remove(0)).isErr()) {
+                break;
+            }
+        }
+        return taken;
+    }
+}
+
+/// "1 connection" or "{n} connections".
+fn reverbConnections(count: usize) -> Result<String, AllocError> {
+    if (count == 1) {
+        return String.from("1 connection");
+    }
+    return String.format($"{count} connections");
+}
+
+/// A new socket ID, in the `digits.digits` form that Pusher clients send back in `X-Socket-ID`: a random number,
+/// then a sequence number no other connection of this process has.
+fn reverbSocketId() -> Result<String, AllocError> {
+    var bytes = [0u8; 8];
+    var random: u64 = 0;
+    match (Random.fill(mut bytes[..])) {
+        Ok() => {
+            for (i in 0..8) {
+                random = (random << 8) | bytes[i] as u64;
+            }
+        }
+        Err(_) => { random = Timer.now(); }
+    }
+    let first = random % 1000000000 + 1;
+    let sequence = REVERB_SOCKETS.fetchAdd(1);
+    return String.format($"{first}.{sequence}");
+}
+
+/// An application's connections and channels. Laravel for Rust's `app::App`.
+struct ReverbApp {
+    settings: ReverbAppConfig;
+    /// The channels with subscribers.
+    channels: Mutex<Vector<ReverbChannel>>;
+    /// How many connections are open.
+    connections: AtomicU64;
+    /// How many connections are subscribed to at least one channel.
+    subscribed: AtomicU64;
+}
+
+/// Why the users of a channel can't be listed, or the users.
+enum ReverbUsers {
+    Found(Vector<JsonValue>),
+    NotFound,
+    NotPresence,
+}
+
+/// Where the channel named `name` is in `channels`.
+fn reverbChannelAt(channels: borrow Vector<ReverbChannel>, name: StringView) -> usize? {
+    for (i in 0..channels.length) {
+        if (channels[i].name.view() == name) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+impl ReverbApp {
+    fn create(settings: ReverbAppConfig) -> Result<ReverbApp, AllocError> =>
+        Ok(ReverbApp {
+            settings: settings,
+            channels: Mutex<Vector<ReverbChannel>>.create(Vector<ReverbChannel>.create())?,
+            connections: AtomicU64.create(0),
+            subscribed: AtomicU64.create(0),
+        });
+
+    /// Admits a new connection, whose messages go to `sender`, and queues its `pusher:connection_established`
+    /// message.
+    fn open(borrow this, sender: WebSocketSender, log: borrow ReverbLog) -> Result<ReverbSession, ReverbFault> {
+        match (this.settings.maxConnections) {
+            Some(max) => {
+                loop {
+                    let open = this.connections.load();
+                    if (open >= max) {
+                        return Err(ReverbFault.Refused(PusherError.OverConnectionQuota));
+                    }
+                    if (this.connections.compareExchange(open, open + 1).isOk()) {
+                        break;
+                    }
+                }
+            }
+            null => { let _ = this.connections.fetchAdd(1); }
+        }
+        let id = match (reverbSocketId()) {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = this.connections.fetchSub(1);
+                return Err(ReverbFault.OutOfMemory(e));
+            },
+        };
+        let timeout = saturatingTruncate<u64>(this.settings.activityTimeout.inMilliseconds() / 1000);
+        let session = ReverbSession { id: id, sender: sender, channels: Vector<ReverbMembership>.create() };
+        session.send(connectionEstablishedFrame(session.id.view(), timeout)?.view());
+        if (log.isOn()) {
+            let socket = session.id.view();
+            log.record(String.format($"Connection `{socket}` opened."), false);
+        }
+        return Ok(session);
+    }
+
+    /// Checks a private or presence subscription's signature, which the application's channel authorization
+    /// endpoint made with the secret over `socket:channel`, and `:channel_data` when there is some.
+    fn authorize(
+        borrow this,
+        socket: StringView,
+        channel: StringView,
+        auth: StringView?,
+        channelData: StringView?,
+    ) -> Result<bool, AllocError> {
+        let given = auth ?? "";
+        let signature = match (given.splitOnce(":")) {
+            Some(parts) => parts.right,
+            null => given,
+        };
+        var message = String.from(socket)?;
+        message.append(":")?;
+        message.append(channel)?;
+        match (channelData) {
+            Some(data) => {
+                message.append(":")?;
+                message.append(data)?;
+            }
+            null => {}
+        }
+        let expected = signedWith(this.settings.secret.view().bytes(), message.view().bytes())?;
+        return Ok(ConstantTime.equal(expected.view().bytes(), signature.bytes()));
+    }
+
+    /// Removes the connection `socket` from the channel `name`, telling the channel's other members when a
+    /// presence member's last connection leaves, and forgets the channel once it's empty.
+    fn leave(borrow this, socket: StringView, name: StringView) -> Result<void, AllocError> {
+        var guard = locked(borrow this.channels);
+        let channels = guard.data();
+        let at = reverbChannelAt(channels, name) ?? { return Ok(); };
+        let left = channels[at].unsubscribe(socket)?;
+        match (left) {
+            ReverbLeave.MemberLeft(user) => {
+                let frame = memberRemovedFrame(name, borrow user)?;
+                let _ = channels[at].broadcast(frame.view(), null);
+            }
+            _ => {}
+        }
+        if (channels[at].isEmpty()) {
+            let _ = channels.remove(at);
+        }
+        return Ok();
+    }
+
+    /// Sends an event the application published to the subscribers of each channel, except the connection with the
+    /// socket ID `except`.
+    fn publish(
+        borrow this,
+        log: borrow ReverbLog,
+        event: StringView,
+        data: StringView,
+        names: Slice<String>,
+        except: StringView?,
+    ) -> Result<void, AllocError> {
+        // Cache channels replay the application's events, not the server's own.
+        let remembered = !event.startsWith("pusher_internal:");
+        for (n in 0..names.length) {
+            let name = names[n].view();
+            let frame = eventFrame(event, data, name)?;
+            var recipients: usize = 0;
+            {
+                var guard = locked(borrow this.channels);
+                let channels = guard.data();
+                let at = reverbChannelAt(channels, name) ?? { continue; };
+                if (channels[at].isEmpty()) {
+                    continue;
+                }
+                if (remembered) {
+                    channels[at].remember(frame.view())?;
+                }
+                recipients = channels[at].broadcast(frame.view(), except);
+            }
+            if (log.isOn()) {
+                let count = reverbConnections(recipients)?;
+                let c = count.view();
+                log.record(String.format($"Event `{event}` published on `{name}` to {c}."), false);
+            }
+        }
+        return Ok();
+    }
+
+    /// The details of the channel `name`.
+    fn channelInfo(borrow this, name: StringView, info: borrow ReverbInfo) -> Result<JsonObject, AllocError> {
+        var guard = locked(borrow this.channels);
+        let channels = guard.data();
+        let at = reverbChannelAt(channels, name) ?? { return vacantReverbInfo(info); };
+        if (channels[at].isEmpty()) {
+            return vacantReverbInfo(info);
+        }
+        return channels[at].info(info);
+    }
+
+    /// The details of each named channel, by name.
+    fn channelsInfo(borrow this, names: Slice<String>, info: borrow ReverbInfo) -> Result<JsonObject, AllocError> {
+        var all = JsonObject.create();
+        for (i in 0..names.length) {
+            let details = this.channelInfo(names[i].view(), info)?;
+            let _ = all.insert(names[i].view(), JsonValue.Object(details))?;
+        }
+        return Ok(all);
+    }
+
+    /// The details of each channel with subscribers whose name starts with `prefix`, sorted by name.
+    fn channelsWith(borrow this, prefix: StringView, info: borrow ReverbInfo) -> Result<JsonObject, AllocError> {
+        var names = Vector<String>.create();
+        var details = Vector<JsonObject>.create();
+        {
+            var guard = locked(borrow this.channels);
+            let channels = guard.data();
+            for (i in 0..channels.length) {
+                if (channels[i].isEmpty() || !channels[i].name.view().startsWith(prefix)) {
+                    continue;
+                }
+                // Insert in order of name.
+                var at = names.length;
+                while (at > 0 && bytesBefore(channels[i].name.view().bytes(), names[at - 1].view().bytes())) {
+                    at -= 1;
+                }
+                names.insert(at, channels[i].name.clone()?)?;
+                details.insert(at, channels[i].info(info)?)?;
+            }
+        }
+        var all = JsonObject.create();
+        var i: usize = 0;
+        while (details.length > 0) {
+            let d = details.remove(0);
+            let _ = all.insert(names[i].view(), JsonValue.Object(d))?;
+            i += 1;
+        }
+        return Ok(all);
+    }
+
+    /// The user IDs subscribed to a presence channel.
+    fn users(borrow this, name: StringView) -> Result<ReverbUsers, AllocError> {
+        var guard = locked(borrow this.channels);
+        let channels = guard.data();
+        let at = reverbChannelAt(channels, name) ?? { return Ok(ReverbUsers.NotFound); };
+        if (channels[at].isEmpty()) {
+            return Ok(ReverbUsers.NotFound);
+        }
+        if (channels[at].kind != ReverbChannelKind.Presence) {
+            return Ok(ReverbUsers.NotPresence);
+        }
+        return Ok(ReverbUsers.Found(channels[at].userIds()?));
+    }
+
+    /// How many connections are subscribed to at least one channel.
+    fn subscribedConnections(borrow this) -> u64 => this.subscribed.load();
+
+    /// Closes every connection subscribed as the user `user`.
+    fn terminateUser(borrow this, user: StringView) {
+        var guard = locked(borrow this.channels);
+        let channels = guard.data();
+        for (i in 0..channels.length) {
+            channels[i].closeUser(user);
+        }
+    }
+}
+
+/// A connection's subscription to a channel.
+struct ReverbMembership {
+    name: String;
+    /// The user ID the subscription's `channel_data` names.
+    userId: JsonValue?;
+}
+
+/// An open connection's place in its application: its socket ID and its subscriptions. Laravel for Rust's
+/// `app::Session`; `close` does what dropping one does there.
+struct ReverbSession {
+    id: String;
+    sender: WebSocketSender;
+    channels: Vector<ReverbMembership>;
+}
+
+impl ReverbSession {
+    /// Queues `frame` for this connection, behind the messages already waiting for it.
+    fn send(borrow this, frame: Slice<u8>) {
+        var copy = Vector<u8>.create();
+        if (copy.extend(frame).isOk()) {
+            let _ = this.sender.trySend(Outbound.Text(copy));
+        }
+    }
+
+    fn membershipAt(borrow this, name: StringView) -> usize? {
+        for (i in 0..this.channels.length) {
+            if (this.channels[i].name.view() == name) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Subscribes the connection to a channel, after checking a private or presence channel's signature.
+    fn subscribe(
+        borrow mut this,
+        app: borrow ReverbApp,
+        log: borrow ReverbLog,
+        subscription: PusherSubscription,
+    ) -> Result<void, ReverbFault> {
+        let name = subscription.channel.view();
+        var length: usize = 0;
+        for (b in name.bytes()) {
+            if ((b & 0xC0) != 0x80) {
+                length += 1;
+            }
+        }
+        if (length > REVERB_MAX_CHANNEL_NAME) {
+            this.send(subscriptionErrorFrame(name, "InvalidChannelName", "Channel name is too long")?.view());
+            return Ok();
+        }
+        let kind = reverbChannelKind(name);
+        let auth = match (borrow subscription.auth) {
+            Some(a) => Some(a.view()),
+            null => null,
+        };
+        let channelData = match (borrow subscription.channelData) {
+            Some(d) => Some(d.view()),
+            null => null,
+        };
+        if (kind != ReverbChannelKind.Public && !app.authorize(this.id.view(), name, auth, channelData)?) {
+            return Err(ReverbFault.Refused(PusherError.Unauthorized));
+        }
+        let already = this.membershipAt(name);
+        if (already.isNull() && this.channels.length >= app.settings.maxChannelsPerConnection) {
+            this.send(subscriptionErrorFrame(name, "LimitReached", "Connection is over channel quota")?.view());
+            return Ok();
+        }
+
+        // Public channels carry no authorization signature, so discard any untrusted `channel_data` instead of
+        // decoding and keeping it for each subscription.
+        var data = JsonValue.object();
+        if (kind != ReverbChannelKind.Public) {
+            match (channelData) {
+                Some(text) => {
+                    match (Json.parse(text.bytes())) {
+                        Ok(JsonValue.Object(member)) => { data = JsonValue.Object(member); }
+                        _ => { return Err(ReverbFault.Refused(PusherError.InvalidMessage)); }
+                    }
+                }
+                null => {}
+            }
+        }
+
+        // Encode what the other members receive before taking the lock.
+        let member: Vector<u8>? = if (kind == ReverbChannelKind.Presence) Some(memberAddedFrame(name, borrow data)?)
+            else null;
+        let subscriber = ReverbSubscriber.create(this.id.view(), this.sender.share(), data)?;
+        let userId: JsonValue? = match (subscriber.userId()) {
+            Some(id) => Some(id.clone()?),
+            null => null,
+        };
+        {
+            var guard = locked(borrow app.channels);
+            let channels = guard.data();
+            let at = match (reverbChannelAt(channels, name)) {
+                Some(i) => i,
+                null => {
+                    channels.push(ReverbChannel.create(name)?)?;
+                    channels.length - 1
+                },
+            };
+            let channel = borrow mut channels[at];
+            let joins = channel.subscribe(subscriber)?;
+            let succeeded = channel.subscriptionData()?;
+            this.send(subscriptionSucceededFrame(name, succeeded.view())?.view());
+            match (channel.replay()?) {
+                Some(replay) => { this.send(replay.view()); }
+                null => {}
+            }
+            if (joins) {
+                match (member) {
+                    Some(frame) => { let _ = channel.broadcast(frame.view(), Some(this.id.view())); }
+                    null => {}
+                }
+            }
+        }
+
+        if (this.channels.length == 0) {
+            let _ = app.subscribed.fetchAdd(1);
+        }
+        match (already) {
+            Some(i) => { this.channels[i].userId = userId; }
+            null => { this.channels.push(ReverbMembership { name: subscription.channel.clone()?, userId: userId })?; }
+        }
+        if (log.isOn()) {
+            let socket = this.id.view();
+            log.record(String.format($"Connection `{socket}` subscribed to `{name}`."), false);
+        }
+        return Ok();
+    }
+
+    /// Unsubscribes the connection from the channel `name`, if it's subscribed.
+    fn unsubscribe(
+        borrow mut this,
+        app: borrow ReverbApp,
+        log: borrow ReverbLog,
+        name: StringView,
+    ) -> Result<void, AllocError> {
+        let at = this.membershipAt(name) ?? { return Ok(); };
+        let membership = this.channels.remove(at);
+        app.leave(this.id.view(), membership.name.view())?;
+        if (this.channels.length == 0) {
+            let _ = app.subscribed.fetchSub(1);
+        }
+        if (log.isOn()) {
+            let socket = this.id.view();
+            log.record(String.format($"Connection `{socket}` unsubscribed from `{name}`."), false);
+        }
+        return Ok();
+    }
+
+    /// Relays a client event, such as a whisper, to the channel's other subscribers.
+    fn whisper(
+        borrow this,
+        app: borrow ReverbApp,
+        log: borrow ReverbLog,
+        event: PusherClientEvent,
+    ) -> Result<void, ReverbFault> {
+        let name = event.channel.view();
+        let membership = this.membershipAt(name);
+        var message = event.message;
+        let frame = match (app.settings.clientEvents) {
+            ReverbClientEvents.None => { return Err(ReverbFault.Refused(PusherError.ClientEventsDisabled)); },
+            ReverbClientEvents.All => {
+                let text = compactJson(borrow JsonValue.Object(message))?;
+                copiedBytes(text.view().bytes())?
+            },
+            ReverbClientEvents.Members => {
+                let at = membership ?? { return Err(ReverbFault.Refused(PusherError.NotAMember)); };
+                // Rebuild the event so a member can't claim another member's user ID.
+                var rebuilt = JsonObject.create();
+                let _ = rebuilt.insert("event", JsonValue.String(event.event.clone()?))?;
+                let _ = rebuilt.insert("channel", JsonValue.String(event.channel.clone()?))?;
+                let _ = rebuilt.insert("data", message.remove("data") ?? JsonValue.Null)?;
+                match (borrow this.channels[at].userId) {
+                    Some(id) => { let _ = rebuilt.insert("user_id", id.clone()?)?; }
+                    null => {}
+                }
+                let text = compactJson(borrow JsonValue.Object(rebuilt))?;
+                copiedBytes(text.view().bytes())?
+            },
+        };
+
+        var recipients: usize = 0;
+        {
+            var guard = locked(borrow app.channels);
+            let channels = guard.data();
+            let at = reverbChannelAt(channels, name) ?? { return Ok(); };
+            if (channels[at].isEmpty()) {
+                return Ok();
+            }
+            channels[at].remember(frame.view())?;
+            recipients = channels[at].broadcast(frame.view(), Some(this.id.view()));
+        }
+        if (log.isOn()) {
+            let socket = this.id.view();
+            let e = event.event.view();
+            let count = reverbConnections(recipients)?;
+            let c = count.view();
+            log.record(String.format($"Connection `{socket}` sent `{e}` on `{name}` to {c}."), false);
+        }
+        return Ok();
+    }
+
+    /// Unsubscribes the connection from every channel and lets go of its place: what the connection's end does.
+    fn close(borrow mut this, app: borrow ReverbApp, log: borrow ReverbLog) {
+        if (this.channels.length > 0) {
+            let _ = app.subscribed.fetchSub(1);
+        }
+        while (this.channels.length > 0) {
+            let membership = this.channels.remove(this.channels.length - 1);
+            let _ = app.leave(this.id.view(), membership.name.view());
+        }
+        let _ = app.connections.fetchSub(1);
+        if (log.isOn()) {
+            let socket = this.id.view();
+            log.record(String.format($"Connection `{socket}` closed."), false);
+        }
+    }
+}
+
+fn copiedBytes(bytes: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var copy = Vector<u8>.create();
+    copy.extend(bytes)?;
+    return Ok(copy);
+}
+
+/// Whether `a` sorts before `b`, byte by byte.
+fn bytesBefore(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let shorter = if (a.length < b.length) a.length else b.length;
+    for (i in 0..shorter) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+    }
+    return a.length < b.length;
+}

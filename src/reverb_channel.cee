@@ -1,0 +1,428 @@
+// A Reverb channel and its subscribers: who is subscribed, the members of a presence channel, and the event a cache
+// channel replays. Laravel for Rust's `reverb::channel`. Each subscriber keeps its connection's sender, so a message
+// for the channel is queued for every subscriber at once; the connection's task writes it.
+import json;
+import web_ws.WebSocketSender;
+import web_ws.Outbound;
+
+/// Who may subscribe to a channel, decided by its name's prefix. Laravel for Rust's `channel::Kind`.
+enum ReverbChannelKind {
+    /// Anyone.
+    Public,
+    /// Connections the application authorized, for a channel whose name starts with `private`.
+    Private,
+    /// Connections the application authorized as a member, for a channel whose name starts with `presence`.
+    /// Subscribers learn who else is subscribed.
+    Presence,
+}
+
+/// The kind of the channel named `name`.
+fn reverbChannelKind(name: StringView) -> ReverbChannelKind {
+    if (name.startsWith("private")) {
+        return ReverbChannelKind.Private;
+    }
+    if (name.startsWith("presence")) {
+        return ReverbChannelKind.Presence;
+    }
+    return ReverbChannelKind.Public;
+}
+
+/// Whether a channel replays its latest event to new subscribers.
+enum ReverbCache {
+    /// The channel doesn't replay events.
+    Off,
+    /// The channel replays events, but hasn't had one yet.
+    Empty,
+    /// The latest event, which new subscribers receive.
+    Event(Vector<u8>),
+}
+
+/// A connection's subscription to a channel.
+struct ReverbSubscriber {
+    /// The connection's socket ID.
+    socket: String;
+    sender: WebSocketSender;
+    /// The subscription's `channel_data`, always an object: for a presence channel, the member's `user_id` and
+    /// `user_info`.
+    data: JsonValue;
+    /// The `user_id` in `data`, as `reverbUserKey` compares it.
+    user: String?;
+}
+
+impl ReverbSubscriber {
+    /// The subscription of the connection `socket`, which `sender` writes to, with `data`, an object.
+    fn create(socket: StringView, sender: WebSocketSender, data: JsonValue) -> Result<ReverbSubscriber, AllocError> {
+        var subscriber = ReverbSubscriber { socket: String.from(socket)?, sender: sender, data: data, user: null };
+        let key = match (subscriber.userId()) {
+            Some(id) => Some(reverbUserKey(id)?),
+            null => null,
+        };
+        subscriber.user = key;
+        return Ok(subscriber);
+    }
+
+    /// The member's `user_id`, unless it's missing, `null`, an array, or an object.
+    fn userId(borrow this) -> borrow(this) JsonValue? {
+        let id = this.data.get("user_id") ?? { return null; };
+        return match (id) {
+            JsonValue.Null => null,
+            JsonValue.Array(_) => null,
+            JsonValue.Object(_) => null,
+            _ => Some(id),
+        };
+    }
+
+    /// Queues `frame` for the subscriber's connection. A connection whose queue is full isn't reading, and the
+    /// message is dropped.
+    fn send(borrow this, frame: Slice<u8>) -> bool {
+        var copy = Vector<u8>.create();
+        if (copy.extend(frame).isErr()) {
+            return false;
+        }
+        return this.sender.trySend(Outbound.Text(copy));
+    }
+}
+
+/// Compares user IDs by their text, so the number `1` and the string `"1"` name the same user.
+fn reverbUserKey(id: borrow JsonValue) -> Result<String, AllocError> {
+    match (id) {
+        JsonValue.String(text) => { return text.clone(); }
+        _ => { return compactJson(id); }
+    }
+}
+
+/// A presence channel's member: their user ID's key, and their connections in the order they subscribed. Their first
+/// connection stands for them.
+struct ReverbMember {
+    user: String;
+    sockets: Vector<String>;
+}
+
+/// What leaving a channel did.
+enum ReverbLeave {
+    /// The connection wasn't subscribed.
+    NotSubscribed,
+    /// The connection left, and no member left with it.
+    Left,
+    /// A presence member's last connection left: the member's user ID.
+    MemberLeft(JsonValue),
+}
+
+/// A channel with subscribers. Laravel for Rust's `channel::Channel`.
+struct ReverbChannel {
+    name: String;
+    kind: ReverbChannelKind;
+    cache: ReverbCache;
+    /// The subscribers, in the order they subscribed.
+    subscribers: Vector<ReverbSubscriber>;
+    /// A presence channel's members, in the order they joined.
+    members: Vector<ReverbMember>;
+    /// How many of a presence channel's subscribers have no user ID.
+    anonymous: usize;
+}
+
+impl ReverbChannel {
+    /// The channel named `name`, with no subscribers. A name starting with `cache`, `private-cache-` or
+    /// `presence-cache-` makes a cache channel.
+    fn create(name: StringView) -> Result<ReverbChannel, AllocError> {
+        var kind = reverbChannelKind(name);
+        var cached = false;
+        if (name.startsWith("private-cache-")) {
+            kind = ReverbChannelKind.Private;
+            cached = true;
+        } else if (name.startsWith("presence-cache-")) {
+            kind = ReverbChannelKind.Presence;
+            cached = true;
+        } else if (name.startsWith("cache")) {
+            kind = ReverbChannelKind.Public;
+            cached = true;
+        }
+        return Ok(ReverbChannel {
+            name: String.from(name)?,
+            kind: kind,
+            cache: if (cached) ReverbCache.Empty else ReverbCache.Off,
+            subscribers: Vector<ReverbSubscriber>.create(),
+            members: Vector<ReverbMember>.create(),
+            anonymous: 0,
+        });
+    }
+
+    fn isEmpty(borrow this) -> bool => this.subscribers.length == 0;
+
+    fn subscriberAt(borrow this, socket: StringView) -> usize? {
+        for (i in 0..this.subscribers.length) {
+            if (this.subscribers[i].socket.view() == socket) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn memberAt(borrow this, user: StringView) -> usize? {
+        for (i in 0..this.members.length) {
+            if (this.members[i].user.view() == user) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Adds a subscription, replacing one its connection already has. Returns whether the subscriber joins a
+    /// presence channel as a new member, which the other members are told.
+    fn subscribe(borrow mut this, subscriber: ReverbSubscriber) -> Result<bool, AllocError> {
+        let _ = this.unsubscribe(subscriber.socket.view())?;
+        var joins = false;
+        if (this.kind == ReverbChannelKind.Presence) {
+            match (borrow subscriber.user) {
+                Some(user) => {
+                    match (this.memberAt(user.view())) {
+                        Some(at) => { this.members[at].sockets.push(subscriber.socket.clone()?)?; }
+                        null => {
+                            var sockets = Vector<String>.create();
+                            sockets.push(subscriber.socket.clone()?)?;
+                            this.members.push(ReverbMember { user: user.clone()?, sockets: sockets })?;
+                            joins = true;
+                        }
+                    }
+                }
+                null => {
+                    this.anonymous += 1;
+                    joins = true;
+                }
+            }
+        }
+        this.subscribers.push(subscriber)?;
+        return Ok(joins);
+    }
+
+    /// Removes the subscription of the connection `socket`.
+    fn unsubscribe(borrow mut this, socket: StringView) -> Result<ReverbLeave, AllocError> {
+        let at = this.subscriberAt(socket) ?? { return Ok(ReverbLeave.NotSubscribed); };
+        let subscriber = this.subscribers.remove(at);
+        if (this.kind != ReverbChannelKind.Presence) {
+            return Ok(ReverbLeave.Left);
+        }
+        let user = match (borrow subscriber.user) {
+            Some(u) => u,
+            null => {
+                this.anonymous -= 1;
+                return Ok(ReverbLeave.Left);
+            },
+        };
+        let member = this.memberAt(user.view()) ?? { return Ok(ReverbLeave.Left); };
+        let sockets = borrow mut this.members[member].sockets;
+        var i: usize = 0;
+        while (i < sockets.length) {
+            if (sockets[i].view() == socket) {
+                let _ = sockets.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if (sockets.length > 0) {
+            return Ok(ReverbLeave.Left);
+        }
+        let _ = this.members.remove(member);
+        return match (subscriber.userId()) {
+            Some(id) => Ok(ReverbLeave.MemberLeft(id.clone()?)),
+            null => Ok(ReverbLeave.Left),
+        };
+    }
+
+    /// Queues `frame` for each subscriber other than the connection `except`, and returns how many it reached.
+    fn broadcast(borrow this, frame: Slice<u8>, except: StringView?) -> usize {
+        var reached: usize = 0;
+        for (i in 0..this.subscribers.length) {
+            let subscriber = borrow this.subscribers[i];
+            match (except) {
+                Some(socket) => {
+                    if (subscriber.socket.view() == socket) {
+                        continue;
+                    }
+                }
+                null => {}
+            }
+            let _ = subscriber.send(frame);
+            reached += 1;
+        }
+        return reached;
+    }
+
+    /// Asks each connection subscribed as `user` to close.
+    fn closeUser(borrow this, user: StringView) {
+        for (i in 0..this.subscribers.length) {
+            match (borrow this.subscribers[i].user) {
+                Some(u) => {
+                    if (u.view() == user) {
+                        let _ = this.subscribers[i].sender.trySend(Outbound.Close(1000));
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+
+    /// Each member's subscription by their first connection, in the order they joined.
+    fn memberSubscriber(borrow this, member: usize) -> borrow(this) ReverbSubscriber? {
+        let socket = this.members[member].sockets[0].view();
+        let at = this.subscriberAt(socket) ?? { return null; };
+        return Some(borrow this.subscribers[at]);
+    }
+
+    fn userCount(borrow this) -> usize => this.members.length;
+
+    /// The members' user IDs, in the order they joined.
+    fn userIds(borrow this) -> Result<Vector<JsonValue>, AllocError> {
+        var ids = Vector<JsonValue>.create();
+        for (m in 0..this.members.length) {
+            let subscriber = this.memberSubscriber(m) ?? { continue; };
+            match (subscriber.userId()) {
+                Some(id) => { ids.push(id.clone()?)?; }
+                null => {}
+            }
+        }
+        return Ok(ids);
+    }
+
+    /// The `data` of `pusher_internal:subscription_succeeded`, as JSON: the members of a presence channel,
+    /// `{"presence":{"count","ids","hash"}}`, or an empty object for other channels. A subscriber without a user ID
+    /// makes the member list unknowable, so it's empty.
+    fn subscriptionData(borrow this) -> Result<String, AllocError> {
+        if (this.kind != ReverbChannelKind.Presence) {
+            return String.from("{}");
+        }
+        let listed = if (this.anonymous > 0) 0 else this.members.length;
+        var w = JsonWriter.compact();
+        w.beginObject().mapErr(frameMemory)?;
+        w.key("presence").mapErr(frameMemory)?;
+        w.beginObject().mapErr(frameMemory)?;
+        w.key("count").mapErr(frameMemory)?;
+        w.u64(listed as u64).mapErr(frameMemory)?;
+        w.key("ids").mapErr(frameMemory)?;
+        w.beginArray().mapErr(frameMemory)?;
+        for (m in 0..listed) {
+            let subscriber = this.memberSubscriber(m) ?? { continue; };
+            match (subscriber.userId()) {
+                Some(id) => { w.json(id).mapErr(frameMemory)?; }
+                null => {}
+            }
+        }
+        w.endArray().mapErr(frameMemory)?;
+        w.key("hash").mapErr(frameMemory)?;
+        w.beginObject().mapErr(frameMemory)?;
+        for (m in 0..listed) {
+            let subscriber = this.memberSubscriber(m) ?? { continue; };
+            w.key(this.members[m].user.view()).mapErr(frameMemory)?;
+            match (subscriber.data.get("user_info")) {
+                Some(JsonValue.Null) => {
+                    w.beginObject().mapErr(frameMemory)?;
+                    w.endObject().mapErr(frameMemory)?;
+                }
+                Some(info) => { w.json(info).mapErr(frameMemory)?; }
+                null => {
+                    w.beginObject().mapErr(frameMemory)?;
+                    w.endObject().mapErr(frameMemory)?;
+                }
+            }
+        }
+        w.endObject().mapErr(frameMemory)?;
+        w.endObject().mapErr(frameMemory)?;
+        w.endObject().mapErr(frameMemory)?;
+        let bytes = w.finish().mapErr(frameMemory)?;
+        return String.from(frameText(bytes.view()));
+    }
+
+    /// Remembers `frame` for later subscribers, if this is a cache channel.
+    fn remember(borrow mut this, frame: Slice<u8>) -> Result<void, AllocError> {
+        match (borrow this.cache) {
+            ReverbCache.Off => { return Ok(); }
+            _ => {}
+        }
+        var copy = Vector<u8>.create();
+        copy.extend(frame)?;
+        this.cache = ReverbCache.Event(copy);
+        return Ok();
+    }
+
+    /// What a cache channel sends a new subscriber: its latest event, or a `pusher:cache_miss`. Null for other
+    /// channels.
+    fn replay(borrow this) -> Result<Vector<u8>?, AllocError> {
+        match (borrow this.cache) {
+            ReverbCache.Off => { return Ok(null); }
+            ReverbCache.Empty => { return Ok(Some(cacheMissFrame(this.name.view())?)); }
+            ReverbCache.Event(frame) => {
+                var copy = Vector<u8>.create();
+                copy.extend(frame.view())?;
+                return Ok(Some(copy));
+            }
+        }
+    }
+
+    /// The channel's details that `info` asks for, from `occupied`, `user_count`, `subscription_count` and `cache`.
+    fn info(borrow this, info: borrow ReverbInfo) -> Result<JsonObject, AllocError> {
+        var details = JsonObject.create();
+        if (info.wants("occupied")) {
+            let _ = details.insert("occupied", JsonValue.Bool(this.subscribers.length > 0))?;
+        }
+        if (info.wants("user_count") && this.kind == ReverbChannelKind.Presence) {
+            let _ = details.insert("user_count", JsonValue.fromU64(this.userCount() as u64))?;
+        }
+        if (info.wants("subscription_count") && this.kind != ReverbChannelKind.Presence) {
+            let _ = details.insert("subscription_count", JsonValue.fromU64(this.subscribers.length as u64))?;
+        }
+        if (info.wants("cache")) {
+            match (borrow this.cache) {
+                ReverbCache.Event(frame) => {
+                    match (Json.parse(frame.view())) {
+                        Ok(event) => { let _ = details.insert("cache", event)?; }
+                        Err(_) => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(details);
+    }
+}
+
+/// The comma-separated attributes an HTTP API request asks about channels, such as
+/// `user_count,subscription_count`. Laravel for Rust's `channel::Info`.
+struct ReverbInfo {
+    attributes: Vector<String>;
+}
+
+impl ReverbInfo {
+    /// The attributes `text` lists.
+    fn parse(text: StringView) -> Result<ReverbInfo, AllocError> {
+        var attributes = Vector<String>.create();
+        for (part in text.split(",")) {
+            attributes.push(String.from(part.trim())?)?;
+        }
+        return Ok(ReverbInfo { attributes: attributes });
+    }
+
+    /// The same attributes and `attribute`.
+    fn with(this, attribute: StringView) -> Result<ReverbInfo, AllocError> {
+        var more = this;
+        more.attributes.push(String.from(attribute)?)?;
+        return Ok(more);
+    }
+
+    fn wants(borrow this, attribute: StringView) -> bool {
+        for (i in 0..this.attributes.length) {
+            if (this.attributes[i].view() == attribute) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// The details of a channel that has no subscribers, and so doesn't exist.
+fn vacantReverbInfo(info: borrow ReverbInfo) -> Result<JsonObject, AllocError> {
+    var details = JsonObject.create();
+    if (info.wants("occupied")) {
+        let _ = details.insert("occupied", JsonValue.Bool(false))?;
+    }
+    return Ok(details);
+}

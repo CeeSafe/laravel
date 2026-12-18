@@ -1,0 +1,959 @@
+// The Reverb server: browsers connect to `/app/{key}` over WebSockets and speak the Pusher protocol, and applications
+// publish events through the signed HTTP API under `/apps/{id}`, as they do with any Reverb server. Laravel for
+// Rust's `reverb` module, its `connection` and `api`. The server keeps its connections and channels in memory, in
+// one process. Each WebSocket is CeeSafe.Web's `web_ws` session; the connections of the server are an
+// `httpserver_ws` hub, which closes them all when the server stops.
+import web_core;
+import web_transport;
+import web_http;
+import json;
+import httpserver.App;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import httpserver_ws.Hub;
+import web_ws.accept;
+import web_ws.RawLink;
+import web_ws.WebSocket;
+import web_ws.WebSocketOptions;
+import web_ws.Received;
+import web_ws.MessageKind;
+import web_ws.Outbound;
+
+/// The largest message accepted from a connection whose application key is unknown, which only waits to be told so.
+const REVERB_UNKNOWN_APP_MESSAGE_SIZE: usize = 1024;
+
+/// How many messages may wait for a connection. A connection whose queue is full isn't reading, and what doesn't
+/// fit is dropped.
+const REVERB_QUEUE_LENGTH: usize = 1024;
+
+/// How long connections may take to close once the server stops, in milliseconds.
+const REVERB_CLOSE_TIMEOUT_MS: u64 = 5000;
+
+/// How far a request's `auth_timestamp` may be from the server's clock, in seconds.
+const REVERB_SIGNATURE_TOLERANCE: i64 = 600;
+
+/// What every request and connection of a Reverb server shares. Laravel for Rust's `Shared`.
+struct ReverbShared {
+    apps: Vector<ReverbApp>;
+    /// The open WebSocket connections, which the server closes when it stops.
+    hub: Hub;
+    log: ReverbLog;
+    /// Whether the server speaks TLS, for the WebSocket handshake's origin check.
+    secure: bool;
+    /// The path every route starts with, such as `/reverb`; empty for none.
+    prefix: String;
+}
+
+impl ReverbShared {
+    /// The state of a server for `settings`' applications under `path`, reporting to `log`.
+    fn create(
+        settings: borrow ReverbConfig,
+        path: StringView,
+        log: ReverbLog,
+        secure: bool,
+    ) -> Result<ReverbShared, AllocError> {
+        var apps = Vector<ReverbApp>.create();
+        for (i in 0..settings.apps.length) {
+            apps.push(ReverbApp.create(settings.apps[i].copy()?)?)?;
+        }
+        return Ok(ReverbShared {
+            apps: apps,
+            hub: Hub.create()?,
+            log: log,
+            secure: secure,
+            prefix: reverbPrefix(path)?,
+        });
+    }
+
+    fn appByKey(borrow this, key: StringView) -> borrow(this) ReverbApp? {
+        for (i in 0..this.apps.length) {
+            if (this.apps[i].settings.key.view() == key) {
+                return Some(borrow this.apps[i]);
+            }
+        }
+        return null;
+    }
+
+    fn appById(borrow this, id: StringView) -> borrow(this) ReverbApp? {
+        for (i in 0..this.apps.length) {
+            if (this.apps[i].settings.id.view() == id) {
+                return Some(borrow this.apps[i]);
+            }
+        }
+        return null;
+    }
+}
+
+/// `path` as a route prefix: `/reverb` for `reverb/`, empty for `/` or nothing.
+fn reverbPrefix(path: StringView) -> Result<String, AllocError> {
+    var trimmed = path;
+    while (trimmed.startsWith("/")) {
+        trimmed = trimmed[1..];
+    }
+    while (trimmed.endsWith("/")) {
+        trimmed = trimmed[0..trimmed.length - 1];
+    }
+    if (trimmed.length == 0) {
+        return Ok(String.create());
+    }
+    return String.format($"/{trimmed}");
+}
+
+/// The application state of the server's HTTP application.
+struct ReverbState {
+    shared: Arc<ReverbShared>;
+}
+
+/// A connection's messages in the current rate limit window. Laravel for Rust's `connection::Window`.
+struct ReverbWindow {
+    limit: ReverbRateLimit;
+    /// When the window started, in milliseconds on `Timer.now()`'s clock.
+    started: u64;
+    attempts: u32;
+}
+
+impl ReverbWindow {
+    fn create(limit: ReverbRateLimit, now: u64) -> ReverbWindow =>
+        ReverbWindow { limit: limit, started: now, attempts: 0 };
+
+    /// Whether a message at `now` fits in the window, which starts again once its decay has passed.
+    fn allows(borrow mut this, now: u64) -> bool {
+        let decay = saturatingTruncate<u64>(this.limit.decay.inMilliseconds());
+        if (now >= this.started + decay) {
+            this.started = now;
+            this.attempts = 0;
+        }
+        if (this.attempts >= this.limit.maxAttempts) {
+            return false;
+        }
+        this.attempts += 1;
+        return true;
+    }
+}
+
+/// Whether a connection from `origin` may connect: `*` in an allowed origin matches any run of characters in the
+/// origin's host, and `*` alone allows every origin, even none. Laravel for Rust's `connection::allows`.
+fn reverbOriginAllowed(allowed: borrow Vector<String>, origin: StringView?) -> Result<bool, AllocError> {
+    for (i in 0..allowed.length) {
+        if (allowed[i].view() == "*") {
+            return Ok(true);
+        }
+    }
+    let given = origin ?? { return Ok(false); };
+    let host = reverbOriginHost(given)? ?? { return Ok(false); };
+    for (i in 0..allowed.length) {
+        if (reverbPatternMatches(allowed[i].view().bytes(), host.view().bytes())) {
+            return Ok(true);
+        }
+    }
+    return Ok(false);
+}
+
+/// The host of an origin such as `https://app.example.com:5173`, in lowercase; null when it has none.
+fn reverbOriginHost(origin: StringView) -> Result<String?, AllocError> {
+    let parts = origin.splitOnce("://") ?? { return Ok(null); };
+    let bytes = parts.right.bytes();
+    var end: usize = 0;
+    while (end < bytes.length && bytes[end] != '/' && bytes[end] != '?' && bytes[end] != '#') {
+        end += 1;
+    }
+    var authority = bytes[0..end];
+    for (i in 0..authority.length) {
+        if (authority[i] == '@') {
+            authority = authority[i + 1..];
+            break;
+        }
+    }
+    var host = authority;
+    if (authority.length > 0 && authority[0] == '[') {
+        var close: usize = 0;
+        while (close < authority.length && authority[close] != ']') {
+            close += 1;
+        }
+        if (close == authority.length) {
+            return Ok(null);
+        }
+        host = authority[0..close + 1];
+    } else {
+        for (i in 0..authority.length) {
+            if (authority[i] == ':') {
+                host = authority[0..i];
+                break;
+            }
+        }
+    }
+    if (host.length == 0) {
+        return Ok(null);
+    }
+    var lower = Vector<u8>.create();
+    for (b in host) {
+        lower.push(if (b >= 'A' && b <= 'Z') b + 32 else b)?;
+    }
+    let text = StringView.fromUtf8(lower.view()) ?? { return Ok(null); };
+    return Ok(Some(String.from(text)?));
+}
+
+/// Whether `value` matches `pattern`, where `*` matches any run of bytes.
+fn reverbPatternMatches(pattern: Slice<u8>, value: Slice<u8>) -> bool {
+    var star: usize? = null;
+    for (i in 0..pattern.length) {
+        if (pattern[i] == '*') {
+            star = Some(i);
+            break;
+        }
+    }
+    let at = star ?? { return pattern == value; };
+    let prefix = pattern[0..at];
+    if (value.length < prefix.length || value[0..prefix.length] != prefix) {
+        return false;
+    }
+    let rest = pattern[at + 1..];
+    let remaining = value[prefix.length..];
+    for (start in 0..remaining.length + 1) {
+        if (reverbPatternMatches(rest, remaining[start..])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `GET /app/{key}`: upgrades the request to a WebSocket for the application with that key, and serves the
+/// connection until it closes. Laravel for Rust's `connection::upgrade`.
+struct ReverbConnect {}
+
+impl Handler<ReverbState> for ReverbConnect {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<ReverbState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let shared = ctx.state().shared.get();
+        var key = Vector<u8>.create();
+        let _ = ctx.paramDecoded("key", mut key);
+        let app = shared.appByKey(frameText(key.view()));
+        let origin: StringView? = match (request.headers().get(HeaderName.Origin)) {
+            Some(bytes) => StringView.fromUtf8(bytes),
+            null => null,
+        };
+
+        var options = WebSocketOptions.defaults();
+        let size = match (app) {
+            Some(a) => a.settings.maxMessageSize,
+            null => REVERB_UNKNOWN_APP_MESSAGE_SIZE,
+        };
+        options.maxFrameBytes = size as u64;
+        options.maxMessageBytes = size as u64;
+        options.queueLength = REVERB_QUEUE_LENGTH;
+        options.closeTimeoutMs = REVERB_CLOSE_TIMEOUT_MS;
+        // A connection silent for the ping interval is pinged, and one that stays silent as long again is closed.
+        options.pingIntervalMs = match (app) {
+            Some(a) => checkedTruncate<u64>(a.settings.pingInterval.inMilliseconds()) ?? 0,
+            null => 0,
+        };
+        options.pongTimeoutMs = options.pingIntervalMs;
+        // The application's own origins decide, after the upgrade, so the handshake lets the request's through.
+        match (request.headers().get(HeaderName.Origin)) {
+            Some(bytes) => {
+                var copy = Vector<u8>.create();
+                copy.extend(bytes).mapErr(reverbInternal)?;
+                options.allowedOrigins.push(copy).mapErr(reverbInternal)?;
+            }
+            null => {}
+        }
+
+        var ws = match (await accept(exchange, request, options, shared.secure)?) {
+            Some(w) => w,
+            null => { return Ok(); }, // refused: the response is sent
+        };
+        let application = match (app) {
+            Some(a) => a,
+            null => { return await refuseReverb(mut ws, PusherError.UnknownApplication); },
+        };
+        if (!reverbOriginAllowed(borrow application.settings.allowedOrigins, origin).mapErr(reverbInternal)?) {
+            return await refuseReverb(mut ws, PusherError.OriginNotAllowed);
+        }
+        var session = match (application.open(ws.sender(), borrow shared.log)) {
+            Ok(s) => s,
+            Err(ReverbFault.Refused(error)) => { return await refuseReverb(mut ws, error); },
+            Err(ReverbFault.OutOfMemory(_)) => { return Err(HandlerError.Internal); },
+        };
+        let member = shared.hub.join(ws.sender());
+        let outcome = await serveReverbConnection(mut ws, application, borrow shared.log, mut session);
+        session.close(application, borrow shared.log);
+        return outcome;
+    }
+}
+
+fn reverbInternal(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+/// Tells the browser why the server won't serve it, then closes the connection.
+async fn refuseReverb<L: RawLink>(ws: borrow mut WebSocket<L>, error: PusherError) -> Result<void, HandlerError> {
+    let frame = error.frame().mapErr(reverbInternal)?;
+    await ws.send(MessageKind.Text, frame.view())?;
+    await ws.close(1000)?;
+    var message = Vector<u8>.create();
+    loop {
+        match (await ws.receive(mut message)?) {
+            Received.Closed(_) => { return Ok(); }
+            Received.Message(_) => {}
+        }
+    }
+}
+
+/// Serves an admitted connection until it closes: each message the browser sends is handled as it arrives, and the
+/// session's task writes what the server queued for it meanwhile.
+async fn serveReverbConnection<L: RawLink>(
+    ws: borrow mut WebSocket<L>,
+    app: borrow ReverbApp,
+    log: borrow ReverbLog,
+    session: borrow mut ReverbSession,
+) -> Result<void, HandlerError> {
+    var rate: ReverbWindow? = match (app.settings.rateLimit) {
+        Some(limit) => Some(ReverbWindow.create(limit, Timer.now())),
+        null => null,
+    };
+    var closing = false;
+    var message = Vector<u8>.create();
+    loop {
+        match (await ws.receive(mut message)?) {
+            Received.Closed(_) => { return Ok(); }
+            Received.Message(_) => {}
+        }
+        if (closing) {
+            continue;
+        }
+        match (borrow mut rate) {
+            Some(window) => {
+                if (!window.allows(Timer.now())) {
+                    session.send(PusherError.RateLimited.frame().mapErr(reverbInternal)?.view());
+                    if (window.limit.terminate) {
+                        // Close after what's queued, such as the error that explains it.
+                        let _ = session.sender.trySend(Outbound.Close(1000));
+                        closing = true;
+                    }
+                    continue;
+                }
+            }
+            null => {}
+        }
+        match (handleReverbMessage(session, app, log, message.view())) {
+            Ok() => {}
+            Err(ReverbFault.Refused(error)) => {
+                if (log.isOn()) {
+                    let socket = session.id.view();
+                    let code = error.code();
+                    let text = error.message();
+                    log.record(String.format($"Connection `{socket}` received error {code}: {text}"), true);
+                }
+                session.send(error.frame().mapErr(reverbInternal)?.view());
+            }
+            Err(ReverbFault.OutOfMemory(_)) => { return Err(HandlerError.Internal); }
+        }
+    }
+}
+
+/// Handles one message from the browser. Laravel for Rust's `Connection::handle`.
+fn handleReverbMessage(
+    session: borrow mut ReverbSession,
+    app: borrow ReverbApp,
+    log: borrow ReverbLog,
+    text: Slice<u8>,
+) -> Result<void, ReverbFault> {
+    let message = parsePusherMessage(text)?;
+    match (message) {
+        PusherMessage.Ping => { session.send(pongFrame()?.view()); }
+        PusherMessage.Pong => {}
+        PusherMessage.Ignored => {}
+        PusherMessage.ConnectionEstablished => {
+            let timeout = saturatingTruncate<u64>(app.settings.activityTimeout.inMilliseconds() / 1000);
+            session.send(connectionEstablishedFrame(session.id.view(), timeout)?.view());
+        }
+        PusherMessage.Subscribe(subscription) => { session.subscribe(app, log, subscription)?; }
+        PusherMessage.Unsubscribe(channel) => { session.unsubscribe(app, log, channel.view())?; }
+        PusherMessage.ClientEvent(event) => { session.whisper(app, log, event)?; }
+    }
+    return Ok();
+}
+
+/// The HTTP API's endpoints, each under `/apps/{app}`.
+enum ReverbEndpoint {
+    /// `POST /apps/{app}/events`: publishes an event to one or more channels.
+    Events,
+    /// `POST /apps/{app}/batch_events`: publishes several events, each to one channel.
+    BatchEvents,
+    /// `GET /apps/{app}/connections`: how many connections are subscribed to a channel.
+    Connections,
+    /// `GET /apps/{app}/channels`: the channels with subscribers.
+    Channels,
+    /// `GET /apps/{app}/channels/{channel}`: one channel's details.
+    Channel,
+    /// `GET /apps/{app}/channels/{channel}/users`: the user IDs subscribed to a presence channel.
+    ChannelUsers,
+    /// `POST /apps/{app}/users/{user}/terminate_connections`: closes every connection of a presence member.
+    TerminateUser,
+}
+
+/// A request to the HTTP API, once its signature matched. Laravel for Rust's `api::Signed`.
+struct ReverbSigned<region r> {
+    app: borrow(r) ReverbApp;
+    log: borrow(r) ReverbLog;
+    /// The query, decoded.
+    query: JsonObject;
+    body: Vector<u8>;
+}
+
+impl<region r> ReverbSigned<r> {
+    /// The query value `name`, decoded; empty when there is none.
+    fn queryText(borrow this, name: StringView) -> StringView {
+        let value = this.query.get(name) ?? { return ""; };
+        return value.asStr() ?? "";
+    }
+}
+
+/// The HTTP API: each request carries a signature made with the application's secret. Laravel for Rust's `api`.
+struct ReverbApi {
+    endpoint: ReverbEndpoint;
+}
+
+impl Handler<ReverbState> for ReverbApi {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<ReverbState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let shared = ctx.state().shared.get();
+        var id = Vector<u8>.create();
+        let _ = ctx.paramDecoded("app", mut id);
+        let appId = frameText(id.view());
+        let app = match (shared.appById(appId)) {
+            Some(a) => a,
+            null => {
+                let message = String.format($"No matching application for ID [{appId}].").mapErr(reverbInternal)?;
+                return await Reply.text(exchange, reverbStatus(404)?, message.view());
+            },
+        };
+        let body = await reverbRequestBody(request, exchange)?;
+        let queryText = request.query() ?? "";
+        let query = formFields(queryText.bytes()).mapErr(reverbInternal)?;
+        var path = request.path();
+        if (path.startsWith(shared.prefix.view())) {
+            path = path[shared.prefix.length..];
+        }
+        let now = Clock.now().seconds;
+        let signed = verifyReverbSignature(
+            app.settings.secret.view(),
+            frameText(request.methodToken()),
+            path,
+            borrow query,
+            body.view(),
+            now,
+        ).mapErr(reverbInternal)?;
+        if (!signed) {
+            return await Reply.text(exchange, reverbStatus(401)?, "Authentication signature invalid.");
+        }
+        let signedRequest = ReverbSigned { app: app, log: borrow shared.log, query: query, body: body };
+        var parameter = Vector<u8>.create();
+        let answer = match (this.endpoint) {
+            ReverbEndpoint.Events => reverbEvents(borrow signedRequest),
+            ReverbEndpoint.BatchEvents => reverbBatchEvents(borrow signedRequest),
+            ReverbEndpoint.Connections => reverbConnectionsAnswer(borrow signedRequest),
+            ReverbEndpoint.Channels => reverbChannels(borrow signedRequest),
+            ReverbEndpoint.Channel => {
+                let _ = ctx.paramDecoded("channel", mut parameter);
+                reverbChannel(borrow signedRequest, frameText(parameter.view()))
+            },
+            ReverbEndpoint.ChannelUsers => {
+                let _ = ctx.paramDecoded("channel", mut parameter);
+                reverbChannelUsers(borrow signedRequest, frameText(parameter.view()))
+            },
+            ReverbEndpoint.TerminateUser => {
+                let _ = ctx.paramDecoded("user", mut parameter);
+                signedRequest.app.terminateUser(frameText(parameter.view()));
+                reverbAnswer(200, JsonValue.object())
+            },
+        };
+        let reply = answer.mapErr(reverbInternal)?;
+        let status = reverbStatus(reply.status)?;
+        if (reply.plain) {
+            return await Reply.text(exchange, status, frameText(reply.body.view()));
+        }
+        return await Reply.json(exchange, status, reply.body.view());
+    }
+}
+
+/// `GET /up`: answers as long as the server runs.
+struct ReverbHealth {}
+
+impl Handler<ReverbState> for ReverbHealth {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<ReverbState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> => await Reply.json(exchange, reverbStatus(200)?, "{\"health\":\"OK\"}".bytes());
+}
+
+fn reverbStatus(code: u16) -> Result<StatusCode, HandlerError> => match (StatusCode.of(code)) {
+    Some(s) => Ok(s),
+    null => Err(HandlerError.Internal),
+};
+
+/// The request's body: none without a `content-length` or `transfer-encoding`, else all of it. The server's limits
+/// refuse a body over `REVERB_MAX_REQUEST_SIZE` with a `413` before the handler reads it.
+async fn reverbRequestBody(request: borrow Request, exchange: borrow mut Exchange) -> Result<Vector<u8>, HandlerError> {
+    let headers = request.headers();
+    let declared = match (headers.getNamed("content-length")) {
+        Some(text) => Ascii.parseDecimal(trim(text)),
+        null => null,
+    };
+    if (declared.isNull() && headers.getNamed("transfer-encoding").isNull()) {
+        return Ok(Vector<u8>.create());
+    }
+    if (declared == Some(0u64)) {
+        return Ok(Vector<u8>.create());
+    }
+    return await readBody(request, exchange);
+}
+
+/// An answer of the HTTP API: its status and its body, JSON unless `plain`.
+struct ReverbReply {
+    status: u16;
+    plain: bool;
+    body: Vector<u8>;
+}
+
+fn reverbAnswer(status: u16, body: JsonValue) -> Result<ReverbReply, AllocError> {
+    let text = compactJson(borrow body)?;
+    return Ok(ReverbReply { status: status, plain: false, body: copiedBytes(text.view().bytes())? });
+}
+
+fn reverbPlain(status: u16, message: StringView) -> Result<ReverbReply, AllocError> =>
+    Ok(ReverbReply { status: status, plain: true, body: copiedBytes(message.bytes())? });
+
+/// Whether the request's `auth_signature` signs its method, path and query, with the body's MD5 standing in for the
+/// body, and its `auth_timestamp` is within ten minutes of `now`. Laravel for Rust's `api::verify`.
+fn verifyReverbSignature(
+    secret: StringView,
+    method: StringView,
+    path: StringView,
+    query: borrow JsonObject,
+    body: Slice<u8>,
+    now: i64,
+) -> Result<bool, AllocError> {
+    var keys = Vector<String>.create();
+    var values = Vector<String>.create();
+    for (i in 0..query.length()) {
+        let key = query.keyAt(i);
+        if (key == "auth_signature" || key == "body_md5" || key == "appId" || key == "appKey" || key == "channelName") {
+            continue;
+        }
+        let value = query.valueAt(i).asStr() ?? "";
+        var at = keys.length;
+        while (at > 0 && bytesBefore(key.bytes(), keys[at - 1].view().bytes())) {
+            at -= 1;
+        }
+        keys.insert(at, String.from(key)?)?;
+        values.insert(at, String.from(value)?)?;
+    }
+    if (body.length > 0) {
+        let digest = Md5.of(body);
+        let md5 = hex(digest[..])?;
+        var at = keys.length;
+        while (at > 0 && bytesBefore("body_md5".bytes(), keys[at - 1].view().bytes())) {
+            at -= 1;
+        }
+        keys.insert(at, String.from("body_md5")?)?;
+        values.insert(at, md5)?;
+    }
+    var signed = String.from(method)?;
+    signed.append("\n")?;
+    signed.append(path)?;
+    signed.append("\n")?;
+    for (i in 0..keys.length) {
+        if (i > 0) {
+            signed.append("&")?;
+        }
+        signed.append(keys[i].view())?;
+        signed.append("=")?;
+        signed.append(values[i].view())?;
+    }
+    let expected = signedWith(secret.bytes(), signed.view().bytes())?;
+    let given = match (query.get("auth_signature")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    let stamp = match (query.get("auth_timestamp")) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    let recent = match (stamp.parseInt<i64>()) {
+        Some(t) => (now - t <= REVERB_SIGNATURE_TOLERANCE) && (t - now <= REVERB_SIGNATURE_TOLERANCE),
+        null => false,
+    };
+    return Ok(ConstantTime.equal(expected.view().bytes(), given.bytes()) && recent);
+}
+
+/// Validation errors for an event's fields, in the shape and wording of a `422` response from Laravel's validator.
+/// Laravel for Rust's `api::Errors`.
+struct ReverbErrors {
+    fields: JsonObject;
+}
+
+impl ReverbErrors {
+    fn create() -> ReverbErrors => ReverbErrors { fields: JsonObject.create() };
+
+    fn add(borrow mut this, field: StringView, message: Result<String, AllocError>) -> Result<void, AllocError> {
+        let text = message?;
+        match (this.fields.getMut(field)) {
+            Some(list) => {
+                list.push(JsonValue.String(text))?;
+                return Ok();
+            }
+            null => {}
+        }
+        var list = JsonValue.array();
+        list.push(JsonValue.String(text))?;
+        let _ = this.fields.insert(field, list)?;
+        return Ok();
+    }
+
+    fn requireString(
+        borrow mut this,
+        body: borrow JsonObject,
+        key: StringView,
+        field: StringView,
+    ) -> Result<void, AllocError> {
+        let shown = reverbLabel(field)?;
+        let label = shown.view();
+        match (body.get(key)) {
+            Some(JsonValue.String(value)) => {
+                if (value.length > 0) {
+                    return Ok();
+                }
+                return this.add(field, String.format($"The {label} field is required."));
+            }
+            null => { return this.add(field, String.format($"The {label} field is required.")); }
+            Some(JsonValue.Null) => { return this.add(field, String.format($"The {label} field is required.")); }
+            Some(_) => { return this.add(field, String.format($"The {label} field must be a string.")); }
+        }
+    }
+
+    fn optionalString(
+        borrow mut this,
+        body: borrow JsonObject,
+        key: StringView,
+        field: StringView,
+    ) -> Result<void, AllocError> {
+        match (body.get(key)) {
+            Some(JsonValue.String(_)) => { return Ok(); }
+            null => { return Ok(); }
+            Some(_) => {
+                let shown = reverbLabel(field)?;
+                let label = shown.view();
+                return this.add(field, String.format($"The {label} field must be a string."));
+            }
+        }
+    }
+
+    /// The event's `channels` list, or its single `channel`.
+    fn channels(borrow mut this, body: borrow JsonObject) -> Result<Vector<String>, AllocError> {
+        var names = Vector<String>.create();
+        match (body.get("channels")) {
+            Some(JsonValue.Array(channels)) => {
+                for (index in 0..channels.length) {
+                    match (channels[index].asStr()) {
+                        Some(name) => { names.push(String.from(name)?)?; }
+                        null => {
+                            let field = String.format($"channels.{index}")?;
+                            this.add(field.view(), String.format($"The channels.{index} field must be a string."))?;
+                        }
+                    }
+                }
+                return Ok(names);
+            }
+            Some(_) => {
+                this.add("channels", String.from("The channels field must be an array."))?;
+                return Ok(names);
+            }
+            null => {}
+        }
+        match (body.get("channel")) {
+            Some(JsonValue.String(channel)) => { names.push(channel.clone()?)?; }
+            Some(_) => { this.add("channel", String.from("The channel field must be a string."))?; }
+            null => {
+                this.add("channels", String.from("The channels field is required when channel is not present."))?;
+                this.add("channel", String.from("The channel field is required when channels is not present."))?;
+            }
+        }
+        return Ok(names);
+    }
+
+    fn isEmpty(borrow this) -> bool => this.fields.isEmpty();
+}
+
+/// A field's name as a validation message says it, with spaces for underscores.
+fn reverbLabel(field: StringView) -> Result<String, AllocError> {
+    var label = String.create();
+    for (part in field.split("_")) {
+        if (label.length > 0 || field.startsWith("_")) {
+            label.append(" ")?;
+        }
+        label.append(part)?;
+    }
+    return Ok(label);
+}
+
+/// The body as a JSON object, or null when it isn't one.
+fn reverbJsonBody(body: Slice<u8>) -> JsonObject? {
+    match (Json.parse(body)) {
+        Ok(JsonValue.Object(o)) => { return Some(o); }
+        _ => { return null; }
+    }
+}
+
+fn reverbNotAnObject() -> Result<ReverbReply, AllocError> =>
+    reverbPlain(400, "The request body must be a JSON object.");
+
+/// `POST /apps/{app}/events`. Laravel for Rust's `api::events`.
+fn reverbEvents(signed: borrow ReverbSigned) -> Result<ReverbReply, AllocError> {
+    let body = reverbJsonBody(signed.body.view()) ?? { return reverbNotAnObject(); };
+    var errors = ReverbErrors.create();
+    errors.requireString(borrow body, "name", "name")?;
+    errors.requireString(borrow body, "data", "data")?;
+    let channels = errors.channels(borrow body)?;
+    errors.optionalString(borrow body, "socket_id", "socket_id")?;
+    errors.optionalString(borrow body, "info", "info")?;
+    if (!errors.isEmpty()) {
+        return reverbAnswer(422, JsonValue.Object(errors.fields));
+    }
+    let name = body.get("name") ?? { return reverbNotAnObject(); };
+    let data = body.get("data") ?? { return reverbNotAnObject(); };
+    let except = match (body.get("socket_id")) {
+        Some(s) => s.asStr(),
+        null => null,
+    };
+    signed.app.publish(signed.log, name.asStr() ?? "", data.asStr() ?? "", channels.view(), except)?;
+    match (body.get("info")) {
+        Some(JsonValue.String(info)) => {
+            let attributes = ReverbInfo.parse(info.view())?;
+            var answer = JsonObject.create();
+            let _ = answer.insert(
+                "channels",
+                JsonValue.Object(signed.app.channelsInfo(channels.view(), borrow attributes)?),
+            )?;
+            return reverbAnswer(200, JsonValue.Object(answer));
+        }
+        _ => { return reverbAnswer(200, JsonValue.object()); }
+    }
+}
+
+/// `POST /apps/{app}/batch_events`. Laravel for Rust's `api::batch_events`.
+fn reverbBatchEvents(signed: borrow ReverbSigned) -> Result<ReverbReply, AllocError> {
+    let body = reverbJsonBody(signed.body.view()) ?? { return reverbNotAnObject(); };
+    var errors = ReverbErrors.create();
+    let empty = Vector<JsonValue>.create();
+    let batch = match (body.get("batch")) {
+        Some(JsonValue.Array(items)) => items,
+        Some(_) => {
+            errors.add("batch", String.from("The batch field must be an array."))?;
+            borrow empty
+        },
+        null => {
+            errors.add("batch", String.from("The batch field is required."))?;
+            borrow empty
+        },
+    };
+    let none = JsonObject.create();
+    for (index in 0..batch.length) {
+        let item = batch[index].asObject() ?? borrow none;
+        let names = String.format($"batch.{index}.name")?;
+        errors.requireString(item, "name", names.view())?;
+        let datas = String.format($"batch.{index}.data")?;
+        errors.requireString(item, "data", datas.view())?;
+        let channel = String.format($"batch.{index}.channel")?;
+        match (item.get("channel")) {
+            Some(JsonValue.String(_)) => {}
+            null => {
+                errors.add(
+                    channel.view(),
+                    String.format($"The batch.{index}.channel field is required when channels is not present."),
+                )?;
+            }
+            Some(JsonValue.Null) => {
+                errors.add(
+                    channel.view(),
+                    String.format($"The batch.{index}.channel field is required when channels is not present."),
+                )?;
+            }
+            Some(_) => {
+                errors.add(channel.view(), String.format($"The batch.{index}.channel field must be a string."))?;
+            }
+        }
+        let socket = String.format($"batch.{index}.socket_id")?;
+        errors.optionalString(item, "socket_id", socket.view())?;
+        let info = String.format($"batch.{index}.info")?;
+        errors.optionalString(item, "info", info.view())?;
+    }
+    if (!errors.isEmpty()) {
+        return reverbAnswer(422, JsonValue.Object(errors.fields));
+    }
+
+    var results = Vector<JsonValue>.create();
+    var anyInfo = false;
+    for (index in 0..batch.length) {
+        let item = batch[index].asObject() ?? borrow none;
+        let channel = match (item.get("channel")) {
+            Some(c) => c.asStr() ?? "",
+            null => "",
+        };
+        var names = Vector<String>.create();
+        names.push(String.from(channel)?)?;
+        let name = match (item.get("name")) {
+            Some(n) => n.asStr() ?? "",
+            null => "",
+        };
+        let data = match (item.get("data")) {
+            Some(d) => d.asStr() ?? "",
+            null => "",
+        };
+        let except = match (item.get("socket_id")) {
+            Some(s) => s.asStr(),
+            null => null,
+        };
+        signed.app.publish(signed.log, name, data, names.view(), except)?;
+        match (item.get("info")) {
+            Some(JsonValue.String(info)) => {
+                anyInfo = true;
+                let attributes = ReverbInfo.parse(info.view())?;
+                results.push(JsonValue.Object(signed.app.channelInfo(channel, borrow attributes)?))?;
+            }
+            _ => { results.push(JsonValue.object())?; }
+        }
+    }
+    var answer = JsonObject.create();
+    if (anyInfo) {
+        let _ = answer.insert("batch", JsonValue.Array(results))?;
+    } else {
+        let _ = answer.insert("batch", JsonValue.object())?;
+    }
+    return reverbAnswer(200, JsonValue.Object(answer));
+}
+
+/// `GET /apps/{app}/channels`, optionally only those whose names start with `filter_by_prefix`.
+fn reverbChannels(signed: borrow ReverbSigned) -> Result<ReverbReply, AllocError> {
+    let info = ReverbInfo.parse(signed.queryText("info"))?;
+    let channels = signed.app.channelsWith(signed.queryText("filter_by_prefix"), borrow info)?;
+    var answer = JsonObject.create();
+    let _ = answer.insert("channels", JsonValue.Object(channels))?;
+    return reverbAnswer(200, JsonValue.Object(answer));
+}
+
+/// `GET /apps/{app}/channels/{channel}`.
+fn reverbChannel(signed: borrow ReverbSigned, channel: StringView) -> Result<ReverbReply, AllocError> {
+    let info = ReverbInfo.parse(signed.queryText("info"))?.with("occupied")?;
+    return reverbAnswer(200, JsonValue.Object(signed.app.channelInfo(channel, borrow info)?));
+}
+
+/// `GET /apps/{app}/channels/{channel}/users`.
+fn reverbChannelUsers(signed: borrow ReverbSigned, channel: StringView) -> Result<ReverbReply, AllocError> {
+    match (signed.app.users(channel)?) {
+        ReverbUsers.Found(found) => {
+            var ids = found;
+            var users = Vector<JsonValue>.create();
+            while (ids.length > 0) {
+                var user = JsonObject.create();
+                let _ = user.insert("id", ids.remove(0))?;
+                users.push(JsonValue.Object(user))?;
+            }
+            var answer = JsonObject.create();
+            let _ = answer.insert("users", JsonValue.Array(users))?;
+            return reverbAnswer(200, JsonValue.Object(answer));
+        }
+        ReverbUsers.NotFound => { return reverbAnswer(404, JsonValue.object()); }
+        ReverbUsers.NotPresence => { return reverbAnswer(400, JsonValue.object()); }
+    }
+}
+
+/// `GET /apps/{app}/connections`.
+fn reverbConnectionsAnswer(signed: borrow ReverbSigned) -> Result<ReverbReply, AllocError> {
+    var answer = JsonObject.create();
+    let _ = answer.insert("connections", JsonValue.fromU64(signed.app.subscribedConnections()))?;
+    return reverbAnswer(200, JsonValue.Object(answer));
+}
+
+/// The server's HTTP application: the WebSocket route, the API and `/up`, under the configured path, with request
+/// bodies limited to `maxRequestSize` bytes. Laravel for Rust's `router`.
+fn reverbRoutes(shared: Arc<ReverbShared>, maxRequestSize: usize) -> Result<App<ReverbState>, RouteError> {
+    var limits = Limits.defaults();
+    limits.maxBodyBytes = maxRequestSize as u64;
+    let prefix = shared.get().prefix.clone().mapErr((e) => RouteError.OutOfMemory)?;
+    var server = App<ReverbState>.create(ReverbState { shared: shared }, limits)?;
+    let group = if (prefix.length == 0) 0u32 else server.group(prefix.view())?;
+    server.routeIn(group, Method.Get, "/app/{key}", reverbHandler(ReverbConnect {})?)?;
+    server.routeIn(group, Method.Post, "/apps/{app}/events", reverbApi(ReverbEndpoint.Events)?)?;
+    server.routeIn(group, Method.Post, "/apps/{app}/batch_events", reverbApi(ReverbEndpoint.BatchEvents)?)?;
+    server.routeIn(group, Method.Get, "/apps/{app}/connections", reverbApi(ReverbEndpoint.Connections)?)?;
+    server.routeIn(group, Method.Get, "/apps/{app}/channels", reverbApi(ReverbEndpoint.Channels)?)?;
+    server.routeIn(group, Method.Get, "/apps/{app}/channels/{channel}", reverbApi(ReverbEndpoint.Channel)?)?;
+    server.routeIn(group, Method.Get, "/apps/{app}/channels/{channel}/users", reverbApi(ReverbEndpoint.ChannelUsers)?)?;
+    server.routeIn(
+        group,
+        Method.Post,
+        "/apps/{app}/users/{user}/terminate_connections",
+        reverbApi(ReverbEndpoint.TerminateUser)?,
+    )?;
+    server.routeIn(group, Method.Get, "/up", reverbHandler(ReverbHealth {})?)?;
+    return Ok(server);
+}
+
+fn reverbHandler<H: Handler<ReverbState> + Send + Share>(
+    handler: H,
+) -> Result<Box<dyn Handler<ReverbState> + Send + Share>, RouteError> {
+    let boxed: Box<dyn Handler<ReverbState> + Send + Share> = match (Box.create(handler)) {
+        Ok(b) => b,
+        Err(_) => { return Err(RouteError.OutOfMemory); },
+    };
+    return Ok(boxed);
+}
+
+fn reverbApi(endpoint: ReverbEndpoint) -> Result<Box<dyn Handler<ReverbState> + Send + Share>, RouteError> =>
+    reverbHandler(ReverbApi { endpoint: endpoint });
+
+/// Serves `shared`'s applications on `listener` through `acceptor` until `drain` starts, then closes every
+/// connection, giving each up to five seconds to say goodbye. Laravel for Rust's `serve`.
+async fn serveReverb(
+    shared: Arc<ReverbShared>,
+    maxRequestSize: usize,
+    listener: borrow Listener,
+    acceptor: Box<dyn Acceptor + Send + Share>,
+    drain: borrow Drain,
+) -> Result<void, NetError> {
+    let closing = shared.clone();
+    let app = match (reverbRoutes(shared, maxRequestSize)) {
+        Ok(a) => a,
+        Err(_) => { return Err(NetError.OutOfMemory); },
+    };
+    var limits = ConnectionLimits.defaults();
+    limits.graceMs = REVERB_CLOSE_TIMEOUT_MS;
+    return await Async.scope(NetError.OutOfMemory, (s) => {
+        s.spawn(async move () => {
+            let served = await app.run(listener, acceptor, limits, drain);
+            // The server can also stop by itself, so let the other task go.
+            drain.start();
+            return match (served) {
+                Ok(_) => Ok(),
+                Err(e) => Err(e),
+            };
+        });
+        s.spawn(async () => {
+            await drain.wait()?;
+            // Upgraded connections outlive the HTTP server's drain, so ask each to close.
+            let _ = closing.get().hub.closeAll(1001);
+            return Ok();
+        });
+    });
+}
