@@ -13,8 +13,9 @@ drivers, the worker and the failed-job commands), mail and notifications, and br
 `log` and `discard` connections, the fake, and channel authorization). Phase 6: the Reverb server, `reverb:start`,
 which serves the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` connection publishes to,
 and feature flags (Laravel Pennant's counterpart), and then the drivers: Redis (`laravel::redis`, with the `redis`
-cache store, session driver and queue driver) and MySQL and MariaDB for the database layer. The plan for the rest is in
-the porting plan doc.
+cache store, session driver and queue driver), MySQL and MariaDB for the database layer, and the AWS drivers through
+CeeSafe/AwsClient: file storage (`local` and `s3` disks, with Laravel Cloud's buckets), the `sqs` queue driver and the
+`ses` mailer. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -197,7 +198,12 @@ the porting plan doc.
     sends one and returns its ID (a UUIDv7), `app.dispatchJob(job)` with the defaults, and `Queue.dispatchSync` runs
     one now. `sync` runs a job at once and returns its failure after running its `failed` hook; `database` keeps it
     in the skeleton's `jobs` table; `redis` keeps each queue in a list, two sorted sets and two hashes under the
-    queue's hash tag, changed only by Laravel for Rust's Lua scripts; in the `testing` environment every job goes to the default connection. An
+    queue's hash tag, changed only by Laravel for Rust's Lua scripts; `sqs` (`SQS_PREFIX`, `SQS_QUEUE`, `SQS_SUFFIX`,
+    `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL_SQS`, the AWS keys, and `SQS_OVERFLOW_ENABLED` with `SQS_OVERFLOW_STORE`)
+    keeps each job in a message wrapped in Laravel for Rust's envelope: its attempt is the message's receive count, a
+    release hides it, a delay over SQS's 15 minutes goes in hops, a FIFO queue (`.fifo`) keeps each message group in
+    order, and a payload over 1 MiB goes into a cache store when overflow is on; in the `testing` environment every job
+    goes to the default connection. An
     attempt can `release(delay)`, `delete()` or `fail(error)`, and a job refused by the rate limiter
     (`JobError.tooManyAttempts`) is released until the limit allows it. `queue:work [connection] [--queue=high,low]
     [--sleep=3] [--max-jobs=] [--max-time=] [--stop-when-empty]` takes jobs in queue order, runs each under its
@@ -227,10 +233,30 @@ the porting plan doc.
     email. Addresses are checked, and domains beyond ASCII sent in their Punycode form; attachments over 25 MiB in all,
     or whose files are missing, fail the send. `resend` posts to Resend's API over HTTPS with the email's ID as its
     idempotency key and reports Resend's message when it refuses one (for good for a 4xx but 408, 409 and 429);
+    `ses` (`AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL_SESV2`, the AWS keys and `SES_CONFIGURATION_SET`) sends the email
+    as raw MIME through SES v2's `SendEmail`, so attachments, inline images and headers arrive, with its tags as SES
+    message tags;
     `failover` tries its mailers in order; `log` writes the text body to the standard error. `app.fakeMail()` records
     sent and queued email instead, with `sent<M>()`, `queued<M>()` (with each one's connection, queue and delay),
     `sentMailables` and `queuedMailables`, and Laravel for Rust's assertions and messages (`assertSent`, `assertSentTo`,
     `assertSentWhere`, `assertSentTimes`, the same four for queued email, `assertNotSent` and `assertNothingSent`).
+  - File storage, Laravel for Rust's `storage`: the `filesystems` section of the configuration (`FILESYSTEM_DISK`, the
+    `s3` disk's `AWS_BUCKET`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_URL`, `AWS_ENDPOINT`,
+    `AWS_USE_PATH_STYLE_ENDPOINT` and keys, and Laravel Cloud's buckets from `LARAVEL_CLOUD_DISK_CONFIG` as S3 disks),
+    with Laravel for Rust's disks: `local` (`storage/app/private`, served signed under `/storage/private/local`),
+    `public` (`storage/app/public`, served under `/storage`) and `s3`, and more with `config.filesystems.addDisk(name,
+    DiskKind.Local(..))` or `DiskKind.S3(..)`. `app.disk("s3")?` or `ctx.state().defaultDisk()?` gives a `Disk`, with
+    `put`, `get` (at most 8 MiB, or `getWithLimit`), `getText`, `json<T>`, `exists`, `missing`, `metadata`, `size`,
+    `lastModified`, `mimeType`, `delete`, `copy`, `moveTo`, `copyToDisk`, `moveToDisk`, `files`, `allFiles`,
+    `directories`, `allDirectories`, `makeDirectory`, `directoryExists`, `deleteDirectory`, `path`, `url` and
+    `temporaryUrl(path, span)`. Paths are normalized, and one that leaves the disk is refused. A local disk writes
+    through a temporary file that it renames into place, readable by everyone on a public disk and by the application
+    alone on a private one, and doesn't follow symbolic links. An S3 disk writes over 8 MiB in parts, lists through
+    continuation tokens and keeps directories as markers, and its temporary URLs are presigned for up to 7 days.
+    A local disk's temporary URL is signed with `APP_KEY` (or a previous key) and served at its mount, with ranges,
+    as are public files. `disk.download(path)` and `disk.response(path)` give a `FileResponse` (`named`,
+    `withContentType`, `send(request, exchange)`). `app.fakeStorage("s3")` puts a disk in a temporary directory while
+    it lives, with `assertExists`, `assertMissing` and `assertContents`.
   - Notifications: a notifiable implements `Notifiable` (`mailAddress()`, and `route(channel)` for a package
     channel), and a notification `Notification<N>`, whose `channels(notifiable, selected)` chooses `mail` and package
     channels for each notifiable, `mail(notifiable)` builds its email (`NotificationMail.of(mailable)`) and
@@ -406,8 +432,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `remember` and a lock's `get` take a callback that isn't async (CEESAFE_GAPS.md). The `database` store prunes during
   a write, not in a background task, and doesn't join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
-- The queue has no `sqs` driver (there is no SQS client): the connection is configured, and refuses to dispatch saying
-  so. There are no batches, chains, unique or debounced jobs, job middleware, `max_errors`,
+- The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
+  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, chains, unique or debounced jobs, job middleware, `max_errors`,
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
   A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
@@ -415,8 +441,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   hold lapses. The worker writes its failures to the standard error where Laravel for Rust's would log and report
   them, and failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
   a copy read back from its JSON.
-- Mail has no `ses` driver (there is no AWS client to sign its requests): the mailer is configured, and refuses each
-  send saying so. There is no SMTP driver, as in Laravel for Rust. There is no built-in layout or components
+- The `ses` mailer signs with the AWS keys alone, as the `sqs` driver does, and can't send an attachment given by
+  URL, as it takes the contents. There is no SMTP driver, as in Laravel for Rust. There is no built-in layout or components
   (`laravel::mail.message`, the logo from `MAIL_LOGO_URL`), as the template step has no `{% extends %}`, `{% import %}`
   or `{% if %}`, and a view's text body is rendered by the same step, escaping off. Mailables are written by hand
   (no `#[derive(Mailable)]` or `#[mail(subject = ..)]`), as is their data's JSON. Attachments come from paths, bytes
@@ -424,6 +450,15 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   there are no background tasks (CEESAFE_GAPS.md), and queued mail isn't held until a transaction commits. A custom
   driver is one registered instance, not a factory per mailer, and reads its mailer's settings as JSON. The `resend`
   mailer opens a client for each send. A domain beyond ASCII is encoded without IDNA's mapping (CEESAFE_GAPS.md).
+- File storage has no uploads (`put_file`, `UploadedFile`), as `RequestInput` keeps a multipart form's fields but not
+  its files (httpserver's `Upload` could read them as they arrive), and no temporary upload URLs or PUTs at a mount. Reads and writes hold the whole file in memory, with no streams, and a
+  copy or move between disks reads and writes it. S3 disks have no profile, SSO or role credentials, and make a client
+  for each operation. Signed URLs are checked against `APP_URL`, not the request's
+  origin. A download's file name falls back to `_` for each character beyond ASCII, where Laravel for Rust
+  transliterates. There are no `If-Range` or `ETag` checks, and other methods at a mount get httpserver's answer, not
+  a `405`. A Laravel Cloud bucket without a URL gets its endpoint's path-style one. A fake's temporary directory is
+  removed when it drops, which does I/O, so a test that fakes a disk is a sync test that runs its async part with
+  `Async.run` (CEESAFE_GAPS.md). There is no `storage:link`, as in Laravel for Rust.
 - Notifications have no `slack` or `sms` (Telnyx) channels yet, and no database channel (Laravel for Rust has none).
   A notification names its channels in `channels`, which has no default, as there are no associated types or
   macros (`#[notification]`, `#[via]`), and a package channel's route and message are JSON rather than types of its

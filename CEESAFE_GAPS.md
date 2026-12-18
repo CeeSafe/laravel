@@ -27,10 +27,14 @@ those fixes is used here yet, and this package still builds with 0.95.102. To be
 | CeeSafe/CeeSafeLibs `claude/laravel-new-libs` | new packages: pool, inflect, jinja, mime, smtp, args, fake, sigv4, idna, url, validate, time, tzdata |
 
 Not settled anywhere yet: macros (by design), blanket impls and variadic generics, operator overloading (by design),
-type aliases (ADR 0386), Inertia's server-side rendering, and the AWS clients, whose repositories don't exist yet.
+type aliases (ADR 0386) and Inertia's server-side rendering.
 
 Status 2026-12-18: the Redis and MySQL clients exist now, CeeSafe/RedisClient (864eace) and CeeSafe/MySqlClient
 (e1f5e8d), and this package uses both. What they lack is in their sections below.
+
+Status 2026-12-18, later: the AWS clients exist now too, CeeSafe/AwsClient (799ebad), with S3, SQS and SES v2 and
+SigV4 signing, and this package uses it for file storage on S3, the `sqs` queue driver and the `ses` mailer. What it
+lacks is in its section below.
 
 Kinds: **blocker** (a Laravel feature can't be ported until it's fixed), **workaround** (ported another way, worse
 than it should be), **papercut** (small friction), **docs** (the repo says something that isn't so).
@@ -103,6 +107,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | No associated types, so an interface's related types are type parameters (`Feature<S>`, `RichFeature<S, V>`), and a parameter isn't inferred through an argument that is lent into an optional: with `fn activeNamed<S>(name: StringView, scope: (borrow S)?)`, `activeNamed("new_api", borrow member)` is N0265. It is inferred when another argument names it (`active(NewApi {}, borrow member)` infers `S` from `NewApi`'s one `impl Flag<S>`). | papercut | `user.features().active(new_api)`, with `Feature::Scope` and `Feature::Value`; `AnyFlag` methods that take the user. | The flag goes in as a value (`NewApi {}`) beside the scope; methods by name and `all` take the scope's type, `activeNamed<Member>(..)`. |
 | A list of type parameters can't span lines: `fn f<\n    A,\n    B,\n>(` and `impl<\n    ...\n> I for T` are N0100, and `ceesafec fmt` doesn't wrap one, so a header with three or four bounded parameters is one long line. | papercut | `fakeRichFeatureUsing<S, V, F>` and the `RequireFeature` handler's `impl`. | One line, past the width. |
 | A route's handler that calls a handler it holds as `Box<dyn Handler<AppState>>` is refused (N0343: `WEB_REQUEST.scope` "calls itself with that closure"), as the boxed handler could be a `WebRoute` (above, for the same cause). | workaround | `RequireFeature::new(flag).otherwise(handler)`, which answers with another handler. | `FeatureRoute<S, F, H, O>` holds the other handler unboxed, as a type parameter that `otherwise` changes. |
+| A value whose `drop` does file I/O can't go out of scope in an async fn (N0295), as the drop runs there like any blocking call. There is no async drop and no way to hand a drop to `Async.blocking`. | workaround | `Storage::fake("s3")`, whose temporary directory is removed when the fake drops, in an async test. | `FakeDisk` removes its directory in its drop, so a test that fakes a disk is a plain `@test fn` that runs its async part with `Async.run`. |
 
 ## httpserver (CeeSafe/httpserver)
 
@@ -188,6 +193,17 @@ Checked against e1f5e8d.
 | MariaDB's `client_ed25519` and `parsec` authentication plugins aren't supported (ceetls signs Ed25519 only from a 32-byte seed). | blocker | Connecting as a MariaDB account that uses them. | Not worked around: such a connection fails. Accounts need `mysql_native_password` or `caching_sha2_password`. |
 | A column's binary flag is set for numbers, dates and aggregates as well as for binary strings (the server sends the `binary` character set for all of them), and the client hands it on as `isBinary`. | papercut | Reading `sum(...)` (a DECIMAL) as text and a `varbinary` as bytes. | `db.cee` reads a column as bytes only when its type is a string, BLOB or geometry type and the flag is set. |
 
+## AwsClient (CeeSafe/AwsClient)
+
+Checked against 799ebad.
+
+| Gap | Kind | Laravel needs it for | Here |
+|---|---|---|---|
+| `AwsConfig.fromEnvironment` and `fromFiles` read the process's environment (`AWS_REGION`, `AWS_ENDPOINT_URL_*`, `AWS_PROFILE`) and the shared config and credentials files themselves, with no way to give them another source of settings. An application's `.env`, or a test's settings, can't take their place, and a test can't keep the machine's own keys out. | workaround | The `s3` disk, the `sqs` connection and the `ses` mailer, which Laravel for Rust configures from `.env` through the AWS SDK's loader. | `awsConfigFor` (`src/aws.cee`) builds each configuration with `AwsConfig.create` from the application's `Env`: the region (else `us-east-1`), `AWS_ENDPOINT_URL_SQS`, `AWS_ENDPOINT_URL_SESV2` or the disk's endpoint, and the keys in `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Without keys a driver fails before it connects. Profiles aren't read. |
+| No credentials from EC2's instance metadata, ECS's container endpoint, web identity tokens (EKS), SSO, `credential_process` or profiles that assume a role; the repo says so. | blocker | Running on AWS with a role instead of keys, as the AWS SDK's default chain allows. | Not worked around: the drivers need keys in the environment. |
+| A client belongs to the thread that made it, and `TlsConfig` (ceetls_web) can't be copied, so a driver that serves every thread can't keep a client or its TLS settings. `connect` reads the system's trusted certificates again for each `https` client. | workaround | Every S3, SQS and SES operation, from any worker thread. | Each operation makes its client with `connect`, which reads the certificates off the task's thread. A client per thread, or a `TlsConfig` that can be shared, would remove it. |
+| `getObject` returns the whole body (up to httpclient's 1 GiB), and `putObject` and `uploadPart` take one; there are no streamed bodies. | workaround | Laravel for Rust's `read_stream` and `write_stream`, and serving a large object without holding it. | Reads are limited to 8 MiB unless given a limit (`getWithLimit`), writes over 8 MiB go in 8 MiB parts, and a file response reads its range in one piece. |
+
 ## httpclient (CeeSafe/httpclient)
 
 Checked against a2d76ff.
@@ -205,9 +221,9 @@ Each is a blocker for the Laravel feature named.
 | **Done:** CeeSafe/MySqlClient (e1f5e8d). MySQL client | `db` with MySQL and MariaDB |
 | Database connection pool | `DB_MAX_CONNECTIONS`, read hosts and sticky writes: each `DatabaseManager.connection` opens a connection of its own, and the settings are kept but unused. MySqlClient has a pool of its own (`MySqlPool`), unused here so that the three drivers keep one model until a pool serves them all. |
 | **Done:** CeeSafe/RedisClient (864eace). Redis client | cache, queues and sessions on Redis (each Redis connection here is a `RedisPool`); broadcasting on Redis isn't ported. |
-| S3 client | `storage` on S3 |
-| SQS client | queues on SQS |
-| SES client (the AWS SDK, with SigV4 signing) | mail through SES: the `ses` mailer is configured, and refuses each send saying so. |
+| **Done:** CeeSafe/AwsClient (799ebad). S3 client | `storage` on S3 |
+| **Done:** CeeSafe/AwsClient (799ebad). SQS client | queues on SQS |
+| **Done:** CeeSafe/AwsClient (799ebad). SES client (the AWS SDK, with SigV4 signing) | mail through SES |
 | Template engine | views and mail templates, and the built-in mail layout and components (`laravel::mail.message`, `MAIL_LOGO_URL`), which need `{% extends %}`, `{% import %}` and `{% if %}`. This package has a small step for the root view (`{{ }}` holes, `~`, calls, comments); MiniJinja's statements (`{% if %}`, `{% for %}`), filters and inheritance aren't there. |
 | Server-side rendering for Inertia | `INERTIA_SSR` (needs a Node process to render React) |
 | **Done:** `regex` in CeeSafeLibs (ADR 0369). Regex | validation rules (`regex`), routing constraints |
