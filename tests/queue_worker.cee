@@ -1,0 +1,927 @@
+// `queue:work` and the failed-job commands on the `database` connection, on SQLite, against Laravel for Rust's
+// tests/queue_worker.rs. The jobs note what they ran in the application's cache, under `records`, and the listeners
+// of `JobProcessed` and `JobFailed` under `seen`. The tests that need two workers at once, `--concurrency`, unique
+// jobs, chains, middleware or a held job's heartbeat aren't ported: neither are those parts of the queue.
+import json;
+
+/// The time the tests start at: Laravel for Rust's `NOW`.
+const WORKER_NOW: i64 = 1800000000;
+
+fn workerAt(seconds: i64) -> UnixTime => UnixTime { seconds: seconds, nanoseconds: 0 };
+
+fn brokeText(what: StringView, id: u32) -> JobError {
+    match (String.format($"{what} {id} broke")) {
+        Ok(text) => { return JobError.create(text.view()); }
+        Err(_) => { return JobError.create("out of memory"); }
+    }
+}
+
+/// Fails its first `failures` attempts: three tries, with a backoff of 10 seconds, then a minute.
+struct Flaky {
+    id: u32;
+    failures: u32;
+}
+
+impl ToJson for Flaky {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.u64(this.id as u64)?;
+        w.key("failures")?;
+        w.u64(this.failures as u64)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Flaky {
+    fn fromJson(value: borrow JsonValue) -> Result<Flaky, DecodeError> =>
+        Ok(Flaky { id: Decode.field<u32>(value, "id")?, failures: Decode.field<u32>(value, "failures")? });
+}
+
+impl Job for Flaky {
+    @effects() fn name() -> StringView => "flaky";
+
+    fn options(options: borrow mut JobOptions) {
+        options.tries(3).backoff([Span.seconds(10), Span.minutes(1)][..]);
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let id = this.id;
+        let number = attempt.number();
+        await recordLine(app, String.format($"flaky {id} ran as attempt {number}"))?;
+        if (number <= this.failures) {
+            return Err(brokeText("flaky", id));
+        }
+        return Ok();
+    }
+
+    async fn failed(
+        borrow this,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let id = this.id;
+        let message = error.message();
+        return await recordLine(app, String.format($"failed hook for flaky {id}: {message}"));
+    }
+}
+
+/// Releases itself for 30 seconds, on the `polls` queue.
+struct Poll {}
+
+impl ToJson for Poll {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Poll {
+    fn fromJson(value: borrow JsonValue) -> Result<Poll, DecodeError> => Ok(Poll {});
+}
+
+impl Job for Poll {
+    @effects() fn name() -> StringView => "poll";
+
+    fn options(options: borrow mut JobOptions) {
+        options.onQueue("polls");
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let number = attempt.number();
+        await recordLine(app, String.format($"poll ran as attempt {number}"))?;
+        attempt.release(Span.seconds(30));
+        return Ok();
+    }
+}
+
+/// `Poll`, retried for an hour, whatever its tries.
+struct PollForAnHour {}
+
+impl ToJson for PollForAnHour {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for PollForAnHour {
+    fn fromJson(value: borrow JsonValue) -> Result<PollForAnHour, DecodeError> => Ok(PollForAnHour {});
+}
+
+impl Job for PollForAnHour {
+    @effects() fn name() -> StringView => "poll.hourly";
+
+    fn options(options: borrow mut JobOptions) {
+        options.onQueue("polls").retryFor(Span.hours(1));
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        attempt.release(Span.seconds(30));
+        return Ok();
+    }
+}
+
+/// Sends a newsletter once a minute at most, retried for `window`.
+async fn sendNewsletter(app: borrow AppState) -> Result<void, JobError> {
+    let allowed = (await app.rateLimiter().attempt("newsletter", Limit.perMinute(1))).mapErr(
+        (e) => JobError.create(e.message()),
+    )?;
+    match (allowed) {
+        Ok(_) => {}
+        Err(limited) => { return Err(JobError.tooManyAttempts(borrow limited)); }
+    }
+    return await recordLine(app, String.from("newsletter sent"));
+}
+
+struct SendNewsletter {}
+
+impl ToJson for SendNewsletter {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for SendNewsletter {
+    fn fromJson(value: borrow JsonValue) -> Result<SendNewsletter, DecodeError> => Ok(SendNewsletter {});
+}
+
+impl Job for SendNewsletter {
+    @effects() fn name() -> StringView => "newsletter.send";
+
+    fn options(options: borrow mut JobOptions) {
+        options.onQueue("newsletters").retryFor(Span.hours(1));
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        await sendNewsletter(app);
+}
+
+struct SendNewsletterSoon {}
+
+impl ToJson for SendNewsletterSoon {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for SendNewsletterSoon {
+    fn fromJson(value: borrow JsonValue) -> Result<SendNewsletterSoon, DecodeError> => Ok(SendNewsletterSoon {});
+}
+
+impl Job for SendNewsletterSoon {
+    @effects() fn name() -> StringView => "newsletter.soon";
+
+    fn options(options: borrow mut JobOptions) {
+        options.onQueue("newsletters").retryFor(Span.seconds(30));
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        await sendNewsletter(app);
+}
+
+/// Always fails: retried for a minute, 45 seconds apart.
+struct ChargeCard {}
+
+impl ToJson for ChargeCard {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for ChargeCard {
+    fn fromJson(value: borrow JsonValue) -> Result<ChargeCard, DecodeError> => Ok(ChargeCard {});
+}
+
+impl Job for ChargeCard {
+    @effects() fn name() -> StringView => "card.charge";
+
+    fn options(options: borrow mut JobOptions) {
+        options.retryFor(Span.minutes(1)).backoff([Span.seconds(45)][..]);
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        Err(JobError.create("the payment gateway is down"));
+}
+
+/// Notes its text.
+struct Note {
+    text: String;
+}
+
+fn noteOf(text: StringView) -> Result<Note, TestFailure> => Ok(Note { text: String.from(text).mapErr(queueMemory)? });
+
+impl ToJson for Note {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("text")?;
+        w.string(this.text.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Note {
+    fn fromJson(value: borrow JsonValue) -> Result<Note, DecodeError> =>
+        Ok(Note { text: Decode.field<String>(value, "text")? });
+}
+
+impl Job for Note {
+    @effects() fn name() -> StringView => "note";
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        await recordLine(app, String.from(this.text.view()));
+}
+
+/// Does nothing.
+struct Silent {}
+
+impl ToJson for Silent {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Silent {
+    fn fromJson(value: borrow JsonValue) -> Result<Silent, DecodeError> => Ok(Silent {});
+}
+
+impl Job for Silent {
+    @effects() fn name() -> StringView => "silent";
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> => Ok();
+}
+
+/// Sleeps for 30 seconds, with a timeout of 100 milliseconds.
+struct Slow {}
+
+impl ToJson for Slow {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Slow {
+    fn fromJson(value: borrow JsonValue) -> Result<Slow, DecodeError> => Ok(Slow {});
+}
+
+impl Job for Slow {
+    @effects() fn name() -> StringView => "slow";
+
+    fn options(options: borrow mut JobOptions) {
+        options.timeout(Span.milliseconds(100));
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let _ = await Timer.sleep(30000);
+        return Ok();
+    }
+}
+
+/// Notes each `JobProcessed` under `seen`: the job's name and how it ended, with its error.
+struct SeesProcessed {}
+
+impl EventListener<JobProcessed> for SeesProcessed {
+    async fn handle(borrow this, event: borrow JobProcessed, app: borrow AppState) -> Result<void, EventError> {
+        let name = event.job().name();
+        let label = outcomeLabel(event.outcome());
+        let line = match (event.error()) {
+            Some(error) => String.format($"{name} {label}: {error}"),
+            null => String.format($"{name} {label}"),
+        };
+        let text = line.mapErr((e) => EventError.create("out of memory"))?;
+        return (await note(app, "seen", text.view())).mapErr((e) => EventError.create(e.message()));
+    }
+}
+
+/// Notes each `JobFailed` under `seen`.
+struct SeesFailed {}
+
+impl EventListener<JobFailed> for SeesFailed {
+    async fn handle(borrow this, event: borrow JobFailed, app: borrow AppState) -> Result<void, EventError> {
+        let name = event.job().name();
+        let message = event.error().message();
+        let text = String.format($"{name} failed for good: {message}").mapErr(
+            (e) => EventError.create("out of memory"),
+        )?;
+        return (await note(app, "seen", text.view())).mapErr((e) => EventError.create(e.message()));
+    }
+}
+
+/// The skeleton's `jobs` and `failed_jobs` tables.
+struct CreateQueueTables {}
+
+impl Migration for CreateQueueTables {
+    @effects() fn name(borrow this) -> StringView => "0001_01_01_000003_create_jobs_table";
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        await Schema.create(db, "jobs", (table) => {
+            table.id();
+            table.string("queue");
+            table.longText("payload");
+            table.integer("attempts").defaultInteger(0);
+            table.timestamp("reserved_at").nullable();
+            table.timestamp("available_at");
+            table.timestamp("created_at");
+            table.index(["queue", "id"][..]);
+        })?;
+        return await Schema.create(db, "failed_jobs", (table) => {
+            table.id();
+            table.string("job_id").length(36).unique();
+            table.string("connection");
+            table.string("queue");
+            table.longText("payload");
+            table.longText("error");
+            table.timestamp("failed_at");
+            table.index(["connection", "queue", "failed_at"][..]);
+        });
+    }
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        await Schema.dropIfExists(db, "failed_jobs")?;
+        return await Schema.dropIfExists(db, "jobs");
+    }
+}
+
+/// The default cache store of a test's application.
+enum WorkerCache {
+    Memory,
+    Database,
+    Discard,
+}
+
+impl WorkerCache {
+    fn name(this) -> StringView => match (this) {
+        WorkerCache.Memory => "memory",
+        WorkerCache.Database => "database",
+        WorkerCache.Discard => "discard",
+    };
+}
+
+/// How a test's application differs from the usual one.
+struct WorkerSetup {
+    production: bool;
+    keepFailed: bool;
+    cacheStore: WorkerCache;
+
+    fn usual() -> WorkerSetup => WorkerSetup { production: false, keepFailed: true, cacheStore: WorkerCache.Memory };
+}
+
+fn discardFailed(config: borrow mut Config, keep: bool) {
+    if (!keep) {
+        config.queue.failed = FailedJobsConfig.Discard;
+    }
+}
+
+/// An application on the SQLite database at `url`, migrated, whose default queue connection is `database` and whose
+/// time is frozen at `WORKER_NOW`.
+fn workerAppWith(url: StringView, setup: WorkerSetup) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
+        env.set("QUEUE_CONNECTION", "database").isOk() && env.set("CACHE_STORE", setup.cacheStore.name()).isOk() &&
+        env.set("APP_ENV", if (setup.production) "production" else "local").isOk();
+    Check.isTrue(set, "the environment")?;
+    let keep = setup.keepFailed;
+    var app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => { discardFailed(mut config, keep); })
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withJobs((jobs) => {
+            jobs.register<Flaky>();
+            jobs.register<Poll>();
+            jobs.register<PollForAnHour>();
+            jobs.register<SendNewsletter>();
+            jobs.register<SendNewsletterSoon>();
+            jobs.register<ChargeCard>();
+            jobs.register<Note>();
+            jobs.register<Slow>();
+            jobs.register<Silent>();
+        })
+        .withEvents((events) => {
+            events.listen<JobProcessed, SeesProcessed>(SeesProcessed {});
+            events.listen<JobFailed, SeesFailed>(SeesFailed {});
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidQueue().isNull(), app.invalidQueue() ?? "")?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+fn workerApp(url: StringView) -> Result<Application, TestFailure> => workerAppWith(url, WorkerSetup.usual());
+
+/// Runs `body` with the URL of a new SQLite database, which is removed afterwards.
+fn withSqliteQueue(body: borrow fn(StringView) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = body(url.view());
+    temp.remove();
+    return result;
+}
+
+/// `queue:work --stop-when-empty` with `options`.
+fn work(app: borrow Application, options: StringView) -> Result<CommandResult, TestFailure> {
+    let line = String.format($"queue:work --stop-when-empty {options}").mapErr(queueMemory)?;
+    return Ok(app.command(line.view()));
+}
+
+fn worked(app: borrow Application, options: StringView) -> Result<CommandResult, TestFailure> {
+    let result = work(app, options)?;
+    Check.equalI64(0, result.exitCode as i64)?;
+    return Ok(result);
+}
+
+fn errorShows(result: borrow CommandResult, text: StringView) -> Result<void, TestFailure> =>
+    Check.isTrue(result.errorOutput.view().contains(text), result.errorOutput.view());
+
+/// How many times `text` is in `output`.
+fn countOf(output: StringView, text: StringView) -> i64 {
+    var count: i64 = 0;
+    var rest = output;
+    while (true) {
+        let at = rest.indexOf(text) ?? { break; };
+        count += 1;
+        rest = rest[at + text.length..];
+    }
+    return count;
+}
+
+fn succeeded(app: borrow Application, line: StringView) -> Result<CommandResult, TestFailure> {
+    let result = app.command(line);
+    Check.isTrue(result.exitCode == 0, result.errorOutput.view())?;
+    return Ok(result);
+}
+
+fn exitsWith(app: borrow Application, line: StringView, code: i64) -> Result<CommandResult, TestFailure> {
+    let result = app.command(line);
+    Check.isTrue(result.exitCode as i64 == code, result.errorOutput.view())?;
+    return Ok(result);
+}
+
+/// Each job's row: its queue, attempts, and when it is available, in seconds from `WORKER_NOW`, and whether a worker
+/// holds it. Laravel for Rust's `rows` and `row`.
+async fn queueRowsOf(app: borrow Application) -> Result<String, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let none = Vector<Value>.create();
+    let result = await db.select("SELECT queue, attempts, reserved_at, available_at FROM jobs ORDER BY id", none.view());
+    let _ = await db.close();
+    let rows = result?;
+    var text = String.create();
+    for (r in 0..rows.count()) {
+        if (r > 0) {
+            text.append(" | ").mapErr((e) => DbError.outOfMemory())?;
+        }
+        let queue = rows.at(r, 0).textView() ?? "";
+        let attempts = rows.at(r, 1).integer() ?? -1;
+        let available = UnixTime.fromValue(rows.at(r, 3))?.seconds - WORKER_NOW;
+        let held = if (rows.at(r, 2).isNull()) "" else " held";
+        let line = String.format($"{queue} {attempts} {available}{held}").mapErr((e) => DbError.outOfMemory())?;
+        text.append(line.view()).mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(text);
+}
+
+fn queueRows(app: borrow Application) -> Result<String, TestFailure> => Async.run(queueRowsOf(app)).mapErr(dbFailed);
+
+/// A row of `failed_jobs`.
+struct FailedRow {
+    jobId: String;
+    connection: String;
+    queue: String;
+    error: String;
+}
+
+async fn keptFailuresOf(app: borrow Application) -> Result<Vector<FailedRow>, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let none = Vector<Value>.create();
+    let result = await db.select("SELECT job_id, connection, queue, error FROM failed_jobs ORDER BY id", none.view());
+    let _ = await db.close();
+    let rows = result?;
+    var found = Vector<FailedRow>.create();
+    for (r in 0..rows.count()) {
+        found.push(FailedRow {
+            jobId: String.from(rows.at(r, 0).textView() ?? "").mapErr((e) => DbError.outOfMemory())?,
+            connection: String.from(rows.at(r, 1).textView() ?? "").mapErr((e) => DbError.outOfMemory())?,
+            queue: String.from(rows.at(r, 2).textView() ?? "").mapErr((e) => DbError.outOfMemory())?,
+            error: String.from(rows.at(r, 3).textView() ?? "").mapErr((e) => DbError.outOfMemory())?,
+        }).mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(found);
+}
+
+fn keptFailures(app: borrow Application) -> Result<Vector<FailedRow>, TestFailure> =>
+    Async.run(keptFailuresOf(app)).mapErr(dbFailed);
+
+async fn runStatement(app: borrow Application, sql: StringView, params: Slice<Value>) -> Result<void, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let result = await db.statement(sql, params);
+    let _ = await db.close();
+    let _ = result?;
+    return Ok();
+}
+
+fn statement(app: borrow Application, sql: StringView) -> Result<void, TestFailure> {
+    let none = Vector<Value>.create();
+    return Async.run(runStatement(app, sql, none.view())).mapErr(dbFailed);
+}
+
+/// `sql`, with the time `seconds` after the epoch for its `?`.
+fn statementAt(app: borrow Application, sql: StringView, seconds: i64) -> Result<void, TestFailure> {
+    var params = Vector<Value>.create();
+    params.push(Value.Timestamp(workerAt(seconds))).mapErr(queueMemory)?;
+    return Async.run(runStatement(app, sql, params.view())).mapErr(dbFailed);
+}
+
+fn seen(app: borrow Application) -> Result<String, TestFailure> => noted(app, "seen");
+
+/// Laravel for Rust's `worker_contract`, without the held job and the concurrent workers: retries wait out the
+/// backoff, a job out of tries fails for good and runs its failed hook, and a failed job can be listed and retried.
+fn workerContractOn(url: StringView) -> Result<void, TestFailure> {
+    var app = workerApp(url)?;
+    let first = pushedNow(app, Flaky { id: 1, failures: 2 })?;
+    let second = pushedNow(app, Flaky { id: 2, failures: 5 })?;
+
+    let result = worked(app, "")?;
+    Check.equalI64(2, countOf(result.errorOutput.view(), " retrying  "))?;
+    Check.equalText("default 1 10 | default 1 10", queueRows(app)?.view())?;
+
+    app.travelTo(workerAt(WORKER_NOW + 10));
+    let _ = worked(app, "")?;
+    Check.equalText("default 2 70 | default 2 70", queueRows(app)?.view())?;
+
+    app.travelTo(workerAt(WORKER_NOW + 70));
+    let last = worked(app, "")?;
+    errorShows(borrow last, "flaky  ")?;
+    errorShows(borrow last, "flaky failed  ")?;
+    Check.equalText("", queueRows(app)?.view())?;
+    Check.equalText(
+        "flaky 1 ran as attempt 1 | flaky 2 ran as attempt 1 | flaky 1 ran as attempt 2 | flaky 2 ran as attempt 2 | flaky 1 ran as attempt 3 | flaky 2 ran as attempt 3 | failed hook for flaky 2: flaky 2 broke",
+        records(app)?.view(),
+    )?;
+    Check.equalText(
+        "flaky retrying: flaky 1 broke | flaky retrying: flaky 2 broke | flaky retrying: flaky 1 broke | flaky retrying: flaky 2 broke | flaky succeeded | flaky failed for good: flaky 2 broke | flaky failed: flaky 2 broke",
+        seen(app)?.view(),
+    )?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(1, failures.length as u64)?;
+    Check.equalText(second.view(), failures[0].jobId.view())?;
+    Check.equalText("database", failures[0].connection.view())?;
+    Check.equalText("default", failures[0].queue.view())?;
+    Check.equalText("flaky 2 broke", failures[0].error.view())?;
+    Check.isTrue(first.view() != second.view(), "each job has its own ID")?;
+
+    let listed = succeeded(app, "queue:failed")?;
+    Check.isTrue(listed.output.view().contains(second.view()), listed.output.view())?;
+    Check.isTrue(listed.output.view().contains("flaky"), listed.output.view())?;
+    let retryLine = String.format($"queue:retry {second}").mapErr(queueMemory)?;
+    errorShows(borrow succeeded(app, retryLine.view())?, "` retried.")?;
+    Check.equalU64(0, keptFailures(app)?.length as u64)?;
+    Check.equalText("default 0 70", queueRows(app)?.view())?;
+    let _ = succeeded(app, "queue:clear --force")?;
+
+    // A job whose worker stopped holding it is taken again, unless it has no tries left.
+    let _ = pushedNow(app, Flaky { id: 3, failures: 0 })?;
+    let _ = pushedNow(app, Poll {})?;
+    statementAt(app, "UPDATE jobs SET attempts = 1, reserved_at = ?", WORKER_NOW + 70 - 120)?;
+    let _ = worked(app, "--queue=default,polls")?;
+    let ran = records(app)?;
+    Check.isTrue(ran.view().endsWith("flaky 3 ran as attempt 2"), ran.view())?;
+    Check.isFalse(ran.view().contains("poll"), "a job without tries left doesn't run again")?;
+    let lapsed = keptFailures(app)?;
+    Check.equalU64(1, lapsed.length as u64)?;
+    return Check.isTrue(
+        lapsed[0].error.view().contains("has been attempted more than its 1 `tries` allow"),
+        lapsed[0].error.view(),
+    );
+}
+
+@test
+fn sqliteWorkersRetryFailAndRecoverJobs() -> Result<void, TestFailure> => withSqliteQueue(workerContractOn);
+
+fn priorityOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerApp(url)?;
+    let state = app.app.state();
+    for (pair in [["low 1", "low"], ["high 1", "high"], ["low 2", "low"], ["high 2", "high"]]) {
+        let _ = Async.run(Queue.dispatch(noteOf(pair[0])?).onQueue(pair[1]).send(state)).mapErr(jobFailed)?;
+    }
+    let result = worked(app, "--queue=high,low --max-jobs=3")?;
+    errorShows(borrow result, "Processing jobs from `database:high`, `database:low`. Press Ctrl+C to stop.")?;
+    Check.equalText("high 1 | high 2 | low 1", records(app)?.view())?;
+    Check.equalI64(3, countOf(result.errorOutput.view(), "note  "))?;
+    return Check.equalText("low 0 0", queueRows(app)?.view());
+}
+
+@test
+fn workersTakeQueuesInPriorityOrderAndStopAfterMaxJobs() -> Result<void, TestFailure> =>
+    withSqliteQueue(priorityOn);
+
+fn timeoutOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerApp(url)?;
+    let _ = pushedNow(app, Slow {})?;
+    errorShows(borrow worked(app, "")?, "slow failed  ")?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(1, failures.length as u64)?;
+    return Check.equalText("`slow` ran longer than its timeout of 100ms", failures[0].error.view());
+}
+
+/// The timeout's error names the job.
+@test
+fn aJobRunningPastItsTimeoutFails() -> Result<void, TestFailure> => withSqliteQueue(timeoutOn);
+
+fn releasesOn(url: StringView) -> Result<void, TestFailure> {
+    var app = workerApp(url)?;
+    let _ = pushedNow(app, Poll {})?;
+    errorShows(borrow work(app, "--queue=polls")?, "poll released  ")?;
+    Check.equalText("polls 1 30", queueRows(app)?.view())?;
+    Check.equalText("poll released", seen(app)?.view())?;
+    app.travelTo(workerAt(WORKER_NOW + 30));
+    errorShows(borrow work(app, "--queue=polls")?, "poll failed  ")?;
+    Check.equalText("poll ran as attempt 1", records(app)?.view())?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(1, failures.length as u64)?;
+    Check.isTrue(
+        failures[0].error.view().contains("attempted more than its 1 `tries` allow"),
+        failures[0].error.view(),
+    )?;
+
+    let _ = pushedNow(app, PollForAnHour {})?;
+    statement(app, "UPDATE jobs SET attempts = 500")?;
+    errorShows(borrow work(app, "--queue=polls")?, "poll.hourly released  ")?;
+    app.travelTo(workerAt(WORKER_NOW + 30 + 7200));
+    errorShows(borrow work(app, "--queue=polls")?, "poll.hourly failed  ")?;
+    let both = keptFailures(app)?;
+    Check.equalU64(2, both.length as u64)?;
+    return Check.isTrue(both[1].error.view().contains("has run past its `retry_for`"), both[1].error.view());
+}
+
+@test
+fn releasesUseTriesUnlessTheJobRetriesForAWhile() -> Result<void, TestFailure> => withSqliteQueue(releasesOn);
+
+fn retryForOn(url: StringView) -> Result<void, TestFailure> {
+    var app = workerApp(url)?;
+    let _ = pushedNow(app, ChargeCard {})?;
+    errorShows(borrow work(app, "")?, "card.charge retrying  ")?;
+    app.travelTo(workerAt(WORKER_NOW + 45));
+    errorShows(borrow work(app, "")?, "card.charge failed  ")?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(1, failures.length as u64)?;
+    let error =
+        "`card.charge` has run out of its `retry_for`, so it won't be retried: the payment gateway is down";
+    Check.equalText(error, failures[0].error.view())?;
+    let expected = String.format(
+        $"card.charge retrying: the payment gateway is down | card.charge failed for good: {error} | card.charge failed: {error}",
+    ).mapErr(queueMemory)?;
+    return Check.equalText(expected.view(), seen(app)?.view());
+}
+
+/// A failure whose retry would come back past `retry_for` fails now, with the attempt's error.
+@test
+fn aJobThatWouldRetryPastItsRetryForFailsWithItsError() -> Result<void, TestFailure> => withSqliteQueue(retryForOn);
+
+fn rateLimitedOn(url: StringView) -> Result<void, TestFailure> {
+    var app = workerApp(url)?;
+    Async.run(app.rateLimiter().hit("newsletter", Limit.perMinute(1))).mapErr((e) => TestFailure.create(e.message()))?;
+    let _ = pushedNow(app, SendNewsletter {})?;
+    errorShows(borrow work(app, "--queue=newsletters")?, "newsletter.send released  ")?;
+    Check.equalText("newsletters 1 60", queueRows(app)?.view())?;
+
+    app.travelTo(workerAt(WORKER_NOW + 60));
+    let _ = worked(app, "--queue=newsletters")?;
+    Check.equalText("newsletter sent", records(app)?.view())?;
+    Check.equalText("", queueRows(app)?.view())?;
+    Check.equalU64(0, keptFailures(app)?.length as u64)?;
+    return Check.equalText(
+        "newsletter.send released: Too Many Attempts. | newsletter.send succeeded",
+        seen(app)?.view(),
+    );
+}
+
+@test
+fn jobsOverARateLimitAreReleasedUntilTheLimitAllowsThem() -> Result<void, TestFailure> =>
+    withSqliteQueue(rateLimitedOn);
+
+fn rateLimitedSoonOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerApp(url)?;
+    Async.run(app.rateLimiter().hit("newsletter", Limit.perMinute(1))).mapErr((e) => TestFailure.create(e.message()))?;
+    let _ = pushedNow(app, SendNewsletterSoon {})?;
+    errorShows(borrow work(app, "--queue=newsletters")?, "newsletter.soon failed  ")?;
+    Check.equalText("", queueRows(app)?.view())?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(1, failures.length as u64)?;
+    return Check.isTrue(failures[0].error.view().contains("Too Many Attempts"), failures[0].error.view());
+}
+
+@test
+fn jobsThatWouldWaitPastTheirRetryForFailOverTheRateLimit() -> Result<void, TestFailure> =>
+    withSqliteQueue(rateLimitedSoonOn);
+
+fn unreadableOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerApp(url)?;
+    let id = "0199f3c2-0000-7000-8000-000000000000";
+    var params = Vector<Value>.create();
+    params.push(Value.Timestamp(workerAt(0))).mapErr(queueMemory)?;
+    params.push(Value.Timestamp(workerAt(0))).mapErr(queueMemory)?;
+    params.push(Value.Timestamp(workerAt(0))).mapErr(queueMemory)?;
+    params.push(Value.Timestamp(workerAt(0))).mapErr(queueMemory)?;
+    let sql =
+        "INSERT INTO jobs (queue, payload, attempts, available_at, created_at) VALUES ('default', 'not json', 0, ?, ?), ('default', '{\"version\":1,\"id\":\"0199f3c2-0000-7000-8000-000000000000\",\"job\":\"removed.job\",\"data\":null,\"dispatched_at\":0}', 0, ?, ?)";
+    Async.run(runStatement(app, sql, params.view())).mapErr(dbFailed)?;
+
+    let result = worked(app, "")?;
+    errorShows(borrow result, "removed.job failed  ")?;
+    errorShows(borrow result, "an unreadable job failed  ")?;
+    Check.equalText("", queueRows(app)?.view())?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(2, failures.length as u64)?;
+    Check.isTrue(failures[0].error.view().contains("couldn't be read"), failures[0].error.view())?;
+    Check.equalText(id, failures[1].jobId.view())?;
+    Check.isTrue(failures[1].error.view().contains("no job named `removed.job`"), failures[1].error.view())?;
+
+    let retried = exitsWith(app, "queue:retry all", 1)?;
+    let unreadable = failures[0].jobId.view();
+    errorShows(
+        borrow retried,
+        String.format($"failed job `{unreadable}` couldn't be retried").mapErr(queueMemory)?.view(),
+    )?;
+    errorShows(borrow retried, String.format($"Failed job `{id}` retried.").mapErr(queueMemory)?.view())?;
+    Check.equalText("default 0 0", queueRows(app)?.view())?;
+    return Check.equalU64(1, keptFailures(app)?.length as u64);
+}
+
+@test
+fn unreadableJobsFailForGood() -> Result<void, TestFailure> => withSqliteQueue(unreadableOn);
+
+fn failedCommandsOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerApp(url)?;
+    errorShows(borrow succeeded(app, "queue:failed")?, "No failed jobs found.")?;
+
+    let one = pushedNow(app, Flaky { id: 1, failures: 9 })?;
+    let _ = pushedNow(app, Flaky { id: 2, failures: 9 })?;
+    let three = pushedNow(app, Flaky { id: 3, failures: 9 })?;
+    statement(app, "UPDATE jobs SET attempts = 2")?;
+    let _ = worked(app, "")?;
+    statementAt(app, "UPDATE failed_jobs SET failed_at = ?", WORKER_NOW - 7200)?;
+    var params = Vector<Value>.create();
+    params.push(Value.Timestamp(workerAt(WORKER_NOW))).mapErr(queueMemory)?;
+    params.push(Value.text(three.view()).mapErr(queueMemory)?).mapErr(queueMemory)?;
+    Async.run(runStatement(app, "UPDATE failed_jobs SET failed_at = ? WHERE job_id = ?", params.view())).mapErr(
+        dbFailed,
+    )?;
+    Check.equalU64(3, keptFailures(app)?.length as u64)?;
+
+    let forget = String.format($"queue:forget {one}").mapErr(queueMemory)?;
+    errorShows(
+        borrow succeeded(app, forget.view())?,
+        String.format($"Failed job `{one}` deleted.").mapErr(queueMemory)?.view(),
+    )?;
+    errorShows(borrow exitsWith(app, forget.view(), 1)?, "no failed job has the ID")?;
+    errorShows(borrow succeeded(app, "queue:flush --hours=1")?, "1 failed job deleted.")?;
+    Check.equalText(three.view(), keptFailures(app)?[0].jobId.view())?;
+
+    errorShows(
+        borrow succeeded(app, "queue:retry nonsense all")?,
+        String.format($"Failed job `{three}` retried.").mapErr(queueMemory)?.view(),
+    )?;
+    Check.equalU64(0, keptFailures(app)?.length as u64)?;
+    Check.equalText("default 0 0", queueRows(app)?.view())?;
+    errorShows(borrow exitsWith(app, "queue:retry nonsense", 1)?, "no failed job has the ID `nonsense`")?;
+
+    errorShows(borrow succeeded(app, "queue:clear --force")?, "1 job cleared from `database:default`.")?;
+    Check.equalText("", queueRows(app)?.view())?;
+    let _ = succeeded(app, "queue:flush")?;
+    return Ok();
+}
+
+@test
+fn failedJobsCanBeListedRetriedForgottenAndFlushed() -> Result<void, TestFailure> =>
+    withSqliteQueue(failedCommandsOn);
+
+fn productionOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerAppWith(url, WorkerSetup { production: true, keepFailed: true, cacheStore: WorkerCache.Memory })?;
+    let _ = pushedNow(app, Flaky { id: 1, failures: 0 })?;
+    errorShows(borrow exitsWith(app, "queue:clear", 1)?, "Command cancelled.")?;
+    Check.equalText("default 0 0", queueRows(app)?.view())?;
+    errorShows(borrow succeeded(app, "queue:clear --force")?, "1 job cleared from `database:default`.")?;
+    return Check.equalText("", queueRows(app)?.view());
+}
+
+@test
+fn clearingInProductionAsksFirstUnlessForced() -> Result<void, TestFailure> => withSqliteQueue(productionOn);
+
+fn discardOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerAppWith(url, WorkerSetup { production: false, keepFailed: false, cacheStore: WorkerCache.Memory })?;
+    let _ = pushedNow(app, Flaky { id: 1, failures: 9 })?;
+    statement(app, "UPDATE jobs SET attempts = 2")?;
+    errorShows(borrow worked(app, "")?, "flaky failed  ")?;
+    Check.equalText("", queueRows(app)?.view())?;
+    Check.equalU64(0, keptFailures(app)?.length as u64)?;
+    errorShows(borrow succeeded(app, "queue:failed")?, "Failed jobs aren't kept")?;
+    return errorShows(
+        borrow exitsWith(app, "queue:forget 1", 1)?,
+        "failed jobs aren't kept; `config.queue.failed` is `FailedJobsConfig.Discard`",
+    );
+}
+
+@test
+fn withoutAFailedJobsTableFailuresAreDiscarded() -> Result<void, TestFailure> => withSqliteQueue(discardOn);
+
+fn syncOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerApp(url)?;
+    return errorShows(
+        borrow exitsWith(app, "queue:work sync --stop-when-empty", 1)?,
+        "queue connection `sync` uses the `sync` driver, which keeps no jobs to work",
+    );
+}
+
+@test
+fn onlyDatabaseConnectionsCanBeWorked() -> Result<void, TestFailure> => withSqliteQueue(syncOn);
+
+fn missingTableOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerApp(url)?;
+    statement(app, "DROP TABLE jobs")?;
+    let _ = exitsWith(app, "queue:work --stop-when-empty", 1)?;
+    return Ok();
+}
+
+@test
+fn aMissingTableStopsAWorkerThatStopsWhenEmpty() -> Result<void, TestFailure> => withSqliteQueue(missingTableOn);
+
+fn pauseOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerApp(url)?;
+    let state = app.app.state();
+    let _ = Async.run(Queue.dispatch(noteOf("high")?).onQueue("high").send(state)).mapErr(jobFailed)?;
+    let _ = Async.run(Queue.dispatch(noteOf("low")?).onQueue("low").send(state)).mapErr(jobFailed)?;
+
+    let paused = succeeded(app, "queue:pause database:high")?;
+    errorShows(borrow paused, "Queue `database:high` paused.")?;
+    errorShows(borrow paused, "Cache store `memory` only reaches this process.")?;
+    errorShows(borrow worked(app, "--queue=high,low")?, "Queue `high` paused.")?;
+    Check.equalText("low", records(app)?.view())?;
+
+    errorShows(borrow succeeded(app, "queue:continue high")?, "Queue `database:high` resumed.")?;
+    let _ = worked(app, "--queue=high,low")?;
+    Check.equalText("low | high", records(app)?.view())?;
+
+    let _ = pushedNow(app, noteOf("default")?)?;
+    errorShows(borrow succeeded(app, "queue:pause --all")?, "All queues paused.")?;
+    let _ = worked(app, "")?;
+    Check.equalText("low | high", records(app)?.view())?;
+    let still = succeeded(app, "queue:continue database:default")?;
+    errorShows(borrow still, "Queue `database:default` isn't paused.")?;
+    errorShows(borrow still, "All queues are still paused. Continue them with `queue:continue --all`.")?;
+    errorShows(borrow succeeded(app, "queue:continue --all")?, "All queues resumed.")?;
+    let _ = worked(app, "")?;
+    Check.equalText("low | high | default", records(app)?.view())?;
+
+    errorShows(borrow exitsWith(app, "queue:pause reports:high", 1)?, "queue connection `reports` isn't defined")?;
+    let _ = exitsWith(app, "queue:pause", 2)?;
+    return Ok();
+}
+
+@test
+fn workersSkipPausedQueuesUntilTheyAreResumed() -> Result<void, TestFailure> => withSqliteQueue(pauseOn);
+
+fn restartOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerApp(url)?;
+    errorShows(borrow succeeded(app, "queue:restart")?, "Restart signal sent.")?;
+    let _ = pushedNow(app, noteOf("after the restart")?)?;
+    // A worker that starts after the signal doesn't see it.
+    let _ = worked(app, "")?;
+    return Check.equalText("after the restart", records(app)?.view());
+}
+
+@test
+fn aRestartSignalOnlyStopsWorkersThatWereRunning() -> Result<void, TestFailure> => withSqliteQueue(restartOn);
+
+fn unavailableCacheOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerAppWith(url, WorkerSetup { production: false, keepFailed: true, cacheStore: WorkerCache.Database })?;
+    let _ = pushedNow(app, Silent {})?;
+    let _ = exitsWith(app, "queue:pause default", 1)?;
+    errorShows(borrow worked(app, "")?, "silent  ")?;
+    Check.equalText("", queueRows(app)?.view())?;
+    return Check.equalU64(0, keptFailures(app)?.length as u64);
+}
+
+@test
+fn workersKeepWorkingWhileTheCacheIsUnavailable() -> Result<void, TestFailure> => withSqliteQueue(unavailableCacheOn);
+
+fn discardCacheOn(url: StringView) -> Result<void, TestFailure> {
+    let app = workerAppWith(url, WorkerSetup { production: false, keepFailed: true, cacheStore: WorkerCache.Discard })?;
+    for (line in ["queue:restart", "queue:pause default", "queue:continue default"]) {
+        errorShows(borrow exitsWith(app, line, 1)?, "the default cache store `discard` keeps nothing")?;
+    }
+    return Ok();
+}
+
+@test
+fn signalsNeedACacheStoreThatKeepsThem() -> Result<void, TestFailure> => withSqliteQueue(discardCacheOn);

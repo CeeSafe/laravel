@@ -1,0 +1,1379 @@
+// The worker and the `queue:*` commands: Laravel for Rust's `queue::worker` and `queue::commands`. A worker takes
+// one job at a time (Laravel for Rust's `--concurrency` isn't ported), runs it under its timeout while it renews its
+// hold on the job, and settles it: deletes it, releases it for another attempt, or fails it for good into the failed
+// jobs table.
+
+/// The worker's lines for one attempt, which `queue:work` writes.
+struct Processed {
+    name: String;
+    outcome: JobOutcome;
+    took: u64;
+    error: String?;
+}
+
+/// How an attempt was settled.
+struct Settled {
+    outcome: JobOutcome;
+    error: JobError?;
+}
+
+/// A job a worker took, read back from its payload.
+struct Run {
+    job: ReservedJob;
+    payload: JobPayload;
+    attempt: Attempt;
+    options: JobOptions;
+    /// The registered type's place in the application's jobs, when it has one.
+    index: usize?;
+}
+
+/// Works a connection's jobs. Laravel for Rust's `Worker`.
+struct Worker {
+    connectionName: String;
+    jobs: DatabaseJobs;
+    failed: FailedJobs?;
+}
+
+/// A worker for the connection `name`, which must keep its jobs: Laravel for Rust's `Worker::new`.
+fn workerFor(app: borrow AppState, name: StringView) -> Result<Worker, JobError> {
+    let config = app.settings.queue.connection(name) ?? { return Err(undefinedConnection(name)); };
+    match (borrow config.kind) {
+        QueueConnectionKind.Database(database) => {
+            return Ok(Worker {
+                connectionName: String.from(name).mapErr(jobMemory)?,
+                jobs: DatabaseJobs.of(database).mapErr(jobMemory)?,
+                failed: FailedJobs.of(borrow app.settings.queue.failed).mapErr(jobMemory)?,
+            });
+        }
+        QueueConnectionKind.Redis(_) => { return Err(notPorted(name, "redis")); }
+        QueueConnectionKind.Sqs(_) => { return Err(notPorted(name, "sqs")); }
+        _ => {
+            let driver = config.kind.driver();
+            return Err(JobError.owned(
+                JobErrorKind.Failed,
+                String.format($"queue connection `{name}` uses the `{driver}` driver, which keeps no jobs to work"),
+            ));
+        }
+    }
+}
+
+/// Whether the job's `retryFor` window, from when it was dispatched, ends within `delay` of `now`.
+fn expiresWithin(run: borrow Run, delay: Span, now: UnixTime) -> bool {
+    let window = run.options.retryWindow ?? { return false; };
+    let windowSeconds = window.inNanoseconds() / 1000000000;
+    let delaySeconds = delay.inNanoseconds() / 1000000000;
+    return run.payload.dispatchedAt.saturatingAdd(windowSeconds) <= now.seconds.saturatingAdd(delaySeconds);
+}
+
+/// Why the job may not run again, when it may not: Laravel for Rust's `exhausted`.
+fn exhausted(run: borrow Run, now: UnixTime) -> JobError? {
+    let name = run.payload.job.view();
+    if (expiresWithin(run, Span.zero(), now)) {
+        return Some(JobError.owned(JobErrorKind.Failed, String.format($"`{name}` has run past its `retry_for`")));
+    }
+    let tries = run.options.allowedTries();
+    if (run.options.retryWindow.isNull() && run.job.attempts > tries) {
+        return Some(JobError.owned(
+            JobErrorKind.Failed,
+            String.format($"`{name}` has been attempted more than its {tries} `tries` allow"),
+        ));
+    }
+    return null;
+}
+
+/// `span` in whole milliseconds, at least one.
+fn millisOf(span: Span) -> u64 {
+    let ms = span.inNanoseconds() / 1000000;
+    return if (ms < 1) 1 else truncate<u64>(ms);
+}
+
+impl Worker {
+    /// Takes the next free job of `queues`, in their order.
+    async fn reserve(borrow this, app: borrow AppState, queues: Slice<String>) -> Result<ReservedJob?, JobError> =>
+        await this.jobs.reserve(app, queues, app.now());
+
+    /// Runs `job` and settles it, and dispatches `JobProcessed`. An error is one the queue met settling it.
+    async fn process(borrow this, app: borrow AppState, job: ReservedJob) -> Result<Processed, JobError> {
+        let started = Clock.monotonicNanos();
+        let payload = match (JobPayload.decode(job.payload.view())) {
+            Ok(p) => p,
+            Err(e) => { return await this.unreadable(app, job, e, started); },
+        };
+        let index = app.queues.get().jobs.indexOf(payload.job.view());
+        let options = match (index) {
+            Some(i) => app.queues.get().jobs.list[i].options.copy().mapErr(jobMemory)?,
+            null => JobOptions.create(),
+        };
+        let attempt = Attempt.create(
+            payload.id.view(),
+            payload.job.view(),
+            this.connectionName.view(),
+            job.queue.view(),
+            job.attempts,
+        ).mapErr(jobMemory)?;
+        let run = Run { job: job, payload: payload, attempt: attempt, options: options, index: index };
+        let outcome = await this.attempt(app, borrow run);
+        let settled = await this.settle(app, borrow run, outcome)?;
+        let took = Clock.monotonicNanos() - started;
+        var failure: String? = null;
+        match (borrow settled.error) {
+            Some(e) => { failure = Some(String.from(e.message()).mapErr(jobMemory)?); }
+            null => {}
+        }
+        var eventError: String? = null;
+        match (borrow failure) {
+            Some(f) => { eventError = Some(String.from(f.view()).mapErr(jobMemory)?); }
+            null => {}
+        }
+        let event = JobProcessed {
+            info: JobInfo.of(borrow run.attempt).mapErr(jobMemory)?,
+            ended: settled.outcome,
+            took: Span.nanoseconds(saturatingTruncate<i64>(took)),
+            failure: eventError,
+        };
+        match (await app.dispatch(event)) {
+            Ok() => {}
+            Err(e) => { await report("a `JobProcessed` listener failed", e.message()); }
+        }
+        return Ok(Processed {
+            name: String.from(run.payload.job.view()).mapErr(jobMemory)?,
+            outcome: settled.outcome,
+            took: took,
+            error: failure,
+        });
+    }
+
+    /// Runs the job, unless it may not run again: Laravel for Rust's `Run::attempt`.
+    async fn attempt(borrow this, app: borrow AppState, run: borrow Run) -> Outcome {
+        match (exhausted(run, app.now())) {
+            Some(e) => { return Outcome.FailedForGood(e); }
+            null => {}
+        }
+        if (run.payload.version != PAYLOAD_VERSION) {
+            let name = run.payload.job.view();
+            let version = run.payload.version;
+            return Outcome.FailedForGood(JobError.owned(
+                JobErrorKind.Unrestorable,
+                String.format(
+                    $"the job `{name}` was queued in payload format {version}, which this application can't read",
+                ),
+            ));
+        }
+        let index = run.index ?? { return Outcome.FailedForGood(unregisteredJob(run.payload.job.view())); };
+        let limit = run.options.allowedTime();
+        let timedOut = JobError.timedOut(run.payload.job.view(), limit);
+        let result = await Async.timeout(millisOf(limit), timedOut, async () => await this.beating(app, run, index));
+        match (result) {
+            Err(e) => {
+                if (e.isTimeout()) {
+                    let _ = run.attempt.take();
+                    return Outcome.Failed(e);
+                }
+                return outcomeOf(run.attempt.take(), Err(e));
+            }
+            Ok() => { return outcomeOf(run.attempt.take(), Ok()); }
+        }
+    }
+
+    /// Runs the job while renewing the worker's hold on it.
+    async fn beating(borrow this, app: borrow AppState, run: borrow Run, index: usize) -> Result<void, JobError> {
+        let manager = app.queues.get();
+        let registered = borrow manager.jobs.list[index];
+        let raced: Result<Raced<bool>, JobError> = await Async.race(
+            async () => {
+                await registered.runner.run(borrow run.payload.data, borrow run.attempt, app)?;
+                return Ok(true);
+            },
+            async () => await this.heartbeat(app, borrow run.job),
+        );
+        let _ = raced?;
+        return Ok();
+    }
+
+    /// Renews the worker's hold on `job` every 15 seconds until it is cancelled. Laravel for Rust's `heartbeat`.
+    async fn heartbeat(borrow this, app: borrow AppState, job: borrow ReservedJob) -> Result<bool, JobError> {
+        var holding = true;
+        while (true) {
+            match (await Timer.sleep(HEARTBEAT_MS)) {
+                Ok() => {}
+                Err(_) => { return Err(JobError.create("the job's heartbeat stopped")); }
+            }
+            if (!holding) {
+                continue;
+            }
+            match (await this.jobs.renew(app, job, app.now())) {
+                Ok(true) => {}
+                Ok(false) => {
+                    holding = false;
+                    await report(
+                        "a job's reservation lapsed",
+                        "another worker took over this job after its reservation lapsed, so it may run twice",
+                    );
+                }
+                Err(e) => { await report("the job's reservation couldn't be renewed", e.message()); }
+            }
+        }
+        return Ok(false);
+    }
+
+    /// Deletes, releases or fails the job as `outcome` says. Laravel for Rust's `Run::settle`.
+    async fn settle(borrow this, app: borrow AppState, run: borrow Run, outcome: Outcome) -> Result<Settled, JobError> {
+        match (outcome) {
+            Outcome.Succeeded => {
+                await this.finish(app, borrow run.job, JobOutcome.Succeeded)?;
+                return Ok(Settled { outcome: JobOutcome.Succeeded, error: null });
+            }
+            Outcome.Deleted => {
+                await this.finish(app, borrow run.job, JobOutcome.Deleted)?;
+                return Ok(Settled { outcome: JobOutcome.Deleted, error: null });
+            }
+            Outcome.Released(delay) => {
+                await this.release(app, borrow run.job, delay)?;
+                return Ok(Settled { outcome: JobOutcome.Released, error: null });
+            }
+            Outcome.Failed(e) => { return await this.retryOrFail(app, run, e, true); }
+            Outcome.FailedForGood(e) => { return await this.retryOrFail(app, run, e, false); }
+        }
+    }
+
+    /// Releases the job after its backoff while it may run again, else fails it for good. Laravel for Rust's
+    /// `retry_or_fail`.
+    async fn retryOrFail(
+        borrow this,
+        app: borrow AppState,
+        run: borrow Run,
+        error: JobError,
+        retry: bool,
+    ) -> Result<Settled, JobError> {
+        let now = app.now();
+        if (retry) {
+            match (error.retryAfter()) {
+                Some(wait) => {
+                    if (expiresWithin(run, wait, now)) {
+                        await this.fail(app, run, borrow error)?;
+                        return Ok(Settled { outcome: JobOutcome.Failed, error: Some(error) });
+                    }
+                    await this.release(app, borrow run.job, wait)?;
+                    return Ok(Settled { outcome: JobOutcome.Released, error: Some(error) });
+                }
+                null => {}
+            }
+        }
+        let delay = run.options.backoffAfter(run.job.attempts);
+        if (retry && expiresWithin(run, delay, now)) {
+            let name = run.payload.job.view();
+            let context = String.format($"`{name}` has run out of its `retry_for`, so it won't be retried").mapErr(
+                jobMemory,
+            )?;
+            let expired = error.within(context.view());
+            await this.fail(app, run, borrow expired)?;
+            return Ok(Settled { outcome: JobOutcome.Failed, error: Some(expired) });
+        }
+        if (!retry || this.outOfRetries(run, now)) {
+            await this.fail(app, run, borrow error)?;
+            return Ok(Settled { outcome: JobOutcome.Failed, error: Some(error) });
+        }
+        await this.release(app, borrow run.job, delay)?;
+        return Ok(Settled { outcome: JobOutcome.Retrying, error: Some(error) });
+    }
+
+    fn outOfRetries(borrow this, run: borrow Run, now: UnixTime) -> bool {
+        if (run.options.retryWindow.isSome()) {
+            return expiresWithin(run, Span.zero(), now);
+        }
+        return run.job.attempts >= run.options.allowedTries();
+    }
+
+    /// Deletes the job.
+    async fn finish(
+        borrow this,
+        app: borrow AppState,
+        job: borrow ReservedJob,
+        outcome: JobOutcome,
+    ) -> Result<void, JobError> {
+        if (!await this.jobs.delete(app, job)?) {
+            await lost();
+        }
+        return Ok();
+    }
+
+    /// Puts the job back for another attempt after `delay`.
+    async fn release(
+        borrow this,
+        app: borrow AppState,
+        job: borrow ReservedJob,
+        delay: Span,
+    ) -> Result<void, JobError> {
+        if (!await this.jobs.release(app, job, delay, app.now())?) {
+            await lost();
+        }
+        return Ok();
+    }
+
+    /// Fails the job for good: deletes it, keeps it in the failed jobs, runs its `failed` hook and dispatches
+    /// `JobFailed`. Laravel for Rust's `Run::fail`.
+    async fn fail(
+        borrow this,
+        app: borrow AppState,
+        run: borrow Run,
+        error: borrow JobError,
+    ) -> Result<void, JobError> {
+        if (!await this.jobs.delete(app, borrow run.job)?) {
+            await lost();
+            return Ok();
+        }
+        await this.record(app, borrow run.job, run.payload.id.view(), error);
+        match (run.index) {
+            Some(index) => {
+                let manager = app.queues.get();
+                let registered = borrow manager.jobs.list[index];
+                let limit = run.options.allowedTime();
+                let timedOut = JobError.timedOut(run.payload.job.view(), limit);
+                let hooked = await Async.timeout(
+                    millisOf(limit),
+                    timedOut,
+                    async () => await registered.runner.failed(borrow run.payload.data, error, borrow run.attempt, app),
+                );
+                match (hooked) {
+                    Ok() => {}
+                    Err(e) => {
+                        let name = run.payload.job.view();
+                        let what = String.format($"the `failed` hook of `{name}` failed").ok();
+                        await report(labelOf(borrow what) ?? "a job's `failed` hook failed", e.message());
+                    }
+                }
+            }
+            null => {}
+        }
+        let event = JobFailed { info: JobInfo.of(borrow run.attempt).mapErr(jobMemory)?, failure: error.clone() };
+        match (await app.dispatch(event)) {
+            Ok() => {}
+            Err(e) => { await report("a `JobFailed` listener failed", e.message()); }
+        }
+        return Ok();
+    }
+
+    /// Keeps the failed job in the failed jobs table, when the application keeps them; a failure to is reported.
+    async fn record(
+        borrow this,
+        app: borrow AppState,
+        job: borrow ReservedJob,
+        id: StringView,
+        error: borrow JobError,
+    ) {
+        match (borrow this.failed) {
+            Some(store) => {
+                let kept = match (this.failedJob(job, id, error, app.now())) {
+                    Ok(failed) => await store.record(app, borrow failed),
+                    Err(_) => Err(JobError.outOfMemory()),
+                };
+                match (kept) {
+                    Ok() => {}
+                    Err(e) => { await report("a failed job couldn't be kept", e.message()); }
+                }
+            }
+            null => {}
+        }
+    }
+
+    fn failedJob(
+        borrow this,
+        job: borrow ReservedJob,
+        id: StringView,
+        error: borrow JobError,
+        now: UnixTime,
+    ) -> Result<FailedJob, AllocError> => Ok(FailedJob {
+        id: String.from(id)?,
+        connection: String.from(this.connectionName.view())?,
+        queue: String.from(job.queue.view())?,
+        payload: String.from(job.payload.view())?,
+        error: String.from(error.message())?,
+        failedAt: now,
+    });
+
+    /// Fails a job whose payload doesn't read: Laravel for Rust's `Worker::unreadable`.
+    async fn unreadable(
+        borrow this,
+        app: borrow AppState,
+        job: ReservedJob,
+        error: JobError,
+        started: u64,
+    ) -> Result<Processed, JobError> {
+        let name = storedJobName(job.payload.view()).mapErr(jobMemory)?;
+        if (await this.jobs.delete(app, borrow job)?) {
+            let stored = storedJobId(job.payload.view()).mapErr(jobMemory)?;
+            let id = match (stored) {
+                Some(i) => i,
+                null => newJobId(app.now())?,
+            };
+            await this.record(app, borrow job, id.view(), borrow error);
+        } else {
+            await lost();
+        }
+        return Ok(Processed {
+            name: name,
+            outcome: JobOutcome.Failed,
+            took: Clock.monotonicNanos() - started,
+            error: Some(String.from(error.message()).mapErr(jobMemory)?),
+        });
+    }
+}
+
+async fn lost() {
+    await report(
+        "a job's reservation lapsed before it finished",
+        "another worker took it over, so the queue left it to that worker",
+    );
+}
+
+// ---- Restart and pause signals
+
+/// The cache key `queue:restart` sets, which a worker checks between jobs. Laravel for Rust's `RESTART`.
+const RESTART_KEY: StringView = "laravel:queue-restart";
+
+/// The cache key `queue:pause --all` sets.
+const ALL_PAUSED_KEY: StringView = "laravel:queues-paused";
+
+/// How long the signals stay: ten years.
+fn keptFor() -> Span => Span.days(3650);
+
+fn pausedKey(connection: StringView, queue: StringView) -> Result<String, AllocError> =>
+    String.format($"laravel:queue-paused:{connection}:{queue}");
+
+/// The restart signal a worker started with, and which of its queues are paused. Laravel for Rust's `Signals`.
+struct WorkerSignals {
+    connection: String;
+    queues: Vector<String>;
+    startedWith: String?;
+    paused: Vector<bool>;
+}
+
+/// What a check of the signals found.
+struct SignalCheck {
+    restart: bool;
+    /// The queues that may be worked now.
+    unpaused: Vector<String>;
+    /// `Queue `q` paused.` and `Queue `q` resumed.` lines.
+    changes: Vector<String>;
+}
+
+impl WorkerSignals {
+    async fn start(
+        app: borrow AppState,
+        connection: StringView,
+        queues: borrow Vector<String>,
+    ) -> Result<WorkerSignals, AllocError> {
+        var copied = Vector<String>.create();
+        var paused = Vector<bool>.create();
+        for (i in 0..queues.length) {
+            copied.push(String.from(queues[i].view())?)?;
+            paused.push(false)?;
+        }
+        let startedWith = match (await app.cache().get<String>(RESTART_KEY)) {
+            Ok(v) => v,
+            Err(e) => {
+                await unreadableSignals(borrow e);
+                null
+            },
+        };
+        return Ok(WorkerSignals {
+            connection: String.from(connection)?,
+            queues: copied,
+            startedWith: startedWith,
+            paused: paused,
+        });
+    }
+
+    async fn check(borrow mut this, app: borrow AppState) -> Result<SignalCheck, AllocError> {
+        var checked = SignalCheck {
+            restart: false,
+            unpaused: Vector<String>.create(),
+            changes: Vector<String>.create(),
+        };
+        let cache = app.cache();
+        match (await this.read(borrow cache)) {
+            Ok(Some(paused)) => {
+                for (i in 0..this.queues.length) {
+                    if (paused[i] != this.paused[i]) {
+                        let queue = this.queues[i].view();
+                        let state = if (paused[i]) "paused" else "resumed";
+                        checked.changes.push(String.format($"Queue `{queue}` {state}.")?)?;
+                        this.paused[i] = paused[i];
+                    }
+                }
+            }
+            Ok(null) => {
+                checked.restart = true;
+                return Ok(checked);
+            }
+            Err(e) => { await unreadableSignals(borrow e); }
+        }
+        for (i in 0..this.queues.length) {
+            if (!this.paused[i]) {
+                checked.unpaused.push(String.from(this.queues[i].view())?)?;
+            }
+        }
+        return Ok(checked);
+    }
+
+    /// Which queues are paused, or null when a restart was signalled.
+    async fn read(borrow this, cache: borrow Repository) -> Result<Vector<bool>?, CacheError> {
+        let restart = await cache.get<String>(RESTART_KEY)?;
+        let same = match (borrow restart) {
+            Some(now) => match (borrow this.startedWith) {
+                Some(before) => now.view() == before.view(),
+                null => false,
+            },
+            null => this.startedWith.isNull(),
+        };
+        if (!same) {
+            return Ok(null);
+        }
+        let all = await cache.has(ALL_PAUSED_KEY)?;
+        var paused = Vector<bool>.create();
+        for (i in 0..this.queues.length) {
+            let key = pausedKey(this.connection.view(), this.queues[i].view()).mapErr(cacheMemory)?;
+            let one = await cache.has(key.view())?;
+            paused.push(all || one).mapErr(cacheMemory)?;
+        }
+        return Ok(Some(paused));
+    }
+}
+
+async fn unreadableSignals(e: borrow CacheError) {
+    await report("the worker couldn't read the restart signal and paused queues from the cache", e.message());
+}
+
+// ---- Commands
+
+fn queueCommands(commands: borrow mut Commands) {
+    commands.add(QueueWorkCommand {});
+    commands.add(QueueClearCommand {});
+    commands.add(QueueFailedCommand {});
+    commands.add(QueueRetryCommand {});
+    commands.add(QueueForgetCommand {});
+    commands.add(QueueFlushCommand {});
+    commands.add(QueueRestartCommand {});
+    commands.add(QueuePauseCommand {});
+    commands.add(QueueContinueCommand {});
+}
+
+/// An option or setting a command refused, having written why.
+struct Refusal {}
+
+/// Writes `text`, or "out of memory".
+fn written(out: borrow mut Output, marker: StringView, text: Result<String, AllocError>) {
+    match (text) {
+        Ok(t) => { out.message(marker, t.view()); }
+        Err(_) => { out.error("out of memory"); }
+    }
+}
+
+/// Refuses to run when the queue's configuration is invalid.
+fn refusedQueue(app: borrow Application, out: borrow mut Output) -> bool {
+    match (app.invalidQueue()) {
+        Some(p) => {
+            out.error(p);
+            return true;
+        }
+        null => { return false; }
+    }
+}
+
+/// The `--name` option as a whole number, or null when not given; an error is written when it isn't one.
+fn numberOption(input: borrow Input, name: StringView, out: borrow mut Output) -> Result<u64?, Refusal> {
+    let none: u64? = null;
+    let text = input.option(name) ?? { return Ok(none); };
+    var n: u64 = 0;
+    for (b in text.bytes()) {
+        if (b < 48 || b > 57 || n > 100000000000) {
+            written(out, "■", String.format($"the option `--{name}` needs a whole number"));
+            return Err(Refusal {});
+        }
+        n = n * 10 + (b - 48) as u64;
+    }
+    if (text.length == 0) {
+        written(out, "■", String.format($"the option `--{name}` needs a whole number"));
+        return Err(Refusal {});
+    }
+    return Ok(Some(n));
+}
+
+/// `queue:work`: takes jobs from a connection's queues and runs them, one at a time. Laravel for Rust's `queue:work`.
+struct QueueWorkCommand {}
+
+impl Command for QueueWorkCommand {
+    fn signature(borrow this) -> StringView =>
+        "queue:work {connection? : The queue connection to work.} {--queue= : The queues to work, in priority order, as `high,default`, instead of the connection's.} {--sleep=3 : How many seconds to wait before checking again when no job is available.} {--max-jobs= : Stop after taking this many jobs, once they finish.} {--max-time= : Stop after this many seconds, once running jobs finish.} {--stop-when-empty : Stop once no job is available.}";
+
+    fn description(borrow this) -> StringView => "Process jobs on the queue";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        match (queueWork(app, input, out)) {
+            Ok(code) => { return code; }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+    }
+}
+
+/// The longest wait after a reserve fails, as it doubles. Laravel for Rust's `MAX_ERROR_WAIT`.
+const MAX_ERROR_WAIT_MS: u64 = 60000;
+
+fn queueWork(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, AllocError> {
+    let state = app.app.state();
+    let sleepSeconds = match (numberOption(input, "sleep", out)) {
+        Ok(n) => n ?? 3,
+        Err(_) => { return Ok(2); },
+    };
+    let maxJobs = match (numberOption(input, "max-jobs", out)) {
+        Ok(n) => n,
+        Err(_) => { return Ok(2); },
+    };
+    let maxTime = match (numberOption(input, "max-time", out)) {
+        Ok(n) => n,
+        Err(_) => { return Ok(2); },
+    };
+    let stopWhenEmpty = input.flag("stop-when-empty");
+    let route = match (routeOf(borrow state.settings.queue, input.argument("connection"), null)) {
+        Ok(r) => r,
+        Err(e) => {
+            out.error(e.message());
+            return Ok(1);
+        },
+    };
+    let worker = match (workerFor(state, route.connection.view())) {
+        Ok(w) => w,
+        Err(e) => {
+            out.error(e.message());
+            return Ok(1);
+        },
+    };
+    var queues = Vector<String>.create();
+    match (input.option("queue")) {
+        Some(list) => {
+            for (part in list.split(",")) {
+                let name = part.trim();
+                if (name.length > 0) {
+                    queues.push(String.from(name)?)?;
+                }
+            }
+        }
+        null => {}
+    }
+    if (queues.length == 0) {
+        queues.push(String.from(route.queue.view())?)?;
+    }
+    var announced = String.from("Processing jobs from ")?;
+    for (i in 0..queues.length) {
+        if (i > 0) {
+            announced.append(", ")?;
+        }
+        let connection = route.connection.view();
+        let queue = queues[i].view();
+        announced.append(String.format($"`{connection}:{queue}`")?.view())?;
+    }
+    announced.append(". Press Ctrl+C to stop.")?;
+    out.info(announced.view());
+    out.flush();
+    // Ctrl+C stops the worker between jobs, as Laravel for Rust's does; a test's captured run has no signals.
+    let signals = if (out.isCaptured()) null else ProcessSignals.subscribe().ok();
+    let began = Clock.monotonicNanos();
+    let sleepMs = sleepSeconds.saturatingMul(1000);
+    var taken: u64 = 0;
+    var errorWait: u64? = null;
+    var control = Async.run(WorkerSignals.start(state, route.connection.view(), borrow queues))?;
+    while (true) {
+        if (stopRequested(borrow signals)) {
+            break;
+        }
+        match (maxJobs) {
+            Some(max) => {
+                if (taken >= max) {
+                    break;
+                }
+            }
+            null => {}
+        }
+        match (maxTime) {
+            Some(seconds) => {
+                if (Clock.monotonicNanos() - began >= seconds.saturatingMul(1000000000)) {
+                    break;
+                }
+            }
+            null => {}
+        }
+        let checked = Async.run(control.check(state))?;
+        for (i in 0..checked.changes.length) {
+            out.info(checked.changes[i].view());
+        }
+        if (checked.restart) {
+            out.info("Restart signal received.");
+            break;
+        }
+        let reserved: Result<ReservedJob?, JobError> = if (checked.unpaused.length == 0) Ok(null)
+            else Async.run(worker.reserve(state, checked.unpaused.view()));
+        var wait: u64? = null;
+        match (reserved) {
+            Ok(Some(job)) => {
+                taken += 1;
+                errorWait = null;
+                match (Async.run(worker.process(state, job))) {
+                    Ok(processed) => { writeProcessed(borrow processed, out)?; }
+                    Err(e) => {
+                        let reason = e.message();
+                        written(out, "■", String.format($"a job couldn't be settled: {reason}"));
+                    }
+                }
+                out.flush();
+                continue;
+            }
+            Ok(null) => {
+                if (stopWhenEmpty) {
+                    break;
+                }
+                errorWait = null;
+                wait = Some(sleepMs);
+            }
+            Err(e) => {
+                if (stopWhenEmpty) {
+                    out.error(e.message());
+                    return Ok(1);
+                }
+                let next = match (errorWait) {
+                    Some(w) => if (w.saturatingMul(2) > MAX_ERROR_WAIT_MS) MAX_ERROR_WAIT_MS else w.saturatingMul(2),
+                    null => if (sleepMs < 1000) 1000 else sleepMs,
+                };
+                errorWait = Some(next);
+                var line = String.from("couldn't reserve a job, trying again in ")?;
+                elapsedText(mut line, next.saturatingMul(1000000))?;
+                line.append(": ")?;
+                line.append(e.message())?;
+                out.error(line.view());
+                wait = Some(next);
+            }
+        }
+        out.flush();
+        if (!waitUnlessStopped(borrow signals, wait ?? 0)) {
+            break;
+        }
+    }
+    out.flush();
+    return Ok(0);
+}
+
+fn stopRequested(signals: borrow ProcessSignals?) -> bool {
+    match (signals) {
+        Some(s) => { return s.poll().isSome(); }
+        null => { return false; }
+    }
+}
+
+/// Sleeps `ms`, in short steps so that Ctrl+C is seen: false when it was.
+fn waitUnlessStopped(signals: borrow ProcessSignals?, ms: u64) -> bool {
+    var left = ms;
+    while (left > 0) {
+        let step = if (left > 100) 100u64 else left;
+        Thread.sleep(step);
+        left -= step;
+        if (stopRequested(signals)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// One line per attempt: the job's name, how it ended, and how long it ran, with the error below. Laravel for Rust's
+/// `report`.
+fn writeProcessed(processed: borrow Processed, out: borrow mut Output) -> Result<void, AllocError> {
+    var line = String.from(processed.name.view())?;
+    if (processed.outcome != JobOutcome.Succeeded) {
+        line.append(" ")?;
+        line.append(outcomeLabel(processed.outcome))?;
+    }
+    line.append("  ")?;
+    elapsedText(mut line, processed.took)?;
+    match (borrow processed.error) {
+        Some(e) => {
+            line.append("\n")?;
+            line.append(e.view())?;
+        }
+        null => {}
+    }
+    match (processed.outcome) {
+        JobOutcome.Succeeded => { out.success(line.view()); }
+        JobOutcome.Released => { out.info(line.view()); }
+        JobOutcome.Deleted => { out.info(line.view()); }
+        JobOutcome.Retrying => { out.warn(line.view()); }
+        JobOutcome.Failed => { out.error(line.view()); }
+    }
+    return Ok();
+}
+
+/// `queue:clear`: deletes every job of a queue. Laravel for Rust's `queue:clear`.
+struct QueueClearCommand {}
+
+impl Command for QueueClearCommand {
+    fn signature(borrow this) -> StringView =>
+        "queue:clear {connection? : The queue connection to clear.} {--queue= : The queue to clear, instead of the connection's.} {--force : Clear without asking for confirmation in production.}";
+
+    fn description(borrow this) -> StringView => "Delete all jobs on a queue";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let state = app.app.state();
+        let route = match (routeOf(borrow state.settings.queue, input.argument("connection"), input.option("queue"))) {
+            Ok(r) => r,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        if (!confirmToProceed(app, input, out)) {
+            return 1;
+        }
+        let worker = match (workerFor(state, route.connection.view())) {
+            Ok(w) => w,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        let deleted = match (Async.run(worker.jobs.clear(state, route.queue.view()))) {
+            Ok(n) => n,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        let connection = route.connection.view();
+        let queue = route.queue.view();
+        if (deleted == 0) {
+            written(out, "●", String.format($"No jobs found on `{connection}:{queue}`."));
+        } else if (deleted == 1) {
+            written(out, "◆", String.format($"1 job cleared from `{connection}:{queue}`."));
+        } else {
+            written(out, "◆", String.format($"{deleted} jobs cleared from `{connection}:{queue}`."));
+        }
+        return 0;
+    }
+}
+
+/// What `queue:failed` and `queue:flush` say when failed jobs aren't kept.
+const NOT_KEPT: StringView = "Failed jobs aren't kept. `config.queue.failed` is `FailedJobsConfig.Discard`.";
+
+/// The error of `queue:retry` and `queue:forget` when failed jobs aren't kept.
+const NOT_KEPT_ERROR: StringView = "failed jobs aren't kept; `config.queue.failed` is `FailedJobsConfig.Discard`";
+
+/// The failed jobs table, or null when failed jobs aren't kept; an error is written when memory ran out.
+fn failedStore(app: borrow Application, out: borrow mut Output) -> Result<FailedJobs?, Refusal> {
+    match (FailedJobs.of(borrow app.config().queue.failed)) {
+        Ok(store) => { return Ok(store); }
+        Err(_) => {
+            out.error("out of memory");
+            return Err(Refusal {});
+        }
+    }
+}
+
+/// `queue:failed`: lists the failed jobs, the latest first. Laravel for Rust's `queue:failed`.
+struct QueueFailedCommand {}
+
+impl Command for QueueFailedCommand {
+    fn signature(borrow this) -> StringView => "queue:failed";
+
+    fn description(borrow this) -> StringView => "List failed queue jobs";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let store = match (failedStore(app, out)) {
+            Ok(Some(s)) => s,
+            Ok(null) => {
+                out.warn(NOT_KEPT);
+                return 0;
+            },
+            Err(_) => { return 1; },
+        };
+        let jobs = match (Async.run(store.all(app.app.state()))) {
+            Ok(j) => j,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        if (jobs.length == 0) {
+            out.info("No failed jobs found.");
+            return 0;
+        }
+        match (failedRows(borrow jobs)) {
+            Ok(rows) => { out.table(["ID", "Queue", "Job", "Failed at"][..], borrow rows); }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+        return 0;
+    }
+}
+
+fn failedRows(jobs: borrow Vector<FailedJob>) -> Result<Vector<Vector<String>>, AllocError> {
+    var rows = Vector<Vector<String>>.create();
+    for (i in 0..jobs.length) {
+        let job = borrow jobs[i];
+        var row = Vector<String>.create();
+        row.push(String.from(job.id.view())?)?;
+        let connection = job.connection.view();
+        let queue = job.queue.view();
+        row.push(String.format($"{connection}:{queue}")?)?;
+        row.push(storedJobName(job.payload.view())?)?;
+        var at = String.create();
+        dateTimeText(mut at, job.failedAt.seconds)?;
+        row.push(at)?;
+        rows.push(row)?;
+    }
+    return Ok(rows);
+}
+
+/// `queue:retry`: pushes failed jobs back to their queues, as though they were just dispatched. Laravel for Rust's
+/// `queue:retry`, without its Laravel Cloud URLs.
+struct QueueRetryCommand {}
+
+impl Command for QueueRetryCommand {
+    fn signature(borrow this) -> StringView => "queue:retry {ids* : The failed jobs' IDs, or `all`.}";
+
+    fn description(borrow this) -> StringView => "Retry failed queue jobs";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let store = match (failedStore(app, out)) {
+            Ok(Some(s)) => s,
+            Ok(null) => {
+                out.error(NOT_KEPT_ERROR);
+                return 1;
+            },
+            Err(_) => { return 1; },
+        };
+        let ids = match (input.arguments("ids")) {
+            Ok(i) => i,
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            },
+        };
+        match (retryFailed(app, borrow store, ids.view(), out)) {
+            Ok(failing) => { return if (failing) 1 else 0; }
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            }
+        }
+    }
+}
+
+fn retryFailed(
+    app: borrow Application,
+    store: borrow FailedJobs,
+    ids: Slice<StringView>,
+    out: borrow mut Output,
+) -> Result<bool, JobError> {
+    let state = app.app.state();
+    var all = false;
+    for (id in ids) {
+        if (id == "all") {
+            all = true;
+        }
+    }
+    var failing = false;
+    if (all) {
+        let jobs = Async.run(store.all(state))?;
+        if (jobs.length == 0) {
+            out.info("No failed jobs found.");
+        }
+        var i = jobs.length;
+        while (i > 0) {
+            i -= 1;
+            if (!reportRetry(jobs[i].id.view(), Async.run(retryJob(state, store, borrow jobs[i])), out)) {
+                failing = true;
+            }
+        }
+        return Ok(failing);
+    }
+    for (id in ids) {
+        let found = if (isJobId(id)) Async.run(store.find(state, id))? else null;
+        match (found) {
+            Some(job) => {
+                if (!reportRetry(id, Async.run(retryJob(state, store, borrow job)), out)) {
+                    failing = true;
+                }
+            }
+            null => {
+                written(out, "■", String.format($"no failed job has the ID `{id}`"));
+                failing = true;
+            }
+        }
+    }
+    return Ok(failing);
+}
+
+fn reportRetry(id: StringView, retried: Result<void, JobError>, out: borrow mut Output) -> bool {
+    match (retried) {
+        Ok() => {
+            written(out, "◆", String.format($"Failed job `{id}` retried."));
+            return true;
+        }
+        Err(e) => {
+            let reason = e.message();
+            written(out, "■", String.format($"failed job `{id}` couldn't be retried: {reason}"));
+            return false;
+        }
+    }
+}
+
+/// Pushes a failed job's payload back to its queue, dispatched now, and forgets the failure. Laravel for Rust's
+/// `retry_job`.
+async fn retryJob(app: borrow AppState, store: borrow FailedJobs, job: borrow FailedJob) -> Result<void, JobError> {
+    var payload = JobPayload.decode(job.payload.view())?;
+    let now = app.now();
+    payload.dispatchedAt = now.seconds;
+    let text = payload.encode()?;
+    let config = borrow app.settings.queue;
+    let targetName = if (app.isTesting()) config.default.view() else job.connection.view();
+    let target = config.connection(targetName) ?? { return Err(undefinedConnection(targetName)); };
+    match (borrow target.kind) {
+        QueueConnectionKind.Database(database) => {
+            let jobs = DatabaseJobs.of(database).mapErr(jobMemory)?;
+            await jobs.push(app, job.queue.view(), text.view(), Span.zero(), now)?;
+        }
+        QueueConnectionKind.Discard => {}
+        QueueConnectionKind.Sync => {
+            return Err(
+                JobError.create(
+                    "the `sync` connection can't take a stored job back; retry it to a connection a worker works",
+                ),
+            );
+        }
+        QueueConnectionKind.Redis(_) => { return Err(notPorted(target.name.view(), "redis")); }
+        QueueConnectionKind.Sqs(_) => { return Err(notPorted(target.name.view(), "sqs")); }
+    }
+    let _ = await store.forget(app, job.id.view())?;
+    return Ok();
+}
+
+/// `queue:forget`: deletes a failed job. Laravel for Rust's `queue:forget`.
+struct QueueForgetCommand {}
+
+impl Command for QueueForgetCommand {
+    fn signature(borrow this) -> StringView => "queue:forget {id : The failed job's ID.}";
+
+    fn description(borrow this) -> StringView => "Delete a failed queue job";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let store = match (failedStore(app, out)) {
+            Ok(Some(s)) => s,
+            Ok(null) => {
+                out.error(NOT_KEPT_ERROR);
+                return 1;
+            },
+            Err(_) => { return 1; },
+        };
+        let id = input.argument("id") ?? "";
+        var forgotten = false;
+        if (isJobId(id)) {
+            match (Async.run(store.forget(app.app.state(), id))) {
+                Ok(f) => { forgotten = f; }
+                Err(e) => {
+                    out.error(e.message());
+                    return 1;
+                }
+            }
+        }
+        if (!forgotten) {
+            written(out, "■", String.format($"no failed job has the ID `{id}`"));
+            return 1;
+        }
+        written(out, "◆", String.format($"Failed job `{id}` deleted."));
+        return 0;
+    }
+}
+
+/// `queue:flush`: deletes the failed jobs. Laravel for Rust's `queue:flush`.
+struct QueueFlushCommand {}
+
+impl Command for QueueFlushCommand {
+    fn signature(borrow this) -> StringView =>
+        "queue:flush {--hours= : Only delete jobs that failed more than this many hours ago.}";
+
+    fn description(borrow this) -> StringView => "Delete failed queue jobs";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let hours = match (numberOption(input, "hours", out)) {
+            Ok(h) => h,
+            Err(_) => { return 2; },
+        };
+        let store = match (failedStore(app, out)) {
+            Ok(Some(s)) => s,
+            Ok(null) => {
+                out.warn(NOT_KEPT);
+                return 0;
+            },
+            Err(_) => { return 1; },
+        };
+        let before = match (hours) {
+            Some(h) => {
+                let now = app.now();
+                Some(UnixTime {
+                    seconds: now.seconds.saturatingSub(saturatingTruncate<i64>(h.saturatingMul(3600))),
+                    nanoseconds: now.nanoseconds,
+                })
+            },
+            null => null,
+        };
+        let deleted = match (Async.run(store.flush(app.app.state(), before))) {
+            Ok(n) => n,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        if (deleted == 0) {
+            out.info("No failed jobs found.");
+        } else if (deleted == 1) {
+            out.success("1 failed job deleted.");
+        } else {
+            written(out, "◆", String.format($"{deleted} failed jobs deleted."));
+        }
+        return 0;
+    }
+}
+
+/// The default cache store, which a worker reads the signals from: an error when it keeps nothing, a warning when it
+/// reaches only this process. Laravel for Rust's `shared_store`.
+fn sharedStore(app: borrow Application, out: borrow mut Output) -> Repository? {
+    let cache = borrow app.config().cache;
+    let name = cache.default.view();
+    match (cache.store(name)) {
+        Some(store) => {
+            match (borrow store.kind) {
+                CacheStoreKind.Discard => {
+                    written(out, "■", String.format(
+                        $"the default cache store `{name}` keeps nothing, so no worker would see this; set `CACHE_STORE` to a shared store, such as `database`",
+                    ));
+                    return null;
+                }
+                CacheStoreKind.Memory => {
+                    written(out, "▲", String.format(
+                        $"Cache store `{name}` only reaches this process. Set `CACHE_STORE` to a shared store, such as `database`.",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        null => {}
+    }
+    return Some(app.cache());
+}
+
+/// `queue:restart`: asks every worker to stop after its current job, so that a process manager starts it again with
+/// the new code. Laravel for Rust's `queue:restart`.
+struct QueueRestartCommand {}
+
+impl Command for QueueRestartCommand {
+    fn signature(borrow this) -> StringView => "queue:restart";
+
+    fn description(borrow this) -> StringView => "Restart the queue workers";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let store = sharedStore(app, out) ?? { return 1; };
+        let token = match (newJobId(app.now())) {
+            Ok(t) => t,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        match (Async.run(store.put<String>(RESTART_KEY, borrow token, keptFor()))) {
+            Ok() => {}
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            }
+        }
+        out.success("Restart signal sent.");
+        return 0;
+    }
+}
+
+/// A queue to pause or continue: `connection:queue`, a queue on the default connection, or every queue.
+struct PausedQueue {
+    route: Route?;
+
+    fn key(borrow this) -> Result<String, AllocError> {
+        match (borrow this.route) {
+            Some(r) => { return pausedKey(r.connection.view(), r.queue.view()); }
+            null => { return String.from(ALL_PAUSED_KEY); }
+        }
+    }
+
+    /// `Queue `database:default`` or `All queues`.
+    fn label(borrow this) -> Result<String, AllocError> {
+        match (borrow this.route) {
+            Some(r) => {
+                let connection = r.connection.view();
+                let queue = r.queue.view();
+                return String.format($"Queue `{connection}:{queue}`");
+            }
+            null => { return String.from("All queues"); }
+        }
+    }
+}
+
+/// The queue `queue:pause` and `queue:continue` name; when it can't be, an error is written and the exit code is the
+/// error: 2 for arguments that don't go together.
+fn pausedQueue(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<PausedQueue, i32> {
+    let all = input.flag("all");
+    let argument = input.argument("queue");
+    if (all && argument.isSome()) {
+        out.error("the argument `queue` can't be given with `--all`");
+        return Err(2);
+    }
+    let text = argument ?? {
+        if (!all) {
+            out.error("the argument `queue` is required, unless `--all` is given");
+            return Err(2);
+        }
+        return Ok(PausedQueue { route: null });
+    };
+    var connection: StringView? = null;
+    var queue: StringView? = Some(text);
+    match (text.indexOf(":")) {
+        Some(i) => {
+            connection = Some(text[..i]);
+            queue = if (i + 1 < text.length) Some(text[i + 1..]) else null;
+        }
+        null => {}
+    }
+    match (routeOf(borrow app.config().queue, connection, queue)) {
+        Ok(r) => { return Ok(PausedQueue { route: Some(r) }); }
+        Err(e) => {
+            out.error(e.message());
+            return Err(1);
+        }
+    }
+}
+
+/// `queue:pause`: stops workers taking jobs from a queue until `queue:continue`. Laravel for Rust's `queue:pause`.
+struct QueuePauseCommand {}
+
+impl Command for QueuePauseCommand {
+    fn signature(borrow this) -> StringView =>
+        "queue:pause {queue? : The queue to pause, as `connection:queue`, or a queue on the default connection.} {--all : Pause every queue on every connection.}";
+
+    fn description(borrow this) -> StringView => "Pause a queue";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let paused = match (pausedQueue(app, input, out)) {
+            Ok(p) => p,
+            Err(code) => { return code; },
+        };
+        let store = sharedStore(app, out) ?? { return 1; };
+        let key = match (paused.key()) {
+            Ok(k) => k,
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            },
+        };
+        match (Async.run(store.put<bool>(key.view(), borrow true, keptFor()))) {
+            Ok() => {}
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            }
+        }
+        match (paused.label()) {
+            Ok(label) => { written(out, "◆", String.format($"{label} paused.")); }
+            Err(_) => { out.error("out of memory"); }
+        }
+        return 0;
+    }
+}
+
+/// `queue:continue`: lets workers take jobs from a paused queue again. Laravel for Rust's `queue:continue`.
+struct QueueContinueCommand {}
+
+impl Command for QueueContinueCommand {
+    fn signature(borrow this) -> StringView =>
+        "queue:continue {queue? : The queue to continue, as `connection:queue`, or a queue on the default connection.} {--all : Continue every queue that `queue:pause --all` paused.}";
+
+    fn description(borrow this) -> StringView => "Continue a paused queue";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let paused = match (pausedQueue(app, input, out)) {
+            Ok(p) => p,
+            Err(code) => { return code; },
+        };
+        let store = sharedStore(app, out) ?? { return 1; };
+        let key = match (paused.key()) {
+            Ok(k) => k,
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            },
+        };
+        let resumed = match (Async.run(store.forget(key.view()))) {
+            Ok(r) => r,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        if (paused.route.isNull()) {
+            out.success("All queues resumed.");
+            return 0;
+        }
+        let label = match (paused.label()) {
+            Ok(l) => l,
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            },
+        };
+        if (resumed) {
+            written(out, "◆", String.format($"{label} resumed."));
+        } else {
+            written(out, "●", String.format($"{label} isn't paused."));
+        }
+        match (Async.run(store.has(ALL_PAUSED_KEY))) {
+            Ok(true) => { out.warn("All queues are still paused. Continue them with `queue:continue --all`."); }
+            Ok(false) => {}
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            }
+        }
+        return 0;
+    }
+}

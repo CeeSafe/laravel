@@ -21,6 +21,7 @@ public struct AppState {
     events: Arc<Dispatcher>;
     caches: Arc<CacheManager>;
     clock: Arc<AppClock>;
+    queues: Arc<QueueManager>;
 
     /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
     public fn name(borrow this) -> StringView => this.settings.app.name.view();
@@ -84,6 +85,14 @@ public struct AppState {
     /// Counts attempts in the default cache store: Laravel for Rust's `rate_limit::attempt(..)` and the others.
     public fn rateLimiter(borrow this) -> RateLimiter => RateLimiter { cache: this.cache() };
 
+    /// Dispatches `job` to the default connection, on its own queue else the connection's, and returns its ID:
+    /// Laravel for Rust's `job.dispatch().await`. `Queue.dispatch(job)` chooses the connection, queue and delay.
+    public async fn dispatchJob<J: Job + ToJson + Send + Share>(borrow this, job: J) -> Result<String, JobError> =>
+        await Queue.dispatch(job).send(this);
+
+    /// Whether the application runs in the `testing` environment, where every job goes to the default connection.
+    fn isTesting(borrow this) -> bool => this.settings.app.env == AppEnvironment.Testing;
+
     /// Whether the application has an Inertia middleware (`withInertia`).
     fn hasInertiaMiddleware(borrow this) -> bool => this.inertia.isSome();
 
@@ -142,6 +151,7 @@ public struct Application {
             sessionStores: Vector<NamedSessionStore>.create(),
             events: Events.create(),
             cacheStores: Vector<NamedCacheStore>.create(),
+            jobs: Jobs.create(),
             plainCookies: Vector<String>.create(),
             forgery: PreventRequestForgery.create(),
             outOfMemory: false,
@@ -181,6 +191,30 @@ public struct Application {
     /// When the default cache store isn't defined, why: `default cache store `file` isn't defined`. Laravel for Rust
     /// doesn't boot such an application; here `run` reports it and stops, and each use of the default store fails.
     public fn invalidCache(borrow this) -> StringView? => labelOf(borrow this.app.state().caches.get().problem);
+
+    /// When the default queue connection isn't defined, or two jobs have one name, why: `the default queue connection
+    /// `beanstalkd` isn't defined`. Laravel for Rust doesn't start such an application; here `run` reports it and
+    /// stops, and the `queue:*` commands refuse to run.
+    public fn invalidQueue(borrow this) -> StringView? => labelOf(borrow this.app.state().queues.get().problem);
+
+    /// Dispatches `job` as `AppState.dispatchJob` does: in a test or a command.
+    public async fn dispatchJob<J: Job + ToJson + Send + Share>(borrow this, job: J) -> Result<String, JobError> =>
+        await this.app.state().dispatchJob(job);
+
+    /// Records the application's jobs instead of pushing or running them, until the fake is dropped:
+    /// `let queue = app.fakeQueue()?;` then `queue.assertPushed<ProcessPodcast>()?`. Laravel for Rust's
+    /// `queue::fake()`. A newer fake takes over until it is dropped, with a recording of its own.
+    public fn fakeQueue(borrow this) -> Result<QueueFake, AllocError> {
+        let manager = this.app.state().queues.clone();
+        let recording = manager.get().startFake()?;
+        return Ok(QueueFake { manager: manager, recording: recording });
+    }
+
+    /// Runs `job` once, as a worker would, and says how the attempt ended: `app.runJob(ProcessPodcast { podcastId: 1 })
+    /// .assertSucceeded()?`. Laravel for Rust's `app.job(job).await`. `TestJob.of(job).attempt(2).run(app)` runs
+    /// another attempt. The job's `failed` hook doesn't run.
+    public fn runJob<J: Job + ToJson + FromJson + Send + Share>(borrow this, job: J) -> JobRun =>
+        Async.run(TestJob<J>.of(job).run(this));
 
     /// Runs the listeners of `event`: Laravel for Rust's `event::dispatch(event).await` in a test or a command.
     public async fn dispatch<E: Any + Send + Share>(borrow this, event: E) -> Result<void, EventError> =>
@@ -381,6 +415,13 @@ public struct Application {
             null => {}
         }
         match (this.invalidCache()) {
+            Some(p) => {
+                Console.writeErrorLine(p);
+                return 1;
+            }
+            null => {}
+        }
+        match (this.invalidQueue()) {
             Some(p) => {
                 Console.writeErrorLine(p);
                 return 1;
@@ -628,6 +669,7 @@ public struct ApplicationBuilder {
     sessionStores: Vector<NamedSessionStore>;
     events: Events;
     cacheStores: Vector<NamedCacheStore>;
+    jobs: Jobs;
     plainCookies: Vector<String>;
     forgery: PreventRequestForgery;
     outOfMemory: bool;
@@ -703,6 +745,18 @@ public struct ApplicationBuilder {
         var b = this;
         declare(mut b.events);
         if (b.events.failed) {
+            b.outOfMemory = true;
+        }
+        return b;
+    }
+
+    /// Registers the application's job types, so that a worker can run them by name: `.withJobs((jobs) => {
+    /// jobs.register<ProcessPodcast>(); })`. Laravel for Rust finds those marked `#[job]` itself. Two types of one
+    /// name are reported when the application runs.
+    public fn withJobs(this, declare: borrow @effects(alloc) fn(borrow mut Jobs)) -> ApplicationBuilder {
+        var b = this;
+        declare(mut b.jobs);
+        if (b.jobs.failed) {
             b.outOfMemory = true;
         }
         return b;
@@ -931,6 +985,9 @@ public struct ApplicationBuilder {
         let caches = Arc<CacheManager>.create(
             CacheManager.create(borrow settings, base.view(), builder.cacheStores).mapErr(routeMemory)?,
         ).mapErr(routeMemory)?;
+        let queues = Arc<QueueManager>.create(
+            QueueManager.create(builder.jobs, borrow settings.queue).mapErr(routeMemory)?,
+        ).mapErr(routeMemory)?;
         let inertia = builder.inertia.isSome();
         let state = AppState {
             settings: settings,
@@ -940,6 +997,7 @@ public struct ApplicationBuilder {
             events: events,
             caches: caches,
             clock: clock.clone(),
+            queues: queues,
         };
         var app = App<AppState>.create(state, Limits.defaults())?;
         app.use(Box.create(SaveWebRequest { inertia: inertia }).mapErr(routeMemory)?)?;

@@ -1,0 +1,306 @@
+// The `database` queue driver and the failed jobs table: Laravel for Rust's `queue::database`. Each operation opens a
+// connection of its own and closes it, as the `database` cache store does.
+
+/// How long a worker holds a job it reserved before another worker may take it over, unless it renews the hold.
+/// Laravel for Rust's `LEASE`.
+const LEASE_SECONDS: i64 = 60;
+
+/// How often a worker renews its hold on the job it runs. Laravel for Rust's `HEARTBEAT`.
+const HEARTBEAT_MS: u64 = 15000;
+
+/// How many times a reserve tries the next job when other workers take each one first.
+const RESERVE_TRIES: u32 = 8;
+
+/// `now` plus `delay`.
+fn later(now: UnixTime, delay: Span) -> UnixTime => timeOf(nanosOf(now).saturatingAdd(delay.inNanoseconds()));
+
+/// Whether a job is free to take at `now`: waiting and due, or held by a worker whose hold has lapsed.
+fn availableAt(now: UnixTime) -> Condition {
+    let leaseStart = UnixTime { seconds: now.seconds.saturatingSub(LEASE_SECONDS), nanoseconds: now.nanoseconds };
+    return col("reserved_at").isNull().and(col("available_at").le(now)).or(col("reserved_at").le(leaseStart));
+}
+
+/// Opens the database connection `name`, else the default one.
+async fn queueConnection(app: borrow AppState, name: StringView?) -> Result<Connection, JobError> {
+    let manager = app.database().mapErr(jobMemory)?;
+    let chosen = name ?? manager.defaultConnectionName();
+    return (await manager.connection(chosen)).mapErr(jobDatabase);
+}
+
+/// `result`, once `db` is closed.
+async fn jobClosing<T: Send>(db: Connection, result: Result<T, DbError>) -> Result<T, JobError> {
+    let closed = await db.close();
+    let value = result.mapErr(jobDatabase)?;
+    closed.mapErr(jobDatabase)?;
+    return Ok(value);
+}
+
+/// A connection's `jobs` table.
+struct DatabaseJobs {
+    connection: String?;
+    table: String;
+
+    fn of(config: borrow DatabaseQueueConfig) -> Result<DatabaseJobs, AllocError> {
+        var connection: String? = null;
+        match (borrow config.connection) {
+            Some(c) => { connection = Some(String.from(c.view())?); }
+            null => {}
+        }
+        return Ok(DatabaseJobs { connection: connection, table: String.from(config.table.view())? });
+    }
+
+    fn rows(borrow this) -> Builder => DB.table(this.table.view());
+
+    async fn open(borrow this, app: borrow AppState) -> Result<Connection, JobError> =>
+        await queueConnection(app, labelOf(borrow this.connection));
+
+    /// Adds a job to `queue`, for a worker to take after `delay`.
+    async fn push(
+        borrow this,
+        app: borrow AppState,
+        queue: StringView,
+        payload: StringView,
+        delay: Span,
+        now: UnixTime,
+    ) -> Result<void, JobError> {
+        var db = await this.open(app)?;
+        let row = Values.create()
+            .set("queue", queue)
+            .set("payload", payload)
+            .set("attempts", 0i64)
+            .set("available_at", later(now, delay))
+            .set("created_at", now);
+        let inserted = await this.rows().insert(mut db, row);
+        let _ = await jobClosing(db, inserted)?;
+        return Ok();
+    }
+
+    /// Takes the first free job of the first of `queues` that has one: its attempts go up by one, and it is held
+    /// until its hold lapses. Laravel for Rust takes it with one `update .. returning`; this takes it with an update
+    /// that matches only while no other worker has, and tries the next job when one did.
+    async fn reserve(
+        borrow this,
+        app: borrow AppState,
+        queues: Slice<String>,
+        now: UnixTime,
+    ) -> Result<ReservedJob?, JobError> {
+        var db = await this.open(app)?;
+        let found = await this.reserveOn(mut db, queues, now);
+        return await jobClosing(db, found);
+    }
+
+    async fn reserveOn(
+        borrow this,
+        db: borrow mut Connection,
+        queues: Slice<String>,
+        now: UnixTime,
+    ) -> Result<ReservedJob?, DbError> {
+        for (q in 0..queues.length) {
+            let queue = queues[q].view();
+            var tries: u32 = 0;
+            while (tries < RESERVE_TRIES) {
+                tries += 1;
+                let rows = await this.rows()
+                    .select(["id", "payload", "attempts"][..])
+                    .filter(col("queue").eq(queue))
+                    .filter(availableAt(now))
+                    .oldest("id")
+                    .first(db)?;
+                if (rows.count() == 0) {
+                    break;
+                }
+                let id = rows.at(0, 0).integer() ?? 0;
+                let attempts = rows.at(0, 2).integer() ?? 0;
+                let taken = await this.rows()
+                    .filter(col("id").eq(id))
+                    .filter(col("attempts").eq(attempts))
+                    .update(db, Values.create().set("attempts", attempts + 1).set("reserved_at", now))?;
+                if (taken == 0) {
+                    continue;
+                }
+                return Ok(Some(ReservedJob {
+                    id: id,
+                    queue: String.from(queue).mapErr(dbMemory)?,
+                    payload: String.from(rows.at(0, 1).textView() ?? "").mapErr(dbMemory)?,
+                    attempts: if (attempts + 1 < 0) 0 else saturatingTruncate<u32>(attempts + 1),
+                }));
+            }
+        }
+        return Ok(null);
+    }
+
+    /// The reservation of `job`: its row while its attempts are still the reserve's.
+    fn held(borrow this, job: borrow ReservedJob) -> Builder =>
+        this.rows().filter(col("id").eq(job.id)).filter(col("attempts").eq(job.attempts as i64));
+
+    /// Deletes `job`: false when another worker took it over meanwhile.
+    async fn delete(borrow this, app: borrow AppState, job: borrow ReservedJob) -> Result<bool, JobError> {
+        var db = await this.open(app)?;
+        let deleted = await this.held(job).delete(mut db);
+        return Ok((await jobClosing(db, deleted))? > 0);
+    }
+
+    /// Puts `job` back, for a worker to take after `delay`: false when another worker took it over meanwhile.
+    async fn release(
+        borrow this,
+        app: borrow AppState,
+        job: borrow ReservedJob,
+        delay: Span,
+        now: UnixTime,
+    ) -> Result<bool, JobError> {
+        var db = await this.open(app)?;
+        let released = await this.held(job).update(
+            mut db,
+            Values.create().set("reserved_at", Value.Null).set("available_at", later(now, delay)),
+        );
+        return Ok((await jobClosing(db, released))? > 0);
+    }
+
+    /// Holds `job` for another lease: false when it was released, or another worker took it over.
+    async fn renew(
+        borrow this,
+        app: borrow AppState,
+        job: borrow ReservedJob,
+        now: UnixTime,
+    ) -> Result<bool, JobError> {
+        var db = await this.open(app)?;
+        let renewed = await this.held(job)
+            .filter(col("reserved_at").isNotNull())
+            .update(mut db, Values.create().set("reserved_at", now));
+        return Ok((await jobClosing(db, renewed))? > 0);
+    }
+
+    /// Deletes every job of `queue`, and returns how many there were.
+    async fn clear(borrow this, app: borrow AppState, queue: StringView) -> Result<u64, JobError> {
+        var db = await this.open(app)?;
+        let deleted = await this.rows().filter(col("queue").eq(queue)).delete(mut db);
+        return await jobClosing(db, deleted);
+    }
+}
+
+fn dbMemory(e: AllocError) -> DbError => DbError.outOfMemory();
+
+/// A job a worker took: its row, and the attempt it is on.
+struct ReservedJob {
+    id: i64;
+    queue: String;
+    payload: String;
+    attempts: u32;
+}
+
+/// A job that failed for good, as the failed jobs table keeps it. Laravel for Rust's `FailedJob`.
+struct FailedJob {
+    id: String;
+    connection: String;
+    queue: String;
+    payload: String;
+    error: String;
+    failedAt: UnixTime;
+}
+
+/// The failed jobs table. Laravel for Rust's `queue::database::Failed`.
+struct FailedJobs {
+    connection: String?;
+    table: String;
+
+    /// The table the configuration names, or nothing when failed jobs aren't kept.
+    fn of(config: borrow FailedJobsConfig) -> Result<FailedJobs?, AllocError> {
+        match (config) {
+            FailedJobsConfig.Database(d) => {
+                var connection: String? = null;
+                match (borrow d.connection) {
+                    Some(c) => { connection = Some(String.from(c.view())?); }
+                    null => {}
+                }
+                return Ok(Some(FailedJobs { connection: connection, table: String.from(d.table.view())? }));
+            }
+            FailedJobsConfig.Discard => { return Ok(null); }
+        }
+    }
+
+    fn rows(borrow this) -> Builder => DB.table(this.table.view());
+
+    async fn open(borrow this, app: borrow AppState) -> Result<Connection, JobError> =>
+        await queueConnection(app, labelOf(borrow this.connection));
+
+    /// Keeps `job`, in place of any earlier failure of the same ID.
+    async fn record(borrow this, app: borrow AppState, job: borrow FailedJob) -> Result<void, JobError> {
+        var db = await this.open(app)?;
+        let recorded = await this.recordOn(mut db, job);
+        return await jobClosing(db, recorded);
+    }
+
+    async fn recordOn(borrow this, db: borrow mut Connection, job: borrow FailedJob) -> Result<void, DbError> {
+        let _ = await this.rows().filter(col("job_id").eq(job.id.view())).delete(db)?;
+        let row = Values.create()
+            .set("job_id", job.id.view())
+            .set("connection", job.connection.view())
+            .set("queue", job.queue.view())
+            .set("payload", job.payload.view())
+            .set("error", job.error.view())
+            .set("failed_at", job.failedAt);
+        let _ = await this.rows().insert(db, row)?;
+        return Ok();
+    }
+
+    fn selected(borrow this) -> Builder =>
+        this.rows().select(["job_id", "connection", "queue", "payload", "error", "failed_at"][..]);
+
+    /// Every failed job, the latest first.
+    async fn all(borrow this, app: borrow AppState) -> Result<Vector<FailedJob>, JobError> {
+        var db = await this.open(app)?;
+        let found = await this.selected().latest("id").get(mut db);
+        let rows = await jobClosing(db, found)?;
+        var jobs = Vector<FailedJob>.create();
+        for (r in 0..rows.count()) {
+            jobs.push(failedJobOf(borrow rows, r)?).mapErr(jobMemory)?;
+        }
+        return Ok(jobs);
+    }
+
+    /// The failed job `id`.
+    async fn find(borrow this, app: borrow AppState, id: StringView) -> Result<FailedJob?, JobError> {
+        var db = await this.open(app)?;
+        let found = await this.selected().filter(col("job_id").eq(id)).first(mut db);
+        let rows = await jobClosing(db, found)?;
+        if (rows.count() == 0) {
+            return Ok(null);
+        }
+        return Ok(Some(failedJobOf(borrow rows, 0)?));
+    }
+
+    /// Deletes the failed job `id`: false when there was none.
+    async fn forget(borrow this, app: borrow AppState, id: StringView) -> Result<bool, JobError> {
+        var db = await this.open(app)?;
+        let deleted = await this.rows().filter(col("job_id").eq(id)).delete(mut db);
+        return Ok((await jobClosing(db, deleted))? > 0);
+    }
+
+    /// Deletes the failed jobs, or those that failed before `before`, and returns how many there were.
+    async fn flush(borrow this, app: borrow AppState, before: UnixTime?) -> Result<u64, JobError> {
+        var db = await this.open(app)?;
+        let deleted = match (before) {
+            Some(at) => await this.rows().filter(col("failed_at").lt(at)).delete(mut db),
+            null => await this.rows().delete(mut db),
+        };
+        return await jobClosing(db, deleted);
+    }
+}
+
+fn failedJobOf(rows: borrow Rows, r: usize) -> Result<FailedJob, JobError> => Ok(FailedJob {
+    id: String.from(rows.at(r, 0).textView() ?? "").mapErr(jobMemory)?,
+    connection: String.from(rows.at(r, 1).textView() ?? "").mapErr(jobMemory)?,
+    queue: String.from(rows.at(r, 2).textView() ?? "").mapErr(jobMemory)?,
+    payload: String.from(rows.at(r, 3).textView() ?? "").mapErr(jobMemory)?,
+    error: String.from(rows.at(r, 4).textView() ?? "").mapErr(jobMemory)?,
+    failedAt: failedTime(rows.at(r, 5)),
+});
+
+/// A stored timestamp, else 1970.
+fn failedTime(value: borrow Value) -> UnixTime {
+    match (value) {
+        Value.Timestamp(at) => { return *at; }
+        _ => {}
+    }
+    return UnixTime.fromValue(value).ok() ?? UnixTime { seconds: 0, nanoseconds: 0 };
+}

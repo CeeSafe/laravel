@@ -1,0 +1,489 @@
+// Jobs, dispatching, the `sync` connection, fakes and test runs, against Laravel for Rust's tests/queue.rs. The jobs
+// write what they did to the application's cache, under `records`, where Laravel for Rust's write to a `Records`
+// service.
+import web_core;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+/// Adds `line` to the list `key` in the application's cache.
+async fn note(app: borrow AppState, key: StringView, line: StringView) -> Result<void, CacheError> {
+    let cache = app.cache();
+    var lines = await cache.get<Names>(key)? ?? Names { list: Vector<String>.create() };
+    lines.list.push(String.from(line).mapErr((e) => CacheError.create("out of memory"))?).mapErr(
+        (e) => CacheError.create("out of memory"),
+    )?;
+    return await cache.put(key, borrow lines, Span.days(1000));
+}
+
+/// A job's `note`.
+async fn recordLine(app: borrow AppState, line: Result<String, AllocError>) -> Result<void, JobError> {
+    let text = line.mapErr((e) => JobError.create("out of memory"))?;
+    return (await note(app, "records", text.view())).mapErr((e) => JobError.create(e.message()));
+}
+
+/// The list `key` of the application's cache, joined with " | ".
+fn noted(app: borrow Application, key: StringView) -> Result<String, TestFailure> {
+    let found = Async.run(app.cache().get<Names>(key)).mapErr((e) => TestFailure.create(e.message()))?;
+    var text = String.create();
+    match (found) {
+        Some(names) => {
+            for (i in 0..names.list.length) {
+                if (i > 0) {
+                    text.append(" | ").mapErr(queueMemory)?;
+                }
+                text.append(names.list[i].view()).mapErr(queueMemory)?;
+            }
+        }
+        null => {}
+    }
+    return Ok(text);
+}
+
+fn records(app: borrow Application) -> Result<String, TestFailure> => noted(app, "records");
+
+fn queueMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn jobFailed(e: JobError) -> TestFailure => TestFailure.create(e.message());
+
+/// Laravel for Rust's `ProcessPodcast`: on the `podcasts` queue, with three tries, a backoff, a timeout and a
+/// `retry_for`. `outcome` says how it ends.
+struct ProcessPodcast {
+    podcastId: i64;
+    outcome: String?;
+
+    fn create(id: i64) -> ProcessPodcast => ProcessPodcast { podcastId: id, outcome: null };
+
+    fn then(id: i64, outcome: StringView) -> ProcessPodcast =>
+        ProcessPodcast { podcastId: id, outcome: String.from(outcome).ok() };
+}
+
+impl ToJson for ProcessPodcast {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("podcast_id")?;
+        w.i64(this.podcastId)?;
+        w.key("outcome")?;
+        match (borrow this.outcome) {
+            Some(o) => { w.string(o.view())?; }
+            null => { w.nullValue()?; }
+        }
+        return w.endObject();
+    }
+}
+
+impl FromJson for ProcessPodcast {
+    fn fromJson(value: borrow JsonValue) -> Result<ProcessPodcast, DecodeError> => Ok(ProcessPodcast {
+        podcastId: Decode.field<i64>(value, "podcast_id")?,
+        outcome: Decode.optionalField<String>(value, "outcome")?,
+    });
+}
+
+impl Job for ProcessPodcast {
+    @effects() fn name() -> StringView => "podcasts.process";
+
+    fn options(options: borrow mut JobOptions) {
+        options.onQueue("podcasts").tries(3).backoff([Span.seconds(10), Span.minutes(1)][..]).timeout(Span.minutes(2))
+            .retryFor(Span.hours(1));
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let id = this.podcastId;
+        let connection = attempt.connection();
+        let queue = attempt.queue();
+        let number = attempt.number();
+        await recordLine(app, String.format($"processed {id} on {connection}/{queue} as attempt {number}"))?;
+        let outcome = labelOf(borrow this.outcome) ?? "";
+        if (outcome == "error") {
+            return Err(JobError.create("the podcast is corrupt"));
+        }
+        if (outcome == "fail") {
+            attempt.fail(JobError.create("the podcast is corrupt"));
+        }
+        if (outcome == "release") {
+            attempt.release(Span.seconds(30));
+        }
+        if (outcome == "delete") {
+            attempt.delete();
+        }
+        return Ok();
+    }
+
+    async fn failed(
+        borrow this,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let id = this.podcastId;
+        let message = error.message();
+        return await recordLine(app, String.format($"failed {id}: {message}"));
+    }
+}
+
+/// A job with no options.
+struct Ping {}
+
+impl ToJson for Ping {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Ping {
+    fn fromJson(value: borrow JsonValue) -> Result<Ping, DecodeError> => Ok(Ping {});
+}
+
+impl Job for Ping {
+    @effects() fn name() -> StringView => "ping";
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        await recordLine(app, String.from("ping"));
+}
+
+/// A job named apart from its type.
+struct Renamed {}
+
+impl ToJson for Renamed {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Renamed {
+    fn fromJson(value: borrow JsonValue) -> Result<Renamed, DecodeError> => Ok(Renamed {});
+}
+
+impl Job for Renamed {
+    @effects() fn name() -> StringView => "podcasts.renamed";
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> => Ok();
+}
+
+/// An application whose default queue connection is `connection`, with the test jobs registered.
+fn queueApp(connection: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("QUEUE_CONNECTION", connection).isOk(), "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withJobs((jobs) => {
+            jobs.register<ProcessPodcast>();
+            jobs.register<Ping>();
+            jobs.register<Renamed>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidQueue().isNull(), app.invalidQueue() ?? "")?;
+    return Ok(app);
+}
+
+fn pushedNow<J: Job + ToJson + Send + Share>(app: borrow Application, job: J) -> Result<String, TestFailure> =>
+    Async.run(app.dispatchJob(job)).mapErr(jobFailed);
+
+fn dispatchFailure<J: Job + ToJson + Send + Share>(app: borrow Application, job: J) -> Result<String, TestFailure> {
+    match (Async.run(app.dispatchJob(job))) {
+        Ok(_) => { return Err(TestFailure.create("the dispatch should fail")); }
+        Err(e) => { return String.from(e.message()).mapErr(queueMemory); }
+    }
+}
+
+@test
+fn theSyncConnectionRunsJobsAtOnce() -> Result<void, TestFailure> {
+    let app = queueApp("sync")?;
+    let state = app.app.state();
+    let _ = pushedNow(app, ProcessPodcast.create(42))?;
+    let _ = Async.run(Queue.dispatch(ProcessPodcast.create(43)).onQueue("urgent").send(state)).mapErr(jobFailed)?;
+    return Check.equalText(
+        "processed 42 on sync/podcasts as attempt 1 | processed 43 on sync/urgent as attempt 1",
+        records(app)?.view(),
+    );
+}
+
+@test
+fn syncFailuresRunTheFailedHookOnceAndReturnTheError() -> Result<void, TestFailure> {
+    let app = queueApp("sync")?;
+    Check.equalText("the podcast is corrupt", dispatchFailure(app, ProcessPodcast.then(1, "error"))?.view())?;
+    Check.equalText("the podcast is corrupt", dispatchFailure(app, ProcessPodcast.then(2, "fail"))?.view())?;
+    let _ = pushedNow(app, ProcessPodcast.then(4, "release"))?;
+    let _ = pushedNow(app, ProcessPodcast.then(5, "delete"))?;
+    return Check.equalText(
+        "processed 1 on sync/podcasts as attempt 1 | failed 1: the podcast is corrupt | processed 2 on sync/podcasts as attempt 1 | failed 2: the podcast is corrupt | processed 4 on sync/podcasts as attempt 1 | processed 5 on sync/podcasts as attempt 1",
+        records(app)?.view(),
+    );
+}
+
+@test
+fn dispatchSyncRunsJobsNowWhateverTheDefaultConnection() -> Result<void, TestFailure> {
+    let app = queueApp("discard")?;
+    let state = app.app.state();
+    let _ = pushedNow(app, Ping {})?;
+    Check.equalText("", records(app)?.view())?;
+    Async.run(Queue.dispatchSync(state, Ping {})).mapErr(jobFailed)?;
+    match (Async.run(Queue.dispatchSync(state, ProcessPodcast.then(7, "error")))) {
+        Ok() => { return Err(TestFailure.create("the job should fail")); }
+        Err(e) => { Check.equalText("the podcast is corrupt", e.message())?; }
+    }
+    return Check.equalText(
+        "ping | processed 7 on sync/podcasts as attempt 1 | failed 7: the podcast is corrupt",
+        records(app)?.view(),
+    );
+}
+
+@test
+fn dispatchingToAnUndefinedConnectionFails() -> Result<void, TestFailure> {
+    let app = queueApp("sync")?;
+    let sent = Async.run(Queue.dispatch(Ping {}).onConnection("beanstalkd").send(app.app.state()));
+    match (sent) {
+        Ok(_) => { return Err(TestFailure.create("the dispatch should fail")); }
+        Err(e) => { Check.equalText("queue connection `beanstalkd` isn't defined", e.message())?; }
+    }
+    let names = app.config().queue.connectionNames().mapErr(queueMemory)?;
+    var joined = String.create();
+    for (i in 0..names.length) {
+        if (i > 0) {
+            joined.append(", ").mapErr(queueMemory)?;
+        }
+        joined.append(names[i].view()).mapErr(queueMemory)?;
+    }
+    return Check.equalText("database, discard, redis, sqs, sync", joined.view());
+}
+
+@test
+fn theApplicationRefusesToStartWithAnUndefinedDefaultConnection() -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("QUEUE_CONNECTION", "beanstalkd").isOk(), "the environment")?;
+    let app = Application.configure().withEnv(env).create().mapErr((e) => TestFailure.create("not created"))?;
+    Check.equalText("the default queue connection `beanstalkd` isn't defined", app.invalidQueue() ?? "")?;
+    let worked = app.command("queue:work --stop-when-empty");
+    Check.equalI64(1, worked.exitCode as i64)?;
+    return Check.isTrue(
+        worked.errorOutput.view().contains("the default queue connection `beanstalkd` isn't defined"),
+        worked.errorOutput.view(),
+    );
+}
+
+@test
+fn twoJobsOfOneNameKeepTheApplicationFromStarting() -> Result<void, TestFailure> {
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withJobs((jobs) => {
+            jobs.register<Ping>();
+            jobs.register<Ping>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("not created"))?;
+    let problem = app.invalidQueue() ?? "";
+    return Check.isTrue(problem.contains("are all named `ping`: give each its own `name()`"), problem);
+}
+
+fn podcastQueued(job: borrow Pushed<ProcessPodcast>) -> bool => job.job().podcastId == 42 && job.queue() == "podcasts";
+
+fn podcastUrgent(job: borrow Pushed<ProcessPodcast>) -> bool =>
+    job.queue() == "urgent" && job.connection() == "sync";
+
+fn podcast44(job: borrow Pushed<ProcessPodcast>) -> bool => job.job().podcastId == 44;
+
+@test
+fn fakesRecordJobsWithWhereTheyWereSent() -> Result<void, TestFailure> {
+    let app = queueApp("sync")?;
+    let state = app.app.state();
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    let id = Async.run(
+        Queue.dispatch(ProcessPodcast.create(42)).onConnection("database").delay(Span.minutes(5)).send(state),
+    ).mapErr(jobFailed)?;
+    let _ = Async.run(Queue.dispatch(ProcessPodcast.create(43)).onQueue("urgent").send(state)).mapErr(jobFailed)?;
+    let _ = pushedNow(app, Ping {})?;
+
+    queue.assertPushed<ProcessPodcast>()?;
+    queue.assertPushedTimes<ProcessPodcast>(2)?;
+    queue.assertPushedWhere<ProcessPodcast>(podcastQueued)?;
+    queue.assertPushedWhere<ProcessPodcast>(podcastUrgent)?;
+    queue.assertNotPushedWhere<ProcessPodcast>(podcast44)?;
+    queue.assertPushedTimes<Ping>(1)?;
+    queue.assertNotPushed<Renamed>()?;
+
+    let pushed = queue.pushed<ProcessPodcast>()?;
+    Check.equalText(id.view(), pushed[0].id())?;
+    Check.equalText("database", pushed[0].connection())?;
+    Check.equalI64(Span.minutes(5).inNanoseconds(), pushed[0].delay().inNanoseconds())?;
+    Check.equalI64(0, pushed[1].delay().inNanoseconds())?;
+    Check.equalText("default", queue.pushed<Ping>()?[0].queue())?;
+    return Check.equalText("", records(app)?.view());
+}
+
+@test
+fn testsRunJobsOnTheDefaultConnectionEvenWhenTheyNameTheirOwn() -> Result<void, TestFailure> {
+    var env = Env.create();
+    let set = env.set("APP_ENV", "testing").isOk() && env.set("QUEUE_CONNECTION", "sync").isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .create()
+        .mapErr((e) => TestFailure.create("not created"))?;
+    let state = app.app.state();
+    let _ = Async.run(Queue.dispatch(ProcessPodcast.create(7)).onConnection("redis").send(state)).mapErr(jobFailed)?;
+    let _ = Async.run(Queue.dispatch(ProcessPodcast.create(8)).onConnection("database").send(state)).mapErr(
+        jobFailed,
+    )?;
+    match (Async.run(Queue.dispatch(Ping {}).onConnection("beanstalkd").send(state))) {
+        Ok(_) => { return Err(TestFailure.create("the dispatch should fail")); }
+        Err(e) => { Check.equalText("queue connection `beanstalkd` isn't defined", e.message())?; }
+    }
+    {
+        let queue = app.fakeQueue().mapErr(queueMemory)?;
+        let _ = Async.run(Queue.dispatch(ProcessPodcast.create(10)).onConnection("redis").send(state)).mapErr(
+            jobFailed,
+        )?;
+        Check.equalText("redis", queue.pushed<ProcessPodcast>()?[0].connection())?;
+    }
+    return Check.equalText(
+        "processed 7 on sync/podcasts as attempt 1 | processed 8 on sync/podcasts as attempt 1",
+        records(app)?.view(),
+    );
+}
+
+@test
+fn selectiveFakesLetOtherJobsRunAndDroppingAFakeRestoresDispatch() -> Result<void, TestFailure> {
+    let app = queueApp("sync")?;
+    let state = app.app.state();
+    {
+        let queue = app.fakeQueue().mapErr(queueMemory)?.only<Ping>();
+        let _ = pushedNow(app, Ping {})?;
+        let _ = pushedNow(app, ProcessPodcast.create(1))?;
+        queue.assertPushed<Ping>()?;
+        queue.assertNotPushed<ProcessPodcast>()?;
+    }
+    {
+        let queue = app.fakeQueue().mapErr(queueMemory)?.except<Ping>();
+        let _ = pushedNow(app, Ping {})?;
+        Async.run(Queue.dispatchSync(state, ProcessPodcast.create(2))).mapErr(jobFailed)?;
+        queue.assertNotPushed<Ping>()?;
+        queue.assertPushed<ProcessPodcast>()?;
+        Check.equalText("sync", queue.pushed<ProcessPodcast>()?[0].connection())?;
+    }
+    let _ = pushedNow(app, Ping {})?;
+    return Check.equalText("processed 1 on sync/podcasts as attempt 1 | ping | ping", records(app)?.view());
+}
+
+@test
+fn failedFakeAssertionsNameTheRecordedJobs() -> Result<void, TestFailure> {
+    let app = queueApp("sync")?;
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    let _ = pushedNow(app, Renamed {})?;
+    let ping = typeName<Ping>();
+    let podcast = typeName<ProcessPodcast>();
+    failsWith(
+        queue.assertPushed<Ping>(),
+        String.format($"expected job `{ping}` to be pushed at least once; recorded jobs: [\"podcasts.renamed\"]")
+            .mapErr(queueMemory)?
+            .view(),
+    )?;
+    failsWith(
+        queue.assertPushedTimes<Renamed>(2),
+        "expected job `Renamed` to be pushed 2 time(s), but recorded 1",
+    )?;
+    failsWith(
+        queue.assertPushedWhere<ProcessPodcast>(podcast44),
+        String.format($"expected job `{podcast}` matching the predicate; recorded 0 job(s) of this type")
+            .mapErr(queueMemory)?
+            .view(),
+    )?;
+    failsWith(
+        queue.assertNothingPushed(),
+        "expected no jobs to be pushed; recorded jobs: [\"podcasts.renamed\"]",
+    )?;
+    let _ = pushedNow(app, ProcessPodcast.create(44))?;
+    return failsWith(
+        queue.assertNotPushedWhere<ProcessPodcast>(podcast44),
+        String.format(
+            $"unexpected job `{podcast}` matching the predicate: 1 of 1 recorded job(s) of this type match",
+        ).mapErr(queueMemory)?.view(),
+    );
+}
+
+/// `POST /podcasts` dispatches `ProcessPodcast`.
+struct UploadsPodcast {}
+
+impl Handler<AppState> for UploadsPodcast {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let _ = (await ctx.state().dispatchJob(ProcessPodcast.create(42))).mapErr((e) => HandlerError.Internal)?;
+        return await Reply.text(exchange, Status.ok(), "queued");
+    }
+}
+
+fn podcastRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/podcasts", UploadsPodcast {})?;
+    return Ok();
+}
+
+fn podcast42(job: borrow Pushed<ProcessPodcast>) -> bool => job.job().podcastId == 42;
+
+@test
+async fn handlersDispatchJobs() -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("QUEUE_CONNECTION", "sync").isOk(), "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withRouting((routing) => { routing.api(podcastRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("not created"))?;
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    let response = await app.call("POST", "/api/podcasts", "".bytes())?;
+    response.assertOk()?;
+    return queue.assertPushedWhere<ProcessPodcast>(podcast42);
+}
+
+@test
+fn testJobsReportHowAnAttemptEnded() -> Result<void, TestFailure> {
+    let app = queueApp("discard")?;
+    app.runJob(ProcessPodcast.create(1)).assertSucceeded()?;
+    let released = app.runJob(ProcessPodcast.then(2, "release"));
+    released.assertReleased()?;
+    released.assertReleasedAfter(Span.seconds(30))?;
+    app.runJob(ProcessPodcast.then(3, "delete")).assertDeleted()?;
+    let failed = Async.run(TestJob<ProcessPodcast>.of(ProcessPodcast.then(4, "fail")).attempt(2).run(app));
+    failed.assertFailed()?;
+    Check.equalText("the podcast is corrupt", (failed.error() ?? { return Err(TestFailure.create("no error")); }).message())?;
+    return Check.equalText(
+        "processed 1 on discard/podcasts as attempt 1 | processed 2 on discard/podcasts as attempt 1 | processed 3 on discard/podcasts as attempt 1 | processed 4 on discard/podcasts as attempt 2",
+        records(app)?.view(),
+    );
+}
+
+@test
+fn failedTestJobAssertionsSayHowTheJobEnded() -> Result<void, TestFailure> {
+    let app = queueApp("discard")?;
+    let podcast = typeName<ProcessPodcast>();
+    failsWith(
+        app.runJob(ProcessPodcast.then(1, "release")).assertReleasedAfter(Span.minutes(1)),
+        String.format($"expected job `{podcast}` to be released for 60s, but it was released for 30s").mapErr(
+            queueMemory,
+        )?.view(),
+    )?;
+    return failsWith(
+        app.runJob(ProcessPodcast.then(2, "error")).assertSucceeded(),
+        String.format($"expected job `{podcast}` to succeed, but it failed: the podcast is corrupt").mapErr(
+            queueMemory,
+        )?.view(),
+    );
+}
+
+@test
+fn jobIdsAreTimeOrderedUuids() -> Result<void, TestFailure> {
+    let app = queueApp("discard")?;
+    let first = pushedNow(app, Ping {})?;
+    let second = pushedNow(app, Ping {})?;
+    Check.isTrue(isJobId(first.view()), first.view())?;
+    Check.equalText("7", first.view()[14..15])?;
+    return Check.isTrue(first.view() != second.view(), "each job has its own ID");
+}

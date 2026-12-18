@@ -1,0 +1,1377 @@
+// Jobs and the queue: a job is a struct with `impl Job`, registered with `ApplicationBuilder.withJobs((jobs) => {
+// jobs.register<ProcessPodcast>(); })`, dispatched with `await ctx.state().dispatchJob(job)` or `await
+// Queue.dispatch(job).onQueue("podcasts").send(ctx.state())`, and run by `queue:work`. Laravel for Rust's
+// `laravel::queue`, without its macros: `#[job]` becomes `impl Job`, `#[derive(Queueable)]` a hand-written `ToJson`
+// and `FromJson`, and the registration that `inventory` collects becomes `withJobs`.
+import json;
+
+// ---- Errors
+
+/// What kind of failure a `JobError` is, which decides how the worker settles the job.
+enum JobErrorKind {
+    /// An ordinary failure: retried while the job has tries left.
+    Failed,
+    /// A rate limit refused the attempt: the job waits until the limit allows it.
+    RateLimited,
+    /// The job ran longer than its timeout: retried as a failure.
+    TimedOut,
+    /// The job's data couldn't be read back, or no job of its name is registered: failed for good.
+    Unrestorable,
+}
+
+/// Why a job's attempt failed. Laravel for Rust's `laravel::Error`, as a job returns it.
+public struct JobError {
+    text: String;
+    kind: JobErrorKind;
+    wait: Span;
+
+    /// A failure with `reason`: the worker retries the job while it has tries left, then fails it for good.
+    public fn create(reason: StringView) -> JobError => JobError.of(JobErrorKind.Failed, reason);
+
+    /// A rate limit's refusal: the worker releases the job until the limit allows another attempt, rather than
+    /// counting a failure, unless that is past its `retryFor`. Laravel for Rust's `TooManyAttempts` error in a job.
+    public fn tooManyAttempts(limited: borrow TooManyAttempts) -> JobError {
+        var error = JobError.of(JobErrorKind.RateLimited, limited.message());
+        error.wait = limited.retryAfter();
+        return error;
+    }
+
+    fn of(kind: JobErrorKind, reason: StringView) -> JobError =>
+        JobError { text: String.from(reason).ok() ?? String.create(), kind: kind, wait: Span.zero() };
+
+    fn owned(kind: JobErrorKind, text: Result<String, AllocError>) -> JobError => match (text) {
+        Ok(t) => JobError { text: t, kind: kind, wait: Span.zero() },
+        Err(_) => JobError.outOfMemory(),
+    };
+
+    fn outOfMemory() -> JobError => JobError.create("out of memory");
+
+    /// A job that ran longer than `after`: Laravel for Rust's `JobTimedOut`.
+    fn timedOut(job: StringView, after: Span) -> JobError {
+        var text = String.create();
+        let written = text.append("`").isOk() && text.append(job).isOk() &&
+            text.append("` ran longer than its timeout of ").isOk() && spanText(mut text, after).isOk();
+        if (!written) {
+            return JobError.outOfMemory();
+        }
+        return JobError { text: text, kind: JobErrorKind.TimedOut, wait: Span.zero() };
+    }
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// Whether the job ran longer than its timeout.
+    public fn isTimeout(borrow this) -> bool => this.kind == JobErrorKind.TimedOut;
+
+    /// How long a rate limit asked the job to wait, when one refused it.
+    public fn retryAfter(borrow this) -> Span? => if (this.kind == JobErrorKind.RateLimited) Some(this.wait) else null;
+
+    /// A copy.
+    public fn clone(borrow this) -> JobError {
+        var copy = JobError.of(this.kind, this.text.view());
+        copy.wait = this.wait;
+        return copy;
+    }
+
+    /// The same failure, with `context` before its message.
+    fn within(this, context: StringView) -> JobError {
+        var text = String.create();
+        if (text.append(context).isErr() || text.append(": ").isErr() || text.append(this.text.view()).isErr()) {
+            return this;
+        }
+        return JobError { text: text, kind: this.kind, wait: this.wait };
+    }
+}
+
+fn jobMemory(e: AllocError) -> JobError => JobError.outOfMemory();
+
+fn jobDatabase(e: DbError) -> JobError => JobError.create(e.message());
+
+fn jobCache(e: CacheError) -> JobError => JobError.create(e.message());
+
+/// `span` as Laravel for Rust shows a duration: `30s`, `1500ms`.
+fn spanText(text: borrow mut String, span: Span) -> Result<void, AllocError> {
+    let nanos = span.inNanoseconds();
+    if (nanos % 1000000000 == 0) {
+        let seconds = nanos / 1000000000;
+        text.append(String.format($"{seconds}s")?.view())?;
+        return Ok();
+    }
+    let milliseconds = nanos / 1000000;
+    text.append(String.format($"{milliseconds}ms")?.view())?;
+    return Ok();
+}
+
+// ---- Options and the Job interface
+
+/// A job's queue, tries, backoff and timeout: what Laravel for Rust's `#[job(..)]` options say. A job's
+/// `options(options)` sets them: `options.onQueue("podcasts").tries(3).backoff([Span.seconds(10), Span.minutes(1)][..])`.
+public struct JobOptions {
+    queueName: String?;
+    triesAllowed: u32?;
+    delays: Vector<Span>;
+    timeoutAfter: Span?;
+    retryWindow: Span?;
+    outOfMemory: bool;
+
+    fn create() -> JobOptions => JobOptions {
+        queueName: null,
+        triesAllowed: null,
+        delays: Vector<Span>.create(),
+        timeoutAfter: null,
+        retryWindow: null,
+        outOfMemory: false,
+    };
+
+    /// The options of the job type `J`.
+    fn of<J: Job>() -> JobOptions {
+        var options = JobOptions.create();
+        J.options(mut options);
+        return options;
+    }
+
+    /// Joins `name` when the dispatch names no queue. Laravel for Rust's `queue = ".."`.
+    public fn onQueue(borrow mut this, name: StringView) -> borrow mut(this) JobOptions {
+        match (String.from(name)) {
+            Ok(n) => { this.queueName = Some(n); }
+            Err(_) => { this.outOfMemory = true; }
+        }
+        return this;
+    }
+
+    /// Runs the job at most `count` times, counting releases; at least once. Laravel for Rust's `tries = 3`. The
+    /// worker's default is one.
+    public fn tries(borrow mut this, count: u32) -> borrow mut(this) JobOptions {
+        this.triesAllowed = Some(if (count < 1) 1 else count);
+        return this;
+    }
+
+    /// Waits these delays before each retry, in order; the last repeats. Laravel for Rust's `backoff = [..]`.
+    public fn backoff(borrow mut this, delays: Slice<Span>) -> borrow mut(this) JobOptions {
+        this.delays.clear();
+        for (d in delays) {
+            if (this.delays.push(d).isErr()) {
+                this.outOfMemory = true;
+            }
+        }
+        return this;
+    }
+
+    /// Stops an attempt that runs longer than `after`, which counts as a failure. The worker's default is a minute.
+    public fn timeout(borrow mut this, after: Span) -> borrow mut(this) JobOptions {
+        this.timeoutAfter = Some(after);
+        return this;
+    }
+
+    /// Keeps retrying the job for at most `window` after it was dispatched, however many attempts that takes, in
+    /// place of `tries`. Laravel for Rust's `retry_for`.
+    public fn retryFor(borrow mut this, window: Span) -> borrow mut(this) JobOptions {
+        this.retryWindow = Some(window);
+        return this;
+    }
+
+    fn copy(borrow this) -> Result<JobOptions, AllocError> {
+        var options = JobOptions.create();
+        match (borrow this.queueName) {
+            Some(q) => { options.queueName = Some(String.from(q.view())?); }
+            null => {}
+        }
+        options.triesAllowed = this.triesAllowed;
+        for (i in 0..this.delays.length) {
+            options.delays.push(this.delays[i])?;
+        }
+        options.timeoutAfter = this.timeoutAfter;
+        options.retryWindow = this.retryWindow;
+        return Ok(options);
+    }
+
+    /// The queue the job joins when its dispatch names none.
+    public fn queue(borrow this) -> StringView? => labelOf(borrow this.queueName);
+
+    /// How many times the job may run: its `tries`, else one.
+    public fn allowedTries(borrow this) -> u32 => this.triesAllowed ?? 1;
+
+    /// How long an attempt may run: its `timeout`, else a minute.
+    public fn allowedTime(borrow this) -> Span => this.timeoutAfter ?? Span.minutes(1);
+
+    /// The wait before the retry that follows attempt `number`: Laravel for Rust's `backoff`.
+    fn backoffAfter(borrow this, number: u32) -> Span {
+        if (this.delays.length == 0) {
+            return Span.zero();
+        }
+        let index = if (number < 1) 0usize else (number - 1) as usize;
+        if (index >= this.delays.length) {
+            return this.delays[this.delays.length - 1];
+        }
+        return this.delays[index];
+    }
+}
+
+/// A job: a struct whose fields are its data, which the queue keeps as JSON until a worker runs it. Laravel for
+/// Rust's `Job` trait, which `#[job]` implements; here a job implements it, and `ToJson` and `FromJson` for its data,
+/// by hand, and the application registers it with `withJobs` so that a worker can find it by name.
+///
+/// ```
+/// struct ProcessPodcast {
+///     podcastId: i64;
+/// }
+///
+/// impl Job for ProcessPodcast {
+///     fn name() -> StringView => "podcasts.process";
+///
+///     fn options(options: borrow mut JobOptions) {
+///         options.onQueue("podcasts").tries(3).backoff([Span.seconds(10), Span.minutes(1)][..]);
+///     }
+///
+///     async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+///         // ...
+///         return Ok();
+///     }
+/// }
+/// ```
+public interface Job {
+    /// The name the queue stores the job under, and a worker finds it by: Laravel for Rust's `#[job(name = "..")]`.
+    /// Renaming it leaves the jobs already queued without a type.
+    @effects() fn name() -> StringView;
+
+    /// Sets the job's queue, tries, backoff and timeout; none by default, so the worker's defaults apply.
+    fn options(options: borrow mut JobOptions) {}
+
+    /// Runs the job. An error fails the attempt: the worker retries the job after its backoff, or fails it for good
+    /// once it has no tries left. `attempt` can release the job, delete it or fail it instead.
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError>;
+
+    /// Cleans up once the job has failed for good, on a copy read back from its data. Nothing by default; an error
+    /// is reported.
+    async fn failed(
+        borrow this,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        return Ok();
+    }
+}
+
+// ---- Attempts
+
+/// What a job asked of the queue as it ran.
+enum Requested {
+    /// Nothing: the job's result decides.
+    Nothing,
+    Release(Span),
+    Delete,
+    Fail(JobError),
+}
+
+/// One run of a job: its ID, where it came from, and the how-manyth run it is. A job's `handle` asks the queue,
+/// through it, to release the job for later, delete it, or fail it without retrying; the request takes effect once
+/// `handle` returns, and a later one replaces an earlier. Laravel for Rust's `Attempt`.
+public struct Attempt {
+    jobId: String;
+    jobName: String;
+    connectionName: String;
+    queueName: String;
+    count: u32;
+    /// The latest request, if any: a vector of one, as a guard's value can't be replaced in place.
+    requested: Mutex<Vector<Requested>>;
+
+    fn create(
+        id: StringView,
+        name: StringView,
+        connection: StringView,
+        queue: StringView,
+        number: u32,
+    ) -> Result<Attempt, AllocError> => Ok(Attempt {
+        jobId: String.from(id)?,
+        jobName: String.from(name)?,
+        connectionName: String.from(connection)?,
+        queueName: String.from(queue)?,
+        count: number,
+        requested: Mutex<Vector<Requested>>.create(Vector<Requested>.create())?,
+    });
+
+    /// The job's ID, given when it was dispatched.
+    public fn id(borrow this) -> StringView => this.jobId.view();
+
+    /// The job's name, as it is registered.
+    public fn name(borrow this) -> StringView => this.jobName.view();
+
+    /// The connection the job came from, such as `database`.
+    public fn connection(borrow this) -> StringView => this.connectionName.view();
+
+    /// The queue the job came from, such as `default`.
+    public fn queue(borrow this) -> StringView => this.queueName.view();
+
+    /// The number of this run, from 1.
+    public fn number(borrow this) -> u32 => this.count;
+
+    /// Puts the job back on its queue to run again after `delay`, as another attempt. The `sync` connection doesn't
+    /// run it again.
+    public fn release(borrow this, delay: Span) => this.request(Requested.Release(delay));
+
+    /// Removes the job from its queue without running it again or failing it.
+    public fn delete(borrow this) => this.request(Requested.Delete);
+
+    /// Fails the job for good without retrying it, and runs its `failed` hook with `error`.
+    public fn fail(borrow this, error: JobError) => this.request(Requested.Fail(error));
+
+    fn request(borrow this, requested: Requested) {
+        var guard = locked(borrow this.requested);
+        let latest = guard.data();
+        latest.clear();
+        if (latest.push(requested).isErr()) {
+            // Out of memory: the attempt ends as it ran.
+        }
+    }
+
+    fn take(borrow this) -> Requested {
+        var guard = locked(borrow this.requested);
+        return guard.data().pop() ?? Requested.Nothing;
+    }
+}
+
+// ---- Registration
+
+/// A job type that a worker can run from its stored data.
+interface ErasedJobType {
+    async fn run(
+        borrow this,
+        data: borrow JsonValue,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError>;
+
+    async fn failed(
+        borrow this,
+        data: borrow JsonValue,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError>;
+}
+
+struct JobType<J> {}
+
+impl<J: Job + FromJson> ErasedJobType for JobType<J> {
+    async fn run(
+        borrow this,
+        data: borrow JsonValue,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let job = restored<J>(data)?;
+        return await job.handle(attempt, app);
+    }
+
+    async fn failed(
+        borrow this,
+        data: borrow JsonValue,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let job = restored<J>(data)?;
+        return await job.failed(error, attempt, app);
+    }
+}
+
+/// The job `J` read back from its data.
+fn restored<J: Job + FromJson>(data: borrow JsonValue) -> Result<J, JobError> {
+    match (J.fromJson(data)) {
+        Ok(job) => { return Ok(job); }
+        Err(e) => {
+            let name = J.name();
+            let reason = e.message().ok() ?? String.create();
+            return Err(JobError.owned(
+                JobErrorKind.Unrestorable,
+                String.format($"the job `{name}` couldn't be read back from its data: {reason}"),
+            ));
+        }
+    }
+}
+
+struct RegisteredJob {
+    name: String;
+    typeName: String;
+    options: JobOptions;
+    runner: Box<dyn ErasedJobType + Send + Share>;
+}
+
+/// The application's job types, which `ApplicationBuilder.withJobs` registers, so that a worker can find a stored
+/// job's type by its name. Laravel for Rust collects the types `#[job]` marks by itself.
+public struct Jobs {
+    list: Vector<RegisteredJob>;
+    failed: bool;
+
+    fn create() -> Jobs => Jobs { list: Vector<RegisteredJob>.create(), failed: false };
+
+    /// Registers the job type `J`: `jobs.register<ProcessPodcast>();`.
+    public fn register<J: Job + FromJson + Send + Share>(borrow mut this) {
+        if (this.adding<J>().isErr()) {
+            this.failed = true;
+        }
+    }
+
+    fn adding<J: Job + FromJson + Send + Share>(borrow mut this) -> Result<void, AllocError> {
+        let runner: Box<dyn ErasedJobType + Send + Share> = Box.create(JobType<J> {})?;
+        let options = JobOptions.of<J>();
+        if (options.outOfMemory) {
+            return Err(AllocError.OutOfMemory);
+        }
+        this.list.push(RegisteredJob {
+            name: String.from(J.name())?,
+            typeName: String.from(typeName<J>())?,
+            options: options,
+            runner: runner,
+        })?;
+        return Ok();
+    }
+
+    /// The number of job types.
+    public fn count(borrow this) -> usize => this.list.length;
+
+    /// The place of the type registered as `name`.
+    fn indexOf(borrow this, name: StringView) -> usize? {
+        for (i in 0..this.list.length) {
+            if (this.list[i].name.view() == name) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Two types registered under one name, which keeps the application from starting: Laravel for Rust's
+    /// `duplicate_names`.
+    fn problem(borrow this) -> Result<String?, AllocError> {
+        for (i in 0..this.list.length) {
+            for (j in i + 1..this.list.length) {
+                if (this.list[i].name.view() == this.list[j].name.view()) {
+                    let first = this.list[i].typeName.view();
+                    let second = this.list[j].typeName.view();
+                    let name = this.list[i].name.view();
+                    return Ok(Some(String.format(
+                        $"the jobs `{first}` and `{second}` are all named `{name}`: give each its own `name()`",
+                    )?));
+                }
+            }
+        }
+        return Ok(null);
+    }
+}
+
+// ---- IDs and payloads
+
+/// A new job ID: a time-ordered UUID, version 7, from `now`. Laravel for Rust's `JobId::generate`.
+fn newJobId(now: UnixTime) -> Result<String, JobError> {
+    var random = [0u8; 10];
+    if (Random.fill(mut random[..]).isErr()) {
+        return Err(JobError.create("the system gave no random bytes for a job's ID"));
+    }
+    let millis = truncate<u64>(now.seconds.saturatingMul(1000).saturatingAdd((now.nanoseconds / 1000000) as i64));
+    let a = (millis >> 16) & 0xFFFF_FFFF;
+    let b = millis & 0xFFFF;
+    let c = 0x7000u64 | ((random[0] as u64 & 0x0F) << 8) | random[1] as u64;
+    let d = 0x8000u64 | ((random[2] as u64 & 0x3F) << 8) | random[3] as u64;
+    var e: u64 = 0;
+    for (k in 4..10usize) {
+        e = (e << 8) | random[k] as u64;
+    }
+    return String.format($"{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}").mapErr(jobMemory);
+}
+
+/// Whether `text` is a UUID's 36 characters: 8-4-4-4-12 hexadecimal digits.
+fn isJobId(text: StringView) -> bool {
+    let b = text.bytes();
+    if (b.length != 36) {
+        return false;
+    }
+    for (i in 0..b.length) {
+        let c = b[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != 45) {
+                return false;
+            }
+        } else if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The format of the payloads this port writes, which Laravel for Rust's version 1 matches.
+const PAYLOAD_VERSION: u64 = 1;
+
+/// A stored job: its ID, its registered name, its data, and when it was dispatched. Laravel for Rust's `Payload`,
+/// which this writes and reads in the same JSON, without its context, unique, chain and batch fields.
+struct JobPayload {
+    version: u64;
+    id: String;
+    job: String;
+    data: JsonValue;
+    dispatchedAt: i64;
+
+    /// The payload of `job`, dispatched at `now`.
+    fn of<J: Job + ToJson>(job: borrow J, id: StringView, now: UnixTime) -> Result<JobPayload, JobError> {
+        let bytes = Json.encode(job).mapErr((e) => JobError.create("a job couldn't be encoded"))?;
+        let data = Json.parse(bytes.view()).mapErr((e) => JobError.create("a job couldn't be encoded"))?;
+        return Ok(JobPayload {
+            version: PAYLOAD_VERSION,
+            id: String.from(id).mapErr(jobMemory)?,
+            job: String.from(J.name()).mapErr(jobMemory)?,
+            data: data,
+            dispatchedAt: now.seconds,
+        });
+    }
+
+    fn encode(borrow this) -> Result<String, JobError> {
+        let written = this.written().mapErr((e) => JobError.create("a job couldn't be encoded"))?;
+        let text = StringView.fromUtf8(written.view()) ?? { return Err(JobError.create("a job couldn't be encoded")); };
+        return String.from(text).mapErr(jobMemory);
+    }
+
+    fn written(borrow this) -> Result<Vector<u8>, JsonWriteError> {
+        var w = JsonWriter.compact();
+        w.beginObject()?;
+        w.key("version")?;
+        w.u64(this.version)?;
+        w.key("id")?;
+        w.string(this.id.view())?;
+        w.key("job")?;
+        w.string(this.job.view())?;
+        w.key("data")?;
+        w.json(borrow this.data)?;
+        w.key("dispatched_at")?;
+        w.i64(this.dispatchedAt)?;
+        w.endObject()?;
+        return w.finish();
+    }
+
+    fn decode(text: StringView) -> Result<JobPayload, JobError> {
+        let value = match (Json.parse(text.bytes())) {
+            Ok(v) => v,
+            Err(e) => {
+                let reason = e.message();
+                return Err(JobError.owned(
+                    JobErrorKind.Unrestorable,
+                    String.format($"a queued job couldn't be read: {reason}"),
+                ));
+            },
+        };
+        let version = value.get("version") ?? { return Err(unreadablePayload("version")); };
+        let id = value.get("id") ?? { return Err(unreadablePayload("id")); };
+        let job = value.get("job") ?? { return Err(unreadablePayload("job")); };
+        let data = value.get("data") ?? { return Err(unreadablePayload("data")); };
+        let at = value.get("dispatched_at") ?? { return Err(unreadablePayload("dispatched_at")); };
+        return Ok(JobPayload {
+            version: version.asU64() ?? { return Err(unreadablePayload("version")); },
+            id: String.from(id.asStr() ?? { return Err(unreadablePayload("id")); }).mapErr(jobMemory)?,
+            job: String.from(job.asStr() ?? { return Err(unreadablePayload("job")); }).mapErr(jobMemory)?,
+            data: data.clone().mapErr(jobMemory)?,
+            dispatchedAt: at.asI64() ?? { return Err(unreadablePayload("dispatched_at")); },
+        });
+    }
+}
+
+fn unreadablePayload(field: StringView) -> JobError =>
+    JobError.owned(
+        JobErrorKind.Unrestorable,
+        String.format($"a queued job couldn't be read: its `{field}` is missing"),
+    );
+
+/// What `queue:work` and `queue:failed` call a stored job whose payload may not read: its `job` field.
+fn storedJobName(payload: StringView) -> Result<String, AllocError> {
+    let value = Json.parse(payload.bytes()).ok() ?? { return String.from("an unreadable job"); };
+    match (value.get("job")) {
+        Some(name) => { return String.from(name.asStr() ?? "an unreadable job"); }
+        null => { return String.from("an unreadable job"); }
+    }
+}
+
+/// The `id` field of a stored payload that may not read otherwise.
+fn storedJobId(payload: StringView) -> Result<String?, AllocError> {
+    let value = Json.parse(payload.bytes()).ok() ?? { return Ok(null); };
+    let id = value.get("id") ?? { return Ok(null); };
+    let text = id.asStr() ?? { return Ok(null); };
+    if (!isJobId(text)) {
+        return Ok(null);
+    }
+    return Ok(Some(String.from(text)?));
+}
+
+/// The registered name of a stored payload, else what `storedJobName` calls it.
+fn unregisteredJob(name: StringView) -> JobError => JobError.owned(
+    JobErrorKind.Unrestorable,
+    String.format($"no job named `{name}` is registered: was it renamed, or removed, after it was dispatched?"),
+);
+
+// ---- Outcomes and events
+
+/// How a job's attempt ended. Laravel for Rust's `JobOutcome`.
+public enum JobOutcome {
+    /// It ran to the end, and the queue deleted it.
+    Succeeded,
+    /// It asked to be released, or a rate limit refused it, and it waits on its queue to run again.
+    Released,
+    /// It asked to be deleted.
+    Deleted,
+    /// It failed, and waits on its queue for its backoff before another attempt.
+    Retrying,
+    /// It failed for good: it is in the failed jobs, and its `failed` hook ran.
+    Failed,
+}
+
+/// The outcome as `queue:work` writes it: `succeeded`, `released`, `deleted`, `retrying` or `failed`.
+public fn outcomeLabel(outcome: JobOutcome) -> StringView => match (outcome) {
+    JobOutcome.Succeeded => "succeeded",
+    JobOutcome.Released => "released",
+    JobOutcome.Deleted => "deleted",
+    JobOutcome.Retrying => "retrying",
+    JobOutcome.Failed => "failed",
+};
+
+/// The job an event is about: its ID, its name, where it came from, and the attempt. Laravel for Rust's `JobInfo`.
+public struct JobInfo {
+    jobId: String;
+    jobName: String;
+    connectionName: String;
+    queueName: String;
+    count: u32;
+
+    fn of(attempt: borrow Attempt) -> Result<JobInfo, AllocError> => Ok(JobInfo {
+        jobId: String.from(attempt.id())?,
+        jobName: String.from(attempt.name())?,
+        connectionName: String.from(attempt.connection())?,
+        queueName: String.from(attempt.queue())?,
+        count: attempt.number(),
+    });
+
+    /// The job's ID.
+    public fn id(borrow this) -> StringView => this.jobId.view();
+
+    /// The job's registered name.
+    public fn name(borrow this) -> StringView => this.jobName.view();
+
+    /// The connection the job came from.
+    public fn connection(borrow this) -> StringView => this.connectionName.view();
+
+    /// The queue the job came from.
+    public fn queue(borrow this) -> StringView => this.queueName.view();
+
+    /// The number of the attempt, from 1.
+    public fn attempt(borrow this) -> u32 => this.count;
+}
+
+/// The event a worker dispatches after each attempt it settles. Laravel for Rust's `JobProcessed`.
+public struct JobProcessed {
+    info: JobInfo;
+    ended: JobOutcome;
+    took: Span;
+    failure: String?;
+
+    /// The job.
+    public fn job(borrow this) -> borrow(this) JobInfo => borrow this.info;
+
+    /// How the attempt ended.
+    public fn outcome(borrow this) -> JobOutcome => this.ended;
+
+    /// How long the attempt took, settling included.
+    public fn duration(borrow this) -> Span => this.took;
+
+    /// Why the attempt failed, when it did.
+    public fn error(borrow this) -> StringView? => labelOf(borrow this.failure);
+}
+
+/// The event a worker dispatches when a job fails for good, after its `failed` hook. Laravel for Rust's `JobFailed`.
+public struct JobFailed {
+    info: JobInfo;
+    failure: JobError;
+
+    /// The job.
+    public fn job(borrow this) -> borrow(this) JobInfo => borrow this.info;
+
+    /// Why it failed.
+    public fn error(borrow this) -> borrow(this) JobError => borrow this.failure;
+}
+
+/// How a job's run ended, before the queue settles it.
+enum Outcome {
+    Succeeded,
+    Released(Span),
+    Deleted,
+    /// A failure that the queue retries while the job has tries left.
+    Failed(JobError),
+    /// A failure that isn't retried: the job asked for it, or it can't be read back.
+    FailedForGood(JobError),
+}
+
+/// What a run's request and result come to. Laravel for Rust's `Payload::run`.
+fn outcomeOf(requested: Requested, result: Result<void, JobError>) -> Outcome {
+    match (requested) {
+        Requested.Fail(error) => { return Outcome.FailedForGood(error); }
+        Requested.Release(delay) => {
+            match (result) {
+                Ok() => { return Outcome.Released(delay); }
+                Err(e) => { return failedOutcome(e); }
+            }
+        }
+        Requested.Delete => {
+            match (result) {
+                Ok() => { return Outcome.Deleted; }
+                Err(e) => { return failedOutcome(e); }
+            }
+        }
+        Requested.Nothing => {
+            match (result) {
+                Ok() => { return Outcome.Succeeded; }
+                Err(e) => { return failedOutcome(e); }
+            }
+        }
+    }
+}
+
+fn failedOutcome(error: JobError) -> Outcome {
+    if (error.kind == JobErrorKind.Unrestorable) {
+        return Outcome.FailedForGood(error);
+    }
+    return Outcome.Failed(error);
+}
+
+// ---- The manager and its fakes
+
+/// A job a fake recorded.
+struct FakeRecord {
+    name: String;
+    id: String;
+    payload: String;
+    connection: String;
+    queue: String;
+    delay: Span;
+}
+
+struct FakeQueueState {
+    only: Vector<String>;
+    except: Vector<String>;
+    records: Vector<FakeRecord>;
+}
+
+impl FakeQueueState {
+    fn selects(borrow this, name: StringView) -> bool {
+        if (this.only.length > 0) {
+            return hasName(this.only.view(), name);
+        }
+        return !hasName(this.except.view(), name);
+    }
+}
+
+fn hasName(names: Slice<String>, name: StringView) -> bool {
+    for (i in 0..names.length) {
+        if (names[i].view() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct QueueRecording {
+    id: u64;
+    state: Mutex<FakeQueueState>;
+}
+
+/// The application's job types and queue fakes, which every request, command and worker shares. Laravel for Rust's
+/// `QueueManager`.
+struct QueueManager {
+    jobs: Jobs;
+    /// The active fakes, the newest last: it decides which jobs are faked.
+    fakes: Mutex<Vector<Arc<QueueRecording>>>;
+    nextFake: AtomicU64;
+    /// What keeps the application from starting: an undefined default connection, or two jobs of one name.
+    problem: String?;
+
+    fn create(jobs: Jobs, config: borrow QueueConfig) -> Result<QueueManager, AllocError> {
+        var problem = config.problem()?;
+        if (problem.isNull()) {
+            problem = jobs.problem()?;
+        }
+        return Ok(QueueManager {
+            jobs: jobs,
+            fakes: Mutex<Vector<Arc<QueueRecording>>>.create(Vector<Arc<QueueRecording>>.create())?,
+            nextFake: AtomicU64.create(1),
+            problem: problem,
+        });
+    }
+
+    /// Records the job `name` in the newest fake, when it fakes jobs of that name: true then.
+    fn record(
+        borrow this,
+        name: StringView,
+        id: StringView,
+        payload: StringView,
+        connection: StringView,
+        queue: StringView,
+        delay: Span,
+    ) -> Result<bool, AllocError> {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        if (active.length == 0) {
+            return Ok(false);
+        }
+        let newest = active[active.length - 1].clone();
+        var state = locked(borrow newest.get().state);
+        if (!state.data().selects(name)) {
+            return Ok(false);
+        }
+        state.data().records.push(FakeRecord {
+            name: String.from(name)?,
+            id: String.from(id)?,
+            payload: String.from(payload)?,
+            connection: String.from(connection)?,
+            queue: String.from(queue)?,
+            delay: delay,
+        })?;
+        return Ok(true);
+    }
+
+    fn startFake(borrow this) -> Result<Arc<QueueRecording>, AllocError> {
+        let recording = Arc<QueueRecording>.create(QueueRecording {
+            id: this.nextFake.fetchAdd(1),
+            state: Mutex<FakeQueueState>.create(FakeQueueState {
+                only: Vector<String>.create(),
+                except: Vector<String>.create(),
+                records: Vector<FakeRecord>.create(),
+            })?,
+        })?;
+        var fakes = locked(borrow this.fakes);
+        fakes.data().push(recording.clone())?;
+        return Ok(recording);
+    }
+
+    fn endFake(borrow this, id: u64) {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        var i: usize = 0;
+        while (i < active.length) {
+            if (active[i].get().id == id) {
+                let _ = active.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Where a dispatch goes: a connection and a queue.
+struct Route {
+    connection: String;
+    queue: String;
+}
+
+fn undefinedConnection(name: StringView) -> JobError =>
+    JobError.owned(JobErrorKind.Failed, String.format($"queue connection `{name}` isn't defined"));
+
+/// The connection `connection` names, else the default one, and the queue `queue` names, else the connection's.
+/// Laravel for Rust's `QueueManager::route`.
+fn routeOf(config: borrow QueueConfig, connection: StringView?, queue: StringView?) -> Result<Route, JobError> {
+    let name = connection ?? config.default.view();
+    let found = config.connection(name) ?? { return Err(undefinedConnection(name)); };
+    let chosen = queue ?? found.kind.queue();
+    return Ok(Route {
+        connection: String.from(name).mapErr(jobMemory)?,
+        queue: String.from(chosen).mapErr(jobMemory)?,
+    });
+}
+
+/// The message for a connection whose driver this port doesn't have.
+fn notPorted(name: StringView, driver: StringView) -> JobError => JobError.owned(
+    JobErrorKind.Failed,
+    String.format(
+        $"queue connection `{name}` uses the `{driver}` driver, which this port doesn't have yet: there is no {driver} client",
+    ),
+);
+
+// ---- Dispatching
+
+/// A job on its way to the queue: `await Queue.dispatch(job).onQueue("podcasts").delay(Span.minutes(5)).send(app)`.
+/// Laravel for Rust's `PendingDispatch`, which the dispatch's `.await` sends; here `send` does.
+public struct PendingDispatch<J: Job + ToJson + Send + Share> {
+    job: J;
+    connectionName: String?;
+    queueName: String?;
+    delayBy: Span?;
+    outOfMemory: bool;
+
+    /// Sends the job to the connection `name` instead of the default one.
+    public fn onConnection(this, name: StringView) -> PendingDispatch<J> {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.connectionName = Some(n); }
+            Err(_) => { pending.outOfMemory = true; }
+        }
+        return pending;
+    }
+
+    /// Sends the job to the queue `name` instead of its own or the connection's.
+    public fn onQueue(this, name: StringView) -> PendingDispatch<J> {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.queueName = Some(n); }
+            Err(_) => { pending.outOfMemory = true; }
+        }
+        return pending;
+    }
+
+    /// Makes the job wait `by` before a worker may take it. The `sync` connection runs it at once all the same.
+    public fn delay(this, by: Span) -> PendingDispatch<J> {
+        var pending = this;
+        pending.delayBy = Some(by);
+        return pending;
+    }
+
+    /// Dispatches the job, and returns its ID. While a test fakes the queue (`Application.fakeQueue`), the job is
+    /// recorded instead; on the `sync` connection it runs at once, and its failure is the error.
+    public async fn send(this, app: borrow AppState) -> Result<String, JobError> {
+        if (this.outOfMemory) {
+            return Err(JobError.outOfMemory());
+        }
+        let options = JobOptions.of<J>();
+        let config = borrow app.settings.queue;
+        let route = routeOf(
+            config,
+            labelOf(borrow this.connectionName),
+            labelOf(borrow this.queueName) ?? options.queue(),
+        )?;
+        let now = app.now();
+        let id = newJobId(now)?;
+        let payload = JobPayload.of<J>(borrow this.job, id.view(), now)?;
+        let text = payload.encode()?;
+        let delay = this.delayBy ?? Span.zero();
+        let manager = app.queues.get();
+        let recorded = manager.record(
+            J.name(),
+            id.view(),
+            text.view(),
+            route.connection.view(),
+            route.queue.view(),
+            delay,
+        );
+        if (recorded.mapErr(jobMemory)?) {
+            return Ok(id);
+        }
+        // In the `testing` environment, every job goes to the default connection, where tests needn't run a worker:
+        // Laravel for Rust's `QueueManager::target`.
+        let targetName = if (app.isTesting()) config.default.view() else route.connection.view();
+        let target = config.connection(targetName) ?? { return Err(undefinedConnection(targetName)); };
+        match (borrow target.kind) {
+            QueueConnectionKind.Discard => { return Ok(id); }
+            QueueConnectionKind.Sync => {
+                await runInline<J>(borrow this.job, app, id.view(), target.name.view(), route.queue.view())?;
+                return Ok(id);
+            }
+            QueueConnectionKind.Database(database) => {
+                let jobs = DatabaseJobs.of(database).mapErr(jobMemory)?;
+                await jobs.push(app, route.queue.view(), text.view(), delay, now)?;
+                return Ok(id);
+            }
+            QueueConnectionKind.Redis(_) => { return Err(notPorted(target.name.view(), "redis")); }
+            QueueConnectionKind.Sqs(_) => { return Err(notPorted(target.name.view(), "sqs")); }
+        }
+    }
+}
+
+/// Dispatching jobs. Laravel for Rust's `laravel::queue::dispatch` and the `dispatch()` that `#[job]` adds.
+public struct Queue {
+    /// A dispatch of `job`, to send with `.send(app)`: `await Queue.dispatch(job).onQueue("podcasts").send(app)`.
+    public fn dispatch<J: Job + ToJson + Send + Share>(job: J) -> PendingDispatch<J> =>
+        PendingDispatch<J> { job: job, connectionName: null, queueName: null, delayBy: null, outOfMemory: false };
+
+    /// Runs `job` now, in this process, as the `sync` connection does, on its own queue else `default`: Laravel for
+    /// Rust's `dispatch_sync`. A fake records it instead.
+    public async fn dispatchSync<J: Job + ToJson + Send + Share>(
+        app: borrow AppState,
+        job: J,
+    ) -> Result<void, JobError> {
+        let options = JobOptions.of<J>();
+        let queue = options.queue() ?? "default";
+        let now = app.now();
+        let id = newJobId(now)?;
+        let payload = JobPayload.of<J>(borrow job, id.view(), now)?;
+        let text = payload.encode()?;
+        let recorded = app.queues.get().record(J.name(), id.view(), text.view(), "sync", queue, Span.zero());
+        if (recorded.mapErr(jobMemory)?) {
+            return Ok();
+        }
+        return await runInline<J>(borrow job, app, id.view(), "sync", queue);
+    }
+}
+
+/// Runs `job` once, as the `sync` connection does: a failure runs its `failed` hook and is the error; a release is
+/// ignored. Laravel for Rust's `Payload::run_once`. The job runs as dispatched, rather than read back from its data.
+async fn runInline<J: Job>(
+    job: borrow J,
+    app: borrow AppState,
+    id: StringView,
+    connection: StringView,
+    queue: StringView,
+) -> Result<void, JobError> {
+    let attempt = Attempt.create(id, J.name(), connection, queue, 1).mapErr(jobMemory)?;
+    let result = await job.handle(borrow attempt, app);
+    let error = match (outcomeOf(attempt.take(), result)) {
+        Outcome.Failed(e) => e,
+        Outcome.FailedForGood(e) => e,
+        _ => { return Ok(); },
+    };
+    match (await job.failed(borrow error, borrow attempt, app)) {
+        Ok() => {}
+        Err(e) => {
+            let name = J.name();
+            let what = String.format($"the `failed` hook of `{name}` failed").ok();
+            await report(labelOf(borrow what) ?? "a job's `failed` hook failed", e.message());
+        }
+    }
+    return Err(error);
+}
+
+// ---- The fake
+
+/// A job that a `QueueFake` recorded, read back from its data as a worker would read it. Laravel for Rust's
+/// `Pushed<J>`.
+public struct Pushed<J> {
+    value: J;
+    jobId: String;
+    connectionName: String;
+    queueName: String;
+    delayBy: Span;
+
+    /// The job.
+    public fn job(borrow this) -> borrow(this) J => borrow this.value;
+
+    /// The job's ID.
+    public fn id(borrow this) -> StringView => this.jobId.view();
+
+    /// The connection the job was dispatched to, such as `database`.
+    public fn connection(borrow this) -> StringView => this.connectionName.view();
+
+    /// The queue the job was dispatched to, such as `default`.
+    public fn queue(borrow this) -> StringView => this.queueName.view();
+
+    /// How long the job was delayed: zero when it wasn't.
+    public fn delay(borrow this) -> Span => this.delayBy;
+}
+
+/// An active queue fake: the application's jobs are recorded instead of pushed or run, until it is dropped.
+/// `app.fakeQueue()` starts one. Laravel for Rust's `QueueFake`, whose assertions panic; these return the failure,
+/// for `?`. A newer fake takes over until it is dropped.
+public struct QueueFake {
+    manager: Arc<QueueManager>;
+    recording: Arc<QueueRecording>;
+
+    drop {
+        this.manager.get().endFake(this.recording.get().id);
+    }
+
+    /// Fakes only the jobs of type `J`, and of the types other calls add; the others are pushed as usual. Laravel for
+    /// Rust's `only::<J>()`.
+    public fn only<J: Job>(this) -> QueueFake {
+        {
+            var state = locked(borrow this.recording.get().state);
+            match (String.from(J.name())) {
+                Ok(n) => { let _ = state.data().only.push(n); }
+                Err(_) => {}
+            }
+        }
+        return this;
+    }
+
+    /// Lets the jobs of type `J` be pushed as usual, unrecorded. Laravel for Rust's `except::<J>()`.
+    public fn except<J: Job>(this) -> QueueFake {
+        {
+            var state = locked(borrow this.recording.get().state);
+            match (String.from(J.name())) {
+                Ok(n) => { let _ = state.data().except.push(n); }
+                Err(_) => {}
+            }
+        }
+        return this;
+    }
+
+    /// The recorded jobs of type `J`, in the order they were dispatched, each read back from its data as a worker
+    /// would. Laravel for Rust's `pushed::<J>()`, which panics where this fails.
+    public fn pushed<J: Job + FromJson>(borrow this) -> Result<Vector<Pushed<J>>, TestFailure> {
+        var found = Vector<Pushed<J>>.create();
+        var state = locked(borrow this.recording.get().state);
+        let records = borrow state.data().records;
+        for (i in 0..records.length) {
+            let record = borrow records[i];
+            if (record.name.view() != J.name()) {
+                continue;
+            }
+            let payload = JobPayload.decode(record.payload.view()).mapErr((e) => TestFailure.create(e.message()))?;
+            let job = restored<J>(borrow payload.data).mapErr((e) => TestFailure.create(e.message()))?;
+            found.push(Pushed<J> {
+                value: job,
+                jobId: String.from(record.id.view()).mapErr(fakeMemory)?,
+                connectionName: String.from(record.connection.view()).mapErr(fakeMemory)?,
+                queueName: String.from(record.queue.view()).mapErr(fakeMemory)?,
+                delayBy: record.delay,
+            }).mapErr(fakeMemory)?;
+        }
+        return Ok(found);
+    }
+
+    /// The number of jobs of type `J` recorded.
+    public fn pushedCount<J: Job>(borrow this) -> usize {
+        var state = locked(borrow this.recording.get().state);
+        let records = borrow state.data().records;
+        var count: usize = 0;
+        for (i in 0..records.length) {
+            if (records[i].name.view() == J.name()) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// The names of the recorded jobs, as `["podcasts.process", "mail.send"]`.
+    fn recordedNames(borrow this) -> Result<String, AllocError> {
+        var text = String.from("[")?;
+        var state = locked(borrow this.recording.get().state);
+        let records = borrow state.data().records;
+        for (i in 0..records.length) {
+            if (i > 0) {
+                text.append(", ")?;
+            }
+            text.append("\"")?;
+            text.append(records[i].name.view())?;
+            text.append("\"")?;
+        }
+        text.append("]")?;
+        return Ok(text);
+    }
+
+    /// At least one job of type `J` was dispatched.
+    public fn assertPushed<J: Job>(borrow this) -> Result<void, TestFailure> {
+        if (this.pushedCount<J>() > 0) {
+            return Ok();
+        }
+        let name = typeName<J>();
+        let names = this.recordedNames().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"expected job `{name}` to be pushed at least once; recorded jobs: {names}",
+        )));
+    }
+
+    /// At least one job of type `J` `matches`: `queue.assertPushedWhere<ProcessPodcast>((job) => job.job().podcastId
+    /// == 42 && job.queue() == "podcasts")?`.
+    public fn assertPushedWhere<J: Job + FromJson>(
+        borrow this,
+        matches: borrow @effects() fn(borrow Pushed<J>) -> bool,
+    ) -> Result<void, TestFailure> {
+        let jobs = this.pushed<J>()?;
+        for (i in 0..jobs.length) {
+            if (matches(borrow jobs[i])) {
+                return Ok();
+            }
+        }
+        let name = typeName<J>();
+        let count = jobs.length;
+        return Err(fakeFailure(String.format(
+            $"expected job `{name}` matching the predicate; recorded {count} job(s) of this type",
+        )));
+    }
+
+    /// Jobs of type `J` were dispatched exactly `expected` times, which may be zero.
+    public fn assertPushedTimes<J: Job>(borrow this, expected: usize) -> Result<void, TestFailure> {
+        let actual = this.pushedCount<J>();
+        if (actual == expected) {
+            return Ok();
+        }
+        let name = typeName<J>();
+        return Err(fakeFailure(String.format(
+            $"expected job `{name}` to be pushed {expected} time(s), but recorded {actual}",
+        )));
+    }
+
+    /// No job of type `J` was dispatched.
+    public fn assertNotPushed<J: Job>(borrow this) -> Result<void, TestFailure> => this.assertPushedTimes<J>(0);
+
+    /// No job of type `J` `matches`; others of the type may have been dispatched.
+    public fn assertNotPushedWhere<J: Job + FromJson>(
+        borrow this,
+        matches: borrow @effects() fn(borrow Pushed<J>) -> bool,
+    ) -> Result<void, TestFailure> {
+        let jobs = this.pushed<J>()?;
+        var found: usize = 0;
+        for (i in 0..jobs.length) {
+            if (matches(borrow jobs[i])) {
+                found += 1;
+            }
+        }
+        if (found == 0) {
+            return Ok();
+        }
+        let name = typeName<J>();
+        let count = jobs.length;
+        return Err(fakeFailure(String.format(
+            $"unexpected job `{name}` matching the predicate: {found} of {count} recorded job(s) of this type match",
+        )));
+    }
+
+    /// This fake recorded no job: of the types it fakes, with `only` or `except`.
+    public fn assertNothingPushed(borrow this) -> Result<void, TestFailure> {
+        let names = this.recordedNames().mapErr(fakeMemory)?;
+        if (names.view() == "[]") {
+            return Ok();
+        }
+        return Err(fakeFailure(String.format($"expected no jobs to be pushed; recorded jobs: {names}")));
+    }
+}
+
+// ---- Running a job in a test
+
+/// A job to run once in a test, as a worker would: `TestJob.of(job).attempt(2).run(app)`. Laravel for Rust's
+/// `TestJob`, which `app.job(job)` starts.
+public struct TestJob<J: Job + ToJson + FromJson + Send + Share> {
+    job: J;
+    number: u32;
+
+    /// A first attempt at `job`.
+    public fn of(job: J) -> TestJob<J> => TestJob<J> { job: job, number: 1 };
+
+    /// Runs the attempt `number` instead of the first; at least 1.
+    public fn attempt(this, number: u32) -> TestJob<J> {
+        var test = this;
+        test.number = if (number < 1) 1 else number;
+        return test;
+    }
+
+    /// Runs the job, read back from its data, on the default connection and its own queue else `default`, and says
+    /// how the attempt ended. Its `failed` hook doesn't run.
+    public async fn run(this, app: borrow Application) -> JobRun {
+        let state = app.app.state();
+        let outcome = await this.attempted(state);
+        return JobRun { jobName: String.from(typeName<J>()).ok() ?? String.create(), ended: outcome };
+    }
+
+    async fn attempted(borrow this, app: borrow AppState) -> Outcome {
+        let now = app.now();
+        let id = match (newJobId(now)) {
+            Ok(i) => i,
+            Err(e) => { return Outcome.FailedForGood(e); },
+        };
+        let payload = match (JobPayload.of<J>(borrow this.job, id.view(), now)) {
+            Ok(p) => p,
+            Err(e) => { return Outcome.FailedForGood(e); },
+        };
+        let job = match (restored<J>(borrow payload.data)) {
+            Ok(j) => j,
+            Err(e) => { return Outcome.FailedForGood(e); },
+        };
+        let options = JobOptions.of<J>();
+        let queue = options.queue() ?? "default";
+        let attempt = match (Attempt.create(
+            id.view(),
+            J.name(),
+            app.settings.queue.default.view(),
+            queue,
+            this.number,
+        )) {
+            Ok(a) => a,
+            Err(_) => { return Outcome.FailedForGood(JobError.outOfMemory()); },
+        };
+        let result = await job.handle(borrow attempt, app);
+        return outcomeOf(attempt.take(), result);
+    }
+}
+
+/// How a test's run of a job ended, which its assertions check. Laravel for Rust's `TestJobResult`, whose assertions
+/// panic; these return the failure, for `?`.
+public struct JobRun {
+    jobName: String;
+    ended: Outcome;
+
+    /// Why the job failed, when it did.
+    public fn error(borrow this) -> borrow(this) JobError? {
+        match (borrow this.ended) {
+            Outcome.Failed(e) => { return Some(e); }
+            Outcome.FailedForGood(e) => { return Some(e); }
+            _ => { return null; }
+        }
+    }
+
+    /// How the run ended, for an assertion's message: `succeeded`, `was released for 30s`, `failed: ...`.
+    fn endedText(borrow this) -> Result<String, AllocError> {
+        var text = String.create();
+        match (borrow this.ended) {
+            Outcome.Succeeded => { text.append("succeeded")?; }
+            Outcome.Released(delay) => {
+                text.append("was released for ")?;
+                spanText(mut text, *delay)?;
+            }
+            Outcome.Deleted => { text.append("was deleted")?; }
+            Outcome.Failed(e) => {
+                text.append("failed: ")?;
+                text.append(e.message())?;
+            }
+            Outcome.FailedForGood(e) => {
+                text.append("failed: ")?;
+                text.append(e.message())?;
+            }
+        }
+        return Ok(text);
+    }
+
+    fn failedAssertion(borrow this, expected: StringView) -> TestFailure {
+        let name = this.jobName.view();
+        let ended = this.endedText().ok() ?? String.create();
+        return fakeFailure(String.format($"expected job `{name}` to {expected}, but it {ended}"));
+    }
+
+    /// The job ran to the end.
+    public fn assertSucceeded(borrow this) -> Result<void, TestFailure> {
+        match (borrow this.ended) {
+            Outcome.Succeeded => { return Ok(); }
+            _ => { return Err(this.failedAssertion("succeed")); }
+        }
+    }
+
+    /// The job asked to be released.
+    public fn assertReleased(borrow this) -> Result<void, TestFailure> {
+        match (borrow this.ended) {
+            Outcome.Released(_) => { return Ok(); }
+            _ => { return Err(this.failedAssertion("be released")); }
+        }
+    }
+
+    /// The job asked to be released for `delay`.
+    public fn assertReleasedAfter(borrow this, delay: Span) -> Result<void, TestFailure> {
+        match (borrow this.ended) {
+            Outcome.Released(d) => {
+                if (d.inNanoseconds() == delay.inNanoseconds()) {
+                    return Ok();
+                }
+            }
+            _ => {}
+        }
+        var expected = String.create();
+        if (expected.append("be released for ").isErr() || spanText(mut expected, delay).isErr()) {
+            return Err(TestFailure.create("out of memory"));
+        }
+        return Err(this.failedAssertion(expected.view()));
+    }
+
+    /// The job asked to be deleted.
+    public fn assertDeleted(borrow this) -> Result<void, TestFailure> {
+        match (borrow this.ended) {
+            Outcome.Deleted => { return Ok(); }
+            _ => { return Err(this.failedAssertion("be deleted")); }
+        }
+    }
+
+    /// The job failed: it returned an error, or asked to fail.
+    public fn assertFailed(borrow this) -> Result<void, TestFailure> {
+        if (this.error().isSome()) {
+            return Ok();
+        }
+        return Err(this.failedAssertion("fail"));
+    }
+}
