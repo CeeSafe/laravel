@@ -1,0 +1,296 @@
+// The `sqs` queue driver against the fake AWS of fake_aws.cee: jobs sent, received, run and deleted, delays longer
+// than SQS allows, FIFO groups, releases that hide the message in place, payloads that overflow into the cache, and
+// `queue:clear`. Laravel for Rust's tests/queue_drivers.rs runs these against an SQS emulator; here each test
+// scripts the answers and checks what the driver sent. The keys are made up and nothing leaves 127.0.0.1.
+import json;
+
+/// The account part of the test queues' URLs.
+const SQS_ACCOUNT: StringView = "123456789012";
+
+fn sqsTestFailure(text: StringView) -> TestFailure => TestFailure.create(text);
+
+fn sqsAnswers(bodies: Slice<StringView>) -> Vector<FakeAwsAnswer> {
+    var out = Vector<FakeAwsAnswer>.create();
+    for (b in bodies) {
+        out.push(FakeAwsAnswer.json(200, b))!;
+    }
+    return out;
+}
+
+/// The URL of the test queue `name` on `server`.
+fn sqsQueueUrl(server: borrow FakeAws, name: StringView) -> String {
+    let base = server.url();
+    let b = base.view();
+    return String.format($"{b}/{SQS_ACCOUNT}/{name}")!;
+}
+
+/// An application whose default queue connection is `sqs`, on `server`, with the queue `jobs`, failed jobs
+/// discarded and its time frozen at `WORKER_NOW`. `overflow` lets payloads too large for SQS go to the cache.
+fn sqsApp(server: borrow FakeAws, overflow: bool) -> Result<Application, TestFailure> {
+    let endpoint = server.url();
+    let prefix = sqsQueueUrl(server, "");
+    var env = Env.create();
+    let set = env.set("QUEUE_CONNECTION", "sqs").isOk() && env.set("SQS_QUEUE", "jobs").isOk() &&
+        env.set("SQS_PREFIX", prefix.view()).isOk() && env.set("AWS_ENDPOINT_URL_SQS", endpoint.view()).isOk() &&
+        env.set("AWS_DEFAULT_REGION", FAKE_AWS_REGION).isOk() && env.set("AWS_ACCESS_KEY_ID", FAKE_AWS_KEY).isOk() &&
+        env.set("AWS_SECRET_ACCESS_KEY", FAKE_AWS_SECRET).isOk() &&
+        env.set("SQS_OVERFLOW_ENABLED", if (overflow) "true" else "false").isOk();
+    Check.isTrue(set, "the environment")?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => { discardFailed(mut config, false); })
+        .withJobs((jobs) => {
+            jobs.register<Flaky>();
+            jobs.register<Note>();
+        })
+        .create()
+        .mapErr((e) => sqsTestFailure("the application could not be created"))?;
+    Check.isTrue(app.invalidQueue().isNull(), app.invalidQueue() ?? "")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+/// The SQS operations `seen` called, separated by spaces.
+fn sqsOperations(seen: borrow Vector<FakeAwsSeen>) -> String {
+    var out = String.create();
+    for (i in 0..seen.length) {
+        if (i > 0) {
+            out.append(" ")!;
+        }
+        let target = seen[i].header("X-Amz-Target");
+        out.append(if (target.startsWith("AmazonSQS.")) target["AmazonSQS.".length..] else target)!;
+    }
+    return out;
+}
+
+fn sqsBodyOf(seen: borrow FakeAwsSeen) -> Result<JsonValue, TestFailure> =>
+    Json.parse(seen.body.view()).mapErr((e) => sqsTestFailure("the request's body isn't JSON"));
+
+/// The text member `key` of `value`, or `<missing>`.
+fn sqsTextOf(value: borrow JsonValue, key: StringView) -> String => match (value.get(key)) {
+    Some(v) => String.from(v.asStr() ?? "<not text>")!,
+    null => String.from("<missing>")!,
+};
+
+fn sqsNumberOf(value: borrow JsonValue, key: StringView) -> u64 => match (value.get(key)) {
+    Some(v) => v.asU64() ?? 999999,
+    null => 999999,
+};
+
+/// The envelope a `SendMessage` request carried.
+fn sqsEnvelopeOf(seen: borrow FakeAwsSeen) -> Result<JsonValue, TestFailure> {
+    let body = sqsBodyOf(seen)?;
+    let text = sqsTextOf(borrow body, "MessageBody");
+    return Json.parse(text.view().bytes()).mapErr((e) => sqsTestFailure("the message isn't a JSON envelope"));
+}
+
+fn dispatchNote(app: borrow Application, text: StringView) -> Result<void, TestFailure> {
+    let _ = Async.run(Queue.dispatch(noteOf(text)?).send(app.app.state())).mapErr(jobFailed)?;
+    return Ok();
+}
+
+@test
+fn sqsJobsAreSentReceivedRunAndDeleted() -> Result<void, TestFailure> {
+    var answers = sqsAnswers(["{\"MessageId\":\"m-1\"}"][..]);
+    answers.push(FakeAwsAnswer.echoing("rh-1", 1))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    let server = FakeAws.start(answers, "sqs", false);
+    let queueUrl = sqsQueueUrl(borrow server, "jobs");
+    let outcome = sqsJobsRunOn(borrow server);
+    let seen = server.finish();
+    outcome?;
+    Check.equalText("SendMessage ReceiveMessage DeleteMessage ReceiveMessage", sqsOperations(borrow seen).view())?;
+    fakeAwsSignaturesOk(borrow seen)?;
+    let sent = sqsBodyOf(seen[0])?;
+    Check.equalText(queueUrl.view(), sqsTextOf(borrow sent, "QueueUrl").view())?;
+    Check.isTrue(sent.get("DelaySeconds").isNull(), "an undelayed job takes the queue's own delay")?;
+    let envelope = sqsEnvelopeOf(seen[0])?;
+    Check.isTrue(sqsTextOf(borrow envelope, "payload").view().contains("\"job\":\"note\""), "the job's payload")?;
+    Check.isTrue(envelope.get("available_at").isNull(), "no availability for a short delay")?;
+    let received = sqsBodyOf(seen[1])?;
+    Check.equalU64(1, sqsNumberOf(borrow received, "MaxNumberOfMessages"))?;
+    Check.equalU64(60, sqsNumberOf(borrow received, "VisibilityTimeout"))?;
+    let deleted = sqsBodyOf(seen[2])?;
+    return Check.equalText("rh-1", sqsTextOf(borrow deleted, "ReceiptHandle").view());
+}
+
+fn sqsJobsRunOn(server: borrow FakeAws) -> Result<void, TestFailure> {
+    let app = sqsApp(server, false)?;
+    dispatchNote(borrow app, "sent through SQS")?;
+    let _ = worked(borrow app, "")?;
+    return Check.equalText("sent through SQS", noted(borrow app, "records")?.view());
+}
+
+@test
+fn jobsWaitingLongerThanSqsAllowsAreSentOnUntilTheyAreDue() -> Result<void, TestFailure> {
+    var answers = sqsAnswers(["{\"MessageId\":\"m-1\"}"][..]);
+    answers.push(FakeAwsAnswer.echoing("rh-1", 1))!;
+    answers.push(FakeAwsAnswer.json(200, "{\"MessageId\":\"m-2\"}"))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    answers.push(FakeAwsAnswer.echoing("rh-2", 1))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    let server = FakeAws.start(answers, "sqs", false);
+    let outcome = sqsDelaysOn(borrow server);
+    let seen = server.finish();
+    outcome?;
+    Check.equalText(
+        "SendMessage ReceiveMessage SendMessage DeleteMessage ReceiveMessage ReceiveMessage DeleteMessage ReceiveMessage",
+        sqsOperations(borrow seen).view(),
+    )?;
+    fakeAwsSignaturesOk(borrow seen)?;
+    for (at in [0usize, 2][..]) {
+        let sent = sqsBodyOf(seen[at])?;
+        Check.equalU64(900, sqsNumberOf(borrow sent, "DelaySeconds"))?;
+        let envelope = sqsEnvelopeOf(seen[at])?;
+        let available = match (envelope.get("available_at")) {
+            Some(v) => v.asI64() ?? 0,
+            null => 0,
+        };
+        Check.equalI64(WORKER_NOW + 3600, available)?;
+    }
+    let deleted = sqsBodyOf(seen[3])?;
+    return Check.equalText("rh-1", sqsTextOf(borrow deleted, "ReceiptHandle").view());
+}
+
+fn sqsDelaysOn(server: borrow FakeAws) -> Result<void, TestFailure> {
+    var app = sqsApp(server, false)?;
+    let state = app.app.state();
+    let _ = Async.run(Queue.dispatch(noteOf("an hour later")?).delay(Span.hours(1)).send(state)).mapErr(jobFailed)?;
+    let _ = worked(borrow app, "")?;
+    Check.equalText("", noted(borrow app, "records")?.view())?;
+    app.travelTo(workerAt(WORKER_NOW + 3600));
+    let _ = worked(borrow app, "")?;
+    return Check.equalText("an hour later", noted(borrow app, "records")?.view());
+}
+
+@test
+fn fifoQueuesTakeGroupsAndRefuseDelays() -> Result<void, TestFailure> {
+    let server = FakeAws.start(sqsAnswers(["{\"MessageId\":\"m-1\",\"SequenceNumber\":\"1\"}"][..]), "sqs", false);
+    let queueUrl = sqsQueueUrl(borrow server, "orders.fifo");
+    let outcome = sqsFifoOn(borrow server);
+    let seen = server.finish();
+    outcome?;
+    Check.equalText("SendMessage", sqsOperations(borrow seen).view())?;
+    fakeAwsSignaturesOk(borrow seen)?;
+    let sent = sqsBodyOf(seen[0])?;
+    Check.equalText(queueUrl.view(), sqsTextOf(borrow sent, "QueueUrl").view())?;
+    Check.equalText("customer-7", sqsTextOf(borrow sent, "MessageGroupId").view())?;
+    Check.equalText("order-7", sqsTextOf(borrow sent, "MessageDeduplicationId").view())?;
+    let envelope = sqsEnvelopeOf(seen[0])?;
+    return Check.equalText("customer-7", sqsTextOf(borrow envelope, "group").view());
+}
+
+fn sqsFifoOn(server: borrow FakeAws) -> Result<void, TestFailure> {
+    let app = sqsApp(server, false)?;
+    let state = app.app.state();
+    let delayed = Async.run(Queue.dispatch(noteOf("later")?).onQueue("orders.fifo").delay(Span.seconds(10)).send(state));
+    match (delayed) {
+        Ok(_) => { return Check.fail("a FIFO queue took a delayed job"); }
+        Err(e) => { Check.isTrue(e.message().contains("can't delay jobs"), e.message())?; }
+    }
+    let _ = Async.run(
+        Queue.dispatch(noteOf("grouped")?).onQueue("orders.fifo").onGroup("customer-7").deduplicationId("order-7").send(state),
+    ).mapErr(jobFailed)?;
+    return Ok();
+}
+
+@test
+fn releasedSqsJobsAreHiddenInPlaceAndCountEachReceive() -> Result<void, TestFailure> {
+    var answers = sqsAnswers(["{\"MessageId\":\"m-1\"}"][..]);
+    answers.push(FakeAwsAnswer.echoing("rh-1", 1))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    answers.push(FakeAwsAnswer.echoing("rh-2", 2))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    let server = FakeAws.start(answers, "sqs", false);
+    let outcome = sqsReleasesOn(borrow server);
+    let seen = server.finish();
+    outcome?;
+    Check.equalText(
+        "SendMessage ReceiveMessage ChangeMessageVisibility ReceiveMessage ReceiveMessage DeleteMessage ReceiveMessage",
+        sqsOperations(borrow seen).view(),
+    )?;
+    fakeAwsSignaturesOk(borrow seen)?;
+    let hidden = sqsBodyOf(seen[2])?;
+    Check.equalText("rh-1", sqsTextOf(borrow hidden, "ReceiptHandle").view())?;
+    Check.equalU64(10, sqsNumberOf(borrow hidden, "VisibilityTimeout"))?;
+    let deleted = sqsBodyOf(seen[5])?;
+    return Check.equalText("rh-2", sqsTextOf(borrow deleted, "ReceiptHandle").view());
+}
+
+fn sqsReleasesOn(server: borrow FakeAws) -> Result<void, TestFailure> {
+    let app = sqsApp(server, false)?;
+    let state = app.app.state();
+    let _ = Async.run(Queue.dispatch(Flaky { id: 1, failures: 1 }).send(state)).mapErr(jobFailed)?;
+    let first = worked(borrow app, "")?;
+    errorShows(borrow first, " retrying ")?;
+    let _ = worked(borrow app, "")?;
+    return Check.equalText(
+        "flaky 1 ran as attempt 1 | flaky 1 ran as attempt 2",
+        noted(borrow app, "records")?.view(),
+    );
+}
+
+@test
+fn payloadsTooLargeForSqsOverflowIntoTheCache() -> Result<void, TestFailure> {
+    var answers = sqsAnswers(["{\"MessageId\":\"m-1\"}"][..]);
+    answers.push(FakeAwsAnswer.echoing("rh-1", 1))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    answers.push(FakeAwsAnswer.json(200, "{}"))!;
+    let server = FakeAws.start(answers, "sqs", false);
+    let outcome = sqsOverflowOn(borrow server);
+    let seen = server.finish();
+    outcome?;
+    Check.equalText("SendMessage ReceiveMessage DeleteMessage ReceiveMessage", sqsOperations(borrow seen).view())?;
+    Check.isTrue(seen[0].body.length < 1024, "the message carries the payload's key, not the payload")?;
+    let envelope = sqsEnvelopeOf(seen[0])?;
+    Check.isTrue(sqsTextOf(borrow envelope, "payload").view().startsWith("laravel:sqs-payloads:"), "the cache key")?;
+    return Check.isTrue(
+        match (envelope.get("cached")) {
+            Some(v) => v.asBool() ?? false,
+            null => false,
+        },
+        "the envelope says the payload is cached",
+    );
+}
+
+fn sqsOverflowOn(server: borrow FakeAws) -> Result<void, TestFailure> {
+    var large = String.create();
+    while (large.length < 1100000) {
+        large.append("a large job's text ").mapErr(queueMemory)?;
+    }
+    let refused = sqsApp(server, false)?;
+    let tooLarge = Async.run(Queue.dispatch(noteOf(large.view())?).send(refused.app.state()));
+    match (tooLarge) {
+        Ok(_) => { return Check.fail("SQS took a payload over its limit"); }
+        Err(e) => { Check.isTrue(e.message().contains("SQS_OVERFLOW_ENABLED"), e.message())?; }
+    }
+    let app = sqsApp(server, true)?;
+    dispatchNote(borrow app, large.view())?;
+    let _ = worked(borrow app, "")?;
+    let records = noted(borrow app, "records")?;
+    return Check.isTrue(records.view() == large.view(), "the worker ran the job with the cached payload");
+}
+
+@test
+fn clearingAnSqsQueueCountsItsMessagesThenPurgesIt() -> Result<void, TestFailure> {
+    let counts = "{\"Attributes\":{\"ApproximateNumberOfMessages\":\"2\",\"ApproximateNumberOfMessagesNotVisible\":\"1\",\"ApproximateNumberOfMessagesDelayed\":\"4\"}}";
+    let server = FakeAws.start(sqsAnswers([counts, "{}"][..]), "sqs", false);
+    let queueUrl = sqsQueueUrl(borrow server, "jobs");
+    let outcome = sqsClearOn(borrow server);
+    let seen = server.finish();
+    outcome?;
+    Check.equalText("GetQueueAttributes PurgeQueue", sqsOperations(borrow seen).view())?;
+    fakeAwsSignaturesOk(borrow seen)?;
+    let purged = sqsBodyOf(seen[1])?;
+    return Check.equalText(queueUrl.view(), sqsTextOf(borrow purged, "QueueUrl").view());
+}
+
+fn sqsClearOn(server: borrow FakeAws) -> Result<void, TestFailure> {
+    let app = sqsApp(server, false)?;
+    return errorShows(borrow succeeded(borrow app, "queue:clear --force")?, "7 jobs cleared from `sqs:jobs`.");
+}

@@ -1,0 +1,456 @@
+// A fake AWS for the SQS, SES and S3 tests, copied from the aws package's tests/fake_aws.cee (CeeSafe/AwsClient):
+// an HTTP/1.1 server on 127.0.0.1, on a free port, in a thread of its own. It answers each request with the next of
+// the test's scripted answers (`Connection: close`, so each request has a connection of its own), and keeps what it
+// was sent: method, path, query, header fields and body, and whether the SigV4 signature in `Authorization` is right.
+// It checks the signature the way AWS does, from the bytes it received. Unlike the original, an answer can echo the
+// body of the last `SendMessage` it received as a `ReceiveMessage` answer, so that a worker receives what was sent.
+//
+// The credentials are made up; nothing here reaches anything but 127.0.0.1.
+import aws.Pair;
+import aws.Pairs;
+import aws.SigV4;
+import aws.AwsError;
+import aws.uriDecoded;
+import aws.uriEncoded;
+import aws.compareBytes;
+import aws.sha256Hex;
+import json;
+
+const FAKE_AWS_KEY: StringView = "AKIDFAKEEXAMPLEKEY01";
+const FAKE_AWS_SECRET: StringView = "fake/secret/for+tests/only/0000000000000";
+const FAKE_AWS_TOKEN: StringView = "FwoGZXIvYXdzEFAKESESSIONTOKEN//test";
+const FAKE_AWS_REGION: StringView = "us-east-1";
+
+/// A scripted answer.
+struct FakeAwsAnswer {
+    status: u16;
+    headers: Vector<Pair>;
+    body: Vector<u8>;
+    /// The receipt handle and receive count of a `ReceiveMessage` answer that echoes the last message sent.
+    echo: String?;
+}
+
+impl FakeAwsAnswer {
+    fn of(status: u16, body: StringView) -> FakeAwsAnswer {
+        var b = Vector<u8>.create();
+        b.extend(body.bytes())!;
+        return FakeAwsAnswer { status: status, headers: Vector<Pair>.create(), body: b, echo: null };
+    }
+
+    /// A `ReceiveMessage` answer with the body of the last `SendMessage` received, the receipt handle `receipt` and
+    /// `count` receives.
+    fn echoing(receipt: StringView, count: u32) -> FakeAwsAnswer {
+        var answer = FakeAwsAnswer.json(200, "");
+        var fields = String.from("\"ReceiptHandle\":\"")!;
+        fields.append(receipt)!;
+        fields.append("\",\"Attributes\":{\"ApproximateReceiveCount\":\"")!;
+        fields.appendNumber(count)!;
+        fields.append("\"}")!;
+        answer.echo = Some(fields);
+        return answer;
+    }
+
+    /// A JSON answer, as SQS and SES write them.
+    fn json(status: u16, body: StringView) -> FakeAwsAnswer =>
+        FakeAwsAnswer.of(status, body).with("Content-Type", "application/x-amz-json-1.0").with("x-amzn-RequestId", "req-1");
+
+    /// An XML answer, as S3 writes them.
+    fn xml(status: u16, body: StringView) -> FakeAwsAnswer =>
+        FakeAwsAnswer.of(status, body).with("Content-Type", "application/xml").with("x-amz-request-id", "s3req-1");
+
+    fn with(this, name: StringView, value: StringView) -> FakeAwsAnswer {
+        var r = this;
+        r.headers.push(Pair.of(name, value)!)!;
+        return r;
+    }
+}
+
+/// A request the server received.
+struct FakeAwsSeen {
+    method: String;
+    /// The path, as sent (encoded).
+    path: String;
+    /// The query, as sent (encoded), without `?`.
+    query: String;
+    headers: Vector<Pair>;
+    body: Vector<u8>;
+    /// Empty when the signature is right; else what is wrong with it.
+    signature: String;
+}
+
+impl FakeAwsSeen {
+    fn header(borrow this, name: StringView) -> StringView => Pairs.find(this.headers.view(), name) ?? "";
+
+    fn bodyText(borrow this) -> StringView => StringView.fromUtf8(this.body.view()) ?? "";
+
+    /// The decoded value of the query parameter `name`, or `"<missing>"`.
+    fn param(borrow this, name: StringView) -> String {
+        for (item in this.query.view().split("&")) {
+            let pair = item.splitOnce("=");
+            let key = match (pair) {
+                Some(p) => p.left,
+                null => item,
+            };
+            let value = match (pair) {
+                Some(p) => p.right,
+                null => "",
+            };
+            let decodedKey = uriDecoded(key, false)! ?? String.create();
+            if (decodedKey.view() == name) {
+                return uriDecoded(value, false)! ?? String.create();
+            }
+        }
+        return String.from("<missing>")!;
+    }
+}
+
+struct FakeAws {
+    port: u16;
+    listener: Arc<TcpListener>;
+    thread: Thread<Vector<FakeAwsSeen>>;
+}
+
+impl FakeAws {
+    /// A server that answers with `responses` in order and checks signatures for `service` (S3's rules when `s3`),
+    /// with the secret `FAKE_AWS_SECRET`.
+    fn start(responses: Vector<FakeAwsAnswer>, service: StringView, s3: bool) -> FakeAws {
+        let listener = Arc<TcpListener>.create(TcpListener.bind("127.0.0.1", 0)!)!;
+        let port = listener.get().port()!;
+        let accepting = listener.clone();
+        let serviceName = String.from(service)!;
+        let thread = Thread.spawn(move () => fakeAwsServe(accepting, responses, serviceName, s3))!;
+        return FakeAws { port: port, listener: listener, thread: thread };
+    }
+
+    /// Stops the server and gives what it received.
+    fn finish(this) -> Vector<FakeAwsSeen> {
+        this.listener.get().shutdown()!;
+        return this.thread.join();
+    }
+
+    /// `http://127.0.0.1:port`.
+    fn url(borrow this) -> String {
+        var u = String.create();
+        u.append("http://127.0.0.1:")!;
+        u.appendNumber(this.port)!;
+        return u;
+    }
+}
+
+fn fakeAwsServe(listener: Arc<TcpListener>, scripted: Vector<FakeAwsAnswer>, service: String, s3: bool) -> Vector<FakeAwsSeen> {
+    var responses = scripted;
+    var seen = Vector<FakeAwsSeen>.create();
+    var lastSent = String.create();
+    loop {
+        var stream = match (listener.get().accept()) {
+            Ok(s) => s,
+            Err(_) => { break; }
+        };
+        var request = match (fakeAwsRead(mut stream)) {
+            Some(r) => r,
+            null => { continue; }
+        };
+        request.signature = fakeAwsSignature(request, service.view(), s3);
+        if (request.header("X-Amz-Target") == "AmazonSQS.SendMessage") {
+            match (Json.parse(request.body.view())) {
+                Ok(sent) => {
+                    match (sent.get("MessageBody")) {
+                        Some(b) => { lastSent = String.from(b.asStr() ?? "")!; }
+                        null => {}
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        var response = if (responses.length > 0) responses.remove(0) else
+            FakeAwsAnswer.of(500, "{\"__type\":\"NoScript\",\"message\":\"no more scripted answers\"}");
+        match (borrow response.echo) {
+            Some(fields) => {
+                var body = String.from("{\"Messages\":[{\"MessageId\":\"m-echo\",\"Body\":\"")!;
+                fakeAwsEscape(mut body, lastSent.view());
+                body.append("\",")!;
+                body.append(fields.view())!;
+                body.append("}]}")!;
+                response.body.clear();
+                response.body.extend(body.view().bytes())!;
+            }
+            null => {}
+        }
+        fakeAwsWrite(mut stream, response);
+        seen.push(request)!;
+    }
+    return seen;
+}
+
+fn fakeAwsRead(stream: borrow mut TcpStream) -> FakeAwsSeen? {
+    var data = Vector<u8>.create();
+    var buffer = [0u8; 8192];
+    var headEnd: usize = 0;
+    loop {
+        match (fakeAwsIndexOf(data.view(), "\r\n\r\n".bytes())) {
+            Some(i) => {
+                headEnd = i;
+                break;
+            }
+            null => {}
+        }
+        let n = stream.read(mut buffer[..]).ok() ?? 0;
+        if (n == 0) {
+            return null;
+        }
+        data.extend(buffer[0..n])!;
+    }
+    let head = StringView.fromUtf8(data.view()[0..headEnd]) ?? { return null; };
+    var lines = head.split("\r\n");
+    let requestLine = lines.next() ?? { return null; };
+    var parts = requestLine.split(" ");
+    let method = parts.next() ?? "";
+    let target = parts.next() ?? "/";
+    var headers = Vector<Pair>.create();
+    var length: usize = 0;
+    loop {
+        let line = lines.next() ?? { break; };
+        let pair = line.splitOnce(":") ?? { continue; };
+        let name = pair.left.trim();
+        let value = pair.right.trim();
+        if (name.equalsIgnoreAsciiCase("content-length")) {
+            length = value.parseInt<usize>() ?? 0;
+        }
+        headers.push(Pair.of(name, value)!)!;
+    }
+    var body = Vector<u8>.create();
+    body.extend(data.view()[headEnd + 4..data.length])!;
+    while (body.length < length) {
+        let n = stream.read(mut buffer[..]).ok() ?? 0;
+        if (n == 0) {
+            break;
+        }
+        body.extend(buffer[0..n])!;
+    }
+    let split = target.splitOnce("?");
+    let path = match (split) {
+        Some(h) => h.left,
+        null => target,
+    };
+    let query = match (split) {
+        Some(h) => h.right,
+        null => "",
+    };
+    return Some(
+        FakeAwsSeen {
+            method: String.from(method)!,
+            path: String.from(path)!,
+            query: String.from(query)!,
+            headers: headers,
+            body: body,
+            signature: String.create(),
+        },
+    );
+}
+
+fn fakeAwsWrite(stream: borrow mut TcpStream, response: FakeAwsAnswer) {
+    var out = String.create();
+    out.append("HTTP/1.1 ")!;
+    out.appendNumber(response.status)!;
+    out.append(" Scripted\r\n")!;
+    for (h in response.headers.view()) {
+        out.append(h.name.view())!;
+        out.append(": ")!;
+        out.append(h.value.view())!;
+        out.append("\r\n")!;
+    }
+    // A scripted `Content-Length` stands (an answer to `HEAD` gives the object's length and no body).
+    if (Pairs.find(response.headers.view(), "content-length").isNull()) {
+        out.append("Content-Length: ")!;
+        out.appendNumber(response.body.length)!;
+        out.append("\r\n")!;
+    }
+    out.append("Connection: close\r\n\r\n")!;
+    let _ = stream.write(out.bytes());
+    let _ = stream.write(response.body.view());
+}
+
+/// `text` as the inside of a JSON string.
+fn fakeAwsEscape(out: borrow mut String, text: StringView) {
+    for (c in text.chars()) {
+        let v = c.value;
+        if (v == 34) {
+            out.append("\\\"")!;
+        } else if (v == 92) {
+            out.append("\\\\")!;
+        } else if (v < 32) {
+            let hex = String.format($"\\u{v:04x}")!;
+            out.append(hex.view())!;
+        } else {
+            out.appendChar(v)!;
+        }
+    }
+}
+
+fn fakeAwsIndexOf(haystack: Slice<u8>, needle: Slice<u8>) -> usize? {
+    if (needle.length > haystack.length) {
+        return null;
+    }
+    for (i in 0..haystack.length - needle.length + 1) {
+        if (haystack[i..i + needle.length] == needle) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+fn fakeAwsProblem(text: StringView) -> String => String.from(text)!;
+
+/// Empty when `request`'s SigV4 signature is right for `service`, else what is wrong.
+fn fakeAwsSignature(request: borrow FakeAwsSeen, service: StringView, s3: bool) -> String {
+    let authorization = request.header("Authorization");
+    if (!authorization.startsWith("AWS4-HMAC-SHA256 ")) {
+        return fakeAwsProblem("no SigV4 Authorization field");
+    }
+    var credential: StringView = "";
+    var signedList: StringView = "";
+    var given: StringView = "";
+    for (part in authorization["AWS4-HMAC-SHA256 ".length..authorization.length].split(",")) {
+        let p = part.trim();
+        match (p.splitOnce("=")) {
+            Some(h) => {
+                if (h.left == "Credential") {
+                    credential = h.right;
+                } else if (h.left == "SignedHeaders") {
+                    signedList = h.right;
+                } else if (h.left == "Signature") {
+                    given = h.right;
+                }
+            }
+            null => {}
+        }
+    }
+    let date = request.header("X-Amz-Date");
+    if (date.length != 16) {
+        return fakeAwsProblem("no X-Amz-Date");
+    }
+    var scope = String.create();
+    scope.append(date[0..8])!;
+    scope.append("/")!;
+    scope.append(FAKE_AWS_REGION)!;
+    scope.append("/")!;
+    scope.append(service)!;
+    scope.append("/aws4_request")!;
+    var expectedCredential = String.create();
+    expectedCredential.append(FAKE_AWS_KEY)!;
+    expectedCredential.append("/")!;
+    expectedCredential.append(scope.view())!;
+    if (credential != expectedCredential.view()) {
+        return fakeAwsProblem("wrong credential scope");
+    }
+    // The canonical URI: S3's path as sent; another service's encoded once more.
+    var path = String.create();
+    if (s3) {
+        path.append(request.path.view())!;
+    } else {
+        for (c in request.path.view().split("%")) {
+            if (path.length > 0 || request.path.view().startsWith("%")) {
+                path.append("%25")!;
+            }
+            path.append(c)!;
+        }
+    }
+    // The canonical query: decoded, encoded again strictly, sorted.
+    var params = Vector<Pair>.create();
+    if (request.query.length > 0) {
+        for (item in request.query.view().split("&")) {
+            let pair = item.splitOnce("=");
+            let key = match (pair) {
+                Some(p) => p.left,
+                null => item,
+            };
+            let value = match (pair) {
+                Some(p) => p.right,
+                null => "",
+            };
+            let k = uriDecoded(key, false)! ?? { return fakeAwsProblem("bad escape in the query"); };
+            let v = uriDecoded(value, false)! ?? { return fakeAwsProblem("bad escape in the query"); };
+            params.push(Pair { name: uriEncoded(k.view(), false)!, value: uriEncoded(v.view(), false)! })!;
+        }
+    }
+    params.sortStableBy((a, b) => {
+        let c = compareBytes(a.name.bytes(), b.name.bytes());
+        return if (c != 0) c else compareBytes(a.value.bytes(), b.value.bytes());
+    });
+    var query = String.create();
+    for (i in 0..params.length) {
+        if (i > 0) {
+            query.append("&")!;
+        }
+        query.append(params[i].name.view())!;
+        query.append("=")!;
+        query.append(params[i].value.view())!;
+    }
+    // The signed fields, as received.
+    var fields = String.create();
+    for (name in signedList.split(";")) {
+        fields.append(name)!;
+        fields.append(":")!;
+        var first = true;
+        for (h in request.headers.view()) {
+            if (h.name.view().equalsIgnoreAsciiCase(name)) {
+                if (!first) {
+                    fields.append(",")!;
+                }
+                fields.append(h.value.view().trim())!;
+                first = false;
+            }
+        }
+        if (first) {
+            return fakeAwsProblem("a signed field is missing");
+        }
+        fields.append("\n")!;
+    }
+    if (!signedList.contains("host")) {
+        return fakeAwsProblem("host is not signed");
+    }
+    let bodyHash = sha256Hex(request.body.view())!;
+    var payload = String.create();
+    if (s3) {
+        let declared = request.header("x-amz-content-sha256");
+        if (declared != "UNSIGNED-PAYLOAD" && declared != bodyHash.view()) {
+            return fakeAwsProblem("x-amz-content-sha256 is not the body's hash");
+        }
+        payload.append(declared)!;
+    } else {
+        payload.append(bodyHash.view())!;
+    }
+    var canonical = String.create();
+    canonical.append(request.method.view())!;
+    canonical.append("\n")!;
+    canonical.append(path.view())!;
+    canonical.append("\n")!;
+    canonical.append(query.view())!;
+    canonical.append("\n")!;
+    canonical.append(fields.view())!;
+    canonical.append("\n")!;
+    canonical.append(signedList)!;
+    canonical.append("\n")!;
+    canonical.append(payload.view())!;
+    let toSign = SigV4.stringToSign(date, scope.view(), canonical.view())!;
+    let key = SigV4.signingKey(FAKE_AWS_SECRET, date[0..8], FAKE_AWS_REGION, service)!;
+    let expected = SigV4.signatureOf(key[..], toSign.view())!;
+    if (expected.view() != given) {
+        var text = String.create();
+        text.append("signature mismatch; canonical request:\n")!;
+        text.append(canonical.view())!;
+        return text;
+    }
+    return String.create();
+}
+
+/// Each request's signature was right.
+fn fakeAwsSignaturesOk(seen: borrow Vector<FakeAwsSeen>) -> Result<void, TestFailure> {
+    for (s in seen.view()) {
+        Check.equalText("", s.signature.view())?;
+    }
+    return Ok();
+}
+
+/// The text of `error`, for a check's message.
+fn fakeAwsErrorText(error: borrow AwsError) -> String => error.toText()!;
