@@ -1,8 +1,8 @@
 // Database connections: the database manager, which reads the `database` section of the configuration and opens
 // its connections by name, and a connection, which runs statements with parameters on SQLite (the `sqlite`
 // package) or PostgreSQL (the `postgres` package). Laravel for Rust's `laravel::db`: `DatabaseManager`,
-// `Connection`, `Driver`, `Value` and `Row`. SQLite runs on the calling thread, so its calls go through
-// `Async.blocking`; PostgreSQL's client is async.
+// `Connection`, `Driver`, `Value` and `Row`. Both clients are async: SQLite's statements run on a worker thread
+// (`sqlite.AsyncConnection`), PostgreSQL's over its socket.
 
 /// The kind of database a connection talks to. Laravel for Rust's `Driver`, without MySQL and MariaDB.
 public enum Driver {
@@ -198,12 +198,80 @@ fn allocFailed(e: AllocError) -> DbError => DbError.outOfMemory();
 
 /// The open database behind a connection.
 enum Link {
-    Sqlite(sqlite.Connection),
+    Sqlite(sqlite.AsyncConnection),
+    /// A connection of an in-memory database's pool (`MemoryDatabases`), which goes back to it on close.
+    SqliteMemory(sqlite.AsyncPooledConnection),
     Postgres(postgres.PgConnection),
 }
 
+/// The in-memory SQLite databases of one configuration (`sqlite::memory:`), one for each connection name, which its
+/// managers' connections share as Laravel for Rust's pool shares one. Each is a shared in-memory database of the
+/// `sqlite` package (`file:NAME?mode=memory&cache=shared`), named for this configuration, and its pool keeps it
+/// while the configuration or a manager made from it lives.
+public struct MemoryDatabases {
+    /// This configuration's number in the process, which names its databases.
+    number: u64;
+    pools: AsyncMutex<Vector<MemoryPool>>;
+
+    fn create() -> Result<MemoryDatabases, AllocError> => Ok(
+        MemoryDatabases {
+            number: MEMORY_DATABASES.fetchAdd(1),
+            pools: AsyncMutex<Vector<MemoryPool>>.create(Vector<MemoryPool>.create())?,
+        },
+    );
+
+    /// A connection to connection `name`'s database, which is made empty, with `options`' busy timeout and up to
+    /// `maxConnections` connections, the first time.
+    async fn checkout(
+        borrow this,
+        name: StringView,
+        options: borrow SqliteOptions,
+        maxConnections: u64,
+    ) -> Result<sqlite.AsyncPooledConnection, DbError> {
+        var guard = match (await this.pools.lock()) {
+            Ok(g) => g,
+            Err(_) => { return Err(DbError.create("cancelled")); },
+        };
+        let pools = guard.data();
+        for (i in 0..pools.length) {
+            if (pools[i].name.view() == name) {
+                return match (await pools[i].pool.get().checkoutAsync()) {
+                    Ok(c) => Ok(c),
+                    Err(e) => Err(sqliteFailure(borrow e, name, "")),
+                };
+            }
+        }
+        let number = this.number;
+        let path = String.format($"file:laravel-{number}-{name}?mode=memory&cache=shared").mapErr(allocFailed)?;
+        let size = truncate<usize>(maxConnections.max(1));
+        let opened = await Async.blocking(() => sqlite.ConnectionPool.open(OsStringView.fromText(path.view()), size));
+        var pool = match (opened) {
+            Ok(p) => p,
+            Err(e) => { return Err(sqliteFailure(borrow e, name, "")); },
+        };
+        pool.setBusyTimeout(options.busyTimeout);
+        let shared = Arc<sqlite.ConnectionPool>.create(pool).mapErr(allocFailed)?;
+        let connection = match (await shared.get().checkoutAsync()) {
+            Ok(c) => c,
+            Err(e) => { return Err(sqliteFailure(borrow e, name, "")); },
+        };
+        pools.push(MemoryPool { name: String.from(name).mapErr(allocFailed)?, pool: shared }).mapErr(allocFailed)?;
+        return Ok(connection);
+    }
+}
+
+/// How many configurations have numbered their in-memory databases.
+static MEMORY_DATABASES: AtomicU64 = AtomicU64.constant(0);
+
+/// The pool of a connection's in-memory database.
+struct MemoryPool {
+    name: String;
+    pool: Arc<sqlite.ConnectionPool>;
+}
+
 /// One open connection to a database, by the name the configuration gives it. Laravel for Rust's `Connection`,
-/// without its pool: each `DatabaseManager.connection` opens a connection of its own. Statements take `?` for each
+/// without its pool: each `DatabaseManager.connection` opens a connection of its own, but for an in-memory SQLite
+/// database, whose connections come from one pool so that they share it. Statements take `?` for each
 /// parameter, on PostgreSQL too, where they become `$1`, `$2` and so on.
 public struct Connection {
     connectionName: String;
@@ -268,18 +336,13 @@ public struct Connection {
         numbered: bool,
     ) -> Result<u64, DbError> {
         let name = this.connectionName.view();
-        let driver = this.kind;
+        let precision = this.precision;
         match (borrow mut this.link) {
-            Link.Sqlite(c) => {
-                let bound = sqliteParams(params, this.precision).mapErr(allocFailed)?;
-                return match (await Async.blocking(() => c.execute(sql, borrow bound))) {
-                    Ok(n) => Ok(truncate<u64>(n.max(0))),
-                    Err(e) => Err(sqliteFailure(borrow e, name, sql)),
-                };
-            }
+            Link.Sqlite(c) => { return await sqliteChange(c, sql, params, precision, name); }
+            Link.SqliteMemory(p) => { return await sqliteChange(p.get(), sql, params, precision, name); }
             Link.Postgres(c) => {
                 let text = (if (numbered) String.from(sql) else postgresPlaceholders(sql)).mapErr(allocFailed)?;
-                let bound = postgresParams(params, this.precision)?;
+                let bound = postgresParams(params, precision)?;
                 return match (await c.execute(text.view(), borrow bound)) {
                     Ok(n) => Ok(n),
                     Err(e) => Err(postgresFailure(c, e, name, sql)),
@@ -299,17 +362,13 @@ public struct Connection {
         numbered: bool,
     ) -> Result<Rows, DbError> {
         let name = this.connectionName.view();
+        let precision = this.precision;
         match (borrow mut this.link) {
-            Link.Sqlite(c) => {
-                let bound = sqliteParams(params, this.precision).mapErr(allocFailed)?;
-                return match (await Async.blocking(() => c.query(sql, borrow bound))) {
-                    Ok(result) => sqliteRows(result).mapErr(allocFailed),
-                    Err(e) => Err(sqliteFailure(borrow e, name, sql)),
-                };
-            }
+            Link.Sqlite(c) => { return await sqliteFetch(c, sql, params, precision, name); }
+            Link.SqliteMemory(p) => { return await sqliteFetch(p.get(), sql, params, precision, name); }
             Link.Postgres(c) => {
                 let text = (if (numbered) String.from(sql) else postgresPlaceholders(sql)).mapErr(allocFailed)?;
-                let bound = postgresParams(params, this.precision)?;
+                let bound = postgresParams(params, precision)?;
                 return match (await c.query(text.view(), borrow bound)) {
                     Ok(result) => postgresRows(borrow result),
                     Err(e) => Err(postgresFailure(c, e, name, sql)),
@@ -333,12 +392,8 @@ public struct Connection {
     public async fn unprepared(borrow mut this, sql: StringView) -> Result<void, DbError> {
         let name = this.connectionName.view();
         match (borrow mut this.link) {
-            Link.Sqlite(c) => {
-                return match (await Async.blocking(() => c.executeScript(sql))) {
-                    Ok() => Ok(),
-                    Err(e) => Err(sqliteFailure(borrow e, name, sql)),
-                };
-            }
+            Link.Sqlite(c) => { return await sqliteScript(c, sql, name); }
+            Link.SqliteMemory(p) => { return await sqliteScript(p.get(), sql, name); }
             Link.Postgres(c) => {
                 return match (await c.batch(sql)) {
                     Ok(_) => Ok(),
@@ -394,16 +449,13 @@ public struct Connection {
         let name = me.connectionName.view();
         match (me.link) {
             Link.Sqlite(c) => {
-                // `Async.blocking` lends its captures, so the connection goes in through a vector it pops.
-                var slot = Vector<sqlite.Connection>.create();
-                if (slot.push(c).isErr()) {
-                    return Err(DbError.outOfMemory());
-                }
-                let closed = await Async.blocking(() => match (slot.pop()) {
-                    Some(open) => open.close(),
-                    null => Ok(),
-                });
-                return match (closed) {
+                return match (await c.close()) {
+                    Ok() => Ok(),
+                    Err(e) => Err(sqliteFailure(borrow e, name, "")),
+                };
+            }
+            Link.SqliteMemory(p) => {
+                return match (await p.release()) {
                     Ok() => Ok(),
                     Err(e) => Err(sqliteFailure(borrow e, name, "")),
                 };
@@ -415,6 +467,45 @@ public struct Connection {
             }
         }
     }
+}
+
+async fn sqliteChange(
+    c: borrow mut sqlite.AsyncConnection,
+    sql: StringView,
+    params: Slice<Value>,
+    precision: u8,
+    name: StringView,
+) -> Result<u64, DbError> {
+    let bound = sqliteParams(params, precision).mapErr(allocFailed)?;
+    return match (await c.execute(sql, borrow bound)) {
+        Ok(n) => Ok(truncate<u64>(n.max(0))),
+        Err(e) => Err(sqliteFailure(borrow e, name, sql)),
+    };
+}
+
+async fn sqliteFetch(
+    c: borrow mut sqlite.AsyncConnection,
+    sql: StringView,
+    params: Slice<Value>,
+    precision: u8,
+    name: StringView,
+) -> Result<Rows, DbError> {
+    let bound = sqliteParams(params, precision).mapErr(allocFailed)?;
+    return match (await c.query(sql, borrow bound)) {
+        Ok(result) => sqliteRows(result).mapErr(allocFailed),
+        Err(e) => Err(sqliteFailure(borrow e, name, sql)),
+    };
+}
+
+async fn sqliteScript(
+    c: borrow mut sqlite.AsyncConnection,
+    sql: StringView,
+    name: StringView,
+) -> Result<void, DbError> {
+    return match (await c.executeScript(sql)) {
+        Ok() => Ok(),
+        Err(e) => Err(sqliteFailure(borrow e, name, sql)),
+    };
 }
 
 /// `params` as the `sqlite` package binds them, times cut to `precision` fractional digits.
@@ -608,6 +699,8 @@ public struct DatabaseManager {
     frozenAt: UnixTime?;
     /// Hashes the passwords that models are written with.
     hasher: Hasher;
+    /// The configuration's in-memory SQLite databases.
+    memory: Arc<MemoryDatabases>;
 
     /// A manager for the connections `config` defines; a SQLite path that is relative is under `basePath`.
     public fn create(config: borrow DatabaseConfig, basePath: StringView) -> Result<DatabaseManager, AllocError> {
@@ -631,6 +724,7 @@ public struct DatabaseManager {
                 basePath: String.from(basePath)?,
                 frozenAt: null,
                 hasher: Hasher.create(12),
+                memory: config.memory.clone(),
             },
         );
     }
@@ -740,45 +834,16 @@ public struct DatabaseManager {
 
     async fn openSqlite(borrow this, name: StringView, config: borrow ConnectionConfig) -> Result<Connection, DbError> {
         let options = SqliteOptions.parse(config.url.view())?;
-        var path = String.create();
-        if (options.inMemory) {
-            path.append(":memory:").mapErr(allocFailed)?;
+        let link = if (options.inMemory) {
+            Link.SqliteMemory(await this.memory.get().checkout(name, borrow options, config.maxConnections)?)
         } else {
-            if (!options.filename.view().startsWith("/")) {
-                path.append(this.basePath.view()).mapErr(allocFailed)?;
-                if (!path.view().endsWith("/")) {
-                    path.append("/").mapErr(allocFailed)?;
-                }
-            }
-            path.append(options.filename.view()).mapErr(allocFailed)?;
-            if (!options.createIfMissing) {
-                let place = path.view();
-                let found = await Async.blocking(() => File.kind(OsStringView.fromText(place)));
-                match (found) {
-                    Ok(Some(_)) => {}
-                    _ => {
-                        return Err(failure("unable to open database file", name, Driver.Sqlite, ""));
-                    }
-                }
-            }
-        }
-        let file = path.view();
-        let busy = options.busyTimeout;
-        let readOnly = options.readOnly;
-        let opened = await Async.blocking(
-            () =>
-                if (readOnly) sqlite.Connection.openReadOnlyWaiting(OsStringView.fromText(file), busy)
-                    else sqlite.Connection.openWaiting(OsStringView.fromText(file), busy),
-        );
-        let c = match (opened) {
-            Ok(c) => c,
-            Err(e) => { return Err(sqliteFailure(borrow e, name, "")); },
+            Link.Sqlite(await this.openSqliteFile(name, borrow options)?)
         };
         var connection = Connection {
             connectionName: String.from(name).mapErr(allocFailed)?,
             kind: Driver.Sqlite,
             precision: config.timePrecision,
-            link: Link.Sqlite(c),
+            link: link,
             transactions: 0,
             frozenAt: null,
             hasher: Hasher.create(12),
@@ -789,6 +854,36 @@ public struct DatabaseManager {
             await connection.unprepared("PRAGMA foreign_keys = ON")?;
         }
         return Ok(connection);
+    }
+
+    async fn openSqliteFile(
+        borrow this,
+        name: StringView,
+        options: borrow SqliteOptions,
+    ) -> Result<sqlite.AsyncConnection, DbError> {
+        var path = String.create();
+        if (!options.filename.view().startsWith("/")) {
+            path.append(this.basePath.view()).mapErr(allocFailed)?;
+            if (!path.view().endsWith("/")) {
+                path.append("/").mapErr(allocFailed)?;
+            }
+        }
+        path.append(options.filename.view()).mapErr(allocFailed)?;
+        let file = OsStringView.fromText(path.view());
+        if (!options.createIfMissing) {
+            match (await AsyncFiles.pathKind(path.view())) {
+                Ok(Some(_)) => {}
+                _ => {
+                    return Err(failure("unable to open database file", name, Driver.Sqlite, ""));
+                }
+            }
+        }
+        let opened = if (options.readOnly) await sqlite.AsyncConnection.openReadOnly(file, options.busyTimeout)
+            else await sqlite.AsyncConnection.openWaiting(file, options.busyTimeout);
+        return match (opened) {
+            Ok(c) => Ok(c),
+            Err(e) => Err(sqliteFailure(borrow e, name, "")),
+        };
     }
 }
 
