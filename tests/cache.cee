@@ -1,0 +1,682 @@
+// The cache, against Laravel for Rust's tests/cache.rs: the store contract on the memory store, named stores, the
+// discard store, locks, the `cache:clear` and `cache:prune` commands, and handlers that use the cache. The database
+// store keeps the same contract in tests/cache_database.cee.
+import web_core;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+fn cacheFailed(e: CacheError) -> TestFailure => TestFailure.create(e.message());
+
+fn cacheOutOfMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+/// The result of a cache operation, failing the test with its error.
+fn cached<T>(result: Result<T, CacheError>) -> Result<T, TestFailure> => result.mapErr(cacheFailed);
+
+fn cacheText(text: StringView) -> Result<String, TestFailure> => String.from(text).mapErr(cacheOutOfMemory);
+
+fn failureText(e: borrow TestFailure) -> StringView => StringView.fromUtf8(e.message.view()) ?? "";
+
+/// A list of names, as JSON's array of strings.
+struct Names {
+    list: Vector<String>;
+
+    fn of(names: Slice<StringView>) -> Result<Names, TestFailure> {
+        var list = Vector<String>.create();
+        for (n in names) {
+            list.push(cacheText(n)?).mapErr(cacheOutOfMemory)?;
+        }
+        return Ok(Names { list: list });
+    }
+}
+
+impl ToJson for Names {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginArray()?;
+        for (i in 0..this.list.length) {
+            w.string(this.list[i].view())?;
+        }
+        return w.endArray();
+    }
+}
+
+impl FromJson for Names {
+    fn fromJson(value: borrow JsonValue) -> Result<Names, DecodeError> => Ok(Names { list: Decode.vector<String>(value)? });
+}
+
+/// 2026-10-12T12:00:00Z, a whole second, so the database's rounding of expirations doesn't skew lifetimes.
+const CACHE_NOON: i64 = 1791806400;
+
+/// `seconds` after `CACHE_NOON`.
+fn cacheAt(seconds: i64) -> UnixTime => UnixTime { seconds: CACHE_NOON + seconds, nanoseconds: 0 };
+
+/// An application with the configuration's stores and another memory store, `other`.
+fn cacheApp() -> Result<Application, TestFailure> {
+    let built = Application.configure()
+        .withEnv(Env.create())
+        .withConfig((config) => { let _ = config.cache.addStore("other", CacheStoreKind.Memory); })
+        .create();
+    return built.mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+fn expectI64(actual: i64?, expected: i64?, what: StringView) -> Result<void, TestFailure> =>
+    Check.isTrue(actual == expected, what);
+
+/// What every store with locks keeps: Laravel for Rust's `store_contract`, without `flexible`. Here on the memory
+/// store, and in tests/cache_database.cee on SQLite.
+async fn storeContract(app: borrow mut Application, cache: borrow Repository) -> Result<void, TestFailure> {
+    app.travelTo(cacheAt(0));
+    let minute = Span.minutes(1);
+    let hour = Span.hours(1);
+
+    cached(await cache.put("user", borrow Names.of(["Taylor", "Abigail"][..])?, minute))?;
+    cached(await cache.put("user", borrow Names.of(["Taylor"][..])?, minute))?;
+    let user = cached(await cache.get<Names>("user"))? ?? { return Check.fail("the user is cached"); };
+    Check.isTrue(user.list.length == 1 && user.list[0].view() == "Taylor", "the last value is kept")?;
+    Check.isTrue((await cache.get<i64>("user")).isErr(), "another type is an error")?;
+    let yes = true;
+    cached(await cache.put("long", borrow yes, hour))?;
+
+    let first = cacheText("first")?;
+    let second = cacheText("second")?;
+    Check.isTrue(cached(await cache.add("claim", borrow first, minute))?, "the first claim")?;
+    Check.isFalse(cached(await cache.add("claim", borrow second, minute))?, "the second claim")?;
+    let claim = cached(await cache.get<String>("claim"))? ?? { return Check.fail("the claim"); };
+    Check.equalText("first", claim.view())?;
+
+    expectI64(cached(await cache.increment("visits", 1))?, null, "a missing counter")?;
+    Check.isFalse(cached(await cache.has("visits"))?, "a missing counter stays missing")?;
+    let zero: i64 = 0;
+    let _ = cached(await cache.add("visits", borrow zero, minute))?;
+    expectI64(cached(await cache.increment("visits", 5))?, Some(5), "incremented")?;
+    expectI64(cached(await cache.decrement("visits", 2))?, Some(3), "decremented")?;
+    expectI64(cached(await cache.increment("visits", 0))?, Some(3), "incremented by nothing")?;
+    Check.isTrue((await cache.increment("user", 1)).isErr(), "a list isn't a counter")?;
+    let max: i64 = 9223372036854775807;
+    cached(await cache.put("max", borrow max, minute))?;
+    Check.isTrue((await cache.increment("max", 1)).isErr(), "an overflow is an error")?;
+    Check.isTrue((await cache.decrement("max", -9223372036854775807 - 1)).isErr(), "so is decrementing by the minimum")?;
+    expectI64(cached(await cache.get<i64>("max"))?, Some(max), "the counter is unchanged")?;
+
+    app.travelTo(cacheAt(59));
+    Check.isTrue(cached(await cache.has("user"))?, "a value lasts its lifetime")?;
+    app.travelTo(cacheAt(60));
+    Check.isTrue(cached(await cache.get<Names>("user"))?.isNull(), "values expire on the application's clock")?;
+    expectI64(cached(await cache.increment("visits", 1))?, null, "counters keep their expiry")?;
+    let third = cacheText("third")?;
+    Check.isTrue(cached(await cache.add("claim", borrow third, minute))?, "an expired value can be replaced")?;
+    let replaced = cached(await cache.get<String>("claim"))? ?? { return Check.fail("the claim"); };
+    Check.equalText("third", replaced.view())?;
+    Check.isTrue(cached(await cache.get<bool>("long"))? == Some(true), "the longer value is kept")?;
+
+    let one: i64 = 1;
+    cached(await cache.put("expired", borrow one, Span.seconds(1)))?;
+    app.travelTo(cacheAt(61));
+    Check.isFalse(cached(await cache.forget("expired"))?, "an expired value wasn't there to remove")?;
+    Check.isTrue(cached(await cache.forget("long"))?, "a value is removed")?;
+    Check.isFalse(cached(await cache.has("long"))?, "a removed value")?;
+
+    expectI64(Some(cached(await cache.incrementOrAdd("hits", 1, minute))?), Some(1), "the first hit")?;
+    expectI64(Some(cached(await cache.incrementOrAdd("hits", 2, hour))?), Some(3), "the next hits")?;
+    expectI64(Some(cached(await cache.incrementOrAdd("stock", -1, minute))?), Some(-1), "a negative count")?;
+    expectI64(Some(cached(await cache.incrementOrAdd("zero", 1, Span.zero()))?), Some(1), "a zero lifetime")?;
+    Check.isFalse(cached(await cache.has("zero"))?, "a zero lifetime adds nothing")?;
+    let name = cacheText("Taylor")?;
+    cached(await cache.put("name", borrow name, minute))?;
+    Check.isTrue((await cache.incrementOrAdd("name", 1, minute)).isErr(), "text isn't a counter")?;
+    app.travelTo(cacheAt(121));
+    expectI64(
+        Some(cached(await cache.incrementOrAdd("hits", 1, minute))?),
+        Some(1),
+        "the counter kept its first lifetime, then started again",
+    )?;
+
+    let ready = cacheText("ready")?;
+    cached(await cache.put("report", borrow ready, minute))?;
+    app.travelTo(cacheAt(171));
+    Check.isTrue(cached(await cache.touch("report", minute))?, "a value is touched")?;
+    app.travelTo(cacheAt(221));
+    Check.isTrue(cached(await cache.has("report"))?, "the value outlives its first lifetime")?;
+    app.travelTo(cacheAt(231));
+    Check.isFalse(cached(await cache.has("report"))?, "the touched value expires")?;
+    Check.isFalse(cached(await cache.touch("report", minute))?, "an expired value isn't revived")?;
+    Check.isFalse(cached(await cache.touch("missing", minute))?, "a missing value isn't touched")?;
+    cached(await cache.put("removed", borrow one, minute))?;
+    Check.isTrue(cached(await cache.touch("removed", Span.zero()))?, "a zero lifetime touches")?;
+    Check.isFalse(cached(await cache.has("removed"))?, "a zero lifetime removes the key")?;
+
+    let firstValues: [i64; 3] = [1, 2, 3];
+    cached(await cache.putMany(["a", "b", "a"][..], firstValues[..], minute))?;
+    let laterValues: [i64; 1] = [4];
+    cached(await cache.putMany(["b"][..], laterValues[..], minute))?;
+    let many = cached(await cache.many<i64>(["a", "missing", "b"][..]))?;
+    Check.isTrue(
+        many.length == 3 && many[0] == Some(3) && many[1].isNull() && many[2] == Some(4),
+        "a repeated key keeps its last value, and existing keys are replaced",
+    )?;
+    let none = Vector<StringView>.create();
+    Check.isTrue(cached(await cache.many<i64>(none.view()))?.length == 0, "no keys")?;
+    let ones: [i64; 1] = [1];
+    cached(await cache.putMany(["a"][..], ones[..], Span.zero()))?;
+    let after = cached(await cache.many<i64>(["a", "b"][..]))?;
+    Check.isTrue(after[0].isNull() && after[1] == Some(4), "a zero lifetime forgets")?;
+    app.travelTo(cacheAt(291));
+    Check.isTrue(cached(await cache.many<i64>(["b"][..]))?[0].isNull(), "many reads expired values as missing")?;
+
+    let firstLock = cached(cache.lock("reports", Span.seconds(10)))?;
+    let secondLock = cached(cache.lock("reports", Span.seconds(10)))?;
+    Check.isTrue(firstLock.owner() != secondLock.owner(), "each lock has its own owner")?;
+    Check.isTrue(cached(await firstLock.acquire())?, "the first takes the lock")?;
+    Check.isFalse(cached(await secondLock.acquire())?, "the second doesn't")?;
+    Check.isFalse(cached(await firstLock.acquire())?, "a held lock isn't taken again, even by its owner")?;
+    Check.isTrue(cached(await firstLock.isOwned())? && !cached(await secondLock.isOwned())?, "who owns it")?;
+    Check.isTrue(cached(await secondLock.isLocked())?, "it is locked")?;
+    Check.isFalse(cached(await secondLock.release())?, "only the owner releases a lock")?;
+    Check.isTrue(cached(await firstLock.release())?, "the owner releases it")?;
+    Check.isFalse(cached(await firstLock.isLocked())?, "it is free")?;
+    Check.isTrue(cached(await secondLock.acquire())?, "the second takes it")?;
+
+    app.travelTo(cacheAt(300));
+    Check.isTrue(cached(await secondLock.refresh())?, "the owner refreshes it")?;
+    app.travelTo(cacheAt(309));
+    Check.isFalse(cached(await firstLock.acquire())?, "a refreshed lock is still held")?;
+    app.travelTo(cacheAt(310));
+    Check.isTrue(cached(await firstLock.acquire())?, "an expired lock can be taken")?;
+    Check.isFalse(cached(await secondLock.refresh())?, "an expired lock can't be refreshed")?;
+
+    cached(await cache.put("value", borrow one, minute))?;
+    cached(await cache.flush())?;
+    Check.isFalse(cached(await cache.has("value"))?, "flushing removes values")?;
+    Check.isTrue(cached(await firstLock.isOwned())?, "flushing keeps locks")?;
+
+    let restored = cached(cache.restoreLock("reports", firstLock.owner()))?;
+    Check.isTrue(cached(await restored.refreshFor(minute))?, "a restored lock is refreshed")?;
+    Check.isTrue(cached(await restored.release())?, "and released")?;
+    Check.isFalse(cached(await firstLock.isLocked())?, "by its owner token")?;
+    Check.isTrue(cached(await secondLock.acquire())?, "the lock is taken again")?;
+    cached(await firstLock.forceRelease())?;
+    Check.isFalse(cached(await secondLock.isLocked())?, "a forced release frees it")?;
+    let once = cached(cache.lock("reports", minute))?;
+    let got = cached(await once.get<i64>(() => Ok(1)))?;
+    Check.isTrue(got == Some(1), "get runs the callback")?;
+    return Check.isFalse(cached(await firstLock.isLocked())?, "get releases the lock");
+}
+
+@test
+async fn theMemoryStoreKeepsTheStoreContract() -> Result<void, TestFailure> {
+    var app = cacheApp()?;
+    let cache = cached(app.cacheStore("memory"))?;
+    return await storeContract(mut app, cache);
+}
+
+@test
+async fn nullValuesAreCachedRatherThanMissing() -> Result<void, TestFailure> {
+    let app = cacheApp()?;
+    let cache = app.cache();
+    let nobody = JsonValue.Null;
+    cached(await cache.put("nobody", borrow nobody, Span.minutes(1)))?;
+    let value = cached(await cache.get<JsonValue>("nobody"))? ?? { return Check.fail("null is cached"); };
+    Check.isTrue(value.isNull(), "the value is null")?;
+    return Check.isTrue(cached(await cache.has("nobody"))?, "the key has a value");
+}
+
+@test
+async fn zeroLifetimesStoreNothing() -> Result<void, TestFailure> {
+    let app = cacheApp()?;
+    let cache = app.cache();
+    let one: i64 = 1;
+    let two: i64 = 2;
+    cached(await cache.put("key", borrow one, Span.minutes(1)))?;
+    cached(await cache.put("key", borrow two, Span.zero()))?;
+    Check.isFalse(cached(await cache.has("key"))?, "a zero lifetime forgets the key")?;
+    Check.isFalse(cached(await cache.add("key", borrow two, Span.zero()))?, "a zero lifetime adds nothing")?;
+    cached(await cache.put("past", borrow one, Span.seconds(-5)))?;
+    return Check.isFalse(cached(await cache.has("past"))?, "a negative lifetime stores nothing");
+}
+
+static REMEMBERED: AtomicU64 = AtomicU64.constant(0);
+
+fn countedName() -> Result<String, CacheError> {
+    REMEMBERED.fetchAdd(1);
+    return String.from("Taylor").mapErr((e) => CacheError.create("out of memory"));
+}
+
+@test
+async fn rememberStoresWhatTheCallbackReturns() -> Result<void, TestFailure> {
+    let app = cacheApp()?;
+    let cache = app.cache();
+    REMEMBERED.store(0);
+    Check.equalText("Taylor", cached(await cache.remember<String>("user", Span.minutes(1), countedName))?.view())?;
+    Check.equalText("Taylor", cached(await cache.remember<String>("user", Span.minutes(1), countedName))?.view())?;
+    Check.equalU64(1, REMEMBERED.load())?;
+
+    let failed = await cache.remember<i64>("failing", Span.minutes(1), () => Err(CacheError.withStatus(503, "unavailable")));
+    match (failed) {
+        Ok(_) => { return Check.fail("the callback failed"); }
+        Err(e) => { Check.equalU64(503, e.status() as u64)?; }
+    }
+    Check.isFalse(cached(await cache.has("failing"))?, "errors aren't cached")?;
+
+    // A value cached as another type, as after a deploy that changed it, is replaced.
+    let count: i64 = 5;
+    cached(await cache.put("stats", borrow count, Span.minutes(1)))?;
+    Check.equalText("Taylor", cached(await cache.remember<String>("stats", Span.minutes(1), countedName))?.view())?;
+    let stats = cached(await cache.get<String>("stats"))? ?? { return Check.fail("the stats"); };
+    Check.equalText("Taylor", stats.view())?;
+
+    let many = cacheText("many")?;
+    cached(await cache.put("visits", borrow many, Span.minutes(1)))?;
+    match (await cache.get<u64>("visits")) {
+        Ok(_) => { return Check.fail("text isn't a number"); }
+        Err(e) => {
+            Check.isTrue(
+                e.message().startsWith("the cached value of `visits` in cache store `memory` can't be read: "),
+                e.message(),
+            )?;
+        }
+    }
+    match (await cache.many<u64>(["user:42", "visits"][..])) {
+        Ok(_) => { return Check.fail("text isn't a number"); }
+        Err(e) => {
+            return Check.isTrue(e.message().startsWith("the cached value of `visits` in cache store `memory`"), e.message());
+        }
+    }
+}
+
+@test
+async fn namedStoresAreKeptApart() -> Result<void, TestFailure> {
+    let app = cacheApp()?;
+    let names = app.config().cache.storeNames().mapErr(cacheOutOfMemory)?;
+    var joined = String.create();
+    for (i in 0..names.length) {
+        if (i > 0) {
+            joined.append(" ").mapErr(cacheOutOfMemory)?;
+        }
+        joined.append(names[i].view()).mapErr(cacheOutOfMemory)?;
+    }
+    Check.equalText("database discard failover memory other redis", joined.view())?;
+    let memory = cached(app.cacheStore("memory"))?;
+    let other = cached(app.cacheStore("other"))?;
+    let first = cacheText("default")?;
+    let second = cacheText("other")?;
+    cached(await memory.put("key", borrow first, Span.minutes(1)))?;
+    cached(await other.put("key", borrow second, Span.minutes(1)))?;
+    Check.equalText("default", (cached(await memory.get<String>("key"))? ?? String.create()).view())?;
+    Check.equalText("other", (cached(await other.get<String>("key"))? ?? String.create()).view())?;
+    Check.equalText("other", other.name())?;
+    Check.equalText("memory", app.cache().name())?;
+    match (app.cacheStore("dynamodb")) {
+        Ok(_) => { return Check.fail("dynamodb isn't defined"); }
+        Err(e) => { return Check.equalText("cache store `dynamodb` isn't defined", e.message()); }
+    }
+}
+
+fn withCacheStore(name: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("CACHE_STORE", name).isOk(), "the environment")?;
+    return Application.configure()
+        .withEnv(env)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+/// The application doesn't start with a default store that isn't defined, as Laravel for Rust's doesn't boot.
+@test
+fn anUndefinedDefaultStoreStopsTheApplication() -> Result<void, TestFailure> {
+    let file = withCacheStore("file")?;
+    Check.equalText("default cache store `file` isn't defined", file.invalidCache() ?? "")?;
+    let array = withCacheStore("array")?;
+    Check.equalText(
+        "default cache store `array` isn't defined; use `memory` for the in-memory store",
+        array.invalidCache() ?? "",
+    )?;
+    let memory = withCacheStore("memory")?;
+    return Check.isTrue(memory.invalidCache().isNull(), "the memory store is defined");
+}
+
+/// A store a test registers: a memory store that writes each key it is given, and implements only the methods a
+/// store must, so the others are the interface's.
+struct PlainStore {
+    inner: MemoryCacheStore;
+    keys: Arc<Mutex<Vector<String>>>;
+}
+
+impl CacheStore for PlainStore {
+    async fn get(borrow this, key: StringView, now: UnixTime) -> Result<String?, CacheError> =>
+        await this.inner.get(key, now);
+
+    async fn put(borrow this, key: StringView, value: StringView, ttl: Span, now: UnixTime) -> Result<void, CacheError> {
+        let line = String.format($"{key}={value}").mapErr((e) => CacheError.create("out of memory"))?;
+        {
+            var guard = locked(this.keys.get());
+            guard.data().push(line).mapErr((e) => CacheError.create("out of memory"))?;
+        }
+        return await this.inner.put(key, value, ttl, now);
+    }
+
+    async fn add(borrow this, key: StringView, value: StringView, ttl: Span, now: UnixTime) -> Result<bool, CacheError> =>
+        await this.inner.add(key, value, ttl, now);
+
+    async fn increment(borrow this, key: StringView, by: i64, now: UnixTime) -> Result<i64?, CacheError> =>
+        await this.inner.increment(key, by, now);
+
+    async fn forget(borrow this, key: StringView, now: UnixTime) -> Result<bool, CacheError> =>
+        await this.inner.forget(key, now);
+
+    async fn flush(borrow this) -> Result<void, CacheError> => await this.inner.flush();
+}
+
+fn plainStore() -> Result<(PlainStore, Arc<Mutex<Vector<String>>>), TestFailure> {
+    let lines = Mutex<Vector<String>>.create(Vector<String>.create()).mapErr(cacheOutOfMemory)?;
+    let keys = Arc<Mutex<Vector<String>>>.create(lines).mapErr(cacheOutOfMemory)?;
+    let store = PlainStore { inner: MemoryCacheStore.create().mapErr(cacheOutOfMemory)?, keys: keys.clone() };
+    return Ok((store, keys));
+}
+
+fn firstKey(keys: borrow Arc<Mutex<Vector<String>>>) -> Result<String, TestFailure> {
+    var guard = locked(keys.get());
+    let lines = guard.data();
+    if (lines.length == 0) {
+        return Err(TestFailure.create("nothing was put"));
+    }
+    return cacheText(lines[0].view());
+}
+
+/// A default store an application registers keeps its keys under the application's prefix.
+@test
+async fn aRegisteredDefaultStoreKeepsKeysUnderThePrefix() -> Result<void, TestFailure> {
+    let (store, keys) = plainStore()?;
+    var env = Env.create();
+    Check.isTrue(env.set("APP_NAME", "My App").isOk() && env.set("CACHE_STORE", "shared").isOk(), "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withCacheStore("shared", store)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let value = cacheText("value")?;
+    cached(await app.cache().put("key", borrow value, Span.minutes(1)))?;
+    Check.equalText("shared", app.cache().name())?;
+    return Check.equalText("my_app_cache_key=\"value\"", firstKey(keys)?.view());
+}
+
+/// A store with only the methods a store must have reads and writes several keys one by one and touches by putting
+/// again, and has no locks.
+@test
+async fn storesWithoutLocksFail() -> Result<void, TestFailure> {
+    let (store, keys) = plainStore()?;
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withCacheStore("plain", store)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let plain = cached(app.cacheStore("plain"))?;
+    let values: [i64; 2] = [1, 2];
+    cached(await plain.putMany(["a", "b"][..], values[..], Span.minutes(1)))?;
+    let many = cached(await plain.many<i64>(["a", "b"][..]))?;
+    Check.isTrue(many[0] == Some(1) && many[1] == Some(2), "many works key by key")?;
+    Check.isTrue(cached(await plain.touch("a", Span.minutes(1)))?, "touch works by storing the value again")?;
+    Check.isFalse(cached(await plain.touch("missing", Span.minutes(1)))?, "a missing value isn't touched")?;
+    expectI64(Some(cached(await plain.incrementOrAdd("count", 2, Span.minutes(1)))?), Some(2), "the first count")?;
+    expectI64(Some(cached(await plain.incrementOrAdd("count", 2, Span.minutes(1)))?), Some(4), "the next count")?;
+    Check.equalText("laravel_cache_a=1", firstKey(keys)?.view())?;
+    let unsupported = cached(plain.lock("reports", Span.minutes(1)))?;
+    match (await unsupported.acquire()) {
+        Ok(_) => { return Check.fail("the store has no locks"); }
+        Err(e) => { return Check.isTrue(e.message().contains("doesn't support locks"), e.message()); }
+    }
+}
+
+@test
+async fn theDiscardStoreKeepsNothing() -> Result<void, TestFailure> {
+    let app = cacheApp()?;
+    let discard = cached(app.cacheStore("discard"))?;
+    let one: i64 = 1;
+    let minute = Span.minutes(1);
+    cached(await discard.put("key", borrow one, minute))?;
+    Check.isTrue(cached(await discard.get<i64>("key"))?.isNull(), "nothing is kept")?;
+    Check.isFalse(cached(await discard.add("key", borrow one, minute))?, "nothing is added")?;
+    expectI64(cached(await discard.increment("key", 1))?, null, "nothing is incremented")?;
+    expectI64(Some(cached(await discard.incrementOrAdd("key", 1, minute))?), Some(1), "the count is what was added")?;
+    Check.isFalse(cached(await discard.forget("key"))?, "nothing is forgotten")?;
+    expectI64(Some(cached(await discard.remember<i64>("key", minute, () => Ok(7)))?), Some(7), "remember computes")?;
+
+    let lock = cached(discard.lock("reports", minute))?;
+    Check.isTrue(cached(await lock.acquire())?, "a lock is taken")?;
+    let another = cached(discard.lock("reports", minute))?;
+    Check.isTrue(cached(await another.acquire())?, "locks exclude nothing")?;
+    Check.isFalse(cached(await lock.isLocked())?, "nothing is locked")?;
+    return Check.isTrue(cached(await lock.release())?, "a lock is released");
+}
+
+@test
+async fn eachApplicationHasItsOwnMemoryStore() -> Result<void, TestFailure> {
+    let first = cacheApp()?;
+    let second = cacheApp()?;
+    let one: i64 = 1;
+    cached(await first.cache().put("key", borrow one, Span.minutes(1)))?;
+    return Check.isTrue(cached(await second.cache().get<i64>("key"))?.isNull(), "the second application has its own");
+}
+
+/// The configuration's cache section: Laravel for Rust's defaults, and what the environment changes.
+@test
+fn theCacheSectionReadsTheEnvironment() -> Result<void, TestFailure> {
+    var empty = Env.create();
+    let defaults = CacheConfig.fromEnv(mut empty).mapErr(cacheOutOfMemory)?;
+    Check.equalText("memory", defaults.default.view())?;
+    Check.equalText("laravel_cache_", defaults.prefix.view())?;
+    let defaultStore = defaults.store("database") ?? { return Check.fail("the database store"); };
+    match (borrow defaultStore.kind) {
+        CacheStoreKind.Database(settings) => {
+            Check.equalText("cache", settings.table.view())?;
+            Check.equalText("cache_locks", settings.lockTable.view())?;
+            Check.isTrue(settings.connection.isNull() && settings.lockConnection.isNull(), "the default connection")?;
+        }
+        _ => { return Check.fail("the database store's kind"); }
+    }
+    var env = Env.create();
+    for (pair in [
+        "CACHE_STORE=database", "APP_NAME=My App", "DB_CACHE_TABLE=app.cache", "DB_CACHE_LOCK_CONNECTION=locks",
+    ]) {
+        let parts = pair.splitOnce("=") ?? { return Check.fail(pair); };
+        Check.isTrue(env.set(parts.left, parts.right).isOk(), pair)?;
+    }
+    let config = CacheConfig.fromEnv(mut env).mapErr(cacheOutOfMemory)?;
+    Check.equalText("database", config.default.view())?;
+    Check.equalText("my_app_cache_", config.prefix.view())?;
+    let configured = config.store("database") ?? { return Check.fail("the database store"); };
+    match (borrow configured.kind) {
+        CacheStoreKind.Database(settings) => {
+            Check.equalText("app.cache", settings.table.view())?;
+            Check.equalText("locks", (borrow settings.lockConnection ?? { return Check.fail("locks"); }).view())?;
+        }
+        _ => { return Check.fail("the database store's kind"); }
+    }
+    var prefixed = Env.create();
+    Check.isTrue(prefixed.set("CACHE_PREFIX", "shared:").isOk() && prefixed.set("APP_NAME", "Other").isOk(), "env")?;
+    return Check.equalText("shared:", CacheConfig.fromEnv(mut prefixed).mapErr(cacheOutOfMemory)?.prefix.view());
+}
+
+/// The stores this port has no driver for fail with what's missing.
+@test
+async fn storesThatArentPortedSaySo() -> Result<void, TestFailure> {
+    let app = cacheApp()?;
+    let one: i64 = 1;
+    let redis = cached(app.cacheStore("redis"))?;
+    match (await redis.put("key", borrow one, Span.minutes(1))) {
+        Ok() => { return Check.fail("redis isn't ported"); }
+        Err(e) => { Check.equalText("the `redis` cache store isn't ported yet: this port has no Redis client", e.message())?; }
+    }
+    let failover = cached(app.cacheStore("failover"))?;
+    match (await failover.get<i64>("key")) {
+        Ok(_) => { return Check.fail("failover isn't ported"); }
+        Err(e) => { return Check.equalText("the `failover` cache store isn't ported yet", e.message()); }
+    }
+}
+
+/// `POST /visits` counts a visit, `GET /visits` shows the count, and `GET /reports` waits 20 milliseconds for the
+/// `reports` lock.
+struct Visitor {
+    does: u32;
+}
+
+fn cacheHandlerError(e: CacheError) -> HandlerError => e.httpError();
+
+impl Handler<AppState> for Visitor {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let cache = ctx.state().cache();
+        if (this.does == 0) {
+            let zero: i64 = 0;
+            let _ = (await cache.add("visits", borrow zero, Span.minutes(1))).mapErr(cacheHandlerError)?;
+            let count = (await cache.increment("visits", 1)).mapErr(cacheHandlerError)? ?? 0;
+            let text = String.format($"{count}").mapErr((e) => HandlerError.Internal)?;
+            return await Reply.text(exchange, Status.ok(), text.view());
+        }
+        if (this.does == 1) {
+            let count = (await cache.get<i64>("visits")).mapErr(cacheHandlerError)? ?? 0;
+            let text = String.format($"{count}").mapErr((e) => HandlerError.Internal)?;
+            return await Reply.text(exchange, Status.ok(), text.view());
+        }
+        let lock = cache.lock("reports", Span.minutes(1)).mapErr(cacheHandlerError)?.betweenAttempts(Span.milliseconds(5));
+        let generated = (await lock.blockGet<u32>(Span.milliseconds(20), () => Ok(7))).mapErr(cacheHandlerError)?;
+        return await Reply.text(exchange, Status.ok(), if (generated == 7) "generated" else "wrong");
+    }
+}
+
+fn visitorRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/visits", Visitor { does: 0 })?;
+    route.get("/visits", Visitor { does: 1 })?;
+    route.get("/reports", Visitor { does: 2 })?;
+    return Ok();
+}
+
+fn visitorApp() -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withEnv(Env.create())
+        .withRouting((routing) => { routing.api(visitorRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+
+@test
+async fn handlersUseTheCache() -> Result<void, TestFailure> {
+    let app = visitorApp()?;
+    let first = await app.call("POST", "/api/visits", "".bytes())?;
+    first.assertOk()?;
+    first.assertSee("1")?;
+    let second = await app.call("POST", "/api/visits", "".bytes())?;
+    second.assertSee("2")?;
+    let shown = await app.get("/api/visits")?;
+    shown.assertOk()?;
+    return shown.assertSee("2");
+}
+
+/// A handler that times out waiting for a lock answers 423 Locked.
+@test
+async fn handlersThatTimeOutOnALockAnswer423() -> Result<void, TestFailure> {
+    let app = visitorApp()?;
+    let holder = cached(app.cache().lock("reports", Span.minutes(1)))?;
+    Check.isTrue(cached(await holder.acquire())?, "the lock is taken")?;
+    let locked = await app.get("/api/reports")?;
+    locked.assertStatus(423)?;
+    Check.isTrue(cached(await holder.release())?, "the lock is released")?;
+    let generated = await app.get("/api/reports")?;
+    generated.assertOk()?;
+    return generated.assertSee("generated");
+}
+
+/// Lifetimes are spans; a lock that is held past `block`'s wait is a lock timeout.
+@test
+async fn lifetimesAreSpans() -> Result<void, TestFailure> {
+    var app = cacheApp()?;
+    app.travelTo(cacheAt(0));
+    let cache = app.cache();
+    let one: i64 = 1;
+    cached(await cache.put("daily", borrow one, Span.days(1)))?;
+    let lock = cached(cache.lock("reports", Span.seconds(10)))?.betweenAttempts(Span.milliseconds(5));
+    Check.isTrue(cached(await lock.acquire())?, "the lock is taken")?;
+    Check.isTrue(cached(await lock.refreshFor(Span.minutes(1)))?, "the lock is refreshed")?;
+    let waiting = cached(cache.lock("reports", Span.seconds(10)))?.betweenAttempts(Span.milliseconds(5));
+    match (await waiting.block(Span.milliseconds(20))) {
+        Ok() => { return Check.fail("the lock is held"); }
+        Err(e) => {
+            Check.isTrue(e.isLockTimeout(), e.message())?;
+            Check.equalU64(423, e.status() as u64)?;
+        }
+    }
+    let never = cached(cache.lock("never", Span.zero()))?;
+    match (await never.acquire()) {
+        Ok(_) => { return Check.fail("a lock needs a lifetime"); }
+        Err(e) => { Check.equalText("the cache lock `never` needs a duration longer than zero", e.message())?; }
+    }
+    app.travelTo(cacheAt(86399));
+    Check.isTrue(cached(await cache.has("daily"))?, "a day's value lasts the day")?;
+    app.travelTo(cacheAt(86400));
+    Check.isFalse(cached(await cache.has("daily"))?, "and no longer")?;
+    return Check.isTrue(
+        Span.minutes(2).inMilliseconds() == 120000 && Span.days(1).inNanoseconds() == 86400000000000,
+        "the spans' units",
+    );
+}
+
+@test
+fn cacheClearFlushesTheDefaultOrANamedStore() -> Result<void, TestFailure> {
+    let app = cacheApp()?;
+    let one: i64 = 1;
+    cached(Async.run(app.cache().put("key", borrow one, Span.minutes(1))))?;
+    let otherStore = cached(app.cacheStore("other"))?;
+    cached(Async.run(otherStore.put("key", borrow one, Span.minutes(1))))?;
+
+    let cleared = app.command("cache:clear");
+    Check.equalI64(0, cleared.exitCode as i64)?;
+    Check.isTrue(cleared.errorOutput.view().contains("Cache store `memory` cleared."), cleared.errorOutput.view())?;
+    Check.isFalse(cached(Async.run(app.cache().has("key")))?, "the default store is cleared")?;
+    Check.isTrue(cached(Async.run(otherStore.has("key")))?, "the other store isn't")?;
+
+    let other = app.command("cache:clear other");
+    Check.equalI64(0, other.exitCode as i64)?;
+    Check.equalText("", other.output.view())?;
+    Check.equalText(
+        "Cache store `other` only reaches this process, so other processes keep their entries.\nCache store `other` cleared.\n",
+        other.errorOutput.view(),
+    )?;
+    Check.isFalse(cached(Async.run(otherStore.has("key")))?, "the other store is cleared")?;
+
+    let missing = app.command("cache:clear missing");
+    Check.equalI64(1, missing.exitCode as i64)?;
+    Check.isTrue(missing.errorOutput.view().contains("cache store `missing` isn't defined"), missing.errorOutput.view())?;
+    let redis = app.command("cache:clear redis");
+    Check.equalI64(1, redis.exitCode as i64)?;
+    return Check.isTrue(redis.errorOutput.view().contains("no Redis client"), redis.errorOutput.view());
+}
+
+@test
+fn cachePruneRunsOnAnyStore() -> Result<void, TestFailure> {
+    var app = cacheApp()?;
+    app.travelTo(cacheAt(0));
+    let one: i64 = 1;
+    cached(Async.run(app.cache().put("old", borrow one, Span.seconds(1))))?;
+    cached(Async.run(app.cache().put("kept", borrow one, Span.minutes(1))))?;
+    app.travelTo(cacheAt(2));
+
+    let pruned = app.command("cache:prune");
+    Check.equalI64(0, pruned.exitCode as i64)?;
+    Check.isTrue(
+        pruned.errorOutput.view().contains("Expired entries pruned from cache store `memory`."),
+        pruned.errorOutput.view(),
+    )?;
+    let discard = app.command("cache:prune discard");
+    Check.equalI64(0, discard.exitCode as i64)?;
+    Check.equalText("", discard.output.view())?;
+    Check.equalText(
+        "Cache store `discard` expires its entries itself, so there's nothing to prune.\n",
+        discard.errorOutput.view(),
+    )?;
+    return expectI64(cached(Async.run(app.cache().get<i64>("kept")))?, Some(1), "the live value is kept");
+}

@@ -1,0 +1,530 @@
+// Events and their listeners: `ApplicationBuilder.withEvents((events) => { events.listen(SendReceipt {}); })`
+// registers them, and `ctx.state().dispatch(OrderPlaced { id: 42 })` runs them. Laravel for Rust's `laravel::event`,
+// without its macros: a listener is a struct that implements `EventListener<E>`, registered by hand rather than found
+// by `#[listener]`.
+import json;
+import web_http;
+
+/// Why a listener failed: Laravel for Rust's `laravel::Error`, as a listener returns it. The status is what a handler
+/// that dispatched the event answers, through `httpError()`.
+public struct EventError {
+    text: String;
+    code: u16;
+
+    /// A listener's failure, which a request answers with 500.
+    public fn create(reason: StringView) -> EventError => EventError.withStatus(500, reason);
+
+    /// A failure a request answers with `status`: Laravel for Rust's `abort_with(status, ..)`.
+    public fn withStatus(status: u16, reason: StringView) -> EventError =>
+        EventError { text: String.from(reason).ok() ?? String.create(), code: status };
+
+    fn outOfMemory() -> EventError => EventError.create("out of memory");
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// The status a request answers with.
+    public fn status(borrow this) -> u16 => this.code;
+
+    /// The error a handler returns for it: `ctx.state().dispatch(event).mapErr((e) => e.httpError())?`.
+    public fn httpError(borrow this) -> HandlerError => statusError(this.code);
+}
+
+fn eventMemory(e: AllocError) -> EventError => EventError.outOfMemory();
+
+/// Handles the events of type `E`. Laravel for Rust's `#[listener] async fn(Event<E>, ..)`: what the function was
+/// given with `Inject<T>`, a listener keeps in its fields, and `app` reaches the configuration, the database and the
+/// cache.
+///
+/// ```
+/// struct SendReceipt {}
+///
+/// impl EventListener<OrderPlaced> for SendReceipt {
+///     async fn handle(borrow this, event: borrow OrderPlaced, app: borrow AppState) -> Result<void, EventError> {
+///         // ...
+///         return Ok();
+///     }
+/// }
+/// ```
+public interface EventListener<E> {
+    async fn handle(borrow this, event: borrow E, app: borrow AppState) -> Result<void, EventError>;
+}
+
+/// An event of any type, with the type it has.
+///
+/// `Downcast.to` would read it back, but `dyn Any.typeId`, which it calls, isn't marked as free of blocking, so an
+/// async function can't call it (CEESAFE_GAPS.md). This keeps the type beside the value instead.
+struct EventPayload {
+    id: TypeId;
+    value: Box<dyn Any + Send + Share>;
+
+    fn of<E: Any + Send + Share>(event: E) -> Result<EventPayload, AllocError> {
+        let value: Box<dyn Any + Send + Share> = Box.create(event)?;
+        return Ok(EventPayload { id: typeId<E>(), value: value });
+    }
+
+    /// Safety: `id` is the type of the value, which only `of` sets, so a value whose `id` is `E`'s is an `E`.
+    fn read<E: Any>(borrow this) -> borrow(this) E? {
+        if (this.id != typeId<E>()) {
+            return null;
+        }
+        let any: borrow dyn Any + Send + Share = borrow this.value;
+        return unsafe { Ptr.toBorrow(any as *void as *E) };
+    }
+}
+
+/// A listener of some event type.
+interface ErasedListener {
+    async fn call(borrow this, event: borrow EventPayload, app: borrow AppState) -> Result<void, EventError>;
+}
+
+struct TypedListener<E, L> {
+    listener: L;
+}
+
+impl<E: Any, L: EventListener<E>> ErasedListener for TypedListener<E, L> {
+    async fn call(borrow this, event: borrow EventPayload, app: borrow AppState) -> Result<void, EventError> {
+        let typed = event.read<E>() ?? { return Ok(); };
+        return await this.listener.handle(typed, app);
+    }
+}
+
+struct ListenerEntry {
+    event: TypeId;
+    eventName: String;
+    listenerName: String;
+    listener: Box<dyn ErasedListener + Send + Share>;
+}
+
+/// The application's listeners, which `ApplicationBuilder.withEvents` registers. Laravel for Rust's
+/// `event::Dispatcher`, as `with_events` gives it.
+public struct Events {
+    list: Vector<ListenerEntry>;
+    failed: bool;
+
+    fn create() -> Events => Events { list: Vector<ListenerEntry>.create(), failed: false };
+
+    /// Runs `listener` for each event of its type, after the listeners registered before it.
+    /// `events.listen(SendReceipt {})`. Laravel for Rust's `Dispatcher::listen`.
+    public fn listen<E: Any + Send + Share, L: EventListener<E> + Send + Share>(borrow mut this, listener: L) {
+        if (this.adding<E, L>(listener).isErr()) {
+            this.failed = true;
+        }
+    }
+
+    fn adding<E: Any + Send + Share, L: EventListener<E> + Send + Share>(
+        borrow mut this,
+        listener: L,
+    ) -> Result<void, AllocError> {
+        let erased: Box<dyn ErasedListener + Send + Share> = Box.create(TypedListener<E, L> { listener: listener })?;
+        this.list.push(ListenerEntry {
+            event: typeId<E>(),
+            eventName: String.from(typeName<E>())?,
+            listenerName: String.from(typeName<L>())?,
+            listener: erased,
+        })?;
+        return Ok();
+    }
+
+    /// The number of listeners.
+    public fn count(borrow this) -> usize => this.list.length;
+}
+
+/// A fake's events and the event types it fakes.
+struct FakeState {
+    only: Vector<TypeId>;
+    except: Vector<TypeId>;
+    events: Vector<Recorded>;
+}
+
+struct Recorded {
+    name: String;
+    event: EventPayload;
+}
+
+struct Recording {
+    id: u64;
+    state: Mutex<FakeState>;
+}
+
+impl FakeState {
+    fn fakes(borrow this, id: TypeId) -> bool {
+        if (this.only.length > 0) {
+            return hasType(this.only.view(), id);
+        }
+        return !hasType(this.except.view(), id);
+    }
+}
+
+fn hasType(ids: Slice<TypeId>, id: TypeId) -> bool {
+    for (i in 0..ids.length) {
+        if (ids[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Runs the listeners of each event an application dispatches, unless a test fakes the event.
+struct Dispatcher {
+    listeners: Vector<ListenerEntry>;
+    /// The active fakes, the newest last: it decides which events are faked.
+    fakes: Mutex<Vector<Arc<Recording>>>;
+    nextFake: AtomicU64;
+
+    fn create(events: Events) -> Result<Dispatcher, AllocError> => Ok(Dispatcher {
+        listeners: events.list,
+        fakes: Mutex<Vector<Arc<Recording>>>.create(Vector<Arc<Recording>>.create())?,
+        nextFake: AtomicU64.create(1),
+    });
+
+    fn hasListeners<E: Any>(borrow this) -> bool {
+        for (i in 0..this.listeners.length) {
+            if (this.listeners[i].event == typeId<E>()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The newest fake, when it fakes events of type `id`.
+    fn fakeFor(borrow this, id: TypeId) -> Arc<Recording>? {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        if (active.length == 0) {
+            return null;
+        }
+        let newest = active[active.length - 1].clone();
+        var state = locked(borrow newest.get().state);
+        if (!state.data().fakes(id)) {
+            return null;
+        }
+        return Some(newest.clone());
+    }
+
+    async fn dispatch<E: Any + Send + Share>(borrow this, app: borrow AppState, event: E) -> Result<void, EventError> {
+        let id = typeId<E>();
+        match (this.fakeFor(id)) {
+            Some(recording) => {
+                let recorded = Recorded {
+                    name: String.from(typeName<E>()).mapErr(eventMemory)?,
+                    event: EventPayload.of(event).mapErr(eventMemory)?,
+                };
+                var state = locked(borrow recording.get().state);
+                state.data().events.push(recorded).mapErr(eventMemory)?;
+                return Ok();
+            }
+            null => {}
+        }
+        let payload = EventPayload.of(event).mapErr(eventMemory)?;
+        for (i in 0..this.listeners.length) {
+            let entry = borrow this.listeners[i];
+            if (entry.event == id) {
+                await entry.listener.call(borrow payload, app)?;
+            }
+        }
+        return Ok();
+    }
+
+    fn startFake(borrow this) -> Result<Arc<Recording>, AllocError> {
+        let recording = Arc<Recording>.create(Recording {
+            id: this.nextFake.fetchAdd(1),
+            state: Mutex<FakeState>.create(FakeState {
+                only: Vector<TypeId>.create(),
+                except: Vector<TypeId>.create(),
+                events: Vector<Recorded>.create(),
+            })?,
+        })?;
+        var fakes = locked(borrow this.fakes);
+        fakes.data().push(recording.clone())?;
+        return Ok(recording);
+    }
+
+    fn endFake(borrow this, id: u64) {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        var i: usize = 0;
+        while (i < active.length) {
+            if (active[i].get().id == id) {
+                let _ = active.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// An active event fake: the application's events are recorded instead of running their listeners, until it is
+/// dropped. `app.fakeEvents()` starts one. Laravel for Rust's `EventFake`, whose assertions panic; these return the
+/// failure, for `?`.
+public struct EventFake {
+    dispatcher: Arc<Dispatcher>;
+    recording: Arc<Recording>;
+
+    drop {
+        this.dispatcher.get().endFake(this.recording.get().id);
+    }
+
+    /// Fakes only the events of type `E`, and of the types other calls add; the others run their listeners and
+    /// aren't recorded. Laravel for Rust's `only::<E>()`.
+    public fn only<E: Any>(this) -> EventFake {
+        {
+            var state = locked(borrow this.recording.get().state);
+            let _ = state.data().only.push(typeId<E>());
+        }
+        return this;
+    }
+
+    /// Lets the events of type `E` run their listeners, unrecorded. Laravel for Rust's `except::<E>()`.
+    public fn except<E: Any>(this) -> EventFake {
+        {
+            var state = locked(borrow this.recording.get().state);
+            let _ = state.data().except.push(typeId<E>());
+        }
+        return this;
+    }
+
+    /// The number of events of type `E` recorded.
+    public fn dispatchedCount<E: Any>(borrow this) -> usize {
+        var state = locked(borrow this.recording.get().state);
+        let events = borrow state.data().events;
+        var count: usize = 0;
+        for (i in 0..events.length) {
+            if (events[i].event.read<E>().isSome()) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// What `read` gives for each recorded event of type `E`, in the order they were dispatched:
+    /// `events.dispatched((event: borrow OrderPlaced) => event.id)`. Laravel for Rust's `dispatched::<E>()`.
+    public fn dispatched<E: Any, T: Send>(
+        borrow this,
+        read: borrow fn(borrow E) -> T,
+    ) -> Result<Vector<T>, AllocError> {
+        var found = Vector<T>.create();
+        var state = locked(borrow this.recording.get().state);
+        let events = borrow state.data().events;
+        for (i in 0..events.length) {
+            match (events[i].event.read<E>()) {
+                Some(event) => { found.push(read(event))?; }
+                null => {}
+            }
+        }
+        return Ok(found);
+    }
+
+    /// The number of recorded events of type `E` that `matches`.
+    fn matching<E: Any>(borrow this, matches: borrow fn(borrow E) -> bool) -> usize {
+        var state = locked(borrow this.recording.get().state);
+        let events = borrow state.data().events;
+        var count: usize = 0;
+        for (i in 0..events.length) {
+            match (events[i].event.read<E>()) {
+                Some(event) => {
+                    if (matches(event)) {
+                        count += 1;
+                    }
+                }
+                null => {}
+            }
+        }
+        return count;
+    }
+
+    /// The type names of the recorded events, as `["OrderPlaced", "OrderShipped"]`.
+    fn recordedNames(borrow this) -> Result<String, AllocError> {
+        var text = String.from("[")?;
+        var state = locked(borrow this.recording.get().state);
+        let events = borrow state.data().events;
+        for (i in 0..events.length) {
+            if (i > 0) {
+                text.append(", ")?;
+            }
+            text.append("\"")?;
+            text.append(events[i].name.view())?;
+            text.append("\"")?;
+        }
+        text.append("]")?;
+        return Ok(text);
+    }
+
+    /// At least one event of type `E` was dispatched.
+    public fn assertDispatched<E: Any>(borrow this) -> Result<void, TestFailure> {
+        if (this.dispatchedCount<E>() > 0) {
+            return Ok();
+        }
+        let name = typeName<E>();
+        let names = this.recordedNames().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"expected event `{name}` to be dispatched at least once; recorded events: {names}",
+        )));
+    }
+
+    /// At least one event of type `E` `matches`.
+    public fn assertDispatchedWhere<E: Any>(
+        borrow this,
+        matches: borrow fn(borrow E) -> bool,
+    ) -> Result<void, TestFailure> {
+        if (this.matching<E>(matches) > 0) {
+            return Ok();
+        }
+        let name = typeName<E>();
+        let count = this.dispatchedCount<E>();
+        return Err(fakeFailure(String.format(
+            $"expected event `{name}` matching the predicate; recorded {count} event(s) of this type",
+        )));
+    }
+
+    /// Events of type `E` were dispatched exactly `expected` times, which may be zero.
+    public fn assertDispatchedTimes<E: Any>(borrow this, expected: usize) -> Result<void, TestFailure> {
+        let actual = this.dispatchedCount<E>();
+        if (actual == expected) {
+            return Ok();
+        }
+        let name = typeName<E>();
+        return Err(fakeFailure(String.format(
+            $"expected event `{name}` to be dispatched {expected} time(s), but recorded {actual}",
+        )));
+    }
+
+    /// No event of type `E` was dispatched.
+    public fn assertNotDispatched<E: Any>(borrow this) -> Result<void, TestFailure> =>
+        this.assertDispatchedTimes<E>(0);
+
+    /// No event of type `E` `matches`; others of the type may have been dispatched.
+    public fn assertNotDispatchedWhere<E: Any>(
+        borrow this,
+        matches: borrow fn(borrow E) -> bool,
+    ) -> Result<void, TestFailure> {
+        let found = this.matching<E>(matches);
+        if (found == 0) {
+            return Ok();
+        }
+        let name = typeName<E>();
+        let count = this.dispatchedCount<E>();
+        return Err(fakeFailure(String.format(
+            $"unexpected event `{name}` matching the predicate: {found} of {count} recorded event(s) of this type match",
+        )));
+    }
+
+    /// This fake recorded no event: of the types it fakes, with `only` or `except`.
+    public fn assertNothingDispatched(borrow this) -> Result<void, TestFailure> {
+        let names = this.recordedNames().mapErr(fakeMemory)?;
+        if (names.view() == "[]") {
+            return Ok();
+        }
+        return Err(fakeFailure(String.format($"expected no events to be dispatched; recorded events: {names}")));
+    }
+}
+
+fn fakeFailure(text: Result<String, AllocError>) -> TestFailure => match (text) {
+    Ok(t) => TestFailure.create(t.view()),
+    Err(_) => TestFailure.create("out of memory"),
+};
+
+fn fakeMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+// ---- event:list
+
+/// `event:list`: each event's listeners, in the order they run. Laravel for Rust's `event:list`.
+struct EventListCommand {}
+
+impl Command for EventListCommand {
+    fn signature(borrow this) -> StringView =>
+        "event:list {--event= : Show only the events whose names contain this text.} {--json : Print the listeners as JSON.}";
+
+    fn description(borrow this) -> StringView => "List the application's events and listeners";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        match (eventList(app, input, out)) {
+            Ok(code) => { return code; }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+    }
+}
+
+fn eventList(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, AllocError> {
+    let listeners = borrow app.app.state().events.get().listeners;
+    var shown = Vector<usize>.create();
+    for (i in 0..listeners.length) {
+        match (input.option("event")) {
+            Some(text) => {
+                if (!listeners[i].eventName.view().contains(text)) {
+                    continue;
+                }
+            }
+            null => {}
+        }
+        shown.push(i)?;
+    }
+    // Grouped by event name, each group's listeners in the order they run.
+    var k: usize = 1;
+    while (k < shown.length) {
+        var j = k;
+        while (j > 0 && compareText(
+            listeners[shown[j - 1]].eventName.view(),
+            listeners[shown[j]].eventName.view(),
+        ) > 0) {
+            let before = shown[j - 1];
+            shown[j - 1] = shown[j];
+            shown[j] = before;
+            j -= 1;
+        }
+        k += 1;
+    }
+    if (input.flag("json")) {
+        match (listenersJson(listeners.view(), shown.view())) {
+            Ok(bytes) => { out.line(StringView.fromUtf8(bytes.view()) ?? "[]"); }
+            Err(_) => {
+                out.error("out of memory");
+                return Ok(1);
+            }
+        }
+        return Ok(0);
+    }
+    if (shown.length == 0) {
+        out.info("No listeners found.");
+        return Ok(0);
+    }
+    var rows = Vector<Vector<String>>.create();
+    var previous: StringView = "";
+    for (k2 in 0..shown.length) {
+        let entry = borrow listeners[shown[k2]];
+        var row = Vector<String>.create();
+        if (k2 > 0 && entry.eventName.view() == previous) {
+            row.push(String.create())?;
+        } else {
+            row.push(String.from(entry.eventName.view())?)?;
+        }
+        previous = entry.eventName.view();
+        row.push(String.from(entry.listenerName.view())?)?;
+        rows.push(row)?;
+    }
+    out.table(["Event", "Listener"][..], rows);
+    return Ok(0);
+}
+
+fn listenersJson(listeners: Slice<ListenerEntry>, shown: Slice<usize>) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.compact();
+    w.beginArray()?;
+    for (k in shown) {
+        let entry = borrow listeners[k];
+        w.beginObject()?;
+        w.key("event")?;
+        w.string(entry.eventName.view())?;
+        w.key("listener")?;
+        w.string(entry.listenerName.view())?;
+        w.key("at_dispatch")?;
+        w.bool(false)?;
+        w.key("queued")?;
+        w.bool(false)?;
+        w.endObject()?;
+    }
+    w.endArray()?;
+    return w.finish();
+}

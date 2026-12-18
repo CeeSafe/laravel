@@ -1,0 +1,442 @@
+// Events and listeners, against Laravel for Rust's tests/events.rs, tests/event_fakes.rs and the `event:list`
+// tests of tests/console.rs.
+import web_core;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+struct OrderPlaced {
+    id: u64;
+}
+
+struct UserRegistered {
+    id: u64;
+}
+
+/// An event that counts how many times one is dropped.
+struct Counted {
+    id: u64;
+
+    drop {
+        EVENTS_DROPPED.fetchAdd(1);
+    }
+}
+
+static EVENTS_DROPPED: AtomicU64 = AtomicU64.constant(0);
+
+/// What the listeners of one test did, in order.
+struct EventLog {
+    lines: Arc<Mutex<Vector<String>>>;
+
+    fn create() -> Result<EventLog, TestFailure> {
+        let lines = Mutex<Vector<String>>.create(Vector<String>.create()).mapErr(eventsOutOfMemory)?;
+        return Ok(EventLog { lines: Arc<Mutex<Vector<String>>>.create(lines).mapErr(eventsOutOfMemory)? });
+    }
+
+    fn share(borrow this) -> EventLog => EventLog { lines: this.lines.clone() };
+
+    fn add(borrow this, what: StringView, id: u64) -> Result<void, EventError> {
+        let line = String.format($"{what} {id}").mapErr((e) => EventError.create("out of memory"))?;
+        var guard = locked(this.lines.get());
+        guard.data().push(line).mapErr((e) => EventError.create("out of memory"))?;
+        return Ok();
+    }
+
+    /// The lines, between commas.
+    fn text(borrow this) -> Result<String, TestFailure> {
+        var guard = locked(this.lines.get());
+        let lines = guard.data();
+        var text = String.create();
+        for (i in 0..lines.length) {
+            if (i > 0) {
+                text.append(", ").mapErr(eventsOutOfMemory)?;
+            }
+            text.append(lines[i].view()).mapErr(eventsOutOfMemory)?;
+        }
+        return Ok(text);
+    }
+}
+
+fn eventsOutOfMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn eventFailed(e: EventError) -> TestFailure => TestFailure.create(e.message());
+
+fn whatOf(what: u32) -> StringView => match (what) {
+    0 => "receipt",
+    1 => "invoice",
+    2 => "welcome",
+    3 => "shipped",
+    4 => "first",
+    _ => "second",
+};
+
+/// Writes what it does and the order's ID to the log. A type implements `EventListener` for one event, as a type
+/// implements Laravel for Rust's `Listener` trait for one.
+struct Records {
+    log: EventLog;
+    what: u32;
+}
+
+impl EventListener<OrderPlaced> for Records {
+    async fn handle(borrow this, event: borrow OrderPlaced, app: borrow AppState) -> Result<void, EventError> =>
+        this.log.add(whatOf(this.what), event.id);
+}
+
+struct Welcomes {
+    log: EventLog;
+}
+
+impl EventListener<UserRegistered> for Welcomes {
+    async fn handle(borrow this, event: borrow UserRegistered, app: borrow AppState) -> Result<void, EventError> =>
+        this.log.add("welcome", event.id);
+}
+
+struct Counts {
+    log: EventLog;
+    what: u32;
+}
+
+impl EventListener<Counted> for Counts {
+    async fn handle(borrow this, event: borrow Counted, app: borrow AppState) -> Result<void, EventError> =>
+        this.log.add(whatOf(this.what), event.id);
+}
+
+/// Fails with 409, after writing to the log.
+struct Refuses {
+    log: EventLog;
+}
+
+impl EventListener<OrderPlaced> for Refuses {
+    async fn handle(borrow this, event: borrow OrderPlaced, app: borrow AppState) -> Result<void, EventError> {
+        this.log.add("refused", event.id)?;
+        return Err(EventError.withStatus(409, "the order is a duplicate"));
+    }
+}
+
+/// Registers a user for each order, dispatching another event from a listener.
+struct Registers {}
+
+impl EventListener<OrderPlaced> for Registers {
+    async fn handle(borrow this, event: borrow OrderPlaced, app: borrow AppState) -> Result<void, EventError> =>
+        await app.dispatch(UserRegistered { id: event.id + 100 });
+}
+
+fn withListeners(declare: borrow @effects(alloc) fn(borrow mut Events)) -> Result<Application, TestFailure> {
+    let built = Application.configure()
+        .withEnv(Env.create())
+        .withEvents(declare)
+        .withRouting((routing) => { routing.api(orderRoutes); })
+        .create();
+    return built.mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+/// `POST /orders` dispatches `OrderPlaced` with the ID in the body.
+struct PlacesOrder {}
+
+impl Handler<AppState> for PlacesOrder {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        var body = OwnedBuffer.create(64).mapErr((e) => HandlerError.Internal)?;
+        await exchange.readToEnd(mut body)?;
+        let text = StringView.fromUtf8(body.readable()) ?? "";
+        let id = text.parseInt<u64>() ?? 0;
+        (await ctx.state().dispatch(OrderPlaced { id: id })).mapErr((e) => e.httpError())?;
+        return await Reply.text(exchange, Status.ok(), "placed");
+    }
+}
+
+fn orderRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/orders", PlacesOrder {})?;
+    return Ok();
+}
+
+fn dispatched<E: Any + Send + Share>(app: borrow Application, event: E) -> Result<void, TestFailure> =>
+    Async.run(app.dispatch(event)).mapErr(eventFailed);
+
+/// Listeners run in the order they were registered, across calls of `withEvents`, and only for their event.
+@test
+fn listenersRunInOrderForTheirEvent() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withEvents((events) => {
+            events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 0 });
+            events.listen<UserRegistered, Welcomes>(Welcomes { log: log.share() });
+        })
+        .withEvents((events) => {
+            events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 1 });
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.hasListeners<OrderPlaced>(), "OrderPlaced has listeners")?;
+    Check.isFalse(app.hasListeners<Counted>(), "Counted has none")?;
+    dispatched(app, OrderPlaced { id: 7 })?;
+    dispatched(app, UserRegistered { id: 8 })?;
+    dispatched(app, Counted { id: 9 })?;
+    return Check.equalText("receipt 7, invoice 7, welcome 8", log.text()?.view());
+}
+
+/// A failing listener stops the ones after it, and its error reaches the caller.
+@test
+fn aFailingListenerStopsTheOthers() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = withListeners((events) => {
+        events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 0 });
+        events.listen<OrderPlaced, Refuses>(Refuses { log: log.share() });
+        events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 1 });
+    })?;
+    match (Async.run(app.dispatch(OrderPlaced { id: 1 }))) {
+        Ok() => { return Check.fail("the dispatch failed"); }
+        Err(e) => {
+            Check.equalText("the order is a duplicate", e.message())?;
+            Check.equalU64(409, e.status() as u64)?;
+        }
+    }
+    return Check.equalText("receipt 1, refused 1", log.text()?.view());
+}
+
+/// A handler dispatches through `ctx.state()`, and a listener's failure is its answer.
+@test
+async fn handlersDispatchEvents() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = withListeners((events) => {
+        events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 0 });
+    })?;
+    let placed = await app.call("POST", "/api/orders", "42".bytes())?;
+    placed.assertOk()?;
+    Check.equalText("receipt 42", log.text()?.view())?;
+
+    let refusing = withListeners((events) => {
+        events.listen<OrderPlaced, Refuses>(Refuses { log: log.share() });
+    })?;
+    let refused = await refusing.call("POST", "/api/orders", "43".bytes())?;
+    return refused.assertStatus(409);
+}
+
+/// A listener can dispatch another event, whose listeners run before it carries on.
+@test
+fn listenersDispatchEvents() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = withListeners((events) => {
+        events.listen<OrderPlaced, Registers>(Registers {});
+        events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 0 });
+        events.listen<UserRegistered, Welcomes>(Welcomes { log: log.share() });
+    })?;
+    dispatched(app, OrderPlaced { id: 5 })?;
+    return Check.equalText("welcome 105, receipt 5", log.text()?.view());
+}
+
+/// Every listener reads the one event, which is dropped once, after the last.
+@test
+fn anEventIsDroppedOnce() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = withListeners((events) => {
+        events.listen<Counted, Counts>(Counts { log: log.share(), what: 4 });
+        events.listen<Counted, Counts>(Counts { log: log.share(), what: 5 });
+    })?;
+    EVENTS_DROPPED.store(0);
+    dispatched(app, Counted { id: 3 })?;
+    Check.equalU64(1, EVENTS_DROPPED.load())?;
+    return Check.equalText("first 3, second 3", log.text()?.view());
+}
+
+/// A fake records the events instead of running their listeners, and the assertions read what it recorded.
+@test
+fn aFakeRecordsEvents() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = withListeners((events) => {
+        events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 0 });
+    })?;
+    {
+        let fake = app.fakeEvents().mapErr(eventsOutOfMemory)?;
+        fake.assertNothingDispatched()?;
+        dispatched(app, OrderPlaced { id: 1 })?;
+        dispatched(app, OrderPlaced { id: 2 })?;
+        fake.assertDispatched<OrderPlaced>()?;
+        fake.assertDispatchedTimes<OrderPlaced>(2)?;
+        fake.assertDispatchedWhere<OrderPlaced>((e) => e.id == 2)?;
+        fake.assertNotDispatchedWhere<OrderPlaced>((e) => e.id == 3)?;
+        fake.assertNotDispatched<UserRegistered>()?;
+        Check.equalU64(2, fake.dispatchedCount<OrderPlaced>() as u64)?;
+        let ids = fake.dispatched<OrderPlaced, u64>((e) => e.id).mapErr(eventsOutOfMemory)?;
+        Check.isTrue(ids.length == 2 && ids[0] == 1 && ids[1] == 2, "the IDs in order")?;
+        Check.equalText("", log.text()?.view())?;
+    }
+    // Once the fake is dropped, the listeners run again.
+    dispatched(app, OrderPlaced { id: 3 })?;
+    return Check.equalText("receipt 3", log.text()?.view());
+}
+
+fn failsWith(result: Result<void, TestFailure>, expected: StringView) -> Result<void, TestFailure> {
+    match (result) {
+        Ok() => { return Check.fail(expected); }
+        Err(e) => { return Check.equalText(expected, StringView.fromUtf8(e.message.view()) ?? ""); }
+    }
+}
+
+/// The assertions fail with Laravel for Rust's messages.
+@test
+fn fakeAssertionsSayWhatWasDispatched() -> Result<void, TestFailure> {
+    let app = withListeners((events) => {})?;
+    let fake = app.fakeEvents().mapErr(eventsOutOfMemory)?;
+    failsWith(
+        fake.assertDispatched<OrderPlaced>(),
+        "expected event `OrderPlaced` to be dispatched at least once; recorded events: []",
+    )?;
+    dispatched(app, OrderPlaced { id: 1 })?;
+    dispatched(app, UserRegistered { id: 2 })?;
+    failsWith(
+        fake.assertDispatched<Counted>(),
+        "expected event `Counted` to be dispatched at least once; recorded events: [\"OrderPlaced\", \"UserRegistered\"]",
+    )?;
+    failsWith(
+        fake.assertDispatchedTimes<OrderPlaced>(2),
+        "expected event `OrderPlaced` to be dispatched 2 time(s), but recorded 1",
+    )?;
+    failsWith(
+        fake.assertNotDispatched<OrderPlaced>(),
+        "expected event `OrderPlaced` to be dispatched 0 time(s), but recorded 1",
+    )?;
+    failsWith(
+        fake.assertDispatchedWhere<OrderPlaced>((e) => e.id == 9),
+        "expected event `OrderPlaced` matching the predicate; recorded 1 event(s) of this type",
+    )?;
+    failsWith(
+        fake.assertNotDispatchedWhere<OrderPlaced>((e) => e.id == 1),
+        "unexpected event `OrderPlaced` matching the predicate: 1 of 1 recorded event(s) of this type match",
+    )?;
+    return failsWith(
+        fake.assertNothingDispatched(),
+        "expected no events to be dispatched; recorded events: [\"OrderPlaced\", \"UserRegistered\"]",
+    );
+}
+
+/// `only` fakes the types it names and `except` the others; what isn't faked runs its listeners.
+@test
+fn fakesCanBeLimitedToSomeEvents() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = withListeners((events) => {
+        events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 0 });
+        events.listen<UserRegistered, Welcomes>(Welcomes { log: log.share() });
+    })?;
+    {
+        let fake = app.fakeEvents().mapErr(eventsOutOfMemory)?.only<OrderPlaced>();
+        dispatched(app, OrderPlaced { id: 1 })?;
+        dispatched(app, UserRegistered { id: 2 })?;
+        fake.assertDispatched<OrderPlaced>()?;
+        fake.assertNotDispatched<UserRegistered>()?;
+    }
+    {
+        let fake = app.fakeEvents().mapErr(eventsOutOfMemory)?.except<OrderPlaced>();
+        dispatched(app, OrderPlaced { id: 3 })?;
+        dispatched(app, UserRegistered { id: 4 })?;
+        fake.assertNotDispatched<OrderPlaced>()?;
+        fake.assertDispatched<UserRegistered>()?;
+    }
+    return Check.equalText("welcome 2, receipt 3", log.text()?.view());
+}
+
+/// The newest fake records; when it goes, the one before it records again, in whatever order they're dropped.
+@test
+fn fakesNest() -> Result<void, TestFailure> {
+    let app = withListeners((events) => {})?;
+    let outer = app.fakeEvents().mapErr(eventsOutOfMemory)?;
+    var inner: EventFake? = Some(app.fakeEvents().mapErr(eventsOutOfMemory)?);
+    dispatched(app, OrderPlaced { id: 1 })?;
+    match (borrow inner) {
+        Some(fake) => { fake.assertDispatchedTimes<OrderPlaced>(1)?; }
+        null => {}
+    }
+    outer.assertNothingDispatched()?;
+    inner = null;
+    dispatched(app, OrderPlaced { id: 2 })?;
+    outer.assertDispatchedTimes<OrderPlaced>(1)?;
+
+    // Dropping the older fake first leaves the newer one recording.
+    var older: EventFake? = Some(app.fakeEvents().mapErr(eventsOutOfMemory)?);
+    let newer = app.fakeEvents().mapErr(eventsOutOfMemory)?;
+    older = null;
+    dispatched(app, OrderPlaced { id: 3 })?;
+    newer.assertDispatchedTimes<OrderPlaced>(1)?;
+    return outer.assertDispatchedTimes<OrderPlaced>(1);
+}
+
+/// A command dispatches with `Async.run`.
+struct Ships {}
+
+impl Command for Ships {
+    fn signature(borrow this) -> StringView => "orders:ship {id}";
+
+    fn description(borrow this) -> StringView => "Ship an order.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let id = (input.argument("id") ?? "").parseInt<u64>() ?? 0;
+        match (Async.run(app.dispatch(OrderPlaced { id: id }))) {
+            Ok() => { return 0; }
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            }
+        }
+    }
+}
+
+@test
+fn commandsDispatchEvents() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withCommands((commands) => { commands.add(Ships {}); })
+        .withEvents((events) => {
+            events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 3 });
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let result = app.command("orders:ship 12");
+    Check.equalI64(0, result.exitCode as i64)?;
+    return Check.equalText("shipped 12", log.text()?.view());
+}
+
+/// `event:list` shows each event's listeners, grouped by event and sorted by its name, as a table or JSON.
+@test
+fn eventListShowsTheListeners() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = withListeners((events) => {
+        events.listen<UserRegistered, Welcomes>(Welcomes { log: log.share() });
+        events.listen<OrderPlaced, Records>(Records { log: log.share(), what: 0 });
+        events.listen<OrderPlaced, Registers>(Registers {});
+    })?;
+    let table = app.command("event:list");
+    Check.equalI64(0, table.exitCode as i64)?;
+    let text = table.output.view();
+    let order = text.indexOf("OrderPlaced") ?? { return Check.fail(text); };
+    let user = text.indexOf("UserRegistered") ?? { return Check.fail(text); };
+    Check.isTrue(order < user, "events are sorted by name")?;
+    let records = text.indexOf("Records") ?? { return Check.fail(text); };
+    let registers = text.indexOf("Registers") ?? { return Check.fail(text); };
+    Check.isTrue(records < registers, "listeners keep their order")?;
+    Check.isTrue(text[order + 1..].indexOf("OrderPlaced").isNull(), "an event is named once")?;
+
+    let filtered = app.command("event:list --event=User --json");
+    Check.equalI64(0, filtered.exitCode as i64)?;
+    let rows = Json.parse(filtered.output.view().bytes()).mapErr((e) => TestFailure.create(filtered.output.view()))?;
+    Check.equalU64(1, rows.length() as u64)?;
+    let row = rows.at(0) ?? { return Check.fail("no row"); };
+    let event = row.get("event") ?? { return Check.fail("no event"); };
+    Check.isTrue((event.asStr() ?? "").endsWith("UserRegistered"), "the event's name")?;
+    let listener = row.get("listener") ?? { return Check.fail("no listener"); };
+    Check.isTrue((listener.asStr() ?? "").endsWith("Welcomes"), "the listener's name")?;
+    let queued = row.get("queued") ?? { return Check.fail("no queued"); };
+    Check.isTrue(queued.asBool() == Some(false), "listeners aren't queued")?;
+
+    let none = app.command("event:list --event=Missing");
+    Check.equalI64(0, none.exitCode as i64)?;
+    return Check.isTrue(none.errorOutput.view().contains("No listeners found."), none.errorOutput.view());
+}

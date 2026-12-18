@@ -1,0 +1,1181 @@
+// The cache's stores: where a repository keeps its values and locks. Laravel for Rust's `cache::Store` and its
+// memory, discard and database stores. Each operation is given the application's time, so that values expire on its
+// clock, which a test can freeze and move.
+import json;
+import web_http;
+
+/// A length of time: how long a cached value or a lock lasts, or how long to wait. Laravel for Rust takes a
+/// `Duration` or a span (`10.minutes()`); a negative one is as short as none.
+public struct Span {
+    nanos: i64;
+
+    /// No time at all.
+    public fn zero() -> Span => Span { nanos: 0 };
+
+    public fn nanoseconds(count: i64) -> Span => Span { nanos: count };
+
+    public fn milliseconds(count: i64) -> Span => Span { nanos: count.saturatingMul(1000000) };
+
+    public fn seconds(count: i64) -> Span => Span { nanos: count.saturatingMul(1000000000) };
+
+    public fn minutes(count: i64) -> Span => Span.seconds(count.saturatingMul(60));
+
+    public fn hours(count: i64) -> Span => Span.seconds(count.saturatingMul(3600));
+
+    public fn days(count: i64) -> Span => Span.seconds(count.saturatingMul(86400));
+
+    /// The span in nanoseconds.
+    public fn inNanoseconds(borrow this) -> i64 => this.nanos;
+
+    /// The span in whole milliseconds, rounded down.
+    public fn inMilliseconds(borrow this) -> i64 => this.nanos / 1000000;
+
+    /// Whether the span is longer than none.
+    public fn isPositive(borrow this) -> bool => this.nanos > 0;
+}
+
+/// `at` in nanoseconds since 1970, the farthest times clamped.
+fn nanosOf(at: UnixTime) -> i64 => at.seconds.saturatingMul(1000000000).saturatingAdd(at.nanoseconds as i64);
+
+/// The time `nanos` nanoseconds after 1970.
+fn timeOf(nanos: i64) -> UnixTime {
+    var seconds = nanos / 1000000000;
+    var rest = nanos % 1000000000;
+    if (rest < 0) {
+        rest += 1000000000;
+        seconds -= 1;
+    }
+    return UnixTime { seconds: seconds, nanoseconds: truncate<u32>(rest) };
+}
+
+/// When something written at `now` to last `ttl` expires, in nanoseconds.
+fn expiresAt(now: UnixTime, ttl: Span) -> i64 => nanosOf(now).saturatingAdd(ttl.nanos);
+
+/// Why a cache operation failed. Laravel for Rust's `laravel::Error`, as the cache returns it: its status is what a
+/// handler answers, through `httpError()`, such as 423 for a lock that couldn't be taken in time.
+public struct CacheError {
+    text: String;
+    code: u16;
+    kind: CacheErrorKind;
+
+    /// A failure a request answers with 500.
+    public fn create(reason: StringView) -> CacheError => CacheError.withStatus(500, reason);
+
+    /// A failure a request answers with `status`: Laravel for Rust's `abort_with(status, ..)`, as a `remember`
+    /// callback may return it.
+    public fn withStatus(status: u16, reason: StringView) -> CacheError =>
+        CacheError { text: String.from(reason).ok() ?? String.create(), code: status, kind: CacheErrorKind.Failed };
+
+    fn outOfMemory() -> CacheError => CacheError.create("out of memory");
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// The status a request answers with.
+    public fn status(borrow this) -> u16 => this.code;
+
+    /// Whether a lock wasn't free within the time `Lock.block` waited: Laravel for Rust's `LockTimeout`.
+    public fn isLockTimeout(borrow this) -> bool => this.kind == CacheErrorKind.LockTimeout;
+
+    /// Whether the store worked, but its value can't be used: not an integer, or one that would overflow.
+    public fn isUnusableValue(borrow this) -> bool => this.kind == CacheErrorKind.UnusableValue;
+
+    /// The error a handler returns for it: `cache.get<i64>("visits").mapErr((e) => e.httpError())?`.
+    public fn httpError(borrow this) -> HandlerError => statusError(this.code);
+}
+
+@derive(Equal)
+enum CacheErrorKind {
+    Failed,
+    UnusableValue,
+    LockTimeout,
+}
+
+fn cacheMemory(e: AllocError) -> CacheError => CacheError.outOfMemory();
+
+fn cacheDatabase(e: DbError) -> CacheError => CacheError.create(e.message());
+
+/// A failure whose text was formatted.
+fn cacheFailure(text: Result<String, AllocError>) -> CacheError => match (text) {
+    Ok(t) => CacheError { text: t, code: 500, kind: CacheErrorKind.Failed },
+    Err(_) => CacheError.outOfMemory(),
+};
+
+fn unusableValue(text: Result<String, AllocError>) -> CacheError => match (text) {
+    Ok(t) => CacheError { text: t, code: 500, kind: CacheErrorKind.UnusableValue },
+    Err(_) => CacheError.outOfMemory(),
+};
+
+fn locksUnsupported() -> CacheError => CacheError.create("this cache store doesn't support locks");
+
+/// `value`, an integer, plus `by`. Laravel for Rust's `add_to_integer`.
+fn addToInteger(key: StringView, value: StringView, by: i64) -> Result<i64, CacheError> {
+    let current = value.parseInt<i64>() ?? {
+        return Err(unusableValue(String.format($"the cached value of `{key}` isn't an integer")));
+    };
+    match (current.checkedAdd(by)) {
+        Some(sum) => { return Ok(sum); }
+        null => { return Err(unusableValue(String.format($"incrementing the cached value of `{key}` overflows"))); }
+    }
+}
+
+fn integerText(n: i64) -> Result<String, CacheError> => String.format($"{n}").mapErr(cacheMemory);
+
+/// A key and its encoded value, for `CacheStore.putMany`.
+public struct CacheEntry {
+    public key: String;
+    public value: String;
+}
+
+/// Keeps a cache's values, already encoded as JSON, under their prefixed keys, and its locks.
+/// `ApplicationBuilder.withCacheStore` registers an application's own. Each method is given `now`, the application's
+/// time, to tell what has expired. Laravel for Rust's `cache::Store`: a store implements the first six methods, and
+/// the others have defaults that use them, which a store may replace with a faster or atomic one. A store without
+/// locks keeps the lock methods' defaults, which fail.
+public interface CacheStore {
+    /// The value of `key`; null when there is none or it has expired.
+    async fn get(borrow this, key: StringView, now: UnixTime) -> Result<String?, CacheError>;
+
+    /// Keeps `value` as `key` for `ttl`, which is longer than zero, replacing what was there.
+    async fn put(borrow this, key: StringView, value: StringView, ttl: Span, now: UnixTime) -> Result<void, CacheError>;
+
+    /// Keeps `value` as `key` for `ttl`, only when the key has no value. Whether it did.
+    async fn add(borrow this, key: StringView, value: StringView, ttl: Span, now: UnixTime) -> Result<bool, CacheError>;
+
+    /// Adds `by` to the integer kept as `key`, keeping its expiry; null when the key has no value.
+    async fn increment(borrow this, key: StringView, by: i64, now: UnixTime) -> Result<i64?, CacheError>;
+
+    /// Removes `key`. Whether it had a value that hadn't expired.
+    async fn forget(borrow this, key: StringView, now: UnixTime) -> Result<bool, CacheError>;
+
+    /// Removes every value, and keeps the locks.
+    async fn flush(borrow this) -> Result<void, CacheError>;
+
+    /// Adds `by` to the integer kept as `key`, or keeps `by` for `ttl` when there is none. Tries three times while
+    /// other writers race it.
+    async fn incrementOrAdd(
+        borrow this,
+        key: StringView,
+        by: i64,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<i64, CacheError> {
+        for (attempt in 0..3) {
+            match (await this.increment(key, by, now)?) {
+                Some(value) => { return Ok(value); }
+                null => {}
+            }
+            let text = integerText(by)?;
+            if (await this.add(key, text.view(), ttl, now)?) {
+                return Ok(by);
+            }
+        }
+        return Err(cacheFailure(String.format($"the cached value of `{key}` kept changing while it was incremented")));
+    }
+
+    /// Replaces the value of `key` with `new` only when it is `current`, or when there is none and `current` is null.
+    /// Whether it did. Rate limiting needs it.
+    async fn compareAndSwap(
+        borrow this,
+        key: StringView,
+        current: StringView?,
+        new: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        return Err(cacheFailure(String.format(
+            $"the cache store can't compare and swap `{key}`, which rate limiting needs",
+        )));
+    }
+
+    /// Makes the value of `key` last `ttl` from now. Whether it had one.
+    async fn touch(borrow this, key: StringView, ttl: Span, now: UnixTime) -> Result<bool, CacheError> {
+        let value = await this.get(key, now)? ?? { return Ok(false); };
+        await this.put(key, value.view(), ttl, now)?;
+        return Ok(true);
+    }
+
+    /// The value of each of `keys`, in their order.
+    async fn many(borrow this, keys: Slice<String>, now: UnixTime) -> Result<Vector<String?>, CacheError> {
+        var values = Vector<String?>.create();
+        for (i in 0..keys.length) {
+            let value = await this.get(keys[i].view(), now)?;
+            values.push(value).mapErr(cacheMemory)?;
+        }
+        return Ok(values);
+    }
+
+    /// Keeps each entry for `ttl`; a key given twice keeps its last value.
+    async fn putMany(borrow this, entries: Slice<CacheEntry>, ttl: Span, now: UnixTime) -> Result<void, CacheError> {
+        for (i in 0..entries.length) {
+            await this.put(entries[i].key.view(), entries[i].value.view(), ttl, now)?;
+        }
+        return Ok();
+    }
+
+    /// Deletes what has expired. False when the store expires its entries itself, and there was nothing to do.
+    async fn prune(borrow this, now: UnixTime) -> Result<bool, CacheError> {
+        return Ok(false);
+    }
+
+    /// Takes the lock `name` for `owner`, for `ttl`, when no one holds it. Whether it did.
+    async fn acquireLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        return Err(locksUnsupported());
+    }
+
+    /// Releases the lock `name`, when `owner` holds it. Whether it did.
+    async fn releaseLock(borrow this, name: StringView, owner: StringView, now: UnixTime) -> Result<bool, CacheError> {
+        return Err(locksUnsupported());
+    }
+
+    /// Releases the lock `name`, whoever holds it.
+    async fn forceReleaseLock(borrow this, name: StringView) -> Result<void, CacheError> {
+        return Err(locksUnsupported());
+    }
+
+    /// Makes the lock `name` last `ttl` from now, when `owner` holds it. Whether it did.
+    async fn refreshLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        return Err(locksUnsupported());
+    }
+
+    /// Who holds the lock `name`; null when no one does.
+    async fn lockOwner(borrow this, name: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        return Err(locksUnsupported());
+    }
+}
+
+// ---- Discard
+
+/// Keeps nothing: every read misses, and every lock is taken. Laravel for Rust's `DiscardStore`, the `discard`
+/// store (Laravel's `null` store).
+public struct DiscardCacheStore {}
+
+impl CacheStore for DiscardCacheStore {
+    async fn get(borrow this, key: StringView, now: UnixTime) -> Result<String?, CacheError> => Ok(null);
+
+    async fn put(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<void, CacheError> =>
+        Ok();
+
+    async fn add(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> =>
+        Ok(false);
+
+    async fn increment(borrow this, key: StringView, by: i64, now: UnixTime) -> Result<i64?, CacheError> => Ok(null);
+
+    async fn forget(borrow this, key: StringView, now: UnixTime) -> Result<bool, CacheError> => Ok(false);
+
+    async fn flush(borrow this) -> Result<void, CacheError> => Ok();
+
+    async fn incrementOrAdd(
+        borrow this,
+        key: StringView,
+        by: i64,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<i64, CacheError> => Ok(by);
+
+    async fn compareAndSwap(
+        borrow this,
+        key: StringView,
+        current: StringView?,
+        new: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> => Ok(current.isNull());
+
+    async fn acquireLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> => Ok(true);
+
+    async fn releaseLock(borrow this, name: StringView, owner: StringView, now: UnixTime) -> Result<bool, CacheError> =>
+        Ok(true);
+
+    async fn forceReleaseLock(borrow this, name: StringView) -> Result<void, CacheError> => Ok();
+
+    async fn refreshLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> => Ok(true);
+
+    async fn lockOwner(borrow this, name: StringView, now: UnixTime) -> Result<String?, CacheError> => Ok(null);
+}
+
+// ---- Unusable
+
+/// A store the configuration names but this port can't make, such as `redis`: each operation fails with why.
+struct UnusableCacheStore {
+    reason: String;
+
+    fn failure(borrow this) -> CacheError => CacheError.create(this.reason.view());
+}
+
+impl CacheStore for UnusableCacheStore {
+    async fn get(borrow this, key: StringView, now: UnixTime) -> Result<String?, CacheError> => Err(this.failure());
+
+    async fn put(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<void, CacheError> =>
+        Err(this.failure());
+
+    async fn add(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> =>
+        Err(this.failure());
+
+    async fn increment(borrow this, key: StringView, by: i64, now: UnixTime) -> Result<i64?, CacheError> =>
+        Err(this.failure());
+
+    async fn forget(borrow this, key: StringView, now: UnixTime) -> Result<bool, CacheError> => Err(this.failure());
+
+    async fn flush(borrow this) -> Result<void, CacheError> => Err(this.failure());
+
+    async fn prune(borrow this, now: UnixTime) -> Result<bool, CacheError> => Err(this.failure());
+
+    async fn acquireLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> => Err(this.failure());
+
+    async fn releaseLock(borrow this, name: StringView, owner: StringView, now: UnixTime) -> Result<bool, CacheError> =>
+        Err(this.failure());
+
+    async fn forceReleaseLock(borrow this, name: StringView) -> Result<void, CacheError> => Err(this.failure());
+
+    async fn refreshLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> => Err(this.failure());
+
+    async fn lockOwner(borrow this, name: StringView, now: UnixTime) -> Result<String?, CacheError> =>
+        Err(this.failure());
+}
+
+// ---- Memory
+
+struct MemoryEntry {
+    value: String;
+    /// When it expires, in nanoseconds since 1970.
+    expires: i64;
+}
+
+struct MemoryEntries {
+    values: HashMap<String, MemoryEntry>;
+    locks: HashMap<String, MemoryEntry>;
+    writesSinceSweep: usize;
+
+    /// Removes the value of `key` if it has expired, so that `values` holds it only while it lasts.
+    fn expire(borrow mut this, key: borrow String, now: i64) {
+        var expired = false;
+        match (this.values.get(key)) {
+            Some(entry) => { expired = entry.expires <= now; }
+            null => {}
+        }
+        if (expired) {
+            let _ = this.values.remove(key);
+        }
+    }
+
+    fn insert(borrow mut this, key: String, value: String, expires: i64, now: i64) -> Result<void, AllocError> {
+        let _ = this.values.put(key, MemoryEntry { value: value, expires: expires })?;
+        this.writesSinceSweep += 1;
+        var due = this.values.length() + this.locks.length();
+        if (due < 64) {
+            due = 64;
+        }
+        if (this.writesSinceSweep >= due) {
+            this.sweep(now)?;
+        }
+        return Ok();
+    }
+
+    /// Removes what has expired.
+    fn sweep(borrow mut this, now: i64) -> Result<void, AllocError> {
+        sweepExpired(mut this.values, now)?;
+        sweepExpired(mut this.locks, now)?;
+        this.writesSinceSweep = 0;
+        return Ok();
+    }
+
+    /// Removes the lock `name` if it has expired, so that `locks` holds it only while someone holds it.
+    fn expireLock(borrow mut this, name: borrow String, now: i64) {
+        var expired = false;
+        match (this.locks.get(name)) {
+            Some(entry) => { expired = entry.expires <= now; }
+            null => {}
+        }
+        if (expired) {
+            let _ = this.locks.remove(name);
+        }
+    }
+}
+
+fn sweepExpired(entries: borrow mut HashMap<String, MemoryEntry>, now: i64) -> Result<void, AllocError> {
+    var i = entries.length();
+    while (i > 0) {
+        i -= 1;
+        if (entries.valueAt(i).expires <= now) {
+            // Removing moves the last entry here, which this loop has already seen.
+            let key = String.from(entries.keyAt(i).view())?;
+            let _ = entries.remove(borrow key);
+        }
+    }
+    return Ok();
+}
+
+/// Keeps values and locks in this process until it ends; each application has its own. Laravel for Rust's
+/// `MemoryStore`, the `memory` store (Laravel's `array` store).
+public struct MemoryCacheStore {
+    entries: Mutex<MemoryEntries>;
+
+    /// A store without values.
+    public fn create() -> Result<MemoryCacheStore, AllocError> => Ok(MemoryCacheStore {
+        entries: Mutex<MemoryEntries>.create(MemoryEntries {
+            values: HashMap<String, MemoryEntry>.create(),
+            locks: HashMap<String, MemoryEntry>.create(),
+            writesSinceSweep: 0,
+        })?,
+    });
+
+    /// The number of values it keeps, expired ones included until they are swept.
+    public fn count(borrow this) -> usize {
+        var guard = locked(borrow this.entries);
+        return guard.data().values.length();
+    }
+}
+
+impl CacheStore for MemoryCacheStore {
+    async fn get(borrow this, key: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        let k = String.from(key).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.expire(borrow k, nanosOf(now));
+        let entry = entries.values.getMut(borrow k) ?? { return Ok(null); };
+        return Ok(Some(String.from(entry.value.view()).mapErr(cacheMemory)?));
+    }
+
+    async fn put(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<void, CacheError> {
+        let k = String.from(key).mapErr(cacheMemory)?;
+        let v = String.from(value).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        return guard.data().insert(k, v, expiresAt(now, ttl), nanosOf(now)).mapErr(cacheMemory);
+    }
+
+    async fn add(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> =>
+        await this.compareAndSwap(key, null, value, ttl, now);
+
+    async fn increment(borrow this, key: StringView, by: i64, now: UnixTime) -> Result<i64?, CacheError> {
+        let k = String.from(key).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.expire(borrow k, nanosOf(now));
+        let entry = entries.values.getMut(borrow k) ?? { return Ok(null); };
+        let value = addToInteger(key, entry.value.view(), by)?;
+        entry.value = integerText(value)?;
+        return Ok(Some(value));
+    }
+
+    async fn forget(borrow this, key: StringView, now: UnixTime) -> Result<bool, CacheError> {
+        let k = String.from(key).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        match (guard.data().values.remove(borrow k)) {
+            Some(entry) => { return Ok(entry.expires > nanosOf(now)); }
+            null => { return Ok(false); }
+        }
+    }
+
+    async fn flush(borrow this) -> Result<void, CacheError> {
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.values = HashMap<String, MemoryEntry>.create();
+        return Ok();
+    }
+
+    async fn incrementOrAdd(
+        borrow this,
+        key: StringView,
+        by: i64,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<i64, CacheError> {
+        let k = String.from(key).mapErr(cacheMemory)?;
+        let text = integerText(by)?;
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.expire(borrow k, nanosOf(now));
+        match (entries.values.getMut(borrow k)) {
+            Some(entry) => {
+                let value = addToInteger(key, entry.value.view(), by)?;
+                entry.value = integerText(value)?;
+                return Ok(value);
+            }
+            null => {}
+        }
+        entries.insert(k, text, expiresAt(now, ttl), nanosOf(now)).mapErr(cacheMemory)?;
+        return Ok(by);
+    }
+
+    async fn compareAndSwap(
+        borrow this,
+        key: StringView,
+        current: StringView?,
+        new: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        let k = String.from(key).mapErr(cacheMemory)?;
+        let v = String.from(new).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.expire(borrow k, nanosOf(now));
+        let same = match (entries.values.get(borrow k)) {
+            Some(entry) => match (current) {
+                Some(c) => entry.value.view() == c,
+                null => false,
+            },
+            null => current.isNull(),
+        };
+        if (!same) {
+            return Ok(false);
+        }
+        entries.insert(k, v, expiresAt(now, ttl), nanosOf(now)).mapErr(cacheMemory)?;
+        return Ok(true);
+    }
+
+    async fn touch(borrow this, key: StringView, ttl: Span, now: UnixTime) -> Result<bool, CacheError> {
+        let k = String.from(key).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.expire(borrow k, nanosOf(now));
+        let entry = entries.values.getMut(borrow k) ?? { return Ok(false); };
+        entry.expires = expiresAt(now, ttl);
+        return Ok(true);
+    }
+
+    async fn many(borrow this, keys: Slice<String>, now: UnixTime) -> Result<Vector<String?>, CacheError> {
+        var values = Vector<String?>.create();
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        for (i in 0..keys.length) {
+            entries.expire(borrow keys[i], nanosOf(now));
+            match (entries.values.get(borrow keys[i])) {
+                Some(entry) => {
+                    values.push(Some(String.from(entry.value.view()).mapErr(cacheMemory)?)).mapErr(cacheMemory)?;
+                }
+                null => { values.push(null).mapErr(cacheMemory)?; }
+            }
+        }
+        return Ok(values);
+    }
+
+    async fn putMany(borrow this, entries: Slice<CacheEntry>, ttl: Span, now: UnixTime) -> Result<void, CacheError> {
+        var guard = locked(borrow this.entries);
+        let kept = guard.data();
+        for (i in 0..entries.length) {
+            let k = String.from(entries[i].key.view()).mapErr(cacheMemory)?;
+            let v = String.from(entries[i].value.view()).mapErr(cacheMemory)?;
+            kept.insert(k, v, expiresAt(now, ttl), nanosOf(now)).mapErr(cacheMemory)?;
+        }
+        return Ok();
+    }
+
+    async fn prune(borrow this, now: UnixTime) -> Result<bool, CacheError> {
+        var guard = locked(borrow this.entries);
+        guard.data().sweep(nanosOf(now)).mapErr(cacheMemory)?;
+        return Ok(true);
+    }
+
+    async fn acquireLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        let k = String.from(name).mapErr(cacheMemory)?;
+        let o = String.from(owner).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.expireLock(borrow k, nanosOf(now));
+        if (entries.locks.contains(borrow k)) {
+            return Ok(false);
+        }
+        let _ = entries.locks.put(k, MemoryEntry { value: o, expires: expiresAt(now, ttl) }).mapErr(cacheMemory)?;
+        return Ok(true);
+    }
+
+    async fn releaseLock(borrow this, name: StringView, owner: StringView, now: UnixTime) -> Result<bool, CacheError> {
+        let k = String.from(name).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.expireLock(borrow k, nanosOf(now));
+        let held = entries.locks.get(borrow k) ?? { return Ok(false); };
+        if (held.value.view() != owner) {
+            return Ok(false);
+        }
+        let _ = entries.locks.remove(borrow k);
+        return Ok(true);
+    }
+
+    async fn forceReleaseLock(borrow this, name: StringView) -> Result<void, CacheError> {
+        let k = String.from(name).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        let _ = guard.data().locks.remove(borrow k);
+        return Ok();
+    }
+
+    async fn refreshLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        let k = String.from(name).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.expireLock(borrow k, nanosOf(now));
+        let held = entries.locks.getMut(borrow k) ?? { return Ok(false); };
+        if (held.value.view() != owner) {
+            return Ok(false);
+        }
+        held.expires = expiresAt(now, ttl);
+        return Ok(true);
+    }
+
+    async fn lockOwner(borrow this, name: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        let k = String.from(name).mapErr(cacheMemory)?;
+        var guard = locked(borrow this.entries);
+        let entries = guard.data();
+        entries.expireLock(borrow k, nanosOf(now));
+        let held = entries.locks.getMut(borrow k) ?? { return Ok(null); };
+        return Ok(Some(String.from(held.value.view()).mapErr(cacheMemory)?));
+    }
+}
+
+// ---- Database
+
+/// How many expired rows a prune deletes at a time.
+const PRUNE_BATCH: u64 = 1000;
+
+/// Keeps values in a table with `key`, `value` and `expiration` columns, and locks in one with `key`, `owner` and
+/// `expiration`, which the skeleton's migration creates. Laravel for Rust's database store. Each operation opens a
+/// connection and closes it.
+struct DatabaseCacheStore {
+    database: DatabaseManager;
+    connection: String?;
+    table: String;
+    lockConnection: String?;
+    lockTable: String;
+    pruneEvery: Span?;
+    /// When to look again whether a prune is due, in seconds since 1970: a negative number's bits for a time before.
+    nextPruneCheck: AtomicU64;
+
+    async fn open(borrow this) -> Result<Connection, CacheError> {
+        let name = labelOf(borrow this.connection) ?? this.database.defaultConnectionName();
+        return (await this.database.connection(name)).mapErr(cacheDatabase);
+    }
+
+    async fn openLocks(borrow this) -> Result<Connection, CacheError> {
+        match (labelOf(borrow this.lockConnection)) {
+            Some(name) => { return (await this.database.connection(name)).mapErr(cacheDatabase); }
+            null => { return await this.open(); }
+        }
+    }
+
+    fn values(borrow this) -> Builder => DB.table(this.table.view());
+
+    fn locks(borrow this) -> Builder => DB.table(this.lockTable.view());
+
+    /// Deletes the expired values and locks first, when the last prune of any server sharing the tables was over
+    /// `pruneEvery` ago. Laravel for Rust prunes in a background task; this port has none, so the write that finds a
+    /// prune due waits for it.
+    async fn pruneWhenDue(borrow this, now: UnixTime) {
+        let interval = this.pruneEvery ?? { return; };
+        let seconds = now.seconds;
+        let next = truncate<i64>(this.nextPruneCheck.load());
+        if (seconds < next) {
+            return;
+        }
+        let following = seconds.saturatingAdd(interval.inNanoseconds() / 1000000000);
+        if (this.nextPruneCheck.compareExchange(truncate<u64>(next), truncate<u64>(following)).isErr()) {
+            return;
+        }
+        match (await this.pruneOncePerInterval(interval, now)) {
+            Ok() => {}
+            Err(e) => {
+                let table = this.table.view();
+                let what = String.format($"the cache couldn't prune expired entries of `{table}`").ok();
+                await report(labelOf(borrow what) ?? "the cache couldn't prune expired entries", e.message());
+            }
+        }
+    }
+
+    /// Prunes, unless another server sharing the tables did within `interval`: the lock `laravel:cache:prune:{table}`
+    /// says which did.
+    async fn pruneOncePerInterval(borrow this, interval: Span, now: UnixTime) -> Result<void, CacheError> {
+        let table = this.table.view();
+        let name = String.format($"laravel:cache:prune:{table}").mapErr(cacheMemory)?;
+        let owner = ownerToken()?;
+        if (!await this.acquireLock(name.view(), owner.view(), interval, now)?) {
+            return Ok();
+        }
+        return await this.pruneExpired(now);
+    }
+
+    async fn pruneExpired(borrow this, now: UnixTime) -> Result<void, CacheError> {
+        var db = await this.open()?;
+        let values = await pruneTable(mut db, this.table.view(), now);
+        await cacheClosing(db, values)?;
+        var locks = await this.openLocks()?;
+        let pruned = await pruneTable(mut locks, this.lockTable.view(), now);
+        return await cacheClosing(locks, pruned);
+    }
+
+    /// When a row written at `now` to last `ttl` expires, rounded up to what `db`'s timestamps keep, so that it lasts
+    /// at least `ttl`.
+    fn expiration(db: borrow Connection, now: UnixTime, ttl: Span) -> UnixTime =>
+        timeOf(roundedUp(expiresAt(now, ttl), db.timePrecision()));
+}
+
+/// `nanos` rounded up to `precision` digits of a second.
+fn roundedUp(nanos: i64, precision: u8) -> i64 {
+    var step: i64 = 1;
+    var digits = 9 - (if (precision > 9) 9 else precision);
+    while (digits > 0) {
+        step *= 10;
+        digits -= 1;
+    }
+    var rest = nanos % step;
+    if (rest < 0) {
+        rest += step;
+    }
+    if (rest == 0) {
+        return nanos;
+    }
+    return nanos.saturatingAdd(step - rest);
+}
+
+/// Deletes the rows of `table` that have expired, a batch at a time.
+async fn pruneTable(db: borrow mut Connection, table: StringView, now: UnixTime) -> Result<void, CacheError> {
+    while (true) {
+        let found = await DB.table(table).filter(col("expiration").le(now)).limit(PRUNE_BATCH).pluck(db, "key");
+        let keys = found.mapErr(cacheDatabase)?;
+        if (keys.length == 0) {
+            return Ok();
+        }
+        var texts = Vector<StringView>.create();
+        for (i in 0..keys.length) {
+            texts.push(keys[i].textView() ?? "").mapErr(cacheMemory)?;
+        }
+        let deleted = await DB.table(table)
+            .filter(col("expiration").le(now))
+            .filter(col("key").isIn(texts.view()))
+            .delete(db);
+        let _ = deleted.mapErr(cacheDatabase)?;
+        if (keys.length < PRUNE_BATCH as usize) {
+            return Ok();
+        }
+    }
+    return Ok();
+}
+
+/// Closes `db`.
+async fn cacheClose(db: Connection) -> Result<void, CacheError> => (await db.close()).mapErr(cacheDatabase);
+
+/// `result`, once `db` is closed.
+async fn cacheClosing<T: Send>(db: Connection, result: Result<T, CacheError>) -> Result<T, CacheError> {
+    let closed = await db.close();
+    let value = result?;
+    closed.mapErr(cacheDatabase)?;
+    return Ok(value);
+}
+
+/// A row's expiration, in nanoseconds since 1970.
+fn storedExpiration(value: borrow Value) -> i64? {
+    match (value) {
+        Value.Timestamp(at) => { return Some(nanosOf(*at)); }
+        _ => {}
+    }
+    let at = UnixTime.fromValue(value).ok() ?? { return null; };
+    return Some(nanosOf(at));
+}
+
+fn rowText(value: borrow Value) -> Result<String, CacheError> =>
+    String.from(value.textView() ?? "").mapErr(cacheMemory);
+
+impl CacheStore for DatabaseCacheStore {
+    async fn get(borrow this, key: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        var db = await this.open()?;
+        let found = await this.values().select(["value", "expiration"][..]).filter(col("key").eq(key)).first(mut db);
+        let rows = match (found) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = await db.close();
+                return Err(cacheDatabase(e));
+            },
+        };
+        if (rows.count() == 0) {
+            await cacheClose(db)?;
+            return Ok(null);
+        }
+        let expires = storedExpiration(rows.at(0, 1)) ?? 0;
+        if (expires <= nanosOf(now)) {
+            let deleted = await this.values().filter(
+                col("key").eq(key),
+            ).filter(col("expiration").le(now)).delete(mut db);
+            let _ = await cacheClosing(db, deleted.mapErr(cacheDatabase))?;
+            return Ok(null);
+        }
+        await cacheClose(db)?;
+        return Ok(Some(rowText(rows.at(0, 0))?));
+    }
+
+    async fn put(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<void, CacheError> {
+        var entries = Vector<CacheEntry>.create();
+        entries.push(CacheEntry {
+            key: String.from(key).mapErr(cacheMemory)?,
+            value: String.from(value).mapErr(cacheMemory)?,
+        }).mapErr(cacheMemory)?;
+        return await this.putMany(entries.view(), ttl, now);
+    }
+
+    async fn add(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        await this.pruneWhenDue(now);
+        var db = await this.open()?;
+        let expired = await this.values().filter(col("key").eq(key)).filter(col("expiration").le(now)).delete(mut db);
+        match (expired) {
+            Ok(_) => {}
+            Err(e) => {
+                let _ = await db.close();
+                return Err(cacheDatabase(e));
+            }
+        }
+        var rows = Vector<Values>.create();
+        let row = Values.create()
+            .set("key", key)
+            .set("value", value)
+            .set("expiration", DatabaseCacheStore.expiration(borrow db, now, ttl));
+        rows.push(row).mapErr(cacheMemory)?;
+        let inserted = await this.values().insertOrIgnore(mut db, rows);
+        let count = await cacheClosing(db, inserted.mapErr(cacheDatabase))?;
+        return Ok(count > 0);
+    }
+
+    async fn increment(borrow this, key: StringView, by: i64, now: UnixTime) -> Result<i64?, CacheError> {
+        var db = await this.open()?;
+        let result = await incrementRow(mut db, this.table.view(), key, by, now);
+        return await cacheClosing(db, result);
+    }
+
+    async fn forget(borrow this, key: StringView, now: UnixTime) -> Result<bool, CacheError> {
+        var db = await this.open()?;
+        let live = await this.values().filter(col("key").eq(key)).filter(col("expiration").gt(now)).delete(mut db);
+        let removed = match (live) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = await db.close();
+                return Err(cacheDatabase(e));
+            },
+        };
+        if (removed > 0) {
+            await cacheClose(db)?;
+            return Ok(true);
+        }
+        let expired = await this.values().filter(col("key").eq(key)).filter(col("expiration").le(now)).delete(mut db);
+        let _ = await cacheClosing(db, expired.mapErr(cacheDatabase))?;
+        return Ok(false);
+    }
+
+    async fn flush(borrow this) -> Result<void, CacheError> {
+        var db = await this.open()?;
+        let deleted = await this.values().delete(mut db);
+        let _ = await cacheClosing(db, deleted.mapErr(cacheDatabase))?;
+        return Ok();
+    }
+
+    async fn compareAndSwap(
+        borrow this,
+        key: StringView,
+        current: StringView?,
+        new: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        let expected = current ?? { return await this.add(key, new, ttl, now); };
+        var db = await this.open()?;
+        let changes = Values.create().set("value", new).set(
+            "expiration",
+            DatabaseCacheStore.expiration(borrow db, now, ttl),
+        );
+        let swapped = await this.values()
+            .filter(col("key").eq(key))
+            .filter(col("value").eq(expected))
+            .filter(col("expiration").gt(now))
+            .update(mut db, changes);
+        let count = await cacheClosing(db, swapped.mapErr(cacheDatabase))?;
+        return Ok(count > 0);
+    }
+
+    async fn touch(borrow this, key: StringView, ttl: Span, now: UnixTime) -> Result<bool, CacheError> {
+        var db = await this.open()?;
+        let changes = Values.create().set("expiration", DatabaseCacheStore.expiration(borrow db, now, ttl));
+        let touched = await this.values()
+            .filter(col("key").eq(key))
+            .filter(col("expiration").gt(now))
+            .update(mut db, changes);
+        let count = await cacheClosing(db, touched.mapErr(cacheDatabase))?;
+        return Ok(count > 0);
+    }
+
+    async fn many(borrow this, keys: Slice<String>, now: UnixTime) -> Result<Vector<String?>, CacheError> {
+        var values = Vector<String?>.create();
+        if (keys.length == 0) {
+            return Ok(values);
+        }
+        var wanted = Vector<StringView>.create();
+        for (i in 0..keys.length) {
+            wanted.push(keys[i].view()).mapErr(cacheMemory)?;
+        }
+        var db = await this.open()?;
+        let found = await this.values().select(["key", "value", "expiration"][..]).filter(
+            col("key").isIn(wanted.view()),
+        ).get(mut db);
+        let rows = await cacheClosing(db, found.mapErr(cacheDatabase))?;
+        let at = nanosOf(now);
+        for (i in 0..keys.length) {
+            var value: String? = null;
+            for (r in 0..rows.count()) {
+                if (rows.at(r, 0).textView() == Some(keys[i].view()) && (storedExpiration(rows.at(r, 2)) ?? 0) > at) {
+                    value = Some(rowText(rows.at(r, 1))?);
+                }
+            }
+            values.push(value).mapErr(cacheMemory)?;
+        }
+        return Ok(values);
+    }
+
+    async fn putMany(borrow this, entries: Slice<CacheEntry>, ttl: Span, now: UnixTime) -> Result<void, CacheError> {
+        await this.pruneWhenDue(now);
+        var db = await this.open()?;
+        let expiration = DatabaseCacheStore.expiration(borrow db, now, ttl);
+        // One statement can't change a row twice, so a key given twice keeps only its last value.
+        var rows = Vector<Values>.create();
+        for (i in 0..entries.length) {
+            var later = false;
+            for (j in i + 1..entries.length) {
+                if (entries[j].key.view() == entries[i].key.view()) {
+                    later = true;
+                }
+            }
+            if (!later) {
+                let row = Values.create()
+                    .set("key", entries[i].key.view())
+                    .set("value", entries[i].value.view())
+                    .set("expiration", expiration);
+                rows.push(row).mapErr(cacheMemory)?;
+            }
+        }
+        let written = await this.values().upsertColumns(mut db, rows, ["key"][..], ["value", "expiration"][..]);
+        let _ = await cacheClosing(db, written.mapErr(cacheDatabase))?;
+        return Ok();
+    }
+
+    async fn prune(borrow this, now: UnixTime) -> Result<bool, CacheError> {
+        await this.pruneExpired(now)?;
+        return Ok(true);
+    }
+
+    async fn acquireLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        var db = await this.openLocks()?;
+        let expiration = DatabaseCacheStore.expiration(borrow db, now, ttl);
+        var rows = Vector<Values>.create();
+        rows.push(
+            Values.create().set("key", name).set("owner", owner).set("expiration", expiration),
+        ).mapErr(cacheMemory)?;
+        let inserted = match (await this.locks().insertOrIgnore(mut db, rows)) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = await db.close();
+                return Err(cacheDatabase(e));
+            },
+        };
+        if (inserted > 0) {
+            await cacheClose(db)?;
+            return Ok(true);
+        }
+        let changes = Values.create().set("owner", owner).set("expiration", expiration);
+        let taken = await this.locks()
+            .filter(col("key").eq(name))
+            .filter(col("expiration").le(now))
+            .update(mut db, changes);
+        let count = await cacheClosing(db, taken.mapErr(cacheDatabase))?;
+        return Ok(count > 0);
+    }
+
+    async fn releaseLock(borrow this, name: StringView, owner: StringView, now: UnixTime) -> Result<bool, CacheError> {
+        var db = await this.openLocks()?;
+        let released = await this.locks()
+            .filter(col("key").eq(name))
+            .filter(col("owner").eq(owner))
+            .filter(col("expiration").gt(now))
+            .delete(mut db);
+        let count = await cacheClosing(db, released.mapErr(cacheDatabase))?;
+        return Ok(count > 0);
+    }
+
+    async fn forceReleaseLock(borrow this, name: StringView) -> Result<void, CacheError> {
+        var db = await this.openLocks()?;
+        let released = await this.locks().filter(col("key").eq(name)).delete(mut db);
+        let _ = await cacheClosing(db, released.mapErr(cacheDatabase))?;
+        return Ok();
+    }
+
+    async fn refreshLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        var db = await this.openLocks()?;
+        let changes = Values.create().set("expiration", DatabaseCacheStore.expiration(borrow db, now, ttl));
+        let refreshed = await this.locks()
+            .filter(col("key").eq(name))
+            .filter(col("owner").eq(owner))
+            .filter(col("expiration").gt(now))
+            .update(mut db, changes);
+        let count = await cacheClosing(db, refreshed.mapErr(cacheDatabase))?;
+        return Ok(count > 0);
+    }
+
+    async fn lockOwner(borrow this, name: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        var db = await this.openLocks()?;
+        let found = await this.locks().filter(
+            col("key").eq(name),
+        ).filter(col("expiration").gt(now)).value(mut db, "owner");
+        match (await cacheClosing(db, found.mapErr(cacheDatabase))?) {
+            Some(owner) => { return Ok(Some(rowText(borrow owner)?)); }
+            null => { return Ok(null); }
+        }
+    }
+}
+
+/// Adds `by` to the integer in the row of `key`, keeping its expiration; null when there is no row, or it has
+/// expired. Another writer may change the value between the read and the write, so the write only takes when the
+/// value is still the one read, and the loop reads again when it isn't.
+async fn incrementRow(
+    db: borrow mut Connection,
+    table: StringView,
+    key: StringView,
+    by: i64,
+    now: UnixTime,
+) -> Result<i64?, CacheError> {
+    while (true) {
+        let found = await DB.table(table)
+            .select(["value", "expiration"][..])
+            .filter(col("key").eq(key))
+            .lockForUpdate()
+            .first(db);
+        let rows = found.mapErr(cacheDatabase)?;
+        if (rows.count() == 0) {
+            return Ok(null);
+        }
+        if ((storedExpiration(rows.at(0, 1)) ?? 0) <= nanosOf(now)) {
+            return Ok(null);
+        }
+        let current = rowText(rows.at(0, 0))?;
+        let value = addToInteger(key, current.view(), by)?;
+        if (by == 0) {
+            return Ok(Some(value));
+        }
+        let text = integerText(value)?;
+        let updated = await DB.table(table)
+            .filter(col("key").eq(key))
+            .filter(col("value").eq(current.view()))
+            .update(db, Values.create().set("value", text.view()));
+        if (updated.mapErr(cacheDatabase)? > 0) {
+            return Ok(Some(value));
+        }
+    }
+    return Ok(null);
+}
+
+/// A random token that names who holds a lock. Laravel for Rust's `owner_token`.
+fn ownerToken() -> Result<String, CacheError> => match (randomText(32)) {
+    Ok(t) => Ok(t),
+    Err(e) => Err(CacheError.create(e.message())),
+};

@@ -11,13 +11,16 @@ import httpserver.RouteError;
 import httpserver_static.Files;
 import httpserver_static.FilesOptions;
 
-/// What every request can reach through `ctx.state()`: the application's configuration and directory, and its
-/// Inertia middleware. The database and the cache come with later milestones.
+/// What every request can reach through `ctx.state()`: the application's configuration and directory, its Inertia
+/// middleware, its database connections, its events and its cache.
 public struct AppState {
     settings: Config;
     base: String;
     inertia: Box<dyn InertiaMiddleware + Send + Share>?;
     web: Arc<WebServices>;
+    events: Arc<Dispatcher>;
+    caches: Arc<CacheManager>;
+    clock: Arc<AppClock>;
 
     /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
     public fn name(borrow this) -> StringView => this.settings.app.name.view();
@@ -54,6 +57,32 @@ public struct AppState {
 
     /// The public directory, which Vite builds into.
     public fn publicPath(borrow this) -> Result<String, AllocError> => this.path("public");
+
+    /// Runs the listeners of `event`, in the order they were registered, and stops at the first that fails: Laravel for
+    /// Rust's `event::dispatch(event).await`. While a test fakes the event (`Application.fakeEvents`), it is recorded
+    /// instead.
+    public async fn dispatch<E: Any + Send + Share>(borrow this, event: E) -> Result<void, EventError> =>
+        await this.events.get().dispatch(this, event);
+
+    /// Whether any listener handles events of type `E`. Laravel for Rust's `event::has_listeners::<E>()`.
+    public fn hasListeners<E: Any>(borrow this) -> bool => this.events.get().hasListeners<E>();
+
+    /// The default cache store: `CACHE_STORE`, else `memory`. Laravel for Rust's `cache::put(..)` and the other
+    /// helpers, which use it. When the default store isn't defined, each call fails; `run` refuses to start then.
+    public fn cache(borrow this) -> Repository =>
+        Repository.of(this.caches.clone(), this.caches.get().defaultIndex, this.clock.clone());
+
+    /// The cache store `name`: Laravel for Rust's `cache::store(name)`.
+    public fn cacheStore(borrow this, name: StringView) -> Result<Repository, CacheError> {
+        let index = this.caches.get().find(name) ?? { return Err(undefinedStore(name)); };
+        return Ok(Repository.of(this.caches.clone(), index, this.clock.clone()));
+    }
+
+    /// Now: the system's time, or the time a test froze. Laravel for Rust's `laravel::now()`.
+    public fn now(borrow this) -> UnixTime => this.clock.get().now();
+
+    /// Counts attempts in the default cache store: Laravel for Rust's `rate_limit::attempt(..)` and the others.
+    public fn rateLimiter(borrow this) -> RateLimiter => RateLimiter { cache: this.cache() };
 
     /// Whether the application has an Inertia middleware (`withInertia`).
     fn hasInertiaMiddleware(borrow this) -> bool => this.inertia.isSome();
@@ -111,6 +140,8 @@ public struct Application {
             seeders: Seeders.create(),
             databaseSection: null,
             sessionStores: Vector<NamedSessionStore>.create(),
+            events: Events.create(),
+            cacheStores: Vector<NamedCacheStore>.create(),
             plainCookies: Vector<String>.create(),
             forgery: PreventRequestForgery.create(),
             outOfMemory: false,
@@ -146,6 +177,41 @@ public struct Application {
     /// When the session's driver or table can't be used, why. Laravel for Rust doesn't start such an application; here
     /// `run` reports it and stops, and every request of the `web` group fails.
     public fn invalidSession(borrow this) -> StringView? => this.app.state().web.get().problem();
+
+    /// When the default cache store isn't defined, why: `default cache store `file` isn't defined`. Laravel for Rust
+    /// doesn't boot such an application; here `run` reports it and stops, and each use of the default store fails.
+    public fn invalidCache(borrow this) -> StringView? => labelOf(borrow this.app.state().caches.get().problem);
+
+    /// Runs the listeners of `event`: Laravel for Rust's `event::dispatch(event).await` in a test or a command.
+    public async fn dispatch<E: Any + Send + Share>(borrow this, event: E) -> Result<void, EventError> =>
+        await this.app.state().dispatch(event);
+
+    /// Whether any listener handles events of type `E`.
+    public fn hasListeners<E: Any>(borrow this) -> bool => this.app.state().hasListeners<E>();
+
+    /// Records the application's events instead of running their listeners, until the fake is dropped:
+    /// `let events = app.fakeEvents();` then `events.assertDispatched<OrderPlaced>()?`. Laravel for Rust's
+    /// `event::fake()`. A newer fake takes over until it is dropped, with a recording of its own.
+    public fn fakeEvents(borrow this) -> Result<EventFake, AllocError> {
+        let dispatcher = this.app.state().events.clone();
+        let recording = dispatcher.get().startFake()?;
+        return Ok(EventFake { dispatcher: dispatcher, recording: recording });
+    }
+
+    /// The default cache store: Laravel for Rust's `cache::put(..)` and the other helpers.
+    public fn cache(borrow this) -> Repository => this.app.state().cache();
+
+    /// The cache store `name`: Laravel for Rust's `cache::store(name)`.
+    public fn cacheStore(borrow this, name: StringView) -> Result<Repository, CacheError> =>
+        this.app.state().cacheStore(name);
+
+    /// Counts attempts in the default cache store.
+    public fn rateLimiter(borrow this) -> RateLimiter => this.app.state().rateLimiter();
+
+    fn cacheStoreOrDefault(borrow this, name: StringView?) -> Result<Repository, CacheError> => match (name) {
+        Some(n) => this.cacheStore(n),
+        null => Ok(this.cache()),
+    };
 
     /// The application's seeders, which `withSeeders` registered.
     public fn seeders(borrow this) -> borrow(this) Seeders => borrow this.seederList;
@@ -308,6 +374,13 @@ public struct Application {
             null => {}
         }
         match (this.invalidSession()) {
+            Some(p) => {
+                Console.writeErrorLine(p);
+                return 1;
+            }
+            null => {}
+        }
+        match (this.invalidCache()) {
             Some(p) => {
                 Console.writeErrorLine(p);
                 return 1;
@@ -553,6 +626,8 @@ public struct ApplicationBuilder {
     seeders: Seeders;
     databaseSection: (@effects(alloc) fn(borrow mut DatabaseConfig, borrow mut Env) -> Result<void, AllocError>)?;
     sessionStores: Vector<NamedSessionStore>;
+    events: Events;
+    cacheStores: Vector<NamedCacheStore>;
     plainCookies: Vector<String>;
     forgery: PreventRequestForgery;
     outOfMemory: bool;
@@ -610,6 +685,39 @@ public struct ApplicationBuilder {
                 match (Box.create(store)) {
                     Ok(s) => {
                         if (b.sessionStores.push(NamedSessionStore { name: n, store: s }).isErr()) {
+                            b.outOfMemory = true;
+                        }
+                    }
+                    Err(_) => { b.outOfMemory = true; }
+                }
+            }
+            Err(_) => { b.outOfMemory = true; }
+        }
+        return b;
+    }
+
+    /// Registers the application's event listeners: `.withEvents((events) => { events.listen(SendReceipt {}); })`.
+    /// Laravel for Rust's `with_events`, and its `#[listener]` functions, which it finds itself. Each event's
+    /// listeners run in the order they were registered.
+    public fn withEvents(this, declare: borrow @effects(alloc) fn(borrow mut Events)) -> ApplicationBuilder {
+        var b = this;
+        declare(mut b.events);
+        if (b.events.failed) {
+            b.outOfMemory = true;
+        }
+        return b;
+    }
+
+    /// Registers `store` as the cache store `name`, which `CACHE_STORE` or `cacheStore(name)` then names; it replaces
+    /// a configured store of that name. Laravel for Rust's `CacheManager::add_store`.
+    public fn withCacheStore<T: CacheStore + Send + Share>(this, name: StringView, store: T) -> ApplicationBuilder {
+        var b = this;
+        match (String.from(name)) {
+            Ok(n) => {
+                match (Box.create(store)) {
+                    Ok(s) => {
+                        let boxed: Box<dyn CacheStore + Send + Share> = s;
+                        if (b.cacheStores.push(NamedCacheStore { name: n, store: boxed }).isErr()) {
                             b.outOfMemory = true;
                         }
                     }
@@ -817,8 +925,22 @@ public struct ApplicationBuilder {
             builder.forgery,
         ).mapErr(routeMemory)?;
         let web = Arc<WebServices>.create(services).mapErr(routeMemory)?;
+        let events = Arc<Dispatcher>.create(
+            Dispatcher.create(builder.events).mapErr(routeMemory)?,
+        ).mapErr(routeMemory)?;
+        let caches = Arc<CacheManager>.create(
+            CacheManager.create(borrow settings, base.view(), builder.cacheStores).mapErr(routeMemory)?,
+        ).mapErr(routeMemory)?;
         let inertia = builder.inertia.isSome();
-        let state = AppState { settings: settings, base: base, inertia: builder.inertia, web: web };
+        let state = AppState {
+            settings: settings,
+            base: base,
+            inertia: builder.inertia,
+            web: web,
+            events: events,
+            caches: caches,
+            clock: clock.clone(),
+        };
         var app = App<AppState>.create(state, Limits.defaults())?;
         app.use(Box.create(SaveWebRequest { inertia: inertia }).mapErr(routeMemory)?)?;
         var infos = Vector<RouteInfo>.create();

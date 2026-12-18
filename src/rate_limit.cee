@@ -1,0 +1,207 @@
+// Rate limiting in the default cache store: `ctx.state().rateLimiter().attempt("imports", Limit.perMinute(3))`.
+// Laravel for Rust's `laravel::rate_limit`, a token bucket (GCRA) whose one stored number, when the bucket is full
+// again, changes only by compare and swap, so that concurrent attempts are each counted once.
+import web_http;
+
+/// How many attempts a span of time allows: `Limit.perMinute(60)`. Laravel for Rust's `rate_limit::Limit`. A limit
+/// allows at least one attempt in a span of at least a millisecond; less is raised to that.
+public struct Limit {
+    max: u32;
+    millis: u64;
+
+    public fn perSecond(max: u32) -> Limit => Limit.of(max, 1000);
+
+    public fn perMinute(max: u32) -> Limit => Limit.of(max, 60 * 1000);
+
+    public fn perHour(max: u32) -> Limit => Limit.of(max, 60 * 60 * 1000);
+
+    public fn perDay(max: u32) -> Limit => Limit.of(max, 24 * 60 * 60 * 1000);
+
+    /// `max` attempts every `span`.
+    public fn per(max: u32, span: Span) -> Limit =>
+        Limit.of(max, saturatingTruncate<u64>(span.inMilliseconds()));
+
+    fn of(max: u32, millis: u64) -> Limit =>
+        Limit { max: if (max == 0) 1 else max, millis: if (millis == 0) 1 else millis };
+
+    /// The attempts it allows.
+    public fn maxAttempts(borrow this) -> u32 => this.max;
+}
+
+/// An attempt's place in its limit. Laravel for Rust's `Quota`.
+public struct Quota {
+    max: u32;
+    left: u32;
+
+    /// The attempts the limit allows.
+    public fn limit(borrow this) -> u32 => this.max;
+
+    /// The attempts left now.
+    public fn remaining(borrow this) -> u32 => this.left;
+}
+
+/// An attempt over its limit, which a handler answers with 429. Laravel for Rust's `TooManyAttempts`.
+public struct TooManyAttempts {
+    max: u32;
+    waitNanos: u64;
+
+    /// The attempts the limit allows.
+    public fn limit(borrow this) -> u32 => this.max;
+
+    /// How long until the next attempt is allowed.
+    public fn retryAfter(borrow this) -> Span => Span.nanoseconds(saturatingTruncate<i64>(this.waitNanos));
+
+    /// The `Retry-After` header's seconds: the wait, rounded up, at least one.
+    public fn retryAfterSeconds(borrow this) -> u64 {
+        let seconds = (this.waitNanos + 999999999) / 1000000000;
+        return if (seconds < 1) 1 else seconds;
+    }
+
+    /// "Too Many Attempts.".
+    public fn message(borrow this) -> StringView => "Too Many Attempts.";
+
+    /// The error a handler returns for it: 429.
+    public fn httpError(borrow this) -> HandlerError => statusError(429);
+}
+
+/// How many times an attempt that keeps losing a race to change the bucket tries again.
+const RATE_TRIES: u32 = 100;
+
+/// A limit's bucket in nanoseconds: one attempt takes `interval`, and a full bucket holds `span`.
+struct Rate {
+    max: u32;
+    interval: u64;
+    span: u64;
+
+    fn of(limit: Limit) -> Rate {
+        let span = limit.millis.saturatingMul(1000000);
+        let interval = span / (limit.max as u64);
+        return Rate { max: limit.max, interval: if (interval < 1) 1 else interval, span: span };
+    }
+
+    /// When the bucket is full again once an attempt is taken from what `stored` says.
+    fn afterTaking(borrow this, stored: u64?, now: u64) -> u64 {
+        let from = stored ?? 0;
+        return (if (from > now) from else now).saturatingAdd(this.interval);
+    }
+
+    /// Null when an attempt is allowed; else how long until it is, in nanoseconds.
+    fn decide(borrow this, stored: u64?, now: u64) -> u64? {
+        let fullAt = this.afterTaking(stored, now);
+        let latest = now.saturatingAdd(this.span);
+        if (fullAt <= latest) {
+            return null;
+        }
+        return Some(fullAt - latest);
+    }
+
+    fn quota(borrow this, stored: u64?, now: u64) -> Quota {
+        let used = (stored ?? 0).saturatingSub(now);
+        let left = this.span.saturatingSub(used) / this.interval;
+        let remaining = saturatingTruncate<u32>(left);
+        return Quota { max: this.max, left: if (remaining > this.max) this.max else remaining };
+    }
+}
+
+/// Whether an attempt takes from the bucket.
+@derive(Equal)
+enum Take {
+    IfAllowed,
+    Never,
+    Always,
+}
+
+/// Counts attempts in the default cache store, which must compare and swap (memory, database). Laravel for Rust's
+/// `rate_limit` functions; a key is any text, which is hashed, such as `"login:" + email`.
+public struct RateLimiter {
+    cache: Repository;
+
+    /// Takes an attempt for `key` when `limit` allows one: the quota left, or how long to wait.
+    public async fn attempt(
+        borrow this,
+        key: StringView,
+        limit: Limit,
+    ) -> Result<Result<Quota, TooManyAttempts>, CacheError> => await this.take(key, limit, Take.IfAllowed);
+
+    /// Whether `limit` would allow an attempt for `key` now, taking none.
+    public async fn check(
+        borrow this,
+        key: StringView,
+        limit: Limit,
+    ) -> Result<Result<Quota, TooManyAttempts>, CacheError> => await this.take(key, limit, Take.Never);
+
+    /// Takes an attempt for `key` whether or not `limit` allows it, such as for a failed login.
+    public async fn hit(borrow this, key: StringView, limit: Limit) -> Result<void, CacheError> {
+        let _ = await this.take(key, limit, Take.Always)?;
+        return Ok();
+    }
+
+    /// Forgets the attempts of `key`.
+    public async fn clear(borrow this, key: StringView) -> Result<void, CacheError> {
+        let bucket = rateLimitKey(key)?;
+        let _ = await this.cache.forget(bucket.view())?;
+        return Ok();
+    }
+
+    async fn take(
+        borrow this,
+        key: StringView,
+        limit: Limit,
+        take: Take,
+    ) -> Result<Result<Quota, TooManyAttempts>, CacheError> {
+        let bucket = rateLimitKey(key)?;
+        let rate = Rate.of(limit);
+        for (lost in 0..RATE_TRIES) {
+            let now = saturatingTruncate<u64>(nanosOf(this.cache.now()));
+            let stored = await this.cache.get<u64>(bucket.view())?;
+            let wait = rate.decide(stored, now);
+            let taken = match (take) {
+                Take.IfAllowed => wait.isNull(),
+                Take.Never => false,
+                Take.Always => true,
+            };
+            let outcome: Result<Quota, TooManyAttempts> = match (wait) {
+                Some(w) => Err(TooManyAttempts { max: rate.max, waitNanos: w }),
+                null => Ok(rate.quota(if (taken) Some(rate.afterTaking(stored, now)) else stored, now)),
+            };
+            if (!taken) {
+                return Ok(outcome);
+            }
+            let fullAt = rate.afterTaking(stored, now);
+            let current = match (stored) {
+                Some(s) => Some(String.format($"{s}").mapErr(cacheMemory)?),
+                null => null,
+            };
+            let new = String.format($"{fullAt}").mapErr(cacheMemory)?;
+            var lifetime = fullAt.saturatingSub(now);
+            if (lifetime < 1000000) {
+                lifetime = 1000000;
+            }
+            let ttl = Span.nanoseconds(saturatingTruncate<i64>(lifetime));
+            if (await this.cache.compareAndSwap(bucket.view(), labelOf(borrow current), new.view(), ttl)?) {
+                return Ok(outcome);
+            }
+            await backOff(lost);
+        }
+        let name = bucket.view();
+        return Err(cacheFailure(String.format($"the rate limit `{name}` kept changing while it was counted")));
+    }
+}
+
+/// The cache key of the rate limit `key`: `rate_limit:` and the first half of its SHA-256, in hexadecimal.
+fn rateLimitKey(key: StringView) -> Result<String, CacheError> {
+    var digest = Sha256.create();
+    digest.update(key.bytes());
+    let sum = digest.finish();
+    let half = hex(sum[..16]).mapErr(cacheMemory)?;
+    return String.format($"rate_limit:{half}").mapErr(cacheMemory);
+}
+
+/// Waits a random time of up to 2^lost milliseconds (64 at most), so that racing attempts spread out.
+async fn backOff(lost: u32) {
+    let longest: u64 = 1 << (if (lost > 6) 6 else lost);
+    let wait = Random.below(longest).ok() ?? 0;
+    if (wait > 0) {
+        let _ = await Timer.sleep(wait);
+    }
+}

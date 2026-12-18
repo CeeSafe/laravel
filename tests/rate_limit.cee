@@ -1,0 +1,166 @@
+// The rate limiter, against the counting that Laravel for Rust's tests/rate_limiting.rs checks through its `throttle`
+// middleware, and the rate limits of the concurrency contract in tests/cache.rs. Time is the application's clock.
+
+import web_core;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+
+fn limited(app: borrow Application, key: StringView, limit: Limit) -> Result<Result<Quota, TooManyAttempts>, TestFailure> =>
+    cached(Async.run(app.rateLimiter().attempt(key, limit)));
+
+/// The remaining attempts after an allowed one, or a failure.
+fn allowedAttempt(app: borrow Application, key: StringView, limit: Limit) -> Result<u32, TestFailure> {
+    match (limited(app, key, limit)?) {
+        Ok(quota) => {
+            Check.equalU64(limit.maxAttempts() as u64, quota.limit() as u64)?;
+            return Ok(quota.remaining());
+        }
+        Err(_) => { return Err(TestFailure.create(key)); }
+    }
+}
+
+/// How long to wait after a refused attempt, in milliseconds, or a failure.
+fn refusedAttempt(app: borrow Application, key: StringView, limit: Limit) -> Result<i64, TestFailure> {
+    match (limited(app, key, limit)?) {
+        Ok(_) => { return Err(TestFailure.create(key)); }
+        Err(tooMany) => {
+            Check.equalText("Too Many Attempts.", tooMany.message())?;
+            return Ok(tooMany.retryAfter().inMilliseconds());
+        }
+    }
+}
+
+fn limiterApp() -> Result<Application, TestFailure> {
+    var app = cacheApp()?;
+    app.travelTo(cacheAt(0));
+    return Ok(app);
+}
+
+/// Requests over the limit are refused until an attempt is back: three a minute, one back every 20 seconds.
+@test
+fn attemptsOverTheLimitAreRefusedUntilOneIsBack() -> Result<void, TestFailure> {
+    var app = limiterApp()?;
+    let limit = Limit.perMinute(3);
+    for (remaining in [2u32, 1u32, 0u32]) {
+        Check.equalU64(remaining as u64, allowedAttempt(app, "three", limit)? as u64)?;
+    }
+    Check.equalI64(20000, refusedAttempt(app, "three", limit)?)?;
+    match (limited(app, "three", limit)?) {
+        Ok(_) => { return Check.fail("the limit is reached"); }
+        Err(tooMany) => {
+            Check.equalU64(20, tooMany.retryAfterSeconds())?;
+            Check.equalU64(3, tooMany.limit() as u64)?;
+        }
+    }
+    app.travelTo(cacheAt(19));
+    Check.equalI64(1000, refusedAttempt(app, "three", limit)?)?;
+    app.travelTo(cacheAt(20));
+    Check.equalU64(0, allowedAttempt(app, "three", limit)? as u64)?;
+    Check.equalI64(20000, refusedAttempt(app, "three", limit)?)?;
+    // Other keys have their own counts.
+    return Check.equalU64(2, allowedAttempt(app, "another", limit)? as u64);
+}
+
+/// Attempts come back one at a time, rather than all at once: ten a minute is one every six seconds.
+@test
+fn attemptsComeBackOneAtATime() -> Result<void, TestFailure> {
+    var app = limiterApp()?;
+    let limit = Limit.perMinute(10);
+    for (i in 0..10) {
+        let _ = allowedAttempt(app, "ten", limit)?;
+    }
+    let _ = refusedAttempt(app, "ten", limit)?;
+    var allowedCount: u32 = 0;
+    for (second in 1..121) {
+        app.travelTo(cacheAt(second as i64));
+        match (limited(app, "ten", limit)?) {
+            Ok(_) => { allowedCount += 1; }
+            Err(_) => {}
+        }
+    }
+    return Check.equalU64(20, allowedCount as u64);
+}
+
+/// `check` takes no attempt, `hit` takes one even over the limit, so a third hit of two an hour waits an hour, and
+/// `clear` forgets them.
+@test
+fn checkingHittingAndClearing() -> Result<void, TestFailure> {
+    var app = limiterApp()?;
+    let limiter = app.rateLimiter();
+    let limit = Limit.perHour(2);
+    for (i in 0..3) {
+        match (cached(Async.run(limiter.check("login", limit)))?) {
+            Ok(quota) => { Check.equalU64(2, quota.remaining() as u64)?; }
+            Err(_) => { return Check.fail("checking takes no attempt"); }
+        }
+    }
+    cached(Async.run(limiter.hit("login", limit)))?;
+    cached(Async.run(limiter.hit("login", limit)))?;
+    cached(Async.run(limiter.hit("login", limit)))?;
+    match (cached(Async.run(limiter.check("login", limit)))?) {
+        Ok(_) => { return Check.fail("hits count over the limit"); }
+        Err(tooMany) => { Check.equalU64(60 * 60, tooMany.retryAfterSeconds())?; }
+    }
+    cached(Async.run(limiter.clear("login")))?;
+    return Check.equalU64(1, allowedAttempt(app, "login", limit)? as u64);
+}
+
+/// Limits per second, and over any span; a limit of nothing allows one.
+@test
+fn limitsHaveSpans() -> Result<void, TestFailure> {
+    var app = limiterApp()?;
+    let perSecond = Limit.perSecond(4);
+    for (i in 0..4) {
+        let _ = allowedAttempt(app, "second", perSecond)?;
+    }
+    Check.equalI64(250, refusedAttempt(app, "second", perSecond)?)?;
+    let perSpan = Limit.per(2, Span.minutes(10));
+    let _ = allowedAttempt(app, "span", perSpan)?;
+    let _ = allowedAttempt(app, "span", perSpan)?;
+    Check.equalI64(5 * 60 * 1000, refusedAttempt(app, "span", perSpan)?)?;
+    Check.equalU64(1, Limit.perDay(0).maxAttempts() as u64)?;
+    // The buckets are kept in the cache under hashed keys, and expire once full.
+    app.travelTo(cacheAt(1));
+    Check.equalU64(3, allowedAttempt(app, "second", perSecond)? as u64)?;
+    return Ok();
+}
+
+/// A handler refuses a request over the limit with 429.
+struct Throttled {}
+
+impl Handler<AppState> for Throttled {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let limiter = ctx.state().rateLimiter();
+        let quota = (await limiter.attempt("exports", Limit.perMinute(1))).mapErr(cacheHandlerError)?;
+        match (quota) {
+            Ok(_) => { return await Reply.text(exchange, Status.ok(), "exported"); }
+            Err(tooMany) => { return Err(tooMany.httpError()); }
+        }
+    }
+}
+
+fn throttledRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/exports", Throttled {})?;
+    return Ok();
+}
+
+@test
+async fn handlersAnswer429OverTheLimit() -> Result<void, TestFailure> {
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withRouting((routing) => { routing.api(throttledRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let first = await app.get("/api/exports")?;
+    first.assertOk()?;
+    let second = await app.get("/api/exports")?;
+    return second.assertStatus(429);
+}

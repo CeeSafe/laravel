@@ -1,0 +1,629 @@
+// The cache: `ctx.state().cache()` is the default store's repository, which keeps values as JSON under keys that
+// start with the configuration's prefix. Laravel for Rust's `laravel::cache`: its `CacheManager`, `Repository` and
+// `Lock`, and the `cache:clear` and `cache:prune` commands.
+import json;
+
+/// A store `ApplicationBuilder.withCacheStore` registered.
+struct NamedCacheStore {
+    name: String;
+    store: Box<dyn CacheStore + Send + Share>;
+}
+
+/// The application's cache stores, made once from the configuration: Laravel for Rust's `CacheManager`.
+struct CacheManager {
+    names: Vector<String>;
+    stores: Vector<Box<dyn CacheStore + Send + Share>>;
+    /// Which stores keep their values in this process.
+    local: Vector<bool>;
+    prefix: String;
+    defaultIndex: usize;
+    /// Why the application can't start: its default store isn't defined.
+    problem: String?;
+
+    fn create(
+        config: borrow Config,
+        basePath: StringView,
+        registered: Vector<NamedCacheStore>,
+    ) -> Result<CacheManager, AllocError> {
+        var manager = CacheManager {
+            names: Vector<String>.create(),
+            stores: Vector<Box<dyn CacheStore + Send + Share>>.create(),
+            local: Vector<bool>.create(),
+            prefix: String.from(config.cache.prefix.view())?,
+            defaultIndex: 0,
+            problem: null,
+        };
+        var leftover = registered;
+        let stores = borrow config.cache.stores;
+        for (i in 0..stores.length) {
+            let name = stores[i].name.view();
+            match (takeRegistered(mut leftover, name)) {
+                Some(store) => { manager.add(name, store, false)?; }
+                null => {
+                    let local = match (borrow stores[i].kind) {
+                        CacheStoreKind.Memory => true,
+                        _ => false,
+                    };
+                    manager.add(name, configuredStore(config, basePath, borrow stores[i].kind)?, local)?;
+                }
+            }
+        }
+        for (r in leftover.drain()) {
+            manager.add(r.name.view(), r.store, false)?;
+        }
+        let wanted = config.cache.default.view();
+        match (manager.find(wanted)) {
+            Some(index) => { manager.defaultIndex = index; }
+            null => {
+                let reason = if (wanted == "array") String.format(
+                    $"default cache store `{wanted}` isn't defined; use `memory` for the in-memory store",
+                )? else String.format($"default cache store `{wanted}` isn't defined")?;
+                let unusable: Box<dyn CacheStore + Send + Share> = Box.create(UnusableCacheStore {
+                    reason: String.from(reason.view())?,
+                })?;
+                manager.defaultIndex = manager.stores.length;
+                manager.names.push(String.from(wanted)?)?;
+                manager.stores.push(unusable)?;
+                manager.local.push(false)?;
+                manager.problem = Some(reason);
+            }
+        }
+        return Ok(manager);
+    }
+
+    fn add(
+        borrow mut this,
+        name: StringView,
+        store: Box<dyn CacheStore + Send + Share>,
+        local: bool,
+    ) -> Result<void, AllocError> {
+        this.names.push(String.from(name)?)?;
+        this.stores.push(store)?;
+        this.local.push(local)?;
+        return Ok();
+    }
+
+    /// The index of the store `name`; the default store, when it isn't defined, has none.
+    fn find(borrow this, name: StringView) -> usize? {
+        for (i in 0..this.names.length) {
+            if (this.names[i].view() == name && (this.problem.isNull() || i != this.defaultIndex)) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+}
+
+fn takeRegistered(stores: borrow mut Vector<NamedCacheStore>, name: StringView) -> Box<dyn CacheStore + Send + Share>? {
+    for (i in 0..stores.length) {
+        if (stores[i].name.view() == name) {
+            return Some(stores.remove(i).store);
+        }
+    }
+    return null;
+}
+
+/// The store `kind` configures.
+fn configuredStore(
+    config: borrow Config,
+    basePath: StringView,
+    kind: borrow CacheStoreKind,
+) -> Result<Box<dyn CacheStore + Send + Share>, AllocError> {
+    match (kind) {
+        CacheStoreKind.Memory => { return Ok(Box.create(MemoryCacheStore.create()?)?); }
+        CacheStoreKind.Discard => { return Ok(Box.create(DiscardCacheStore {})?); }
+        CacheStoreKind.Database(settings) => {
+            for (table in [settings.table.view(), settings.lockTable.view()]) {
+                if (!isIdentifierPath(table)) {
+                    return unusable(String.format(
+                        $"the cache table `{table}` must be letters, digits and underscores, optionally schema-qualified",
+                    )?);
+                }
+            }
+            return Ok(Box.create(DatabaseCacheStore {
+                database: DatabaseManager.create(borrow config.database, basePath)?,
+                connection: copiedText(borrow settings.connection)?,
+                table: String.from(settings.table.view())?,
+                lockConnection: copiedText(borrow settings.lockConnection)?,
+                lockTable: String.from(settings.lockTable.view())?,
+                pruneEvery: match (settings.pruneEvery) {
+                    Some(every) => if (every.isPositive()) Some(every) else null,
+                    null => null,
+                },
+                nextPruneCheck: AtomicU64.create(0),
+            })?);
+        }
+        CacheStoreKind.Redis(_) => {
+            return unusable(String.from("the `redis` cache store isn't ported yet: this port has no Redis client")?);
+        }
+        CacheStoreKind.Failover(_) => {
+            return unusable(String.from("the `failover` cache store isn't ported yet")?);
+        }
+        CacheStoreKind.Custom(driver) => {
+            let name = driver.view();
+            return unusable(String.format(
+                $"the cache driver `{name}` isn't registered: register it with `withCacheStore`",
+            )?);
+        }
+    }
+}
+
+fn unusable(reason: String) -> Result<Box<dyn CacheStore + Send + Share>, AllocError> =>
+    Ok(Box.create(UnusableCacheStore { reason: reason })?);
+
+fn undefinedStore(name: StringView) -> CacheError =>
+    cacheFailure(String.format($"cache store `{name}` isn't defined"));
+
+/// One cache store, through which values are kept as JSON under the configuration's prefix. Laravel for Rust's
+/// `cache::Repository`. It is cheap to get, and holds its store for as long as it lives.
+public struct Repository {
+    manager: Arc<CacheManager>;
+    index: usize;
+    clock: Arc<AppClock>;
+
+    fn of(manager: Arc<CacheManager>, index: usize, clock: Arc<AppClock>) -> Repository =>
+        Repository { manager: manager, index: index, clock: clock };
+
+    fn store(borrow this) -> borrow(this) Box<dyn CacheStore + Send + Share> {
+        let manager = this.manager.get();
+        return borrow manager.stores[this.index];
+    }
+
+    fn now(borrow this) -> UnixTime => this.clock.get().now();
+
+    fn key(borrow this, key: StringView) -> Result<String, CacheError> {
+        var prefixed = String.from(this.manager.get().prefix.view()).mapErr(cacheMemory)?;
+        prefixed.append(key).mapErr(cacheMemory)?;
+        return Ok(prefixed);
+    }
+
+    /// The store's name: `memory`.
+    public fn name(borrow this) -> StringView {
+        let manager = this.manager.get();
+        return manager.names[this.index].view();
+    }
+
+    fn encode<V: ToJson>(borrow this, key: StringView, value: borrow V) -> Result<String, CacheError> {
+        match (Json.encode(value)) {
+            Ok(bytes) => {
+                let text = StringView.fromUtf8(bytes.view()) ?? "null";
+                return String.from(text).mapErr(cacheMemory);
+            }
+            Err(e) => {
+                let name = this.name();
+                let why = e.message();
+                return Err(cacheFailure(String.format(
+                    $"the value for `{key}` in cache store `{name}` can't be cached: {why}",
+                )));
+            }
+        }
+    }
+
+    fn decode<T: FromJson>(borrow this, key: StringView, value: StringView) -> Result<T, CacheError> {
+        match (Json.decode<T>(value.bytes())) {
+            Ok(decoded) => { return Ok(decoded); }
+            Err(e) => {
+                let name = this.name();
+                let why = e.message().mapErr(cacheMemory)?;
+                return Err(cacheFailure(String.format(
+                    $"the cached value of `{key}` in cache store `{name}` can't be read: {why}",
+                )));
+            }
+        }
+    }
+
+    async fn read(borrow this, key: StringView) -> Result<String?, CacheError> {
+        let prefixed = this.key(key)?;
+        return await this.store().get(prefixed.view(), this.now());
+    }
+
+    /// The value of `key`, or null when there is none or it has expired: `cache.get<User>("user:42")`. A value that
+    /// isn't a `T` is an error. Laravel for Rust's `get`.
+    public async fn get<T: FromJson>(borrow this, key: StringView) -> Result<T?, CacheError> {
+        let value = await this.read(key)? ?? { return Ok(null); };
+        return Ok(Some(this.decode<T>(key, value.view())?));
+    }
+
+    /// Whether `key` has a value, which may be JSON's null.
+    public async fn has(borrow this, key: StringView) -> Result<bool, CacheError> =>
+        Ok((await this.read(key)?).isSome());
+
+    /// The value of each of `keys`, in their order, in one call to the store.
+    public async fn many<T: FromJson>(borrow this, keys: Slice<StringView>) -> Result<Vector<T?>, CacheError> {
+        var prefixed = Vector<String>.create();
+        for (k in keys) {
+            prefixed.push(this.key(k)?).mapErr(cacheMemory)?;
+        }
+        var values = await this.store().many(prefixed.view(), this.now())?;
+        var decoded = Vector<T?>.create();
+        for (i in 0..keys.length) {
+            match (borrow values[i]) {
+                Some(value) => { decoded.push(Some(this.decode<T>(keys[i], value.view())?)).mapErr(cacheMemory)?; }
+                null => { decoded.push(null).mapErr(cacheMemory)?; }
+            }
+        }
+        return Ok(decoded);
+    }
+
+    /// The value of `key`, which is then forgotten.
+    public async fn pull<T: FromJson>(borrow this, key: StringView) -> Result<T?, CacheError> {
+        let value = await this.get<T>(key)?;
+        let _ = await this.forget(key)?;
+        return Ok(value);
+    }
+
+    /// Keeps `value`, as JSON, as `key` for `ttl`: `cache.put("user:42", borrow user, Span.minutes(10))`. A lifetime
+    /// of zero or less forgets the key instead.
+    public async fn put<V: ToJson>(
+        borrow this,
+        key: StringView,
+        value: borrow V,
+        ttl: Span,
+    ) -> Result<void, CacheError> {
+        if (!ttl.isPositive()) {
+            let _ = await this.forget(key)?;
+            return Ok();
+        }
+        let encoded = this.encode(key, value)?;
+        let prefixed = this.key(key)?;
+        return await this.store().put(prefixed.view(), encoded.view(), ttl, this.now());
+    }
+
+    /// Keeps each of `values` as the key at its place in `keys`, for `ttl`, in one call to the store; a key given
+    /// twice keeps its last value. Laravel for Rust's `put_many`.
+    public async fn putMany<V: ToJson>(
+        borrow this,
+        keys: Slice<StringView>,
+        values: Slice<V>,
+        ttl: Span,
+    ) -> Result<void, CacheError> {
+        if (keys.length != values.length) {
+            return Err(CacheError.create("`putMany` needs a value for each key"));
+        }
+        var entries = Vector<CacheEntry>.create();
+        for (i in 0..keys.length) {
+            entries.push(CacheEntry { key: this.key(keys[i])?, value: this.encode(keys[i], borrow values[i])? })
+                .mapErr(cacheMemory)?;
+        }
+        if (!ttl.isPositive()) {
+            for (k in keys) {
+                let _ = await this.forget(k)?;
+            }
+            return Ok();
+        }
+        return await this.store().putMany(entries.view(), ttl, this.now());
+    }
+
+    /// Keeps `value` as `key` for `ttl` only when the key has no value. Whether it did.
+    public async fn add<V: ToJson>(
+        borrow this,
+        key: StringView,
+        value: borrow V,
+        ttl: Span,
+    ) -> Result<bool, CacheError> {
+        if (!ttl.isPositive()) {
+            return Ok(false);
+        }
+        let encoded = this.encode(key, value)?;
+        let prefixed = this.key(key)?;
+        return await this.store().add(prefixed.view(), encoded.view(), ttl, this.now());
+    }
+
+    /// Adds `by` to the integer kept as `key`, which keeps its expiry; null when the key has no value.
+    public async fn increment(borrow this, key: StringView, by: i64) -> Result<i64?, CacheError> {
+        let prefixed = this.key(key)?;
+        return await this.store().increment(prefixed.view(), by, this.now());
+    }
+
+    /// Adds `by` to the integer kept as `key`, or keeps `by` for `ttl` when there is none; a lifetime of zero or less
+    /// keeps nothing new. Laravel for Rust's `increment_or_add`.
+    public async fn incrementOrAdd(borrow this, key: StringView, by: i64, ttl: Span) -> Result<i64, CacheError> {
+        if (!ttl.isPositive()) {
+            return Ok(await this.increment(key, by)? ?? by);
+        }
+        let prefixed = this.key(key)?;
+        return await this.store().incrementOrAdd(prefixed.view(), by, ttl, this.now());
+    }
+
+    /// Takes `by` from the integer kept as `key`; null when the key has no value.
+    public async fn decrement(borrow this, key: StringView, by: i64) -> Result<i64?, CacheError> {
+        let negated = (0 as i64).checkedSub(by) ?? {
+            return Err(cacheFailure(String.format($"decrementing `{key}` by {by} overflows")));
+        };
+        return await this.increment(key, negated);
+    }
+
+    /// Replaces the value of `key` with `new` when it is still `current`. For rate limiting.
+    async fn compareAndSwap(
+        borrow this,
+        key: StringView,
+        current: StringView?,
+        new: StringView,
+        ttl: Span,
+    ) -> Result<bool, CacheError> {
+        let prefixed = this.key(key)?;
+        return await this.store().compareAndSwap(prefixed.view(), current, new, ttl, this.now());
+    }
+
+    /// Removes `key`. Whether it had a value.
+    public async fn forget(borrow this, key: StringView) -> Result<bool, CacheError> {
+        let prefixed = this.key(key)?;
+        return await this.store().forget(prefixed.view(), this.now());
+    }
+
+    /// Makes the value of `key` last `ttl` from now; a lifetime of zero or less forgets it. Whether it had one.
+    public async fn touch(borrow this, key: StringView, ttl: Span) -> Result<bool, CacheError> {
+        if (!ttl.isPositive()) {
+            return await this.forget(key);
+        }
+        let prefixed = this.key(key)?;
+        return await this.store().touch(prefixed.view(), ttl, this.now());
+    }
+
+    /// The value of `key`; when there is none, or it isn't a `T`, what `compute` returns, which is kept for `ttl`:
+    /// `await cache.remember("stats", Span.minutes(5), async () => Ok(await countUsers()?))`. An error isn't kept.
+    /// Laravel for Rust's `remember`.
+    @effectsOf(compute)
+    public async fn remember<T: ToJson + FromJson>(
+        borrow this,
+        key: StringView,
+        ttl: Span,
+        compute: borrow fn() -> Result<T, CacheError>,
+    ) -> Result<T, CacheError> {
+        match (await this.read(key)?) {
+            Some(value) => {
+                match (Json.decode<T>(value.view().bytes())) {
+                    Ok(decoded) => { return Ok(decoded); }
+                    Err(_) => {}
+                }
+            }
+            null => {}
+        }
+        let value = compute()?;
+        await this.put(key, borrow value, ttl)?;
+        return Ok(value);
+    }
+
+    /// Deletes the expired values and locks. False when the store expires its entries itself, so there was nothing to
+    /// do.
+    public async fn prune(borrow this) -> Result<bool, CacheError> => await this.store().prune(this.now());
+
+    /// Removes every value, and keeps the locks.
+    public async fn flush(borrow this) -> Result<void, CacheError> => await this.store().flush();
+
+    /// The lock `name`, which lasts `ttl` once taken, with an owner token of its own. Laravel for Rust's `lock`.
+    public fn lock(borrow this, name: StringView, ttl: Span) -> Result<CacheLock, CacheError> =>
+        this.lockOwned(name, ttl, ownerToken()?);
+
+    /// The lock `name` as held by `owner`, the token another `CacheLock.owner()` gave: to release or refresh a lock
+    /// another process took. Laravel for Rust's `restore_lock`.
+    public fn restoreLock(borrow this, name: StringView, owner: StringView) -> Result<CacheLock, CacheError> =>
+        this.lockOwned(name, Span.zero(), String.from(owner).mapErr(cacheMemory)?);
+
+    fn lockOwned(borrow this, name: StringView, ttl: Span, owner: String) -> Result<CacheLock, CacheError> =>
+        Ok(CacheLock {
+            manager: this.manager.clone(),
+            index: this.index,
+            clock: this.clock.clone(),
+            lockName: String.from(name).mapErr(cacheMemory)?,
+            key: this.key(name)?,
+            token: owner,
+            ttl: ttl,
+            pause: Span.milliseconds(250),
+        });
+}
+
+/// A lock in a cache store, which one owner holds at a time, across every process that shares the store. Laravel for
+/// Rust's `cache::Lock`.
+public struct CacheLock {
+    manager: Arc<CacheManager>;
+    index: usize;
+    clock: Arc<AppClock>;
+    lockName: String;
+    key: String;
+    token: String;
+    ttl: Span;
+    /// How long `block` waits between attempts.
+    pause: Span;
+
+    fn store(borrow this) -> borrow(this) Box<dyn CacheStore + Send + Share> {
+        let manager = this.manager.get();
+        return borrow manager.stores[this.index];
+    }
+
+    fn now(borrow this) -> UnixTime => this.clock.get().now();
+
+    /// The lock's name, without the prefix.
+    public fn name(borrow this) -> StringView => this.lockName.view();
+
+    /// The token that says this is the lock's owner.
+    public fn owner(borrow this) -> StringView => this.token.view();
+
+    /// Waits `pause` between attempts in `block`, instead of 250 milliseconds.
+    public fn betweenAttempts(this, pause: Span) -> CacheLock {
+        var lock = this;
+        lock.pause = pause;
+        return lock;
+    }
+
+    fn lifetime(borrow this, ttl: Span) -> Result<Span, CacheError> {
+        if (ttl.isPositive()) {
+            return Ok(ttl);
+        }
+        let name = this.lockName.view();
+        return Err(cacheFailure(String.format($"the cache lock `{name}` needs a duration longer than zero")));
+    }
+
+    /// Takes the lock, when no one holds it, even its owner. Whether it did.
+    public async fn acquire(borrow this) -> Result<bool, CacheError> {
+        let ttl = this.lifetime(this.ttl)?;
+        return await this.store().acquireLock(this.key.view(), this.token.view(), ttl, this.now());
+    }
+
+    /// Takes the lock, runs `callback` and releases it; null without running it when the lock is held. The lock is
+    /// released also when `callback` fails.
+    @effectsOf(callback)
+    public async fn get<T>(borrow this, callback: borrow fn() -> Result<T, CacheError>) -> Result<T?, CacheError> {
+        if (!await this.acquire()?) {
+            return Ok(null);
+        }
+        let result = callback();
+        let released = await this.release();
+        let value = result?;
+        let _ = released?;
+        return Ok(Some(value));
+    }
+
+    /// Takes the lock, waiting up to `wait` for it; an error that answers 423 ("This resource is busy. Please try
+    /// again.") when it stays held. The caller releases it. Laravel for Rust's `block(wait)`.
+    public async fn block(borrow this, wait: Span) -> Result<void, CacheError> {
+        let started = nanosOf(Clock.now());
+        while (true) {
+            if (await this.acquire()?) {
+                return Ok();
+            }
+            let waited = nanosOf(Clock.now()) - started;
+            let left = wait.inNanoseconds() - waited;
+            if (left <= 0) {
+                return Err(CacheError {
+                    text: String.from("This resource is busy. Please try again.").mapErr(cacheMemory)?,
+                    code: 423,
+                    kind: CacheErrorKind.LockTimeout,
+                });
+            }
+            var pause = this.pause.inNanoseconds();
+            if (pause > left) {
+                pause = left;
+            }
+            let milliseconds = (pause + 999999) / 1000000;
+            let _ = await Timer.sleep(truncate<u64>(if (milliseconds < 1) 1 else milliseconds));
+        }
+        return Ok();
+    }
+
+    /// Takes the lock, waiting up to `wait` for it, runs `callback` and releases it. Laravel for Rust's
+    /// `block(wait).get(callback)`.
+    @effectsOf(callback)
+    public async fn blockGet<T>(
+        borrow this,
+        wait: Span,
+        callback: borrow fn() -> Result<T, CacheError>,
+    ) -> Result<T, CacheError> {
+        await this.block(wait)?;
+        let result = callback();
+        let released = await this.release();
+        let value = result?;
+        let _ = released?;
+        return Ok(value);
+    }
+
+    /// Releases the lock, when this owner holds it. Whether it did.
+    public async fn release(borrow this) -> Result<bool, CacheError> =>
+        await this.store().releaseLock(this.key.view(), this.token.view(), this.now());
+
+    /// Releases the lock, whoever holds it.
+    public async fn forceRelease(borrow this) -> Result<void, CacheError> =>
+        await this.store().forceReleaseLock(this.key.view());
+
+    /// Makes the lock last its lifetime again from now, when this owner holds it. Whether it did.
+    public async fn refresh(borrow this) -> Result<bool, CacheError> => await this.refreshFor(this.lifetime(this.ttl)?);
+
+    /// Makes the lock last `ttl` from now, when this owner holds it. Whether it did.
+    public async fn refreshFor(borrow this, ttl: Span) -> Result<bool, CacheError> {
+        let lifetime = this.lifetime(ttl)?;
+        return await this.store().refreshLock(this.key.view(), this.token.view(), lifetime, this.now());
+    }
+
+    /// Whether anyone holds the lock.
+    public async fn isLocked(borrow this) -> Result<bool, CacheError> =>
+        Ok((await this.store().lockOwner(this.key.view(), this.now())?).isSome());
+
+    /// Whether this owner holds the lock.
+    public async fn isOwned(borrow this) -> Result<bool, CacheError> {
+        match (await this.store().lockOwner(this.key.view(), this.now())?) {
+            Some(owner) => { return Ok(owner.view() == this.token.view()); }
+            null => { return Ok(false); }
+        }
+    }
+}
+
+// ---- Commands
+
+/// `cache:clear [store]`: removes every value of the default store, or of `store`.
+struct CacheClearCommand {}
+
+impl Command for CacheClearCommand {
+    fn signature(borrow this) -> StringView => "cache:clear {store? : The store to clear, instead of the default one.}";
+
+    fn description(borrow this) -> StringView => "Flush the application cache";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let repository = match (app.cacheStoreOrDefault(input.argument("store"))) {
+            Ok(r) => r,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        match (Async.run(repository.flush())) {
+            Ok() => {}
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            }
+        }
+        let name = repository.name();
+        if (repository.manager.get().local[repository.index]) {
+            match (String.format(
+                $"Cache store `{name}` only reaches this process, so other processes keep their entries.",
+            )) {
+                Ok(m) => { out.warn(m.view()); }
+                Err(_) => {}
+            }
+        }
+        match (String.format($"Cache store `{name}` cleared.")) {
+            Ok(m) => { out.success(m.view()); }
+            Err(_) => {}
+        }
+        return 0;
+    }
+}
+
+/// `cache:prune [store]`: deletes the expired values and locks of the default store, or of `store`.
+struct CachePruneCommand {}
+
+impl Command for CachePruneCommand {
+    fn signature(borrow this) -> StringView => "cache:prune {store? : The store to prune, instead of the default one.}";
+
+    fn description(borrow this) -> StringView => "Delete the expired values and locks of a cache store";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let repository = match (app.cacheStoreOrDefault(input.argument("store"))) {
+            Ok(r) => r,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        let pruned = match (Async.run(repository.prune())) {
+            Ok(p) => p,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        let name = repository.name();
+        if (!pruned) {
+            match (String.format($"Cache store `{name}` expires its entries itself, so there's nothing to prune.")) {
+                Ok(m) => { out.info(m.view()); }
+                Err(_) => {}
+            }
+            return 0;
+        }
+        match (String.format($"Expired entries pruned from cache store `{name}`.")) {
+            Ok(m) => { out.success(m.view()); }
+            Err(_) => {}
+        }
+        return 0;
+    }
+}

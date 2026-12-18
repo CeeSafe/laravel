@@ -1,0 +1,254 @@
+// The `database` cache store on SQLite, against Laravel for Rust's tests/cache_database.rs: the store contract, the
+// rows it writes, pruning, and table names that can't be used.
+import json;
+
+struct CreateCacheTables {}
+
+/// The skeleton's cache tables, and the `report_cache` table of a second store.
+impl Migration for CreateCacheTables {
+    @effects() fn name(borrow this) -> StringView => "0001_01_01_000002_create_cache_table";
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        for (name in ["cache", "report_cache"]) {
+            await Schema.create(db, name, (table) => {
+                table.string("key").primary();
+                table.mediumText("value");
+                table.timestamp("expiration").index();
+            })?;
+        }
+        return await Schema.create(db, "cache_locks", (table) => {
+            table.string("key").primary();
+            table.string("owner");
+            table.timestamp("expiration").index();
+        });
+    }
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        await Schema.dropIfExists(db, "cache_locks")?;
+        await Schema.dropIfExists(db, "report_cache")?;
+        return await Schema.dropIfExists(db, "cache");
+    }
+}
+
+/// The environment of an application whose default store is `database`, on the SQLite database at `url`.
+fn databaseCacheEnv(url: StringView) -> Result<Env, TestFailure> {
+    var env = Env.create();
+    let set = env.set("CACHE_STORE", "database").isOk() && env.set("DB_CONNECTION", "primary").isOk() &&
+        env.set("DATABASE_URL", url).isOk();
+    Check.isTrue(set, "the environment")?;
+    return Ok(env);
+}
+
+/// Sets the `database` store's pruning, and adds a `reports` store on `report_cache` that shares its locks.
+fn cacheTables(config: borrow mut Config, pruned: bool) {
+    match (DatabaseCacheConfig.defaults()) {
+        Ok(store) => {
+            var values = store;
+            if (!pruned) {
+                values.pruneEvery = null;
+            }
+            let _ = config.cache.addStore("database", CacheStoreKind.Database(values));
+        }
+        Err(_) => {}
+    }
+    match (DatabaseCacheConfig.defaults()) {
+        Ok(store) => {
+            var reports = store;
+            reports.pruneEvery = null;
+            match (String.from("report_cache")) {
+                Ok(table) => { reports.table = table; }
+                Err(_) => {}
+            }
+            let _ = config.cache.addStore("reports", CacheStoreKind.Database(reports));
+        }
+        Err(_) => {}
+    }
+}
+
+/// An application on the database at `url`, whose tables are migrated.
+fn databaseCacheApp(url: StringView, pruned: bool) -> Result<Application, TestFailure> {
+    let app = Application.configure()
+        .withEnv(databaseCacheEnv(url)?)
+        .withConfig((config) => { cacheTables(mut config, pruned); })
+        .withMigrations((migrations) => { migrations.add(CreateCacheTables {}); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidCache().isNull(), app.invalidCache() ?? "")?;
+    return Ok(app);
+}
+
+fn migratedCacheApp(url: StringView, pruned: bool) -> Result<Application, TestFailure> {
+    let app = databaseCacheApp(url, pruned)?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    return Ok(app);
+}
+
+/// The first column of each row of `sql`, between spaces.
+fn cacheRows(app: borrow Application, sql: StringView) -> Result<String, TestFailure> =>
+    Async.run(firstTexts(app, sql)).mapErr(dbFailed);
+
+/// Runs `body` with the URL of a new SQLite database, which is removed afterwards.
+fn withSqliteCache(body: borrow fn(StringView) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = body(url.view());
+    temp.remove();
+    return result;
+}
+
+async fn databaseStoreContract(app: borrow mut Application) -> Result<void, TestFailure> {
+    let cache = cached(app.cacheStore("database"))?;
+    let reports = cached(app.cacheStore("reports"))?;
+    await storeContract(app, cache)?;
+
+    let one: i64 = 1;
+    cached(await cache.put("user", borrow one, Span.minutes(1)))?;
+    Check.isTrue(cached(await reports.get<i64>("user"))?.isNull(), "stores sharing a connection keep their own tables")?;
+    cached(await reports.put("kept", borrow one, Span.minutes(1)))?;
+    cached(await cache.flush())?;
+    Check.isFalse(cached(await cache.has("user"))?, "the store is flushed")?;
+    Check.isTrue(cached(await reports.has("kept"))?, "flushing empties only the store's table")?;
+
+    let shared = cached(cache.lock("shared", Span.minutes(1)))?;
+    Check.isTrue(cached(await shared.acquire())?, "the lock is taken")?;
+    let other = cached(reports.lock("shared", Span.minutes(1)))?;
+    Check.isFalse(cached(await other.acquire())?, "stores sharing a lock table share their locks")?;
+    cached(await shared.forceRelease())?;
+    return Ok();
+}
+
+fn databaseContractOn(url: StringView) -> Result<void, TestFailure> {
+    var app = migratedCacheApp(url, false)?;
+    Async.run(databaseStoreContract(mut app))?;
+
+    // `cache:prune` deletes the expired values and locks, and keeps the others.
+    let cache = cached(app.cacheStore("database"))?;
+    cached(Async.run(cache.flush()))?;
+    let one: i64 = 1;
+    cached(Async.run(cache.put("expiring", borrow one, Span.seconds(1))))?;
+    cached(Async.run(cache.put("kept", borrow one, Span.hours(1))))?;
+    let expiring = cached(cache.lock("expiring", Span.seconds(1)))?;
+    Check.isTrue(cached(Async.run(expiring.acquire()))?, "the expiring lock is taken")?;
+    let held = cached(cache.lock("held", Span.hours(1)))?;
+    Check.isTrue(cached(Async.run(held.acquire()))?, "the held lock is taken")?;
+    app.travelTo(cacheAt(1000));
+    let pruned = app.command("cache:prune database");
+    Check.equalI64(0, pruned.exitCode as i64)?;
+    Check.isTrue(
+        pruned.errorOutput.view().contains("Expired entries pruned from cache store `database`."),
+        pruned.errorOutput.view(),
+    )?;
+    Check.equalText("laravel_cache_kept", cacheRows(app, "SELECT \"key\" FROM cache")?.view())?;
+    return Check.equalText("laravel_cache_held", cacheRows(app, "SELECT \"key\" FROM cache_locks")?.view());
+}
+
+@test
+fn sqliteKeepsTheStoreContract() -> Result<void, TestFailure> => withSqliteCache(databaseContractOn);
+
+fn rowsOn(url: StringView) -> Result<void, TestFailure> {
+    var app = migratedCacheApp(url, false)?;
+    app.travelTo(cacheAt(0));
+    let cache = app.cache();
+    Check.equalText("database", cache.name())?;
+    var user = JsonValue.object();
+    user.insert("name", JsonValue.string("Taylor").mapErr(cacheOutOfMemory)?).mapErr(cacheOutOfMemory)?;
+    cached(Async.run(cache.put("user", borrow user, Span.minutes(1))))?;
+    let one: i64 = 1;
+    cached(Async.run(cache.put("hour", borrow one, Span.hours(1))))?;
+    Check.equalText(
+        "laravel_cache_hour=1 laravel_cache_user={\"name\":\"Taylor\"}",
+        cacheRows(app, "SELECT \"key\" || '=' || \"value\" FROM cache ORDER BY \"key\"")?.view(),
+    )?;
+    app.travelTo(cacheAt(60));
+    Check.isFalse(cached(Async.run(cache.has("user")))?, "the user expired after a minute")?;
+    Check.isTrue(cached(Async.run(cache.has("hour")))?, "the hour's value is kept")?;
+    // Reading an expired value deletes its row.
+    return Check.equalText("laravel_cache_hour", cacheRows(app, "SELECT \"key\" FROM cache")?.view());
+}
+
+/// Rows hold the keys under the prefix, and the values as JSON.
+@test
+fn rowsHoldPrefixedKeysAndJsonValues() -> Result<void, TestFailure> => withSqliteCache(rowsOn);
+
+fn prunedOnceOn(url: StringView) -> Result<void, TestFailure> {
+    var first = migratedCacheApp(url, true)?;
+    var second = databaseCacheApp(url, true)?;
+    let one: i64 = 1;
+    first.travelTo(cacheAt(0));
+    second.travelTo(cacheAt(0));
+    // The first write prunes, and holds the prune lock for an hour.
+    cached(Async.run(first.cache().put("old", borrow one, Span.seconds(1))))?;
+
+    first.travelTo(cacheAt(2));
+    second.travelTo(cacheAt(2));
+    cached(Async.run(second.cache().put("new", borrow one, Span.hours(2))))?;
+    Check.equalText(
+        "laravel_cache_new laravel_cache_old",
+        cacheRows(first, "SELECT \"key\" FROM cache ORDER BY \"key\"")?.view(),
+    )?;
+    Check.equalText(
+        "laravel:cache:prune:cache",
+        cacheRows(first, "SELECT \"key\" FROM cache_locks")?.view(),
+    )?;
+
+    // An hour on, the second server prunes.
+    first.travelTo(cacheAt(3603));
+    second.travelTo(cacheAt(3603));
+    cached(Async.run(second.cache().put("latest", borrow one, Span.hours(1))))?;
+    return Check.equalText(
+        "laravel_cache_latest laravel_cache_new",
+        cacheRows(first, "SELECT \"key\" FROM cache ORDER BY \"key\"")?.view(),
+    );
+}
+
+/// Servers that share the tables prune them once an hour between them, and a store without pruning leaves them.
+@test
+fn serversSharingTheTablesPruneOncePerInterval() -> Result<void, TestFailure> => withSqliteCache(prunedOnceOn);
+
+fn unprunedOn(url: StringView) -> Result<void, TestFailure> {
+    var app = migratedCacheApp(url, false)?;
+    let one: i64 = 1;
+    app.travelTo(cacheAt(0));
+    cached(Async.run(app.cache().put("old", borrow one, Span.seconds(1))))?;
+    app.travelTo(cacheAt(2));
+    cached(Async.run(app.cache().put("new", borrow one, Span.hours(1))))?;
+    Check.equalText(
+        "laravel_cache_new laravel_cache_old",
+        cacheRows(app, "SELECT \"key\" FROM cache ORDER BY \"key\"")?.view(),
+    )?;
+    return Check.equalText("", cacheRows(app, "SELECT \"key\" FROM cache_locks")?.view());
+}
+
+@test
+fn storesWithoutPruningLeaveExpiredRows() -> Result<void, TestFailure> => withSqliteCache(unprunedOn);
+
+fn invalidOn(url: StringView) -> Result<void, TestFailure> {
+    let app = Application.configure()
+        .withEnv(databaseCacheEnv(url)?)
+        .withConfig((config) => {
+            match (DatabaseCacheConfig.defaults()) {
+                Ok(store) => {
+                    var invalid = store;
+                    match (String.from("cache; DROP TABLE users")) {
+                        Ok(table) => { invalid.table = table; }
+                        Err(_) => {}
+                    }
+                    let _ = config.cache.addStore("invalid", CacheStoreKind.Database(invalid));
+                }
+                Err(_) => {}
+            }
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    // The tables aren't there.
+    Check.isTrue(Async.run(app.cache().get<i64>("key")).isErr(), "a missing table is an error")?;
+    let invalid = cached(app.cacheStore("invalid"))?;
+    match (Async.run(invalid.get<i64>("key"))) {
+        Ok(_) => { return Check.fail("the table's name can't be used"); }
+        Err(e) => { return Check.isTrue(e.message().contains("must be letters, digits and underscores"), e.message()); }
+    }
+}
+
+@test
+fn missingTablesAndInvalidTableNamesAreErrors() -> Result<void, TestFailure> => withSqliteCache(invalidOn);
