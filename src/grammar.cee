@@ -43,6 +43,8 @@ enum Group {
 enum Operand {
     Plain,
     Jsonb,
+    /// MySQL and MariaDB read a JSON path as text, so a boolean compared with one is bound as `true` or `false`.
+    BooleanText,
 }
 
 struct Compiler {
@@ -51,12 +53,16 @@ struct Compiler {
     values: Vector<Value>;
     /// A model's columns, quoted, which the outermost select reads before the query's own.
     modelColumns: String;
+    /// Whether the next select list gives a column whose name an earlier one has a name of its own, as the derived
+    /// table of an aggregate must on MySQL and MariaDB, which reject a derived table with two columns of one name.
+    uniqueNames: bool;
 
     fn create(driver: Driver) -> Compiler => Compiler {
         driver: driver,
         sql: String.create(),
         values: Vector<Value>.create(),
         modelColumns: String.create(),
+        uniqueNames: false,
     };
 
     /// Makes the outermost select read `columns` of `table`. They are named with their table, because a joined
@@ -89,7 +95,7 @@ struct Compiler {
 
     fn bind(borrow mut this, value: Value) -> Result<void, DbError> {
         this.values.push(value).mapErr(allocFailed)?;
-        if (this.driver == Driver.Sqlite) {
+        if (this.driver != Driver.Postgres) {
             return this.put("?");
         }
         this.put("$")?;
@@ -251,11 +257,21 @@ struct Compiler {
         if (query.columns.length == 0) {
             return this.put("*");
         }
+        let unique = this.uniqueNames;
+        this.uniqueNames = false;
+        var renamed: u32 = 0;
         for (i in 0..query.columns.length) {
             if (i > 0) {
                 this.put(", ")?;
             }
-            this.selection(borrow query.columns[i])?;
+            if (unique && isRepeatedName(query, i)) {
+                this.expr(borrow query.columns[i].expr)?;
+                this.put(" as ")?;
+                let alias = unusedAlias(query, mut renamed)?;
+                this.identifier(alias.view())?;
+            } else {
+                this.selection(borrow query.columns[i])?;
+            }
         }
         return Ok();
     }
@@ -322,6 +338,7 @@ struct Compiler {
             this.identifier("aggregate")?;
             this.put(" from (")?;
             let chooses = query.maxRows.isSome() || query.skipRows.isSome();
+            this.uniqueNames = this.driver.isMySqlFamily();
             this.select(query, if (chooses) Shape.Plain else Shape.Tested(null))?;
         }
         this.put(") as ")?;
@@ -433,6 +450,9 @@ struct Compiler {
             null => {
                 if (offset.isSome() && this.driver == Driver.Sqlite) {
                     this.put(" limit -1")?;
+                } else if (offset.isSome() && this.driver.isMySqlFamily()) {
+                    // MySQL has no offset without a limit, so the limit is the largest there is.
+                    this.put(" limit 18446744073709551615")?;
                 }
             }
         }
@@ -450,7 +470,13 @@ struct Compiler {
         if (this.driver == Driver.Sqlite) {
             return Ok();
         }
-        this.put(if (lock.strength == LockStrength.Update) " for update" else " for share")?;
+        // MariaDB, and MySQL without `nowait` or `skip locked`, share a lock with the older `lock in share mode`.
+        let sharedOld = this.driver == Driver.MariaDb || (this.driver == Driver.MySql && lock.wait == LockWait.Block);
+        this.put(
+            if (lock.strength == LockStrength.Update) " for update"
+                else if (sharedOld) " lock in share mode"
+                else " for share",
+        )?;
         return this.put(
             match (lock.wait) {
                 LockWait.Block => "",
@@ -639,13 +665,21 @@ struct Compiler {
                     this.expr(left)?;
                     return this.put(if (negated) " is null" else " is not null");
                 }
+                // MySQL has only the null-safe equality `<=>`, so it negates that.
+                let mysql = this.driver.isMySqlFamily();
+                if (mysql && !negated) {
+                    this.put("not (")?;
+                }
                 let operand = this.compared(left, isJsonScalar(right))?;
-                if (this.driver == Driver.Sqlite) {
+                if (mysql) {
+                    this.put(" <=> ")?;
+                } else if (this.driver == Driver.Sqlite) {
                     this.put(if (negated) " is " else " is not ")?;
                 } else {
                     this.put(if (negated) " is not distinct from " else " is distinct from ")?;
                 }
-                return this.operand(right, operand);
+                this.operand(right, operand)?;
+                return if (mysql && !negated) this.put(")") else Ok();
             }
             ConditionKind.Between(e, low, high) => {
                 let operand = this.compared(e, isJsonScalar(low) && isJsonScalar(high))?;
@@ -677,6 +711,24 @@ struct Compiler {
             this.put(not)?;
             this.put(if (style == LikeStyle.ExactCase) " like " else " ilike ")?;
             return this.expr(pattern);
+        }
+        if (this.driver.isMySqlFamily()) {
+            this.expr(e)?;
+            // A JSON path reads as binary text, which would compare case-sensitively.
+            let isJson = match (borrow e.kind) {
+                ExprKind.Column(c) => c.isJson(),
+                _ => false,
+            };
+            if (style != LikeStyle.ExactCase && isJson) {
+                this.put(" collate utf8mb4_unicode_ci")?;
+            }
+            this.put(not)?;
+            this.put(" like ")?;
+            this.expr(pattern)?;
+            if (style == LikeStyle.ExactCase) {
+                this.put(" collate utf8mb4_bin")?;
+            }
+            return Ok();
         }
         if (style == LikeStyle.ExactCase) {
             let text = match (borrow pattern.kind) {
@@ -721,13 +773,26 @@ struct Compiler {
             return Ok(Operand.Jsonb);
         }
         this.columnRef(column)?;
-        return Ok(Operand.Plain);
+        return Ok(if (column.isJson() && this.driver.isMySqlFamily()) Operand.BooleanText else Operand.Plain);
     }
 
     fn operand(borrow mut this, e: borrow Expr, operand: Operand) -> Result<void, DbError> {
         if (operand == Operand.Jsonb) {
             match (borrow e.kind) {
                 ExprKind.Value(v) => { return this.bind(Value.Text(jsonText(v)?)); }
+                _ => {}
+            }
+        }
+        if (operand == Operand.BooleanText) {
+            match (borrow e.kind) {
+                ExprKind.Value(v) => {
+                    match (v) {
+                        Value.Boolean(b) => {
+                            return this.bind(Value.text(if (b) "true" else "false").mapErr(allocFailed)?);
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -741,6 +806,12 @@ struct Compiler {
             ExprKind.Column(c) => { return this.columnRef(c); }
             ExprKind.Value(v) => { return this.bind(copyOfValue(v).mapErr(allocFailed)?); }
             ExprKind.Excluded(column) => {
+                // MySQL names the incoming row with the alias the insert gives it, and MariaDB has no row alias.
+                if (this.driver == Driver.MariaDb) {
+                    this.put("values(")?;
+                    this.identifier(column.view())?;
+                    return this.put(")");
+                }
                 this.identifier("excluded")?;
                 this.put(".")?;
                 return this.identifier(column.view());
@@ -758,7 +829,7 @@ struct Compiler {
                 this.condition(condition, Group.Top)?;
                 return this.put(")");
             }
-            ExprKind.Random => { return this.put("random()"); }
+            ExprKind.Random => { return this.put(if (this.driver.isMySqlFamily()) "rand()" else "random()"); }
             ExprKind.Position(column, items) => {
                 this.put("case")?;
                 for (i in 0..items.length) {
@@ -834,7 +905,14 @@ struct Compiler {
         if (aggregate == Aggregate.Avg) {
             this.put("cast(avg(")?;
             this.expr(e)?;
-            return this.put(if (this.driver == Driver.Postgres) ") as double precision)" else ") as real)");
+            return this.put(
+                match (this.driver) {
+                    Driver.Postgres => ") as double precision)",
+                    Driver.MySql => ") as double)",
+                    Driver.MariaDb => ") as double)",
+                    Driver.Sqlite => ") as real)",
+                },
+            );
         }
         this.put(aggregate.name())?;
         this.put(if (aggregate == Aggregate.CountDistinct) "(distinct " else "(")?;
@@ -869,6 +947,12 @@ struct Compiler {
             this.expr(e)?;
             return this.put(")::integer");
         }
+        if (this.driver.isMySqlFamily()) {
+            this.put(part.name())?;
+            this.put("(")?;
+            this.expr(e)?;
+            return this.put(")");
+        }
         if (part.isInteger()) {
             this.put("cast(")?;
         }
@@ -900,6 +984,14 @@ struct Compiler {
     }
 
     fn jsonRead(borrow mut this, column: borrow ColumnRef, jsonb: bool) -> Result<void, DbError> {
+        if (this.driver.isMySqlFamily()) {
+            // `json_unquote` reads a JSON null as the text "null"; comparing JSON types works under any collation.
+            this.put("case when json_type(")?;
+            this.jsonExtract(column)?;
+            this.put(") <> json_type('null') then json_unquote(")?;
+            this.jsonExtract(column)?;
+            return this.put(") end");
+        }
         if (this.driver == Driver.Sqlite) {
             this.put("json_extract(")?;
             this.columnName(column)?;
@@ -926,7 +1018,16 @@ struct Compiler {
         return Ok();
     }
 
-    /// SQLite's `'$."options"[0]'`.
+    /// MySQL's `json_extract(<column>, '<path>')`.
+    fn jsonExtract(borrow mut this, column: borrow ColumnRef) -> Result<void, DbError> {
+        this.put("json_extract(")?;
+        this.columnName(column)?;
+        this.put(", ")?;
+        this.jsonPath(borrow column.keys)?;
+        return this.put(")");
+    }
+
+    /// SQLite's and MySQL's `'$."options"[0]'`.
     fn jsonPath(borrow mut this, keys: borrow Vector<JsonKey>) -> Result<void, DbError> {
         this.put("'$")?;
         for (i in 0..keys.length) {
@@ -1016,9 +1117,22 @@ struct Compiler {
                 return Err(errorOf(String.format($"row {n} of the insert has different columns than row 1")));
             }
         }
-        this.put(if (ignoring && this.driver == Driver.Sqlite) "insert or ignore into " else "insert into ")?;
-        this.table("insert", source, true)?;
+        let mysql = this.driver.isMySqlFamily();
+        this.put(
+            if (ignoring && this.driver == Driver.Sqlite) "insert or ignore into "
+                else if (ignoring && mysql) "insert ignore into "
+                else "insert into ",
+        )?;
+        // An upsert's update may read the table through its alias, which MySQL can't name in an insert.
+        this.table("insert", source, !mysql)?;
         if (columns.length == 0) {
+            if (mysql) {
+                this.put(" () values ")?;
+                for (r in 0..rows.length) {
+                    this.put(if (r > 0) ", ()" else "()")?;
+                }
+                return Ok();
+            }
             if (rows.length > 1) {
                 return Err(DbError.create("an insert of several rows needs at least one column"));
             }
@@ -1088,6 +1202,15 @@ struct Compiler {
         if (updates.isEmpty()) {
             return Err(DbError.create("`upsert` needs at least one column to update"));
         }
+        // MySQL updates on any unique index's conflict, so `uniqueBy` names none.
+        if (this.driver == Driver.MySql) {
+            this.put(" as `excluded` on duplicate key update ")?;
+            return this.assignments(updates);
+        }
+        if (this.driver == Driver.MariaDb) {
+            this.put(" on duplicate key update ")?;
+            return this.assignments(updates);
+        }
         this.put(" on conflict (")?;
         for (i in 0..uniqueBy.length) {
             if (i > 0) {
@@ -1139,7 +1262,23 @@ struct Compiler {
 
     fn delete(borrow mut this, query: borrow Select) -> Result<void, DbError> {
         this.singleTable("delete", query)?;
-        this.put("delete from ")?;
+        this.put("delete ")?;
+        // MySQL deletes from an aliased table only when the alias names the target.
+        if (this.driver.isMySqlFamily()) {
+            match (borrow query.source.kind) {
+                SourceKind.Table(_, alias) => {
+                    match (alias) {
+                        Some(a) => {
+                            this.identifier(a.view())?;
+                            this.put(" ")?;
+                        }
+                        null => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        this.put("from ")?;
         this.table("delete", borrow query.source, true)?;
         return this.filtered(query, null);
     }
@@ -1197,18 +1336,23 @@ struct Compiler {
     /// The column with each path `values` names in it set.
     fn jsonWrite(borrow mut this, name: StringView, values: borrow Values) -> Result<void, DbError> {
         let postgres = this.driver == Driver.Postgres;
+        let mysql = this.driver.isMySqlFamily();
         if (postgres) {
             for (i in 0..values.entries.length) {
                 if (writesInto(borrow values.entries[i].target, name)) {
                     this.put("jsonb_set(")?;
                 }
             }
+        } else if (mysql) {
+            this.put("json_set(coalesce(")?;
         } else {
             this.put("json_set(")?;
         }
         this.identifier(name)?;
         if (postgres) {
             this.put("::jsonb")?;
+        } else if (mysql) {
+            this.put(", json_object())")?;
         }
         for (i in 0..values.entries.length) {
             let entry = borrow values.entries[i];
@@ -1238,11 +1382,16 @@ struct Compiler {
             this.put(", ")?;
             match (borrow entry.value.kind) {
                 ExprKind.Value(v) => {
-                    if (!postgres) {
+                    // MySQL would convert a bound value from its SQL type, so it reads the value's JSON text.
+                    if (mysql) {
+                        this.put("json_extract(")?;
+                    } else if (!postgres) {
                         this.put("json(")?;
                     }
                     this.bind(Value.Text(jsonText(v)?))?;
-                    if (!postgres) {
+                    if (mysql) {
+                        this.put(", '$')")?;
+                    } else if (!postgres) {
                         this.put(")")?;
                     }
                 }
@@ -1350,6 +1499,50 @@ fn jsonText(value: borrow Value) -> Result<String, DbError> {
         return Err(DbError.create("the value can't be written as JSON"));
     }
     return String.fromUtf8(bytes).mapErr((e) => DbError.create("the value can't be written as JSON"));
+}
+
+/// Whether the column at `index` has the name of a column before it, ignoring case: Laravel for Rust's
+/// `unique_output_names`.
+fn isRepeatedName(query: borrow Select, index: usize) -> bool {
+    let name = query.columns[index].outputName() ?? { return false; };
+    for (i in 0..index) {
+        match (query.columns[i].outputName()) {
+            Some(earlier) => {
+                if (earlier.equalsIgnoreAsciiCase(name)) {
+                    return true;
+                }
+            }
+            null => {}
+        }
+    }
+    return false;
+}
+
+/// The next `laravel_aggregate_N` that no column of `query` is named.
+fn unusedAlias(query: borrow Select, next: borrow mut u32) -> Result<String, DbError> {
+    var n: u32 = next;
+    var alias = String.format($"laravel_aggregate_{n}").mapErr(allocFailed)?;
+    while (isSelectedName(query, alias.view())) {
+        n += 1;
+        alias = String.format($"laravel_aggregate_{n}").mapErr(allocFailed)?;
+    }
+    next = n + 1;
+    return Ok(alias);
+}
+
+/// Whether a column of `query` is named `name`, ignoring case.
+fn isSelectedName(query: borrow Select, name: StringView) -> bool {
+    for (i in 0..query.columns.length) {
+        match (query.columns[i].outputName()) {
+            Some(output) => {
+                if (output.equalsIgnoreAsciiCase(name)) {
+                    return true;
+                }
+            }
+            null => {}
+        }
+    }
+    return false;
 }
 
 fn copyOfValue(value: borrow Value) -> Result<Value, AllocError> => match (value) {

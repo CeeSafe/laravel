@@ -1,20 +1,32 @@
 // Database connections: the database manager, which reads the `database` section of the configuration and opens
 // its connections by name, and a connection, which runs statements with parameters on SQLite (the `sqlite`
-// package) or PostgreSQL (the `postgres` package). Laravel for Rust's `laravel::db`: `DatabaseManager`,
-// `Connection`, `Driver`, `Value` and `Row`. SQLite runs on the calling thread, so its calls go through
-// `Async.blocking`; PostgreSQL's client is async.
+// package), PostgreSQL (the `postgres` package) or MySQL and MariaDB (the `mysql` package). Laravel for Rust's
+// `laravel::db`: `DatabaseManager`, `Connection`, `Driver`, `Value` and `Row`. SQLite runs on the calling thread, so
+// its calls go through `Async.blocking`; the PostgreSQL and MySQL clients are async.
 
-/// The kind of database a connection talks to. Laravel for Rust's `Driver`, without MySQL and MariaDB.
+/// The kind of database a connection talks to. Laravel for Rust's `Driver`.
+@derive(Equal)
 public enum Driver {
     Sqlite,
     Postgres,
+    MySql,
+    MariaDb,
 }
 
 impl Driver {
-    /// The driver's name, as errors show it: "SQLite" or "PostgreSQL".
+    /// The driver's name, as errors show it: "SQLite", "PostgreSQL", "MySQL" or "MariaDB".
     public fn name(this) -> StringView => match (this) {
         Driver.Sqlite => "SQLite",
         Driver.Postgres => "PostgreSQL",
+        Driver.MySql => "MySQL",
+        Driver.MariaDb => "MariaDB",
+    };
+
+    /// Whether it speaks MySQL's dialect: MySQL or MariaDB.
+    public fn isMySqlFamily(this) -> bool => match (this) {
+        Driver.MySql => true,
+        Driver.MariaDb => true,
+        _ => false,
     };
 }
 
@@ -195,6 +207,7 @@ fn allocFailed(e: AllocError) -> DbError => DbError.outOfMemory();
 enum Link {
     Sqlite(sqlite.Connection),
     Postgres(postgres.PgConnection),
+    MySql(mysql.MySqlConnection),
 }
 
 /// One open connection to a database, by the name the configuration gives it. Laravel for Rust's `Connection`,
@@ -211,6 +224,8 @@ public struct Connection {
     frozenAt: UnixTime?;
     /// Hashes the passwords that models are written with.
     hasher: Hasher;
+    /// The id MySQL and MariaDB gave the row the last insert added, when it gave one.
+    insertedId: i64?;
     /// What factories share: the fake data's generator, and the hashes of their passwords.
     factories: FactoryState;
     /// The seeding run, while `db:seed` runs one.
@@ -280,6 +295,19 @@ public struct Connection {
                     Err(e) => Err(postgresFailure(c, e, name, sql)),
                 };
             }
+            Link.MySql(c) => {
+                let bound = mysqlParams(params, this.precision)?;
+                return match (await c.execute(sql, borrow bound)) {
+                    Ok(outcome) => {
+                        // As Laravel for Rust does, only an id that isn't 0 is one.
+                        this.insertedId = if (outcome.lastInsertId == 0) null else checkedTruncate<i64>(
+                            outcome.lastInsertId,
+                        );
+                        Ok(outcome.affectedRows)
+                    },
+                    Err(e) => Err(mysqlFailure(borrow e, driver, name, sql)),
+                };
+            }
         }
     }
 
@@ -294,6 +322,7 @@ public struct Connection {
         numbered: bool,
     ) -> Result<Rows, DbError> {
         let name = this.connectionName.view();
+        let driver = this.kind;
         match (borrow mut this.link) {
             Link.Sqlite(c) => {
                 let bound = sqliteParams(params, this.precision).mapErr(allocFailed)?;
@@ -308,6 +337,13 @@ public struct Connection {
                 return match (await c.query(text.view(), borrow bound)) {
                     Ok(result) => postgresRows(borrow result),
                     Err(e) => Err(postgresFailure(c, e, name, sql)),
+                };
+            }
+            Link.MySql(c) => {
+                let bound = mysqlParams(params, this.precision)?;
+                return match (await c.query(sql, borrow bound)) {
+                    Ok(result) => mysqlRows(borrow result),
+                    Err(e) => Err(mysqlFailure(borrow e, driver, name, sql)),
                 };
             }
         }
@@ -327,6 +363,7 @@ public struct Connection {
     /// `query(..).unprepared()`.
     public async fn unprepared(borrow mut this, sql: StringView) -> Result<void, DbError> {
         let name = this.connectionName.view();
+        let driver = this.kind;
         match (borrow mut this.link) {
             Link.Sqlite(c) => {
                 return match (await Async.blocking(() => c.executeScript(sql))) {
@@ -338,6 +375,12 @@ public struct Connection {
                 return match (await c.batch(sql)) {
                     Ok(_) => Ok(),
                     Err(e) => Err(postgresFailure(c, e, name, sql)),
+                };
+            }
+            Link.MySql(c) => {
+                return match (await c.batch(sql)) {
+                    Ok(_) => Ok(),
+                    Err(e) => Err(mysqlFailure(borrow e, driver, name, sql)),
                 };
             }
         }
@@ -408,8 +451,17 @@ public struct Connection {
                 let _ = await pg.close();
                 return Ok();
             }
+            Link.MySql(c) => {
+                var my = c;
+                let _ = await my.close();
+                return Ok();
+            }
         }
     }
+
+    /// The id MySQL or MariaDB gave the row the last statement inserted; null on other drivers, and when it gave
+    /// none. Laravel for Rust's `LastInsertId`.
+    fn lastInsertId(borrow this) -> i64? => this.insertedId;
 }
 
 /// `params` as the `sqlite` package binds them, times cut to `precision` fractional digits.
@@ -593,6 +645,108 @@ fn postgresFailure(
     }
 }
 
+/// `params` as the `mysql` package binds them: booleans as integers, as Laravel for Rust binds them, and times as
+/// DATETIMEs in UTC cut to `precision` fractional digits.
+fn mysqlParams(params: Slice<Value>, precision: u8) -> Result<mysql.MySqlParams, DbError> {
+    var bound = mysql.MySqlParams.create();
+    for (v in params) {
+        let added = match (v) {
+            Value.Null => bound.sqlNull(),
+            Value.Integer(n) => bound.int64(n),
+            Value.Real(x) => bound.float64(x),
+            Value.Text(t) => bound.text(t.view()),
+            Value.Blob(b) => bound.bytes(b.view()),
+            Value.Boolean(b) => bound.int64(if (b) 1 else 0),
+            Value.Timestamp(t) => {
+                let cut = cutTo(t, precision);
+                let micros = cut.seconds * 1000000 + ((cut.nanoseconds / 1000) as i64);
+                match (mysql.MySqlDateTime.fromUnixMicros(micros)) {
+                    Some(at) => bound.dateTime(at),
+                    null => { return Err(DbError.create("MySQL datetime is outside the years 0 to 9999")); },
+                }
+            },
+        };
+        match (added) {
+            Ok() => {}
+            Err(e) => { return Err(DbError.create(mysql.MySqlErrors.describe(borrow e))); }
+        }
+    }
+    return Ok(bound);
+}
+
+/// A query's result from the `mysql` package as `Rows`, each value by its column's type: integers and floats as
+/// such, binary strings and BLOBs as bytes, anything else (decimals, times, JSON, text) as its text.
+fn mysqlRows(result: borrow mysql.MySqlRows) -> Result<Rows, DbError> {
+    var columns = Vector<String>.create();
+    for (c in 0..result.columnCount()) {
+        columns.push(String.from(result.columnName(c)).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    }
+    var values = Vector<Vector<Value>>.create();
+    for (r in 0..result.rowCount()) {
+        var row = Vector<Value>.create();
+        for (c in 0..result.columnCount()) {
+            var value = Value.Null;
+            if (!result.isNull(r, c)) {
+                let kind = result.columnType(c);
+                if (isMySqlInteger(kind) && !(kind == mysql.TYPE_LONGLONG && result.isUnsigned(c))) {
+                    value = Value.Integer(result.int64(r, c) ?? 0);
+                } else if (kind == mysql.TYPE_LONGLONG) {
+                    // An unsigned BIGINT: as an integer when it fits, else as its text.
+                    match (result.int64(r, c)) {
+                        Some(n) => { value = Value.Integer(n); }
+                        null => { value = mysqlText(result, r, c)?; }
+                    }
+                } else if (kind == mysql.TYPE_FLOAT || kind == mysql.TYPE_DOUBLE) {
+                    value = Value.Real(result.float64(r, c) ?? 0.0);
+                } else if (result.isBinary(c) && isMySqlBytes(kind)) {
+                    var bytes = Vector<u8>.create();
+                    bytes.extend(result.bytes(r, c) ?? []).mapErr(allocFailed)?;
+                    value = Value.Blob(bytes);
+                } else if (kind == mysql.TYPE_BIT) {
+                    value = Value.Integer(result.int64(r, c) ?? 0);
+                } else {
+                    value = mysqlText(result, r, c)?;
+                }
+            }
+            row.push(value).mapErr(allocFailed)?;
+        }
+        values.push(row).mapErr(allocFailed)?;
+    }
+    return Ok(Rows { names: columns, values: values });
+}
+
+/// Whether a MySQL column type holds text or bytes, which a binary collation makes bytes. Numbers, dates and the
+/// results of aggregates are binary too, and stay text.
+fn isMySqlBytes(kind: u8) -> bool =>
+    kind == mysql.TYPE_VARCHAR || kind == mysql.TYPE_VAR_STRING || kind == mysql.TYPE_STRING ||
+        kind == mysql.TYPE_TINY_BLOB || kind == mysql.TYPE_MEDIUM_BLOB || kind == mysql.TYPE_LONG_BLOB ||
+        kind == mysql.TYPE_BLOB || kind == mysql.TYPE_GEOMETRY;
+
+/// Whether a MySQL column type is an integer's: TINYINT to BIGINT, and YEAR.
+fn isMySqlInteger(kind: u8) -> bool =>
+    kind == mysql.TYPE_TINY || kind == mysql.TYPE_SHORT || kind == mysql.TYPE_LONG || kind == mysql.TYPE_INT24 ||
+        kind == mysql.TYPE_LONGLONG || kind == mysql.TYPE_YEAR;
+
+/// The text of the value at `row`, column `c`.
+fn mysqlText(result: borrow mysql.MySqlRows, row: usize, c: usize) -> Result<Value, DbError> {
+    var text = String.create();
+    let _ = result.appendText(row, c, mut text).mapErr(allocFailed)?;
+    return Ok(Value.Text(text));
+}
+
+fn mysqlFailure(e: borrow mysql.MySqlError, driver: Driver, connection: StringView, sql: StringView) -> DbError {
+    var error = failure(mysql.MySqlErrors.describe(e), connection, driver, sql);
+    match (e) {
+        mysql.MySqlError.Server(server) => {
+            if (server.isDuplicateKey()) {
+                error.kind = DbErrorKind.UniqueViolation;
+            }
+        }
+        _ => {}
+    }
+    return error;
+}
+
 /// Opens the application's database connections by name, from the `database` section of the configuration.
 /// Laravel for Rust's `DatabaseManager`.
 public struct DatabaseManager {
@@ -667,11 +821,17 @@ public struct DatabaseManager {
             await this.openSqlite(name, config)?
         } else if (url.startsWith("postgres://") || url.startsWith("postgresql://")) {
             await openPostgres(name, config)?
+        } else if (url.startsWith("mysql://")) {
+            await openMySql(name, config, Driver.MySql)?
+        } else if (url.startsWith("mariadb://")) {
+            await openMySql(name, config, Driver.MariaDb)?
         } else {
             var reason = String.create();
             let _ = reason.append("database connection `");
             let _ = reason.append(name);
-            let _ = reason.append("` has a URL whose scheme isn't `sqlite:`, `postgres:` or `postgresql:`");
+            let _ = reason.append(
+                "` has a URL whose scheme isn't `sqlite:`, `postgres:`, `postgresql:`, `mysql:` or `mariadb:`",
+            );
             return Err(DbError.create(reason.view()));
         };
         connection.frozenAt = this.frozenAt;
@@ -726,6 +886,7 @@ public struct DatabaseManager {
             transactions: 0,
             frozenAt: null,
             hasher: Hasher.create(12),
+            insertedId: null,
             factories: FactoryState.create(),
             seeding: null,
         };
@@ -753,11 +914,39 @@ async fn openPostgres(name: StringView, config: borrow ConnectionConfig) -> Resu
         transactions: 0,
         frozenAt: null,
         hasher: Hasher.create(12),
+        insertedId: null,
         factories: FactoryState.create(),
         seeding: null,
     };
     // As Laravel for Rust does: a column without a time zone holds UTC, whatever zone the server is in.
     await connection.unprepared("SET TIME ZONE 'UTC'")?;
+    return Ok(connection);
+}
+
+/// Opens a MySQL or MariaDB connection, which `driver` names by the URL's scheme. As Laravel for Rust does, the
+/// session's time zone is UTC, so a DATETIME holds UTC whatever zone the server is in.
+async fn openMySql(name: StringView, config: borrow ConnectionConfig, driver: Driver) -> Result<Connection, DbError> {
+    let settings = match (mysql.MySqlConfig.parse(config.url.view())) {
+        Ok(s) => s,
+        Err(e) => { return Err(failure(mysql.MySqlErrors.describe(borrow e), name, driver, "")); },
+    };
+    let c = match (await mysql.MySqlConnection.connect(borrow settings)) {
+        Ok(c) => c,
+        Err(e) => { return Err(failure(mysql.MySqlErrors.describe(borrow e), name, driver, "")); },
+    };
+    var connection = Connection {
+        connectionName: String.from(name).mapErr(allocFailed)?,
+        kind: driver,
+        precision: config.timePrecision,
+        link: Link.MySql(c),
+        transactions: 0,
+        frozenAt: null,
+        hasher: Hasher.create(12),
+        insertedId: null,
+        factories: FactoryState.create(),
+        seeding: null,
+    };
+    await connection.unprepared("SET time_zone = '+00:00'")?;
     return Ok(connection);
 }
 

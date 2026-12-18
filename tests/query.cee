@@ -262,6 +262,67 @@ fn offsetsPagesAndLocksFollowEachDialect() -> Result<void, TestFailure> {
     );
 }
 
+fn onMySql(query: Builder, expected: StringView) -> Result<void, TestFailure> {
+    let sql = compiled(borrow query, Driver.MySql)?;
+    return Check.equalText(expected, sql.view());
+}
+
+fn onMariaDb(query: Builder, expected: StringView) -> Result<void, TestFailure> {
+    let sql = compiled(borrow query, Driver.MariaDb)?;
+    return Check.equalText(expected, sql.view());
+}
+
+@test
+fn offsetsAndLocksFollowMySqlAndMariaDb() -> Result<void, TestFailure> {
+    onMySql(usersTable().offset(5), "select * from `users` limit 18446744073709551615 offset 5")?;
+    onMySql(usersTable().filter(isA()).lockForUpdate(), "select * from `users` where `a` = ? for update|1")?;
+    onMySql(usersTable().filter(isA()).sharedLock(), "select * from `users` where `a` = ? lock in share mode|1")?;
+    onMySql(usersTable().filter(isA()).skipLocked(), "select * from `users` where `a` = ? for update skip locked|1")?;
+    onMySql(
+        usersTable().filter(isA()).sharedLock().skipLocked(),
+        "select * from `users` where `a` = ? for share skip locked|1",
+    )?;
+    onMySql(usersTable().filter(isA()).sharedLock().noWait(), "select * from `users` where `a` = ? for share nowait|1")?;
+    return onMariaDb(
+        usersTable().filter(isA()).sharedLock().skipLocked(),
+        "select * from `users` where `a` = ? lock in share mode skip locked|1",
+    );
+}
+
+@test
+fn unionsLikesAndDatesFollowMySql() -> Result<void, TestFailure> {
+    onMySql(
+        named(1).unionAll(DB.table("admins").select(["name"][..]).limit(3)).orderBy("name").limit(5),
+        "(select `name` from `users` where `id` = ?) union all (select `name` from `admins` limit 3) order by `name` asc limit 5|1",
+    )?;
+    return onMySql(
+        usersTable().filter(
+            col("name").like("%tay%").and(col("created_at").date().eq("2024-02-29")).and(col("created_at").day().eq(5)),
+        ),
+        "select * from `users` where `name` like ? and date(`created_at`) = ? and day(`created_at`) = ?|'%tay%'|'2024-02-29'|5",
+    );
+}
+
+@test
+fn jsonPathsLikesAndNullSafeComparisonsFollowMySql() -> Result<void, TestFailure> {
+    onMySql(
+        usersTable().filter(col("options->theme").eq("dark").and(col("options->tags[0]").isNull())),
+        "select * from `users` where case when json_type(json_extract(`options`, '$.\"theme\"')) <> json_type('null') then json_unquote(json_extract(`options`, '$.\"theme\"')) end = ? and case when json_type(json_extract(`options`, '$.\"tags\"[0]')) <> json_type('null') then json_unquote(json_extract(`options`, '$.\"tags\"[0]')) end is null|'dark'",
+    )?;
+    onMySql(
+        usersTable().filter(
+            col("name").startsWith("100%").or(col("preferences->theme").endsWith("_dark"))
+                .or(col("team_id").isDistinctFrom(10)).or(col("team_id").isDistinctFrom(20).negate())
+                .or(col("team_id").isDistinctFrom(Value.Null).negate()),
+        ),
+        "select * from `users` where `name` like ? or case when json_type(json_extract(`preferences`, '$.\"theme\"')) <> json_type('null') then json_unquote(json_extract(`preferences`, '$.\"theme\"')) end collate utf8mb4_unicode_ci like ? or not (`team_id` <=> ?) or `team_id` <=> ? or `team_id` is null|'100\\%%'|'%\\_dark'|10|20",
+    )?;
+    return onMySql(
+        DB.table("we`ird").select(["a`b as c`d"][..]),
+        "select `a``b` as `c``d` from `we``ird`",
+    );
+}
+
 fn named(id: i64) -> Builder => usersTable().select(["name"][..]).filter(col("id").eq(id));
 
 @test
@@ -343,19 +404,35 @@ fn scopesApplyWhenAsked() -> Result<void, TestFailure> {
 
 async fn createTables(db: borrow mut Connection) -> Result<void, DbError> {
     let none = Vector<Value>.create();
-    let postgres = db.driver() == Driver.Postgres;
-    let id = if (postgres) "bigserial primary key" else "integer primary key autoincrement";
-    let json = if (postgres) "jsonb" else "text";
+    let driver = db.driver();
+    let postgres = driver == Driver.Postgres;
+    let mysql = driver.isMySqlFamily();
+    // MySQL can't open a temporary table twice in one query, as the self-joins do, so its tables are ordinary ones
+    // that this drops first and `dropTables` drops after.
+    if (mysql) {
+        await dropTables(db)?;
+    }
+    let temporary = if (mysql) "" else "temporary ";
+    let id = if (postgres) "bigserial primary key" else if (mysql) "bigint auto_increment primary key" else "integer primary key autoincrement";
+    let json = if (postgres) "jsonb" else if (mysql) "json" else "text";
     let users = String.format(
-        $"create temporary table qb_users (id {id}, name varchar(255) not null, email varchar(255) not null unique, votes bigint not null default 0, active boolean not null default true, options {json})",
+        $"create {temporary}table qb_users (id {id}, name varchar(255) not null, email varchar(255) not null unique, votes bigint not null default 0, active boolean not null default true, options {json})",
     ).mapErr(allocFailed)?;
     await db.statement(users.view(), none.view())?;
-    let names = "create temporary table qb_names (name varchar(255) not null, votes bigint not null)";
-    await db.statement(names, none.view())?;
+    let names = String.format($"create {temporary}table qb_names (name varchar(255) not null, votes bigint not null)")
+        .mapErr(allocFailed)?;
+    await db.statement(names.view(), none.view())?;
     let orders = String.format(
-        $"create temporary table qb_orders (id {id}, status varchar(255) not null, total integer not null)",
+        $"create {temporary}table qb_orders (id {id}, status varchar(255) not null, total integer not null)",
     ).mapErr(allocFailed)?;
     await db.statement(orders.view(), none.view())?;
+    return Ok();
+}
+
+/// Drops the tables that `createTables` made on MySQL or MariaDB.
+async fn dropTables(db: borrow mut Connection) -> Result<void, DbError> {
+    let none = Vector<Value>.create();
+    let _ = await db.statement("drop table if exists qb_users, qb_names, qb_orders", none.view())?;
     return Ok();
 }
 
@@ -591,7 +668,7 @@ async fn aggregates(db: borrow mut Connection) -> Result<void, DbError> {
     let commonest = DB.table("qb_orders as peers").addSelect(col("*").count())
         .filter(col("peers.status").eq(col("qb_orders.status")));
     await expectPluck(db, DB.table("qb_orders").orderBy(commonest.asc()).orderBy(col("id").desc()), "id", "3,4,2,1")?;
-    if (db.driver() == Driver.Postgres) {
+    if (db.driver() != Driver.Sqlite) {
         sameCount("locked count", 4, await DB.table("qb_orders").lockForUpdate().count(db)?)?;
     }
     return Ok();
@@ -635,6 +712,9 @@ async fn runsOn(url: StringView) -> Result<void, DbError> {
     await textAndJson(mut db)?;
     await aggregates(mut db)?;
     await invalidWrites(mut db)?;
+    if (db.driver().isMySqlFamily()) {
+        await dropTables(mut db)?;
+    }
     return await db.close();
 }
 
@@ -653,3 +733,42 @@ fn queriesRunOnPostgres() -> Result<void, TestFailure> {
     };
     return Async.run(runsOn(url.view())).mapErr(dbFailed);
 }
+
+/// The server's version, as `select version()` gives it.
+async fn serverVersion(url: StringView) -> Result<String, DbError> {
+    var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+    config.addConnection("probe", ConnectionConfig.create(url).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    let manager = DatabaseManager.create(borrow config, ".").mapErr(allocFailed)?;
+    var db = await manager.connection("probe")?;
+    let none = Vector<Value>.create();
+    let version = await db.scalar("select version()", none.view())?;
+    await db.close()?;
+    let text = match (version) {
+        Some(v) => String.from(v.textView() ?? "").mapErr(allocFailed)?,
+        null => String.create(),
+    };
+    return Ok(text);
+}
+
+/// LARAVEL_TEST_MYSQL_URL, with the `mariadb` scheme when the server is MariaDB, so that each test runs the dialect
+/// of the server it has; null when the variable isn't set. Laravel for Rust's `mysql_or_mariadb_url`.
+fn mysqlTestUrl() -> Result<String?, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let given = env.text("LARAVEL_TEST_MYSQL_URL") ?? {
+        Console.writeLine("skipped: LARAVEL_TEST_MYSQL_URL is not set");
+        return Ok(null);
+    };
+    if (!given.startsWith("mysql://")) {
+        return Ok(Some(String.from(given).mapErr(noMemory)?));
+    }
+    let version = Async.run(serverVersion(given)).mapErr(dbFailed)?;
+    if (!version.view().contains("MariaDB")) {
+        return Ok(Some(String.from(given).mapErr(noMemory)?));
+    }
+    let rest = given[8..];
+    return Ok(Some(String.format($"mariadb://{rest}").mapErr(noMemory)?));
+}
+
+/// The queries above on MySQL or MariaDB. tests/migrations.cee's `mysqlRunsTheSameMigrations` runs them, because
+/// `migrate:fresh` there drops every table of the database, these ones too.
+fn queriesRunOnMySql(url: StringView) -> Result<void, TestFailure> => Async.run(runsOn(url)).mapErr(dbFailed);
