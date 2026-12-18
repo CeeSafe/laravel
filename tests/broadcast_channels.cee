@@ -1,0 +1,509 @@
+// Channel authorization, against Laravel for Rust's tests/broadcast_channels.rs. A callback is a struct that
+// implements `PrivateChannel` or `PresenceChannel` in place of a closure with extractors.
+import web_core;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+fn grantFailure(text: StringView) -> TestFailure => TestFailure.create(text);
+
+fn grantRoom(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+/// What a test's private callback decides.
+enum Decides {
+    Allow,
+    Deny,
+    /// Allows when the parameter `id` is 19.
+    Nineteen,
+    /// Allows when the parameter `id` is the text `west_73`.
+    West,
+    /// Allows when the parameter `id` is 9.
+    Nine,
+    /// Allows when `account` is 19 and `room` is 73.
+    Room,
+    /// Allows when `id` is 19 and the body's `proof` is `trusted`.
+    Proof,
+    /// Fails with 503.
+    Unavailable,
+    /// Allows when the session's `account` is the parameter `id`.
+    Session,
+}
+
+struct Decision {
+    does: Decides;
+}
+
+impl PrivateChannel for Decision {
+    async fn authorize(
+        borrow this,
+        channel: borrow ChannelParams,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<bool, HandlerError> {
+        match (this.does) {
+            Decides.Allow => { return Ok(true); }
+            Decides.Deny => { return Ok(false); }
+            Decides.Nineteen => { return Ok(channel.number("id") == Some(19u64)); }
+            Decides.West => { return Ok(channel.get("id") == Some("west_73")); }
+            Decides.Nine => { return Ok(channel.number("id") == Some(9u64)); }
+            Decides.Room => { return Ok(channel.number("account") == Some(19u64) && channel.number("room") == Some(73u64)); }
+            Decides.Proof => {
+                let input = await RequestInput.load(request, exchange)?;
+                return Ok(channel.number("id") == Some(19u64) && input.text("proof") == Some("trusted"));
+            }
+            Decides.Unavailable => { return Err(statusError(503)); }
+            Decides.Session => {
+                let session = Session.current() ?? { return Ok(false); };
+                let account = session.get<u64>("account") ?? { return Ok(false); };
+                return Ok(channel.number("id") == Some(account));
+            }
+        }
+    }
+}
+
+/// What a test's presence callback decides.
+enum Joins {
+    /// `trusted`, `{"name": "Taylor"}`.
+    Trusted,
+    Nobody,
+    /// `admin`, `{}`.
+    Admin,
+    /// `trusted` when the parameter `id` is 19.
+    Nineteen,
+    /// Fails with 503.
+    Unavailable,
+}
+
+struct Membership {
+    does: Joins;
+}
+
+impl PresenceChannel for Membership {
+    async fn join(
+        borrow this,
+        channel: borrow ChannelParams,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<PresenceMember?, HandlerError> {
+        match (this.does) {
+            Joins.Trusted => { return Ok(Some(trusted()?)); }
+            Joins.Nobody => { return Ok(null); }
+            Joins.Admin => {
+                let info = JsonValue.object();
+                return Ok(Some(PresenceMember.create("admin", info).mapErr((e) => HandlerError.Internal)?));
+            }
+            Joins.Nineteen => {
+                if (channel.number("id") != Some(19u64)) {
+                    return Ok(null);
+                }
+                return Ok(Some(trusted()?));
+            }
+            Joins.Unavailable => { return Err(statusError(503)); }
+        }
+    }
+}
+
+fn trusted() -> Result<PresenceMember, HandlerError> {
+    let info = Json.parse("{\"name\": \"Taylor\"}".bytes()).mapErr((e) => HandlerError.Internal)?;
+    return PresenceMember.create("trusted", info).mapErr((e) => HandlerError.Internal);
+}
+
+/// Laravel for Rust's `configure()`: sessions in memory, `reverb` (key and secret) as the default connection and
+/// `secondary` (other-key and other-secret) beside it.
+fn grantingApp(
+    env: Env,
+    routes: borrow @effects(alloc) fn(borrow mut Routing),
+) -> Result<Application, TestFailure> {
+    var configured = env;
+    let set = configured.set("APP_KEY", SEVENS).isOk() && configured.set("SESSION_DRIVER", "memory").isOk();
+    Check.isTrue(set, "the environment")?;
+    return Application.configure()
+        .withEnv(configured)
+        .withConfig((config) => {
+            if (config.broadcasting.default.view() == "discard") {
+                config.broadcasting.default = String.from("reverb").ok() ?? { return; };
+            }
+            let reverb = ReverbConnectionConfig.create("app", "key", "secret").ok() ?? { return; };
+            let _ = config.broadcasting.addConnection("reverb", BroadcastConnectionKind.Reverb(reverb));
+            let other = ReverbConnectionConfig.create("other-app", "other-key", "other-secret").ok() ?? { return; };
+            let _ = config.broadcasting.addConnection("secondary", BroadcastConnectionKind.Reverb(other));
+        })
+        .withRouting(routes)
+        .create()
+        .mapErr((e) => grantFailure("the application could not be created"));
+}
+
+/// The signature Reverb expects: `{key}:{HMAC-SHA256 of message under secret}`.
+fn signatureOf(key: StringView, secret: StringView, message: StringView) -> Result<String, TestFailure> {
+    let mac = signedWith(secret.bytes(), message.bytes()).mapErr(grantRoom)?;
+    let m = mac.view();
+    return String.format($"{key}:{m}").mapErr(grantRoom);
+}
+
+/// POSTs `body`, JSON, to the API route `/api/broadcasting/auth`.
+async fn authorizing(app: borrow Application, body: StringView) -> Result<TestResponse, TestFailure> =>
+    await app.callWith("POST", "/api/broadcasting/auth", "content-type: application/json", body.bytes());
+
+/// The answer is the grant `{"auth": "{key}:{signature of message}"}`.
+fn granted(response: borrow TestResponse, key: StringView, secret: StringView, message: StringView) -> Result<void, TestFailure> {
+    response.assertOk()?;
+    let auth = signatureOf(key, secret, message)?;
+    var w = JsonWriter.compact();
+    let written = w.beginObject().isOk() && w.key("auth").isOk() && w.string(auth.view()).isOk() && w.endObject().isOk();
+    Check.isTrue(written, "the expected grant")?;
+    let bytes = w.finish().mapErr((e) => grantFailure("the expected grant"))?;
+    let expected = Json.parse(bytes.view()).mapErr((e) => grantFailure("not JSON"))?;
+    return response.assertExactJson(expected);
+}
+
+fn privateRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    var channels = ChannelRoutes.create();
+    channels.privateChannel("allowed", Decision { does: Decides.Allow })?;
+    channels.privateChannel("denied.{id}", Decision { does: Decides.Deny })?;
+    channels.privateChannel("denied.19", Decision { does: Decides.Allow })?;
+    channels.privateChannel("single.{id}", Decision { does: Decides.Nineteen })?;
+    channels.privateChannel("named.{id}", Decision { does: Decides.Nineteen })?;
+    channels.privateChannel("multiple.{id}", Decision { does: Decides.Proof })?;
+    channels.privateChannel("named.invalid", Decision { does: Decides.Allow })?;
+    channels.privateChannel("accounts.{account}.rooms.{room}", Decision { does: Decides.Room })?;
+    return route.post("/broadcasting/auth", channels);
+}
+
+/// Private callbacks decide with the channel's parameters and the request's input; a denial is a 403.
+@test
+async fn privateDecisionsUseParametersAndInput() -> Result<void, TestFailure> {
+    let app = grantingApp(Env.create(), (routing) => { routing.api(privateRoutes); })?;
+    let allowed = ["allowed", "single.19", "named.19", "multiple.19", "accounts.19.rooms.73"];
+    for (i in 0..allowed.length) {
+        let channel = allowed[i];
+        let body = String.format(
+            $"\{\"socket_id\": \"3.97\", \"channel_name\": \"private-{channel}\", \"proof\": \"trusted\", \"connection\": \"secondary\"\}",
+        ).mapErr(grantRoom)?;
+        let message = String.format($"3.97:private-{channel}").mapErr(grantRoom)?;
+        let response = await authorizing(app, body.view())?;
+        granted(response, "key", "secret", message.view())?;
+        Check.equalText("no-store, private", response.header("cache-control") ?? "")?;
+    }
+    let denied = [
+        "denied.19",
+        "single.20",
+        "named.20",
+        "multiple.20",
+        "single.invalid",
+        "named.invalid",
+        "multiple.invalid",
+        "accounts.73.rooms.19",
+        "accounts.20.rooms.73",
+    ];
+    for (i in 0..denied.length) {
+        let channel = denied[i];
+        let body = String.format(
+            $"\{\"socket_id\": \"3.97\", \"channel_name\": \"private-{channel}\", \"proof\": \"trusted\"\}",
+        ).mapErr(grantRoom)?;
+        (await authorizing(app, body.view()))?.assertStatus(403)?;
+    }
+    return Ok();
+}
+
+fn presenceRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    var channels = ChannelRoutes.create();
+    channels.presenceChannel("allowed", Membership { does: Joins.Trusted })?;
+    channels.presenceChannel("denied.{id}", Membership { does: Joins.Nobody })?;
+    channels.presenceChannel("denied.19", Membership { does: Joins.Admin })?;
+    channels.presenceChannel("single.{id}", Membership { does: Joins.Nineteen })?;
+    return route.post("/broadcasting/auth", channels);
+}
+
+/// Presence grants carry the member as `channel_data`, signed with it; the submitted `user_id` is ignored.
+@test
+async fn presenceDecisionsSignMembers() -> Result<void, TestFailure> {
+    let app = grantingApp(Env.create(), (routing) => { routing.api(presenceRoutes); })?;
+    let allowed = ["allowed", "single.19"];
+    for (i in 0..allowed.length) {
+        let channel = allowed[i];
+        let body = String.format(
+            $"\{\"socket_id\": \"3.97\", \"channel_name\": \"presence-{channel}\", \"user_id\": \"forged\"\}",
+        ).mapErr(grantRoom)?;
+        let response = await authorizing(app, body.view())?;
+        response.assertOk()?;
+        let answer = response.json()?;
+        let data = (answer.get("channel_data") ?? { return Check.fail("channel_data"); }).asStr() ?? "";
+        Check.equalText("{\"user_id\":\"trusted\",\"user_info\":{\"name\":\"Taylor\"}}", data)?;
+        let message = String.format($"3.97:presence-{channel}:{data}").mapErr(grantRoom)?;
+        let auth = signatureOf("key", "secret", message.view())?;
+        Check.equalText(auth.view(), (answer.get("auth") ?? { return Check.fail("auth"); }).asStr() ?? "")?;
+    }
+    let denied = ["denied.19", "single.20", "single.invalid"];
+    for (i in 0..denied.length) {
+        let channel = denied[i];
+        let body = String.format($"\{\"socket_id\": \"3.97\", \"channel_name\": \"presence-{channel}\"\}")
+            .mapErr(grantRoom)?;
+        (await authorizing(app, body.view()))?.assertStatus(403)?;
+    }
+    return Ok();
+}
+
+fn allowingRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    var channels = ChannelRoutes.create();
+    channels.privateChannel("orders.{order}", Decision { does: Decides.Allow })?;
+    channels.presenceChannel("rooms.{room}", Membership { does: Joins.Trusted })?;
+    return route.post("/broadcasting/auth", channels);
+}
+
+/// The log and discard connections have no credentials, so nothing is granted.
+@test
+async fn logAndDiscardConnectionsGrantNothing() -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("BROADCAST_CONNECTION", "log").isOk(), "the environment")?;
+    let logging = grantingApp(env, (routing) => { routing.api(allowingRoutes); })?;
+    Check.equalText("log", logging.app.state().settings.broadcasting.default.view())?;
+    (await authorizing(logging, "{\"socket_id\": \"13.27\", \"channel_name\": \"private-orders.42\"}"))?.assertStatus(403)?;
+    (await authorizing(logging, "{\"socket_id\": \"13.27\", \"channel_name\": \"presence-rooms.9\"}"))?.assertStatus(403)?;
+    // The test's configuration makes `discard` `reverb`, so this application has the defaults.
+    var bare = Env.create();
+    Check.isTrue(bare.set("APP_KEY", SEVENS).isOk() && bare.set("SESSION_DRIVER", "memory").isOk(), "the environment")?;
+    let discarding = Application.configure()
+        .withEnv(bare)
+        .withRouting((routing) => { routing.api(allowingRoutes); })
+        .create()
+        .mapErr((e) => grantFailure("the application could not be created"))?;
+    Check.equalText("discard", discarding.app.state().settings.broadcasting.default.view())?;
+    (await authorizing(discarding, "{\"socket_id\": \"13.27\", \"channel_name\": \"private-orders.42\"}"))?.assertStatus(403)?;
+    return (await authorizing(discarding, "{\"socket_id\": \"13.27\", \"channel_name\": \"presence-rooms.9\"}"))?.assertStatus(403);
+}
+
+fn matchingRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    var channels = ChannelRoutes.create();
+    channels.privateChannel("orders.{id}", Decision { does: Decides.West })?;
+    channels.presenceChannel("rooms.{id}", Membership { does: Joins.Trusted })?;
+    channels.privateChannel("private-vault.{id}", Decision { does: Decides.Nine })?;
+    return route.post("/broadcasting/auth", channels);
+}
+
+fn channelBody(channel: StringView) -> Result<String, TestFailure> =>
+    String.format($"\{\"socket_id\": \"3.97\", \"channel_name\": \"{channel}\"\}").mapErr(grantRoom);
+
+/// A pattern matches the whole name, of its own kind, and only one prefix is taken off.
+@test
+async fn matchingIsWholeAndKindSpecific() -> Result<void, TestFailure> {
+    let app = grantingApp(Env.create(), (routing) => { routing.api(matchingRoutes); })?;
+    let allowed = ["private-orders.west_73", "private-private-vault.9", "presence-rooms.4"];
+    for (i in 0..allowed.length) {
+        (await authorizing(app, channelBody(allowed[i])?.view()))?.assertOk()?;
+    }
+    let forbidden = [
+        "orders.west_73",
+        "private-orders.west_73.extra",
+        "private-orders",
+        "private-notorders.west_73",
+        "private-ordersX.west_73",
+        "private-unknown.west_73",
+        "presence-orders.west_73",
+        "private-rooms.4",
+        "private-vault.9",
+        "private-private-orders.west_73",
+        "private-encrypted-orders.1",
+    ];
+    for (i in 0..forbidden.length) {
+        (await authorizing(app, channelBody(forbidden[i])?.view()))?.assertStatus(403)?;
+    }
+    return Ok();
+}
+
+fn firstMatchRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    var channels = ChannelRoutes.create();
+    channels.privateChannel("orders.{id}", Decision { does: Decides.Deny })?;
+    channels.privateChannel("orders.73", Decision { does: Decides.Allow })?;
+    channels.presenceChannel("rooms.{id}", Membership { does: Joins.Nobody })?;
+    channels.presenceChannel("rooms.73", Membership { does: Joins.Admin })?;
+    channels.privateChannel("errors.{id}", Decision { does: Decides.Unavailable })?;
+    channels.privateChannel("errors.73", Decision { does: Decides.Allow })?;
+    channels.presenceChannel("failures.{id}", Membership { does: Joins.Unavailable })?;
+    channels.presenceChannel("failures.73", Membership { does: Joins.Admin })?;
+    return route.post("/broadcasting/auth", channels);
+}
+
+/// The first matching pattern decides: neither a denial nor an error falls through to a later pattern.
+@test
+async fn denialsAndErrorsNeverFallThrough() -> Result<void, TestFailure> {
+    let app = grantingApp(Env.create(), (routing) => { routing.api(firstMatchRoutes); })?;
+    (await authorizing(app, channelBody("private-orders.73")?.view()))?.assertStatus(403)?;
+    (await authorizing(app, channelBody("presence-rooms.73")?.view()))?.assertStatus(403)?;
+    (await authorizing(app, channelBody("private-errors.73")?.view()))?.assertStatus(503)?;
+    return (await authorizing(app, channelBody("presence-failures.73")?.view()))?.assertStatus(503);
+}
+
+fn ordersRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    var channels = ChannelRoutes.create();
+    channels.privateChannel("orders.{id}", Decision { does: Decides.Allow })?;
+    return route.post("/broadcasting/auth", channels);
+}
+
+/// A missing or malformed socket or channel name is a bad request.
+@test
+async fn malformedInputsAreBadRequests() -> Result<void, TestFailure> {
+    let app = grantingApp(Env.create(), (routing) => { routing.api(ordersRoutes); })?;
+    var long = String.from("{\"socket_id\": \"3.97\", \"channel_name\": \"private-").mapErr(grantRoom)?;
+    for (i in 0..193) {
+        long.append("a").mapErr(grantRoom)?;
+    }
+    long.append("\"}").mapErr(grantRoom)?;
+    let bodies = [
+        "{}",
+        "{\"socket_id\": \"3.97\"}",
+        "{\"channel_name\": \"private-orders.73\"}",
+        "{\"socket_id\": 397, \"channel_name\": \"private-orders.73\"}",
+        "{\"socket_id\": [3, 97], \"channel_name\": \"private-orders.73\"}",
+        "{\"socket_id\": \"3.97\", \"channel_name\": 73}",
+        "{\"socket_id\": \"3.97\", \"channel_name\": null}",
+        "{\"socket_id\": \"3.97\", \"channel_name\": \"private-bad/name\"}",
+        "{\"socket_id\": \"3.97\", \"channel_name\": \"private-\"}",
+        long.view(),
+    ];
+    for (i in 0..bodies.length) {
+        let response = await authorizing(app, bodies[i])?;
+        Check.equalU64(400, response.status() as u64)?;
+    }
+    let sockets = ["", "1", ".2", "1.", "1.2.3", "one.2", "-1.2", "1.\\n2"];
+    for (i in 0..sockets.length) {
+        let socket = sockets[i];
+        let body = String.format($"\{\"socket_id\": \"{socket}\", \"channel_name\": \"private-orders.73\"\}")
+            .mapErr(grantRoom)?;
+        (await authorizing(app, body.view()))?.assertStatus(400)?;
+    }
+    return Ok();
+}
+
+fn secondaryRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    var channels = ChannelRoutes.create();
+    channels.via("secondary")?;
+    channels.privateChannel("orders.{id}", Decision { does: Decides.Allow })?;
+    return route.post("/broadcasting/auth", channels);
+}
+
+/// `via` signs with that connection's credentials, whatever connection the input names.
+@test
+async fn viaCredentialsCannotBeOverridden() -> Result<void, TestFailure> {
+    let app = grantingApp(Env.create(), (routing) => { routing.api(secondaryRoutes); })?;
+    let connections = ["reverb", "secondary", "unconfigured"];
+    for (i in 0..connections.length) {
+        let connection = connections[i];
+        let body = String.format(
+            $"\{\"socket_id\": \"91.4\", \"channel_name\": \"private-orders.73\", \"connection\": \"{connection}\"\}",
+        ).mapErr(grantRoom)?;
+        let response = await authorizing(app, body.view())?;
+        granted(response, "other-key", "other-secret", "91.4:private-orders.73")?;
+    }
+    return Ok();
+}
+
+/// An invalid or duplicate pattern can't be registered.
+@test
+fn patternsAreValidated() -> Result<void, TestFailure> {
+    var channels = ChannelRoutes.create();
+    let invalid = ["", "orders..1", "orders.{}", "orders.{id-x}", "orders.{id}.{id}", "bad/name", "orders.{id"];
+    for (i in 0..invalid.length) {
+        match (channels.privateChannel(invalid[i], Decision { does: Decides.Allow })) {
+            Err(RouteError.BadPattern) => {}
+            _ => { return Check.fail(invalid[i]); }
+        }
+    }
+    Check.isTrue(channels.privateChannel("orders.{id}", Decision { does: Decides.Allow }).isOk(), "a pattern")?;
+    Check.isTrue(channels.presenceChannel("orders.{id}", Membership { does: Joins.Trusted }).isOk(), "another kind")?;
+    match (channels.privateChannel("orders.{id}", Decision { does: Decides.Allow })) {
+        Err(RouteError.Conflict) => {}
+        _ => { return Check.fail("a duplicate pattern"); }
+    }
+    Check.equalU64(2, channels.count() as u64)?;
+    return Check.isTrue(PresenceMember.create("", JsonValue.object()).isErr(), "an empty member ID");
+}
+
+/// A web handler that keeps `account` 19 in the session and answers the CSRF token.
+struct SessionPage {
+    flashes: bool;
+}
+
+impl Handler<AppState> for SessionPage {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let session = Session.current() ?? { return Err(HandlerError.Internal); };
+        if (this.flashes) {
+            session.flash("notice", "saved for navigation");
+            return await Reply.text(exchange, Status.ok(), "flashed");
+        }
+        session.put("account", 19u64);
+        let token = session.token();
+        return await Reply.text(exchange, Status.ok(), token.view());
+    }
+}
+
+/// Answers the flashed `notice`.
+struct NoticePage {}
+
+impl Handler<AppState> for NoticePage {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let session = Session.current() ?? { return Err(HandlerError.Internal); };
+        let notice = session.get<String>("notice") ?? String.create();
+        return await Reply.text(exchange, Status.ok(), notice.view());
+    }
+}
+
+fn sessionChannels(channel: borrow mut ChannelRoutes) -> Result<void, RouteError> =>
+    channel.privateChannel("session.{id}", Decision { does: Decides.Session });
+
+fn sessionPages(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/token", SessionPage { flashes: false })?;
+    route.get("/flash", SessionPage { flashes: true })?;
+    route.get("/notice", NoticePage {})?;
+    return Ok();
+}
+
+/// `routing.channels` serves `POST /broadcasting/auth` in the `web` group: CSRF protection refuses a cross-site
+/// request without the token, the callback reads the session, and the flash survives for the next page. A GET is a
+/// 404 here, where Laravel for Rust answers 405: an unmatched GET goes to `public/` (CEESAFE_GAPS.md, "No fallback
+/// route").
+@test
+async fn theConvenienceRouteKeepsSessionsAndCsrf() -> Result<void, TestFailure> {
+    let app = grantingApp(Env.create(), (routing) => {
+        routing.channels(sessionChannels);
+        routing.web(sessionPages);
+    })?;
+    let page = await app.get("/token")?;
+    page.assertOk()?;
+    let token = String.from(StringView.fromUtf8(page.body()) ?? "").mapErr(grantRoom)?;
+    let cookies = page.cookieHeader()?;
+    let body = "socket_id=91.4&channel_name=private-session.19";
+    let form = "content-type: application/x-www-form-urlencoded";
+    let c = cookies.view();
+    let refused = String.format($"{c}\nsec-fetch-site: cross-site\n{form}").mapErr(grantRoom)?;
+    (await app.callWith("POST", "/broadcasting/auth", refused.view(), body.bytes()))?.assertStatus(403)?;
+    let forged = String.format($"{c}\nsec-fetch-site: cross-site\nx-csrf-token: forged\n{form}").mapErr(grantRoom)?;
+    (await app.callWith("POST", "/broadcasting/auth", forged.view(), body.bytes()))?.assertStatus(403)?;
+
+    let flashed = await app.getWith("/flash", c)?;
+    let afterFlash = flashed.cookieHeader()?;
+    let f = afterFlash.view();
+    let t = token.view();
+    let headers = String.format($"{f}\nsec-fetch-site: cross-site\nx-csrf-token: {t}\n{form}").mapErr(grantRoom)?;
+    let grant = await app.callWith("POST", "/broadcasting/auth", headers.view(), body.bytes())?;
+    granted(grant, "key", "secret", "91.4:private-session.19")?;
+    let afterGrant = grant.cookieHeader()?;
+    let notice = await app.getWith("/notice", afterGrant.view())?;
+    notice.assertOk()?;
+    Check.equalText("saved for navigation", StringView.fromUtf8(notice.body()) ?? "")?;
+    return (await app.get("/broadcasting/auth"))?.assertStatus(404);
+}

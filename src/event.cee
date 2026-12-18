@@ -20,6 +20,11 @@ public struct EventError {
 
     fn outOfMemory() -> EventError => EventError.create("out of memory");
 
+    fn owned(text: Result<String, AllocError>) -> EventError => match (text) {
+        Ok(t) => EventError { text: t, code: 500 },
+        Err(_) => EventError.outOfMemory(),
+    };
+
     /// What went wrong.
     public fn message(borrow this) -> StringView => this.text.view();
 
@@ -100,9 +105,47 @@ struct ListenerEntry {
 /// `event::Dispatcher`, as `with_events` gives it.
 public struct Events {
     list: Vector<ListenerEntry>;
+    broadcasts: Vector<BroadcastRegistration>;
     failed: bool;
 
-    fn create() -> Events => Events { list: Vector<ListenerEntry>.create(), failed: false };
+    fn create() -> Events =>
+        Events {
+            list: Vector<ListenerEntry>.create(),
+            broadcasts: Vector<BroadcastRegistration>.create(),
+            failed: false,
+        };
+
+    /// Broadcasts each event of type `E` when it is dispatched, through a queued delivery job, before its listeners
+    /// run: Laravel for Rust's `#[event(broadcast)]`. `events.broadcast<OrderShipped>()`.
+    public fn broadcast<E: Broadcast + Any + Send + Share>(borrow mut this) {
+        this.registering<E>(false);
+    }
+
+    /// Broadcasts each event of type `E` at once when it is dispatched, without a queued delivery job: Laravel for
+    /// Rust's `#[event(broadcast(immediately))]`, Laravel's `ShouldBroadcastNow`. A publishing failure fails the
+    /// dispatch.
+    public fn broadcastNow<E: Broadcast + Any + Send + Share>(borrow mut this) {
+        this.registering<E>(true);
+    }
+
+    fn registering<E: Broadcast + Any + Send + Share>(borrow mut this, now: bool) {
+        let registration = match (registeredBroadcast<E>(now)) {
+            Ok(r) => r,
+            Err(_) => {
+                this.failed = true;
+                return;
+            },
+        };
+        for (i in 0..this.broadcasts.length) {
+            if (this.broadcasts[i].event == typeId<E>()) {
+                this.broadcasts[i] = registration;
+                return;
+            }
+        }
+        if (this.broadcasts.push(registration).isErr()) {
+            this.failed = true;
+        }
+    }
 
     /// Runs `listener` for each event of its type, after the listeners registered before it.
     /// `events.listen(SendReceipt {})`. Laravel for Rust's `Dispatcher::listen`.
@@ -171,11 +214,14 @@ struct Dispatcher {
     /// The active fakes, the newest last: it decides which events are faked.
     fakes: Mutex<Vector<Arc<Recording>>>;
     nextFake: AtomicU64;
+    /// The broadcast events and the broadcast fakes.
+    broadcasts: Broadcaster;
 
-    fn create(events: Events) -> Result<Dispatcher, AllocError> => Ok(Dispatcher {
+    fn create(events: Events, settings: borrow Config) -> Result<Dispatcher, AllocError> => Ok(Dispatcher {
         listeners: events.list,
         fakes: Mutex<Vector<Arc<Recording>>>.create(Vector<Arc<Recording>>.create())?,
         nextFake: AtomicU64.create(1),
+        broadcasts: Broadcaster.create(events.broadcasts, settings)?,
     });
 
     fn hasListeners<E: Any>(borrow this) -> bool {
@@ -203,6 +249,17 @@ struct Dispatcher {
     }
 
     async fn dispatch<E: Any + Send + Share>(borrow this, app: borrow AppState, event: E) -> Result<void, EventError> {
+        return await this.dispatchWith<E>(app, event, BroadcastOptions.create());
+    }
+
+    /// Dispatches `event`: records it in an event fake that fakes its type, or else broadcasts it, when its type is
+    /// registered for broadcasting, and then runs its listeners. A failed broadcast stops the listeners.
+    async fn dispatchWith<E: Any + Send + Share>(
+        borrow this,
+        app: borrow AppState,
+        event: E,
+        options: BroadcastOptions,
+    ) -> Result<void, EventError> {
         let id = typeId<E>();
         match (this.fakeFor(id)) {
             Some(recording) => {
@@ -217,6 +274,7 @@ struct Dispatcher {
             null => {}
         }
         let payload = EventPayload.of(event).mapErr(eventMemory)?;
+        (await this.broadcasts.dispatch(app, id, borrow payload, borrow options)).mapErr((e) => e.toEvent())?;
         for (i in 0..this.listeners.length) {
             let entry = borrow this.listeners[i];
             if (entry.event == id) {

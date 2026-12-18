@@ -1,0 +1,949 @@
+// Broadcasting, against Laravel for Rust's tests/broadcast.rs. The events are registered with `events.broadcast<E>()`
+// in place of `#[event(broadcast(..))]`, and Reverb is a server each test starts on 127.0.0.1.
+import web_core;
+import web_http;
+import web_transport;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+fn castFailure(text: StringView) -> TestFailure => TestFailure.create(text);
+
+fn castMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn castEvent(e: EventError) -> TestFailure => TestFailure.create(e.message());
+
+fn castError(e: BroadcastError) -> TestFailure => TestFailure.create(e.message());
+
+/// Laravel for Rust's `Shipped`: four channels, one of each kind and one with two parameters, under the name
+/// `order.shipped`, with a payload of two of its fields.
+struct ParcelShipped {
+    orderId: u64;
+    state: String;
+    region: String;
+    roomId: u64;
+}
+
+fn parcelShipped() -> ParcelShipped => ParcelShipped {
+    orderId: 42,
+    state: String.from("shipped").ok() ?? String.create(),
+    region: String.from("west").ok() ?? String.create(),
+    roomId: 9,
+};
+
+impl ToJson for ParcelShipped {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("order_id")?;
+        w.u64(this.orderId)?;
+        w.key("status")?;
+        w.string(this.state.view())?;
+        return w.endObject();
+    }
+}
+
+impl Broadcast for ParcelShipped {
+    fn broadcastOn(borrow this, channels: borrow mut BroadcastChannels) {
+        let order = this.orderId;
+        let region = this.region.view();
+        let room = this.roomId;
+        channels.add(ChannelKind.Private, String.format($"orders.{order}"));
+        channels.add(ChannelKind.Public, String.format($"shipping.{region}"));
+        channels.add(ChannelKind.Private, String.format($"orders.{order}.updates"));
+        channels.add(ChannelKind.Presence, String.format($"rooms.{room}"));
+    }
+
+    fn broadcastAs(borrow this) -> StringView? {
+        return Some("order.shipped");
+    }
+}
+
+/// Laravel for Rust's `Updated`: the public channel `updates`, published at once.
+struct StockUpdated {
+    id: u64;
+}
+
+impl ToJson for StockUpdated {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.u64(this.id)?;
+        return w.endObject();
+    }
+}
+
+impl Broadcast for StockUpdated {
+    fn broadcastOn(borrow this, channels: borrow mut BroadcastChannels) {
+        channels.publicChannel("updates");
+    }
+}
+
+/// Laravel for Rust's `Manual`: the defaults but for its channel.
+struct ManualBroadcast {
+    id: u64;
+}
+
+impl ToJson for ManualBroadcast {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.u64(this.id)?;
+        return w.endObject();
+    }
+}
+
+impl Broadcast for ManualBroadcast {
+    fn broadcastOn(borrow this, channels: borrow mut BroadcastChannels) {
+        let id = this.id;
+        channels.add(ChannelKind.Private, String.format($"manual.{id}"));
+    }
+}
+
+/// Laravel for Rust's `Custom`: every method its own, published at once.
+struct CustomBroadcast {
+    enabled: bool;
+    destinations: bool;
+    invalidPayload: bool;
+}
+
+impl ToJson for CustomBroadcast {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl Broadcast for CustomBroadcast {
+    fn broadcastOn(borrow this, channels: borrow mut BroadcastChannels) {
+        if (this.destinations) {
+            channels.presenceChannel("custom");
+        }
+    }
+
+    fn broadcastAs(borrow this) -> StringView? {
+        return Some("custom.changed");
+    }
+
+    fn broadcastWith(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        if (this.invalidPayload) {
+            w.beginArray()?;
+            w.string("not an object")?;
+            return w.endArray();
+        }
+        w.beginObject()?;
+        w.key("count")?;
+        w.u64(17)?;
+        w.key("nested")?;
+        w.beginObject()?;
+        w.key("ready")?;
+        w.bool(true)?;
+        w.endObject()?;
+        return w.endObject();
+    }
+
+    fn broadcastWhen(borrow this) -> bool {
+        return this.enabled;
+    }
+}
+
+/// An event that isn't registered for broadcasting.
+struct NotRegistered {
+    id: u64;
+}
+
+impl ToJson for NotRegistered {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl Broadcast for NotRegistered {
+    fn broadcastOn(borrow this, channels: borrow mut BroadcastChannels) {
+        channels.publicChannel("unregistered");
+    }
+}
+
+/// Counts the `StockUpdated` events it handles, and fails each when `fails`.
+struct CountsUpdates {
+    calls: Arc<AtomicU64>;
+    fails: bool;
+}
+
+impl EventListener<StockUpdated> for CountsUpdates {
+    async fn handle(borrow this, event: borrow StockUpdated, app: borrow AppState) -> Result<void, EventError> =>
+        tally(borrow this.calls, this.fails);
+}
+
+/// Counts the `CustomBroadcast` events it handles.
+struct CountsCustom {
+    calls: Arc<AtomicU64>;
+}
+
+impl EventListener<CustomBroadcast> for CountsCustom {
+    async fn handle(borrow this, event: borrow CustomBroadcast, app: borrow AppState) -> Result<void, EventError> =>
+        tally(borrow this.calls, false);
+}
+
+/// Counts the `ParcelShipped` events it handles.
+struct CountsShipped {
+    calls: Arc<AtomicU64>;
+}
+
+impl EventListener<ParcelShipped> for CountsShipped {
+    async fn handle(borrow this, event: borrow ParcelShipped, app: borrow AppState) -> Result<void, EventError> =>
+        tally(borrow this.calls, false);
+}
+
+fn tally(calls: borrow Arc<AtomicU64>, fails: bool) -> Result<void, EventError> {
+    calls.get().fetchAdd(1);
+    if (fails) {
+        return Err(EventError.create("listener failed"));
+    }
+    return Ok();
+}
+
+fn counter() -> Result<Arc<AtomicU64>, TestFailure> => Arc<AtomicU64>.create(AtomicU64.create(0)).mapErr(castMemory);
+
+fn registered(events: borrow mut Events) {
+    events.broadcast<ParcelShipped>();
+    events.broadcastNow<StockUpdated>();
+    events.broadcast<ManualBroadcast>();
+    events.broadcastNow<CustomBroadcast>();
+}
+
+/// An application with the broadcast events registered, configured by `adjust`.
+fn broadcastingApp(
+    env: Env,
+    adjust: borrow @effects(alloc) fn(borrow mut Config),
+    listen: borrow @effects(alloc) fn(borrow mut Events),
+) -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withEnv(env)
+        .withConfig(adjust)
+        .withEvents(registered)
+        .withEvents(listen)
+        .withRouting((routing) => { routing.api(broadcastRoutes); })
+        .create()
+        .mapErr((e) => castFailure("the application could not be created"));
+
+fn noListeners(events: borrow mut Events) {}
+
+fn keepConfig(config: borrow mut Config) {}
+
+/// Laravel for Rust's `publishing()`: the `reverb` connection at `primary` and the `secondary` one at `secondary`,
+/// as the default, with queued broadcasts on the `sync` queue connection.
+fn publishingAt(config: borrow mut Config, primary: StringView, secondary: StringView) {
+    config.broadcasting.default = String.from("reverb").ok() ?? { return; };
+    config.broadcasting.queueConnection = String.from("sync").ok();
+    let created = ReverbConnectionConfig.create("app", "key", "secret").ok() ?? { return; };
+    let reverb = created.withEndpoint(primary).ok() ?? { return; };
+    let _ = config.broadcasting.addConnection("reverb", BroadcastConnectionKind.Reverb(reverb));
+    let second = ReverbConnectionConfig.create("other-app", "other-key", "other-secret").ok() ?? { return; };
+    let other = second.withEndpoint(secondary).ok() ?? { return; };
+    let _ = config.broadcasting.addConnection("secondary", BroadcastConnectionKind.Reverb(other));
+}
+
+/// Publishing to ports nothing listens on.
+fn publishing(config: borrow mut Config) {
+    publishingAt(config, "http://127.0.0.1:9", "http://127.0.0.1:9");
+}
+
+fn broadcastRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/broadcast", PublishesEvent {})?;
+    route.post("/one-off", PublishesMessage {})?;
+    return Ok();
+}
+
+/// Laravel for Rust's `publish_from_request`: `StockUpdated` to the others, through `secondary`.
+struct PublishesEvent {}
+
+impl Handler<AppState> for PublishesEvent {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        (await Broadcasting.event(StockUpdated { id: 73 }).toOthers(request).via("secondary").dispatch(ctx.state()))
+            .mapErr((e) => e.httpError())?;
+        return await Reply.text(exchange, Status.ok(), "published");
+    }
+}
+
+/// Laravel for Rust's `publish_one_off_from_request`.
+struct PublishesMessage {}
+
+impl Handler<AppState> for PublishesMessage {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let payload = castJson("{\"percent\": 75}").mapErr((e) => HandlerError.Internal)?;
+        (await Broadcasting.privateChannel("orders.42")
+            .send("order.progress", payload)
+            .toOthers(request)
+            .via("secondary")
+            .dispatch(ctx.state())).mapErr((e) => e.httpError())?;
+        return await Reply.text(exchange, Status.ok(), "published");
+    }
+}
+
+fn castJson(text: StringView) -> Result<JsonValue, TestFailure> =>
+    Json.parse(text.bytes()).mapErr((e) => castFailure("not JSON"));
+
+/// `actual` is the JSON `expected`.
+fn sameJson(expected: StringView, actual: borrow JsonValue) -> Result<void, TestFailure> {
+    let wanted = castJson(expected)?;
+    if (wanted.equals(actual)) {
+        return Ok();
+    }
+    let bytes = actual.toBytes().mapErr((e) => castFailure("out of memory"))?;
+    return Check.equalText(expected, StringView.fromUtf8(bytes.view()) ?? "");
+}
+
+fn castText(value: borrow JsonValue, name: StringView) -> Result<String, TestFailure> => match (value.get(name)) {
+    Some(v) => String.from(v.asStr() ?? "").mapErr(castMemory),
+    null => Ok(String.create()),
+};
+
+fn channelsOf(record: borrow Broadcasted) -> Result<String, TestFailure> {
+    var text = String.create();
+    let channels = record.channels();
+    for (i in 0..channels.length) {
+        if (i > 0) {
+            text.append(", ").mapErr(castMemory)?;
+        }
+        text.append(channels[i].view()).mapErr(castMemory)?;
+    }
+    return Ok(text);
+}
+
+fn ran(result: Result<void, EventError>) -> Result<void, TestFailure> => result.mapErr(castEvent);
+
+fn sentOn(result: Result<void, BroadcastError>) -> Result<void, TestFailure> => result.mapErr(castError);
+
+fn failedWith<E>(result: Result<void, E>) -> Result<void, TestFailure> => match (result) {
+    Ok() => Err(castFailure("the broadcast should fail")),
+    Err(_) => Ok(),
+};
+
+/// One-off messages keep their payloads and wire names, are recorded under their names, and run no listener.
+@test
+async fn oneOffChannelsKeepPayloadsAndWireNames() -> Result<void, TestFailure> {
+    let calls = counter()?;
+    let app = broadcastingApp(Env.create(), keepConfig, (events) => {
+        events.listen<StockUpdated, CountsUpdates>(CountsUpdates { calls: calls.clone(), fails: false });
+    })?;
+    let state = app.app.state();
+    let broadcasts = app.fakeBroadcasts().mapErr(castMemory)?;
+    let payload = "{\"id\": 73, \"nested\": {\"ready\": true}, \"items\": [1, null, \"two\"]}";
+    {
+        let events = app.fakeEvents().mapErr(castMemory)?;
+        sentOn(await Broadcasting.publicChannel("updates").send("StockUpdated", castJson(payload)?).dispatch(state))?;
+        sentOn(await Broadcasting.privateChannel("orders.42")
+            .send("order.shipped", castJson("{\"status\": \"sent\"}")?)
+            .dispatch(state))?;
+        sentOn(await Broadcasting.presenceChannel("rooms.9")
+            .sendNow(".room.changed", castJson("{\"members\": 2}")?)
+            .dispatch(state))?;
+        events.assertDispatchedTimes<StockUpdated>(0)?;
+        broadcasts.assertNotBroadcasted<StockUpdated>()?;
+        Check.equalU64(0, calls.get().load())?;
+    }
+
+    let records = broadcasts.broadcastNamed("StockUpdated").mapErr(castMemory)?;
+    Check.equalU64(1, records.length as u64)?;
+    sameJson(payload, records[0].payload())?;
+    Check.equalText("updates", channelsOf(borrow records[0])?.view())?;
+    Check.equalText("discard", records[0].connection())?;
+    Check.isTrue(records[0].socket().isNull(), "no socket is left out")?;
+    Check.isTrue(records[0].queued(), "a send is queued")?;
+    let records2 = broadcasts.broadcastNamed("order.shipped").mapErr(castMemory)?;
+    Check.equalU64(1, records2.length as u64)?;
+    Check.equalText("private-orders.42", channelsOf(borrow records2[0])?.view())?;
+    sameJson("{\"status\": \"sent\"}", records2[0].payload())?;
+    let records3 = broadcasts.broadcastNamed(".room.changed").mapErr(castMemory)?;
+    Check.equalU64(1, records3.length as u64)?;
+    Check.isTrue(records3[0].channelsAre(["presence-rooms.9"][..]), "the presence channel")?;
+    sameJson("{\"members\": 2}", records3[0].payload())?;
+    Check.isFalse(records3[0].queued(), "sendNow isn't queued")?;
+    Check.equalU64(0, broadcasts.broadcastNamed("room.changed").mapErr(castMemory)?.length as u64)?;
+    Check.equalU64(0, broadcasts.broadcastNamed("stockupdated").mapErr(castMemory)?.length as u64)?;
+
+    ran(await app.dispatch(StockUpdated { id: 8 }))?;
+    broadcasts.assertBroadcastedTimes<StockUpdated>(1)?;
+    sameJson("{\"id\": 8}", broadcasts.broadcasted<StockUpdated>().mapErr(castMemory)?[0].payload())?;
+    let records4 = broadcasts.broadcastNamed("StockUpdated").mapErr(castMemory)?;
+    Check.equalU64(2, records4.length as u64)?;
+    sameJson(payload, records4[0].payload())?;
+    sameJson("{\"id\": 8}", records4[1].payload())?;
+    return Check.equalU64(1, calls.get().load());
+}
+
+/// Invalid channels, event names, sockets and payloads fail before anything is recorded; the last option of each
+/// kind wins.
+@test
+async fn invalidMessagesNeverReachDelivery() -> Result<void, TestFailure> {
+    let app = broadcastingApp(Env.create(), publishing, noListeners)?;
+    let state = app.app.state();
+    let broadcasts = app.fakeBroadcasts().mapErr(castMemory)?;
+    let label = "{\"label\": \"borrowed\"}";
+    failedWith(await Broadcasting.publicChannel("bad channel").send("changed", castJson(label)?).dispatch(state))?;
+    var long = String.create();
+    for (i in 0..201) {
+        long.append("x").mapErr(castMemory)?;
+    }
+    let names = ["", "pusher:reserved", "line\nbreak", long.view()];
+    for (i in 0..names.length) {
+        failedWith(await Broadcasting.publicChannel("updates").send(names[i], castJson(label)?).dispatch(state))?;
+    }
+    failedWith(await Broadcasting.publicChannel("updates")
+        .send("changed", castJson(label)?)
+        .exceptSocket("1.2.3")
+        .dispatch(state))?;
+    let values = ["null", "true", "42", "\"text\"", "[1]"];
+    for (i in 0..values.length) {
+        failedWith(await Broadcasting.publicChannel("updates").send("changed", castJson(values[i])?).dispatch(state))?;
+    }
+    broadcasts.assertNothingBroadcasted()?;
+
+    sentOn(await Broadcasting.publicChannel("updates")
+        .send("changed", castJson(label)?)
+        .via("before")
+        .exceptSocket("1.2")
+        .via("secondary")
+        .dispatch(state))?;
+    let records = broadcasts.broadcastNamed("changed").mapErr(castMemory)?;
+    Check.equalText("secondary", records[0].connection())?;
+    Check.equalText("1.2", records[0].socket() ?? "none")?;
+    return sameJson(label, records[0].payload());
+}
+
+/// An event registered with `events.broadcast` broadcasts its channels, name and JSON, queued; one registered with
+/// `broadcastNow` isn't queued, and is named after its type.
+@test
+async fn registeredEventsBroadcastTheirChannelsNamesAndPayloads() -> Result<void, TestFailure> {
+    let app = broadcastingApp(Env.create(), keepConfig, noListeners)?;
+    let broadcasts = app.fakeBroadcasts().mapErr(castMemory)?;
+    ran(await app.dispatch(parcelShipped()))?;
+    ran(await app.dispatch(StockUpdated { id: 8 }))?;
+
+    let records = broadcasts.broadcasted<ParcelShipped>().mapErr(castMemory)?;
+    Check.equalU64(1, records.length as u64)?;
+    Check.equalText("order.shipped", records[0].name())?;
+    sameJson("{\"order_id\": 42, \"status\": \"shipped\"}", records[0].payload())?;
+    Check.equalText(
+        "private-orders.42, shipping.west, private-orders.42.updates, presence-rooms.9",
+        channelsOf(borrow records[0])?.view(),
+    )?;
+    Check.isTrue(records[0].queued(), "broadcast is queued")?;
+    Check.equalText("discard", records[0].connection())?;
+    Check.isTrue(records[0].socket().isNull(), "no socket")?;
+    let records2 = broadcasts.broadcasted<StockUpdated>().mapErr(castMemory)?;
+    Check.equalU64(1, records2.length as u64)?;
+    Check.equalText("StockUpdated", records2[0].name())?;
+    sameJson("{\"id\": 8}", records2[0].payload())?;
+    Check.equalText("updates", channelsOf(borrow records2[0])?.view())?;
+    Check.isFalse(records2[0].queued(), "broadcastNow isn't queued")?;
+    broadcasts.assertBroadcasted<ParcelShipped>()?;
+    broadcasts.assertBroadcastedWhere<ParcelShipped>((record) => record.channelsAre(
+        ["private-orders.42", "shipping.west", "private-orders.42.updates", "presence-rooms.9"][..],
+    ))?;
+    return failedWith(broadcasts.assertBroadcastedWhere<ParcelShipped>((record) => record.name() == "shipped"));
+}
+
+/// The defaults, `broadcastWhen` and an empty channel list skip a broadcast but not the listeners; a payload that
+/// isn't an object fails the dispatch before the listeners run.
+@test
+async fn manualDefaultsAndCustomConditionsKeepLocalListeners() -> Result<void, TestFailure> {
+    let calls = counter()?;
+    let app = broadcastingApp(Env.create(), keepConfig, (events) => {
+        events.listen<CustomBroadcast, CountsCustom>(CountsCustom { calls: calls.clone() });
+    })?;
+    let broadcasts = app.fakeBroadcasts().mapErr(castMemory)?;
+    ran(await app.dispatch(ManualBroadcast { id: 6 }))?;
+    let records = broadcasts.broadcasted<ManualBroadcast>().mapErr(castMemory)?;
+    Check.equalU64(1, records.length as u64)?;
+    Check.equalText("ManualBroadcast", records[0].name())?;
+    sameJson("{\"id\": 6}", records[0].payload())?;
+    Check.equalText("private-manual.6", channelsOf(borrow records[0])?.view())?;
+
+    ran(await app.dispatch(CustomBroadcast { enabled: false, destinations: true, invalidPayload: false }))?;
+    ran(await app.dispatch(CustomBroadcast { enabled: true, destinations: false, invalidPayload: false }))?;
+    ran(await app.dispatch(CustomBroadcast { enabled: true, destinations: true, invalidPayload: false }))?;
+    let records2 = broadcasts.broadcasted<CustomBroadcast>().mapErr(castMemory)?;
+    Check.equalU64(1, records2.length as u64)?;
+    Check.equalText("custom.changed", records2[0].name())?;
+    sameJson("{\"count\": 17, \"nested\": {\"ready\": true}}", records2[0].payload())?;
+    Check.equalText("presence-custom", channelsOf(borrow records2[0])?.view())?;
+    Check.equalU64(3, calls.get().load())?;
+    failedWith(await app.dispatch(CustomBroadcast { enabled: true, destinations: true, invalidPayload: true }))?;
+    Check.equalU64(3, calls.get().load())?;
+    return broadcasts.assertBroadcastedTimes<CustomBroadcast>(1);
+}
+
+/// A newer fake records until it is dropped, the enclosing one then records again, and one application's fake
+/// doesn't record another's broadcasts.
+@test
+async fn nestedFakesRestoreTheEnclosingRecording() -> Result<void, TestFailure> {
+    let app = broadcastingApp(Env.create(), keepConfig, noListeners)?;
+    let other = broadcastingApp(Env.create(), keepConfig, noListeners)?;
+    {
+    let outer = app.fakeBroadcasts().mapErr(castMemory)?;
+    ran(await app.dispatch(StockUpdated { id: 1 }))?;
+    {
+        let inner = app.fakeBroadcasts().mapErr(castMemory)?;
+        ran(await app.dispatch(StockUpdated { id: 2 }))?;
+        inner.assertBroadcastedTimes<StockUpdated>(1)?;
+        sameJson("{\"id\": 2}", inner.broadcasted<StockUpdated>().mapErr(castMemory)?[0].payload())?;
+        outer.assertBroadcastedTimes<StockUpdated>(1)?;
+        ran(await other.dispatch(StockUpdated { id: 30 }))?;
+        inner.assertBroadcastedTimes<StockUpdated>(1)?;
+        {
+            let isolated = other.fakeBroadcasts().mapErr(castMemory)?;
+            ran(await other.dispatch(StockUpdated { id: 3 }))?;
+            isolated.assertBroadcastedTimes<StockUpdated>(1)?;
+        }
+        inner.assertBroadcastedTimes<StockUpdated>(1)?;
+    }
+    ran(await app.dispatch(StockUpdated { id: 4 }))?;
+    let records = outer.broadcasted<StockUpdated>().mapErr(castMemory)?;
+    Check.equalU64(2, records.length as u64)?;
+    sameJson("{\"id\": 1}", records[0].payload())?;
+    sameJson("{\"id\": 4}", records[1].payload())?;
+    }
+    let fresh = app.fakeBroadcasts().mapErr(castMemory)?;
+    fresh.assertNothingBroadcasted()?;
+    ran(await app.dispatch(StockUpdated { id: 5 }))?;
+    return fresh.assertBroadcastedTimes<StockUpdated>(1);
+}
+
+/// An event fake records the event and suppresses its broadcast and listeners; a broadcast fake only suppresses the
+/// delivery.
+@test
+async fn anEventFakeSuppressesBroadcasts() -> Result<void, TestFailure> {
+    let calls = counter()?;
+    let app = broadcastingApp(Env.create(), keepConfig, (events) => {
+        events.listen<StockUpdated, CountsUpdates>(CountsUpdates { calls: calls.clone(), fails: false });
+    })?;
+    let broadcasts = app.fakeBroadcasts().mapErr(castMemory)?;
+    {
+        let events = app.fakeEvents().mapErr(castMemory)?;
+        ran(await app.dispatch(StockUpdated { id: 1 }))?;
+        events.assertDispatchedTimes<StockUpdated>(1)?;
+        broadcasts.assertNothingBroadcasted()?;
+        Check.equalU64(0, calls.get().load())?;
+    }
+    ran(await app.dispatch(StockUpdated { id: 2 }))?;
+    broadcasts.assertBroadcastedTimes<StockUpdated>(1)?;
+    return Check.equalU64(1, calls.get().load());
+}
+
+/// A fake refuses an undefined broadcast connection or queue connection, as publishing does.
+@test
+async fn theFakeRejectsUndefinedConnections() -> Result<void, TestFailure> {
+    let app = broadcastingApp(Env.create(), publishing, noListeners)?;
+    let state = app.app.state();
+    let broadcasts = app.fakeBroadcasts().mapErr(castMemory)?;
+    match (await Broadcasting.event(StockUpdated { id: 1 }).via("pusher").dispatch(state)) {
+        Ok() => { return Check.fail("an undefined connection"); }
+        Err(e) => {
+            Check.equalU64(500, e.status() as u64)?;
+            Check.equalText("broadcast connection `pusher` isn't configured", e.message())?;
+        }
+    }
+    match (await Broadcasting.publicChannel("exports")
+        .send("export.progress", castJson("{\"percent\": 75}")?)
+        .via("pusher")
+        .dispatch(state)) {
+        Ok() => { return Check.fail("an undefined connection"); }
+        Err(e) => { Check.equalU64(500, e.status() as u64)?; }
+    }
+    match (await Broadcasting.publicChannel("exports")
+        .send("export.progress", castJson("{\"percent\": 75}")?)
+        .onConnection("sqs-missing")
+        .dispatch(state)) {
+        Ok() => { return Check.fail("an undefined queue connection"); }
+        Err(e) => { Check.isTrue(e.message().contains("sqs-missing"), e.message())?; }
+    }
+    return broadcasts.assertNothingBroadcasted();
+}
+
+/// An event that isn't registered for broadcasting can't be dispatched with `Broadcasting.event`.
+@test
+async fn anUnregisteredEventFailsToBroadcast() -> Result<void, TestFailure> {
+    let app = broadcastingApp(Env.create(), keepConfig, noListeners)?;
+    match (await Broadcasting.event(NotRegistered { id: 1 }).dispatch(app.app.state())) {
+        Ok() => { return Check.fail("an unregistered event"); }
+        Err(e) => {
+            return Check.equalText(
+                "the event `NotRegistered` isn't registered for broadcasting: register it with `events.broadcast<NotRegistered>()`",
+                e.message(),
+            );
+        }
+    }
+}
+
+/// A request's `X-Socket-ID` is left out, a malformed one is a 400, and `exceptSocket` checks its socket.
+@test
+async fn requestSocketsAndConnectionsAreMetadata() -> Result<void, TestFailure> {
+    let app = broadcastingApp(Env.create(), publishing, noListeners)?;
+    let broadcasts = app.fakeBroadcasts().mapErr(castMemory)?;
+    (await app.callWith("POST", "/api/broadcast", "X-Socket-ID: 123.456", "".bytes()))?.assertOk()?;
+    let records = broadcasts.broadcasted<StockUpdated>().mapErr(castMemory)?;
+    Check.equalU64(1, records.length as u64)?;
+    sameJson("{\"id\": 73}", records[0].payload())?;
+    Check.equalText("123.456", records[0].socket() ?? "none")?;
+    Check.equalText("secondary", records[0].connection())?;
+    (await app.call("POST", "/api/broadcast", "".bytes()))?.assertOk()?;
+    Check.isTrue(broadcasts.broadcasted<StockUpdated>().mapErr(castMemory)?[1].socket().isNull(), "no header")?;
+    (await app.callWith("POST", "/api/broadcast", "X-Socket-ID: invalid", "".bytes()))?.assertStatus(400)?;
+    broadcasts.assertBroadcastedTimes<StockUpdated>(2)?;
+    ran(await Broadcasting.event(StockUpdated { id: 74 }).exceptSocket("1.2").dispatch(app.app.state()))?;
+    let latest = broadcasts.broadcasted<StockUpdated>().mapErr(castMemory)?;
+    Check.equalText("1.2", latest[2].socket() ?? "none")?;
+    let invalid = ["", "1", ".2", "1.", "1.2.3", "one.2", "1.2\n"];
+    for (i in 0..invalid.length) {
+        failedWith(await Broadcasting.event(StockUpdated { id: 0 }).exceptSocket(invalid[i]).dispatch(app.app.state()))?;
+    }
+    return broadcasts.assertBroadcastedTimes<StockUpdated>(3);
+}
+
+/// Channel names: the constructors take the name without the prefix, and the prefix counts toward 200 bytes.
+@test
+fn channelsValidateWireNames() -> Result<void, TestFailure> {
+    let channel = Channel.publicChannel("private-orders.1").mapErr(castError)?;
+    Check.isTrue(channel.kind() == ChannelKind.Public, "a public channel")?;
+    Check.equalText("private-orders.1", channel.name())?;
+    let channel2 = Channel.presenceChannel("rooms.2").mapErr(castError)?;
+    Check.isTrue(channel2.kind() == ChannelKind.Presence, "a presence channel")?;
+    Check.equalText("presence-rooms.2", channel2.wireName().mapErr(castMemory)?.view())?;
+    let invalid = ["", "has space", "bad/path", "bad\nname", "café"];
+    for (i in 0..invalid.length) {
+        Check.isTrue(Channel.publicChannel(invalid[i]).isErr(), invalid[i])?;
+    }
+    Check.isTrue(Channel.publicChannel(repeated(200)?.view()).isOk(), "200 bytes")?;
+    Check.isTrue(Channel.publicChannel(repeated(201)?.view()).isErr(), "201 bytes")?;
+    Check.isTrue(Channel.privateChannel(repeated(192)?.view()).isOk(), "200 bytes with private-")?;
+    Check.isTrue(Channel.privateChannel(repeated(193)?.view()).isErr(), "201 bytes with private-")?;
+    Check.isTrue(Channel.presenceChannel(repeated(191)?.view()).isOk(), "200 bytes with presence-")?;
+    Check.isTrue(Channel.presenceChannel(repeated(192)?.view()).isErr(), "201 bytes with presence-")?;
+    match (Channel.publicChannel("has space")) {
+        Ok(_) => { return Check.fail("an invalid channel"); }
+        Err(e) => {
+            return Check.equalText(
+                "the broadcast channel `has space` must contain ASCII letters, digits, or _ - = @ , . ;, up to 200 bytes including its prefix",
+                e.message(),
+            );
+        }
+    }
+}
+
+fn repeated(count: usize) -> Result<String, TestFailure> {
+    var text = String.create();
+    for (i in 0..count) {
+        text.append("x").mapErr(castMemory)?;
+    }
+    return Ok(text);
+}
+
+/// The configuration reads `BROADCAST_*` and `REVERB_*`, and the application refuses to start with an unusable
+/// default connection or an undefined queue connection.
+@test
+fn configurationIsReadAndValidated() -> Result<void, TestFailure> {
+    var env = Env.create();
+    let set = env.set("BROADCAST_CONNECTION", "reverb").isOk() && env.set("REVERB_APP_ID", "app-1").isOk() &&
+        env.set("REVERB_APP_KEY", "key").isOk() && env.set("REVERB_APP_SECRET", "secret").isOk() &&
+        env.set("REVERB_HOST", "::1").isOk() && env.set("REVERB_PORT", "6001").isOk() &&
+        env.set("REVERB_SCHEME", "https").isOk() && env.set("BROADCAST_QUEUE", "broadcasts").isOk();
+    Check.isTrue(set, "the environment")?;
+    let read = BroadcastingConfig.fromEnv(mut env).mapErr(castMemory)?;
+    Check.equalText("reverb", read.default.view())?;
+    Check.equalText("broadcasts", labelOf(borrow read.queue) ?? "none")?;
+    let connection = read.connection("reverb") ?? { return Check.fail("the reverb connection"); };
+    match (borrow connection.kind) {
+        BroadcastConnectionKind.Reverb(settings) => {
+            Check.equalText("app-1", settings.appId.view())?;
+            Check.equalText("https://[::1]:6001", settings.endpoint.view())?;
+            Check.isTrue(settings.problem().isNull(), "valid settings")?;
+        }
+        _ => { return Check.fail("a Reverb connection"); }
+    }
+    Check.isTrue(read.connection("log").isSome() && read.connection("discard").isSome(), "log and discard")?;
+
+    var empty = Env.create();
+    let defaults = BroadcastingConfig.fromEnv(mut empty).mapErr(castMemory)?;
+    Check.equalText("discard", defaults.default.view())?;
+    let app = broadcastingApp(Env.create(), keepConfig, noListeners)?;
+    Check.isTrue(app.invalidBroadcasting().isNull(), "discard needs nothing")?;
+
+    var bare = Env.create();
+    Check.isTrue(bare.set("BROADCAST_CONNECTION", "reverb").isOk(), "the environment")?;
+    let app2 = broadcastingApp(bare, keepConfig, noListeners)?;
+    Check.equalText(
+        "Reverb requires an application ID containing only ASCII letters, digits, underscores, or hyphens",
+        app2.invalidBroadcasting() ?? "",
+    )?;
+    let app3 = broadcastingApp(Env.create(), (config) => {
+        config.broadcasting.default = String.from("pusher").ok() ?? { return; };
+    }, noListeners)?;
+    Check.equalText("broadcast connection `pusher` isn't configured", app3.invalidBroadcasting() ?? "")?;
+    let app4 = broadcastingApp(Env.create(), (config) => {
+        config.broadcasting.queueConnection = String.from("missing").ok();
+    }, noListeners)?;
+    Check.equalText("broadcast queue connection `missing` isn't configured", app4.invalidBroadcasting() ?? "")?;
+
+    let keyless = ReverbConnectionConfig.create("app4", "", "secret").mapErr(castMemory)?;
+    Check.equalText("Reverb requires an application key and secret", keyless.problem() ?? "")?;
+    let pathed = ReverbConnectionConfig.create("app4", "key", "secret").mapErr(castMemory)?;
+    let invalidEndpoints = ["http://host/path", "ftp://host", "http://user@host", "http://host:99999", "http://"];
+    for (i in 0..invalidEndpoints.length) {
+        let settings = pathed.copy().mapErr(castMemory)?.withEndpoint(invalidEndpoints[i]).mapErr(castMemory)?;
+        Check.equalText(
+            "Reverb endpoint must be an HTTP or HTTPS origin without credentials, path, query, or fragment",
+            settings.problem() ?? invalidEndpoints[i],
+        )?;
+    }
+    let trailing = pathed.withEndpoint("http://localhost:8080/").mapErr(castMemory)?;
+    return Check.isTrue(trailing.problem().isNull(), "a trailing slash is allowed");
+}
+
+/// The log connection's line: the event, its channels between commas, its payload and the socket left out.
+@test
+fn theLogConnectionWritesTheBroadcast() -> Result<void, TestFailure> {
+    var channels = Vector<String>.create();
+    channels.push(String.from("private-orders.42").mapErr(castMemory)?).mapErr(castMemory)?;
+    channels.push(String.from("shipping.west").mapErr(castMemory)?).mapErr(castMemory)?;
+    let data = String.from("{\"order_id\":42}").mapErr(castMemory)?;
+    var message = BroadcastMessage.create("order.shipped", channels, data).mapErr(castError)?;
+    message.socket = String.from("17.93").ok();
+    let line = loggedBroadcast(borrow message).mapErr(castMemory)?;
+    return Check.equalText(
+        "INFO laravel::broadcast: Broadcasting event event=order.shipped channels=private-orders.42, shipping.west payload={\"order_id\":42} socket_id=17.93",
+        line.view(),
+    );
+}
+
+/// Log and discard connections deliver without Reverb, and the listeners still run.
+@test
+async fn logAndDiscardDeliverWithoutReverb() -> Result<void, TestFailure> {
+    let drivers = ["log", "discard"];
+    for (d in 0..drivers.length) {
+        let calls = counter()?;
+        var env = Env.create();
+        Check.isTrue(env.set("BROADCAST_CONNECTION", drivers[d]).isOk(), "the environment")?;
+        let app = broadcastingApp(env, (config) => {
+            config.broadcasting.queueConnection = String.from("sync").ok();
+        }, (events) => {
+            events.listen<ParcelShipped, CountsShipped>(CountsShipped { calls: calls.clone() });
+        })?;
+        Check.equalText(drivers[d], app.app.state().settings.broadcasting.default.view())?;
+        ran(await Broadcasting.event(parcelShipped()).exceptSocket("17.93").dispatch(app.app.state()))?;
+        ran(await Broadcasting.event(StockUpdated { id: 81 }).via(drivers[d]).dispatch(app.app.state()))?;
+        Check.equalU64(1, calls.get().load())?;
+    }
+    return Ok();
+}
+
+/// The query string of the request line in `head`, lowercased as the test server keeps heads.
+fn reverbQuery(head: StringView) -> StringView {
+    let line = head.splitOnce("\r\n") ?? { return ""; };
+    let target = line.left.splitOnce(" ") ?? { return ""; };
+    let path = target.right.splitOnce(" ") ?? { return ""; };
+    let query = path.left.splitOnce("?") ?? { return ""; };
+    return query.right;
+}
+
+fn reverbPath(head: StringView) -> StringView {
+    let line = head.splitOnce("\r\n") ?? { return ""; };
+    let target = line.left.splitOnce(" ") ?? { return ""; };
+    let path = target.right.splitOnce(" ") ?? { return ""; };
+    let bare = path.left.splitOnce("?") ?? { return path.left; };
+    return bare.left;
+}
+
+fn queryValue(query: StringView, name: StringView) -> Result<String, TestFailure> {
+    for (pair in query.split("&")) {
+        match (pair.splitOnce("=")) {
+            Some(parts) => {
+                if (parts.left == name) {
+                    return String.from(parts.right).mapErr(castMemory);
+                }
+            }
+            null => {}
+        }
+    }
+    return Ok(String.create());
+}
+
+/// Publishes `event` through `connection` leaving out `socket`, while the test server answers once with 200.
+async fn publishServed(
+    listener: borrow Listener,
+    app: borrow AppState,
+    seen: borrow mut Vector<SeenRequest>,
+) -> Result<void, TestFailure> =>
+    await Async.scope(castFailure("out of memory"), (s) => {
+        s.spawn(async () => await answerRequests(listener, [200u16][..], "{}", seen));
+        s.spawn(async () => {
+            let outcome = await Broadcasting.event(parcelShipped()).exceptSocket("1.2").via("secondary").dispatch(app);
+            let _ = listener.stopAccepting();
+            return outcome.mapErr(castEvent);
+        });
+    });
+
+/// Reverb gets a signed POST: the body has the name, the channels, the payload as a JSON string and the socket; the
+/// query has the key, the timestamp, the version, the body's MD5 and the HMAC-SHA256 signature.
+@test
+fn publishesSignedReverbHttp() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = broadcastingApp(Env.create(), (config) => {
+        publishingAt(config, "http://127.0.0.1:9", endpoint.view());
+    }, noListeners)?;
+    var seen = Vector<SeenRequest>.create();
+    Async.run(publishServed(borrow listener, app.app.state(), mut seen))?;
+    Check.equalU64(1, seen.length as u64)?;
+    let head = seen[0].head.view();
+    Check.isTrue(head.startsWith("post "), head)?;
+    Check.equalText("/apps/other-app/events", reverbPath(head))?;
+    let body = castJson(seen[0].body.view())?;
+    Check.equalText("order.shipped", castText(borrow body, "name")?.view())?;
+    sameJson(
+        "[\"private-orders.42\", \"shipping.west\", \"private-orders.42.updates\", \"presence-rooms.9\"]",
+        body.get("channels") ?? { return Check.fail("channels"); },
+    )?;
+    Check.equalText("1.2", castText(borrow body, "socket_id")?.view())?;
+    let dataText = castText(borrow body, "data")?;
+    let data = dataText.view();
+    sameJson("{\"order_id\": 42, \"status\": \"shipped\"}", borrow castJson(data)?)?;
+
+    let query = reverbQuery(head);
+    Check.equalText("other-key", queryValue(query, "auth_key")?.view())?;
+    Check.equalText("1.0", queryValue(query, "auth_version")?.view())?;
+    let stamp = queryValue(query, "auth_timestamp")?;
+    let timestamp = stamp.view();
+    Check.isTrue(timestamp.parseInt<u64>().isSome(), timestamp)?;
+    let digest = Md5.of(seen[0].body.view().bytes());
+    let md5 = hex(digest[..]).mapErr(castMemory)?;
+    Check.equalText(md5.view(), queryValue(query, "body_md5")?.view())?;
+    let m = md5.view();
+    let signed = String.format(
+        $"POST\n/apps/other-app/events\nauth_key=other-key&auth_timestamp={timestamp}&auth_version=1.0&body_md5={m}",
+    ).mapErr(castMemory)?;
+    let signature = signedWith("other-secret".bytes(), signed.view().bytes()).mapErr(castMemory)?;
+    return Check.equalText(signature.view(), queryValue(query, "auth_signature")?.view());
+}
+
+/// The outcomes of dispatching `StockUpdated` three times while the server answers 503, 401 and 200.
+async fn dispatchServed(
+    listener: borrow Listener,
+    app: borrow AppState,
+    seen: borrow mut Vector<SeenRequest>,
+    outcomes: borrow mut Vector<Result<void, EventError>>,
+) -> Result<void, TestFailure> =>
+    await Async.scope(castFailure("out of memory"), (s) => {
+        s.spawn(async () => await answerRequests(listener, [503u16, 401u16, 200u16][..], "{}", seen));
+        s.spawn(async () => {
+            for (i in 0..3) {
+                let outcome = await app.dispatch(StockUpdated { id: if (i == 2) 2 else 1 });
+                outcomes.push(outcome).mapErr(castMemory)?;
+            }
+            let _ = listener.stopAccepting();
+            return Ok();
+        });
+    });
+
+/// A failed publish stops the listeners; a listener's failure doesn't take back the broadcast.
+@test
+fn providerFailurePreventsListeners() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let calls = counter()?;
+    let app = broadcastingApp(Env.create(), (config) => {
+        publishingAt(config, endpoint.view(), endpoint.view());
+    }, (events) => {
+        events.listen<StockUpdated, CountsUpdates>(CountsUpdates { calls: calls.clone(), fails: true });
+    })?;
+    var seen = Vector<SeenRequest>.create();
+    var outcomes = Vector<Result<void, EventError>>.create();
+    Async.run(dispatchServed(borrow listener, app.app.state(), mut seen, mut outcomes))?;
+    Check.equalU64(3, outcomes.length as u64)?;
+    match (borrow outcomes[0]) {
+        Ok() => { return Check.fail("a 503 fails"); }
+        Err(e) => { Check.equalText("Reverb refused the broadcast with HTTP 503", e.message())?; }
+    }
+    match (borrow outcomes[1]) {
+        Ok() => { return Check.fail("a 401 fails"); }
+        Err(e) => { Check.equalText("Reverb refused the broadcast with HTTP 401", e.message())?; }
+    }
+    match (borrow outcomes[2]) {
+        Ok() => { return Check.fail("the listener fails"); }
+        Err(e) => { Check.equalText("listener failed", e.message())?; }
+    }
+    Check.equalU64(1, calls.get().load())?;
+    Check.equalU64(3, seen.length as u64)?;
+    let body = castJson(seen[2].body.view())?;
+    let dataText = castText(borrow body, "data")?;
+    let data = dataText.view();
+    sameJson("{\"id\": 2}", borrow castJson(data)?)?;
+    return Check.isTrue(body.get("socket_id").isNull(), "no socket");
+}
+
+/// A queued broadcast runs as `laravel.broadcast.deliver.v1` on the `sync` connection: a refusal fails it, and its
+/// error reaches the dispatch.
+async fn queuedServed(
+    listener: borrow Listener,
+    app: borrow AppState,
+    seen: borrow mut Vector<SeenRequest>,
+    outcomes: borrow mut Vector<Result<void, BroadcastError>>,
+) -> Result<void, TestFailure> =>
+    await Async.scope(castFailure("out of memory"), (s) => {
+        s.spawn(async () => await answerRequests(listener, [200u16, 422u16][..], "{}", seen));
+        s.spawn(async () => {
+            for (i in 0..2) {
+                let payload = castJson("{\"percent\": 75}")?;
+                let outcome = await Broadcasting.publicChannel("exports").send("export.progress", payload).dispatch(app);
+                outcomes.push(outcome).mapErr(castMemory)?;
+            }
+            let _ = listener.stopAccepting();
+            return Ok();
+        });
+    });
+
+@test
+fn queuedBroadcastsRunTheDeliveryJob() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = broadcastingApp(Env.create(), (config) => {
+        publishingAt(config, endpoint.view(), endpoint.view());
+    }, noListeners)?;
+    var seen = Vector<SeenRequest>.create();
+    var outcomes = Vector<Result<void, BroadcastError>>.create();
+    Async.run(queuedServed(borrow listener, app.app.state(), mut seen, mut outcomes))?;
+    Check.equalU64(2, seen.length as u64)?;
+    Check.equalText("/apps/app/events", reverbPath(seen[0].head.view()))?;
+    Check.isTrue(outcomes[0].isOk(), "the first is published")?;
+    match (borrow outcomes[1]) {
+        Ok() => { return Check.fail("a 422 fails"); }
+        Err(e) => { return Check.isTrue(e.message().contains("HTTP 422"), e.message()); }
+    }
+}
+
+/// A queue fake records the delivery job of a queued broadcast, with its connection and message.
+@test
+async fn aQueueFakeRecordsTheDeliveryJob() -> Result<void, TestFailure> {
+    let app = broadcastingApp(Env.create(), publishing, noListeners)?;
+    let queue = app.fakeQueue().mapErr(castMemory)?;
+    ran(await app.dispatch(ManualBroadcast { id: 6 }))?;
+    queue.assertPushed<DeliverBroadcast>()?;
+    let pushed = queue.pushed<DeliverBroadcast>()?;
+    Check.equalText("reverb", pushed[0].job().connection.view())?;
+    Check.equalText("ManualBroadcast", pushed[0].job().message.name.view())?;
+    Check.equalText("sync", pushed[0].connection())?;
+    return queue.assertPushedTimes<DeliverBroadcast>(1);
+}

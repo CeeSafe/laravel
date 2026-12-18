@@ -1,0 +1,1108 @@
+// Broadcasting: an event's channels, name and payload published to the browsers subscribed to them, through Reverb,
+// the log or nowhere, now or through the queue. Laravel for Rust's `laravel::broadcast`, without its macros: an event
+// implements `Broadcast` and is registered with `events.broadcast<E>()` (Laravel for Rust's `#[event(broadcast)]`)
+// or `events.broadcastNow<E>()` (`#[event(broadcast(immediately))]`).
+import json;
+import web_http;
+
+// ---- Errors
+
+/// Why a broadcast failed: Laravel for Rust's `laravel::Error`, as broadcasting returns it. The status is what a
+/// request that broadcast answers with, through `httpError()`.
+public struct BroadcastError {
+    text: String;
+    code: u16;
+    refusal: bool;
+
+    /// A failure, which a request answers with 500.
+    public fn create(reason: StringView) -> BroadcastError => BroadcastError.withStatus(500, reason);
+
+    /// A failure a request answers with `status`: Laravel for Rust's `abort_with(status, ..)`.
+    public fn withStatus(status: u16, reason: StringView) -> BroadcastError =>
+        BroadcastError { text: String.from(reason).ok() ?? String.create(), code: status, refusal: false };
+
+    fn owned(text: Result<String, AllocError>, status: u16) -> BroadcastError => match (text) {
+        Ok(t) => BroadcastError { text: t, code: status, refusal: false },
+        Err(_) => BroadcastError.outOfMemory(),
+    };
+
+    /// A refusal that sending again can't change, such as Reverb's 401: a queued delivery fails without retrying.
+    fn refused(text: Result<String, AllocError>) -> BroadcastError {
+        var e = BroadcastError.owned(text, 500);
+        e.refusal = true;
+        return e;
+    }
+
+    fn outOfMemory() -> BroadcastError => BroadcastError.create("out of memory");
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// The status a request answers with.
+    public fn status(borrow this) -> u16 => this.code;
+
+    /// Whether the server refused the broadcast in a way that retrying can't change.
+    public fn isRefused(borrow this) -> bool => this.refusal;
+
+    /// The error a handler returns for it.
+    public fn httpError(borrow this) -> HandlerError => statusError(this.code);
+
+    /// The same failure, as a dispatch's error.
+    fn toEvent(borrow this) -> EventError => EventError.withStatus(this.code, this.text.view());
+}
+
+fn broadcastMemory(e: AllocError) -> BroadcastError => BroadcastError.outOfMemory();
+
+fn broadcastJob(e: JobError) -> BroadcastError => BroadcastError.create(e.message());
+
+// ---- Channels
+
+/// Who may subscribe to a `Channel`: Laravel for Rust's `ChannelKind`.
+public enum ChannelKind {
+    /// Anyone may subscribe.
+    Public,
+    /// Subscriptions require authorization.
+    Private,
+    /// Subscriptions require authorization, and subscribers see who else is subscribed.
+    Presence,
+}
+
+impl ChannelKind {
+    /// What the channel's wire name starts with: nothing, `private-` or `presence-`.
+    public fn prefix(this) -> StringView => match (this) {
+        ChannelKind.Public => "",
+        ChannelKind.Private => "private-",
+        ChannelKind.Presence => "presence-",
+    };
+}
+
+/// A channel to broadcast on: Laravel for Rust's `Channel`. The constructors take the name without its `private-` or
+/// `presence-` prefix, such as `orders.42`, and fail for an empty name, a character other than an ASCII letter, a
+/// digit or one of `_ - = @ , . ;`, or a name longer than 200 bytes with its prefix.
+public struct Channel {
+    channelKind: ChannelKind;
+    channelName: String;
+
+    /// A channel anyone may subscribe to.
+    public fn publicChannel(name: StringView) -> Result<Channel, BroadcastError> =>
+        Channel.create(ChannelKind.Public, name);
+
+    /// A private channel, whose subscriptions require authorization.
+    public fn privateChannel(name: StringView) -> Result<Channel, BroadcastError> =>
+        Channel.create(ChannelKind.Private, name);
+
+    /// A presence channel, whose subscriptions require authorization and whose subscribers see each other.
+    public fn presenceChannel(name: StringView) -> Result<Channel, BroadcastError> =>
+        Channel.create(ChannelKind.Presence, name);
+
+    /// A channel of `kind`.
+    public fn create(kind: ChannelKind, name: StringView) -> Result<Channel, BroadcastError> {
+        let prefix = kind.prefix();
+        if (!isChannelName(name) || prefix.length + name.length > 200) {
+            let shown = escapedDebug(name).mapErr(broadcastMemory)?;
+            return Err(BroadcastError.owned(
+                String.format(
+                    $"the broadcast channel `{prefix}{shown}` must contain ASCII letters, digits, or _ - = @ , . ;, up to 200 bytes including its prefix",
+                ),
+                500,
+            ));
+        }
+        return Ok(Channel { channelKind: kind, channelName: String.from(name).mapErr(broadcastMemory)? });
+    }
+
+    /// Who may subscribe.
+    public fn kind(borrow this) -> ChannelKind => this.channelKind;
+
+    /// The name, without its `private-` or `presence-` prefix.
+    public fn name(borrow this) -> StringView => this.channelName.view();
+
+    /// The name subscribers and Reverb know it by, with its prefix: `private-orders.42`. Laravel for Rust's
+    /// `wire_name`.
+    public fn wireName(borrow this) -> Result<String, AllocError> {
+        var wire = String.from(this.channelKind.prefix())?;
+        wire.append(this.channelName.view())?;
+        return Ok(wire);
+    }
+}
+
+/// Whether `name` is a nonempty channel name of the characters a channel may have.
+fn isChannelName(name: StringView) -> bool {
+    if (name.length == 0) {
+        return false;
+    }
+    for (b in name.bytes()) {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z');
+        let digit = b >= '0' && b <= '9';
+        let mark = b == '_' || b == '-' || b == '=' || b == '@' || b == ',' || b == '.' || b == ';';
+        if (!letter && !digit && !mark) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The channels an event broadcasts on, which its `broadcastOn` adds: `channels.publicChannel("updates")`, or
+/// `channels.add(ChannelKind.Private, String.format($"orders.{id}"))` for a name with values in it. The first invalid name fails the
+/// dispatch.
+public struct BroadcastChannels {
+    list: Vector<Channel>;
+    problem: BroadcastError?;
+
+    fn create() -> BroadcastChannels => BroadcastChannels { list: Vector<Channel>.create(), problem: null };
+
+    /// Adds a public channel.
+    public fn publicChannel(borrow mut this, name: StringView) {
+        this.adding(ChannelKind.Public, name);
+    }
+
+    /// Adds a private channel, named without its `private-` prefix.
+    public fn privateChannel(borrow mut this, name: StringView) {
+        this.adding(ChannelKind.Private, name);
+    }
+
+    /// Adds a presence channel, named without its `presence-` prefix.
+    public fn presenceChannel(borrow mut this, name: StringView) {
+        this.adding(ChannelKind.Presence, name);
+    }
+
+    /// Adds a channel of `kind` whose name has values in it, as `String.format` builds it:
+    /// `channels.add(ChannelKind.Private, String.format($"orders.{id}"))`. Laravel for Rust's
+    /// `Channel::private(format!(..))`.
+    public fn add(borrow mut this, kind: ChannelKind, name: Result<String, AllocError>) {
+        match (name) {
+            Ok(text) => { this.adding(kind, text.view()); }
+            Err(_) => {
+                if (this.problem.isNull()) {
+                    this.problem = Some(BroadcastError.outOfMemory());
+                }
+            }
+        }
+    }
+
+    /// Adds `channel`.
+    public fn channel(borrow mut this, channel: Channel) {
+        if (this.list.push(channel).isErr() && this.problem.isNull()) {
+            this.problem = Some(BroadcastError.outOfMemory());
+        }
+    }
+
+    fn adding(borrow mut this, kind: ChannelKind, name: StringView) {
+        if (this.problem.isSome()) {
+            return;
+        }
+        match (Channel.create(kind, name)) {
+            Ok(c) => { this.channel(c); }
+            Err(e) => { this.problem = Some(e); }
+        }
+    }
+
+    /// The channels added so far.
+    public fn channels(borrow this) -> Slice<Channel> => this.list.view();
+}
+
+// ---- Broadcast events
+
+/// An event that is broadcast when it is dispatched: Laravel for Rust's `Broadcast`, with `#[event(broadcast)]`'s
+/// defaults. Its payload is its JSON, as `ToJson` writes it, unless `broadcastWith` writes another; its name is its
+/// type's name unless `broadcastAs` gives one. The methods run once, when the event is dispatched, not on each
+/// delivery attempt. Register the event with `events.broadcast<OrderShipped>()`, or `events.broadcastNow<..>()` to
+/// publish it at once rather than through the queue.
+///
+/// ```
+/// struct OrderShipped { orderId: u64; }
+///
+/// impl Broadcast for OrderShipped {
+///     fn broadcastOn(borrow this, channels: borrow mut BroadcastChannels) {
+///         let id = this.orderId;
+///         channels.add(ChannelKind.Private, String.format($"orders.{id}"));
+///     }
+/// }
+/// ```
+public interface Broadcast: ToJson {
+    /// Adds the channels to publish to. None skips the broadcast; an invalid name fails the dispatch.
+    fn broadcastOn(borrow this, channels: borrow mut BroadcastChannels);
+
+    /// The event name subscribers listen for, up to 200 bytes and not starting with `pusher:`; null for the type's
+    /// name.
+    fn broadcastAs(borrow this) -> StringView? {
+        return null;
+    }
+
+    /// Writes the payload, a JSON object every subscriber receives: the event's own JSON by default. A value that
+    /// isn't an object fails the dispatch.
+    fn broadcastWith(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        return this.toJson(w);
+    }
+
+    /// Whether to broadcast this dispatch; the event's listeners run either way. True by default.
+    fn broadcastWhen(borrow this) -> bool {
+        return true;
+    }
+}
+
+/// What a broadcast publishes: its name, its channels' wire names, its payload as JSON text, and the socket it leaves
+/// out. Laravel for Rust's `broadcast::Message`.
+struct BroadcastMessage {
+    name: String;
+    channels: Vector<String>;
+    data: String;
+    socket: String?;
+
+    /// A message with a checked event name and an object payload, before a socket is left out.
+    fn create(name: StringView, channels: Vector<String>, data: String) -> Result<BroadcastMessage, BroadcastError> {
+        if (!isEventName(name)) {
+            let shown = escapedDebug(name).mapErr(broadcastMemory)?;
+            return Err(BroadcastError.owned(
+                String.format(
+                    $"the broadcast event name `{shown}` must contain 1 to 200 bytes, no control characters, and can't start with `pusher:`",
+                ),
+                500,
+            ));
+        }
+        let parsed = Json.parse(data.view().bytes()).mapErr(
+            (e) => BroadcastError.create("a broadcast payload must be JSON"),
+        )?;
+        if (!parsed.isObject()) {
+            let shown = data.view();
+            return Err(
+                BroadcastError.owned(String.format($"a broadcast payload must be a JSON object, not `{shown}`"), 500),
+            );
+        }
+        return Ok(BroadcastMessage {
+            name: String.from(name).mapErr(broadcastMemory)?,
+            channels: channels,
+            data: data,
+            socket: null,
+        });
+    }
+
+    fn copy(borrow this) -> Result<BroadcastMessage, AllocError> {
+        var channels = Vector<String>.create();
+        for (i in 0..this.channels.length) {
+            channels.push(this.channels[i].clone()?)?;
+        }
+        return Ok(BroadcastMessage {
+            name: this.name.clone()?,
+            channels: channels,
+            data: this.data.clone()?,
+            socket: match (borrow this.socket) {
+                Some(s) => Some(s.clone()?),
+                null => null,
+            },
+        });
+    }
+}
+
+impl ToJson for BroadcastMessage {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("name")?;
+        w.string(this.name.view())?;
+        w.key("channels")?;
+        w.beginArray()?;
+        for (i in 0..this.channels.length) {
+            w.string(this.channels[i].view())?;
+        }
+        w.endArray()?;
+        w.key("data")?;
+        w.string(this.data.view())?;
+        w.key("socket")?;
+        match (borrow this.socket) {
+            Some(s) => { w.string(s.view())?; }
+            null => { w.nullValue()?; }
+        }
+        return w.endObject();
+    }
+}
+
+impl FromJson for BroadcastMessage {
+    fn fromJson(value: borrow JsonValue) -> Result<BroadcastMessage, DecodeError> => Ok(BroadcastMessage {
+        name: Decode.field<String>(value, "name")?,
+        channels: Decode.vectorField<String>(value, "channels")?,
+        data: Decode.field<String>(value, "data")?,
+        socket: Decode.optionalField<String>(value, "socket")?,
+    });
+}
+
+/// Whether `name` can be a broadcast's event name: 1 to 200 bytes, no control characters, and not `pusher:…`.
+fn isEventName(name: StringView) -> bool {
+    if (name.length == 0 || name.length > 200 || name.startsWith("pusher:")) {
+        return false;
+    }
+    for (ch in name.chars()) {
+        let c = ch.value;
+        if (c < 0x20 || (c >= 0x7F && c < 0xA0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The message `event` broadcasts, or null when it doesn't broadcast this dispatch: Laravel for Rust's `prepare`.
+fn prepareBroadcast<E: Broadcast>(event: borrow E) -> Result<BroadcastMessage?, BroadcastError> {
+    if (!event.broadcastWhen()) {
+        return Ok(null);
+    }
+    var channels = BroadcastChannels.create();
+    event.broadcastOn(mut channels);
+    match (channels.problem) {
+        Some(e) => { return Err(e); }
+        null => {}
+    }
+    if (channels.list.length == 0) {
+        return Ok(null);
+    }
+    var wires = Vector<String>.create();
+    for (i in 0..channels.list.length) {
+        wires.push(channels.list[i].wireName().mapErr(broadcastMemory)?).mapErr(broadcastMemory)?;
+    }
+    var w = JsonWriter.compact();
+    match (event.broadcastWith(mut w)) {
+        Ok() => {}
+        Err(e) => {
+            let why = e.message();
+            return Err(BroadcastError.owned(String.format($"the broadcast payload couldn't be written: {why}"), 500));
+        }
+    }
+    let bytes = w.finish().mapErr((e) => BroadcastError.outOfMemory())?;
+    let data = String.from(StringView.fromUtf8(bytes.view()) ?? "").mapErr(broadcastMemory)?;
+    let name = event.broadcastAs() ?? typeName<E>();
+    return Ok(Some(BroadcastMessage.create(name, wires, data)?));
+}
+
+/// A broadcast event of some type.
+interface ErasedBroadcast {
+    @effects(alloc) fn prepare(borrow this, event: borrow EventPayload) -> Result<BroadcastMessage?, BroadcastError>;
+}
+
+struct TypedBroadcast<E> {}
+
+impl<E: Broadcast + Any> ErasedBroadcast for TypedBroadcast<E> {
+    @effects(alloc) fn prepare(borrow this, event: borrow EventPayload) -> Result<BroadcastMessage?, BroadcastError> {
+        let typed = event.read<E>() ?? { return Ok(null); };
+        return prepareBroadcast<E>(typed);
+    }
+}
+
+/// An event type registered for broadcasting, and whether it publishes at once rather than through the queue.
+struct BroadcastRegistration {
+    event: TypeId;
+    now: bool;
+    preparer: Box<dyn ErasedBroadcast + Send + Share>;
+}
+
+fn registeredBroadcast<E: Broadcast + Any + Send + Share>(now: bool) -> Result<BroadcastRegistration, AllocError> {
+    let preparer: Box<dyn ErasedBroadcast + Send + Share> = Box.create(TypedBroadcast<E> {})?;
+    return Ok(BroadcastRegistration { event: typeId<E>(), now: now, preparer: preparer });
+}
+
+// ---- Options
+
+/// The socket a broadcast leaves out.
+enum Exclude {
+    None,
+    /// The request's `X-Socket-ID`, which it may not have.
+    Others(String?),
+    Socket(String),
+}
+
+/// How one broadcast is delivered: the connection, the socket to leave out, and the queue of a queued one.
+struct BroadcastOptions {
+    connection: String?;
+    exclude: Exclude;
+    queueConnection: String?;
+    queue: String?;
+    failed: bool;
+
+    fn create() -> BroadcastOptions =>
+        BroadcastOptions { connection: null, exclude: Exclude.None, queueConnection: null, queue: null, failed: false };
+
+    fn toOthers(borrow mut this, request: borrow Request) {
+        match (request.headers().getNamed("x-socket-id")) {
+            Some(value) => {
+                match (String.from(StringView.fromUtf8(value) ?? "\u{FFFD}")) {
+                    Ok(s) => { this.exclude = Exclude.Others(Some(s)); }
+                    Err(_) => { this.failed = true; }
+                }
+            }
+            null => { this.exclude = Exclude.Others(null); }
+        }
+    }
+
+    fn exceptSocket(borrow mut this, socket: StringView) {
+        match (String.from(socket)) {
+            Ok(s) => { this.exclude = Exclude.Socket(s); }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    fn named(borrow mut this, name: StringView) -> String? {
+        match (String.from(name)) {
+            Ok(n) => { return Some(n); }
+            Err(_) => {
+                this.failed = true;
+                return null;
+            }
+        }
+    }
+
+    /// The checked socket to leave out: Laravel for Rust's `Exclude::resolve`.
+    fn socket(borrow this) -> Result<String?, BroadcastError> {
+        if (this.failed) {
+            return Err(BroadcastError.outOfMemory());
+        }
+        let socket = match (borrow this.exclude) {
+            Exclude.None => { return Ok(null); },
+            Exclude.Others(s) => match (s) {
+                Some(t) => t.view(),
+                null => { return Ok(null); },
+            },
+            Exclude.Socket(s) => s.view(),
+        };
+        if (!isSocketId(socket)) {
+            return Err(BroadcastError.withStatus(400, "A broadcast socket ID must have the form `digits.digits`."));
+        }
+        return Ok(Some(String.from(socket).mapErr(broadcastMemory)?));
+    }
+}
+
+/// Whether `socket` is a socket ID: `digits.digits`, up to 200 bytes. Laravel for Rust's `validate_socket`.
+fn isSocketId(socket: StringView) -> bool {
+    if (socket.length > 200) {
+        return false;
+    }
+    let halves = socket.splitOnce(".") ?? { return false; };
+    return isDigits(halves.left) && isDigits(halves.right);
+}
+
+fn isDigits(text: StringView) -> bool {
+    if (text.length == 0) {
+        return false;
+    }
+    for (b in text.bytes()) {
+        if (b < '0' || b > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- Dispatching
+
+/// Dispatching broadcasts: `Broadcasting.event(e)` for an event, with options, and `publicChannel`,
+/// `privateChannel` and `presenceChannel` for a message that isn't an event. Laravel for Rust's
+/// `broadcast::event`, `public`, `private` and `presence`.
+public struct Broadcasting {
+    /// A dispatch of `event` with options, to send with `.dispatch(app)`: Laravel for Rust's `broadcast::event`. The
+    /// event's listeners run too, as `app.dispatch(event)` runs them.
+    ///
+    /// ```
+    /// await Broadcasting.event(OrderShipped { orderId: 42 }).toOthers(request).dispatch(ctx.state())?;
+    /// ```
+    public fn event<E: Broadcast + Any + Send + Share>(event: E) -> PendingBroadcast<E> =>
+        PendingBroadcast<E> { value: event, options: BroadcastOptions.create() };
+
+    /// A public channel to send a message on that isn't an event, such as an export's progress.
+    public fn publicChannel(name: StringView) -> PendingChannel =>
+        PendingChannel { channel: Channel.publicChannel(name) };
+
+    /// A private channel to send a message on, named without its `private-` prefix.
+    ///
+    /// ```
+    /// await Broadcasting.privateChannel("exports.42").send("export.progress", percent).toOthers(request).dispatch(app)?;
+    /// ```
+    public fn privateChannel(name: StringView) -> PendingChannel =>
+        PendingChannel { channel: Channel.privateChannel(name) };
+
+    /// A presence channel to send a message on, named without its `presence-` prefix.
+    public fn presenceChannel(name: StringView) -> PendingChannel =>
+        PendingChannel { channel: Channel.presenceChannel(name) };
+}
+
+/// A broadcast event's dispatch with options, which `Broadcasting.event` returns: Laravel for Rust's
+/// `PendingBroadcast`, which its `.await` dispatches; here `dispatch` does. Nothing is dispatched until then.
+public struct PendingBroadcast<E: Broadcast + Any + Send + Share> {
+    value: E;
+    options: BroadcastOptions;
+
+    /// Leaves out the browser tab that sent `request`, which its `X-Socket-ID` header names; the user's other tabs
+    /// still receive the broadcast. Without the header no socket is left out, and a malformed one fails the dispatch
+    /// with a `400`. It replaces an earlier `exceptSocket`.
+    public fn toOthers(this, request: borrow Request) -> PendingBroadcast<E> {
+        var pending = this;
+        pending.options.toOthers(request);
+        return pending;
+    }
+
+    /// Leaves out the socket `socket`, such as `123.456`. An ID that isn't `digits.digits` fails the dispatch. It
+    /// replaces an earlier `toOthers`.
+    public fn exceptSocket(this, socket: StringView) -> PendingBroadcast<E> {
+        var pending = this;
+        pending.options.exceptSocket(socket);
+        return pending;
+    }
+
+    /// Publishes through the broadcast connection `name` instead of the default one.
+    public fn via(this, name: StringView) -> PendingBroadcast<E> {
+        var pending = this;
+        pending.options.connection = pending.options.named(name);
+        return pending;
+    }
+
+    /// Queues the delivery job on the queue connection `name`: `BROADCAST_QUEUE_CONNECTION` by default, else the
+    /// default queue connection.
+    public fn onConnection(this, name: StringView) -> PendingBroadcast<E> {
+        var pending = this;
+        pending.options.queueConnection = pending.options.named(name);
+        return pending;
+    }
+
+    /// Queues the delivery job on the queue `name`: `BROADCAST_QUEUE` by default, else the connection's.
+    public fn onQueue(this, name: StringView) -> PendingBroadcast<E> {
+        var pending = this;
+        pending.options.queue = pending.options.named(name);
+        return pending;
+    }
+
+    /// Dispatches the event: broadcasts it, then runs its listeners. Fails for a malformed socket to leave out, for an
+    /// event type that isn't registered for broadcasting, and as the dispatch fails.
+    public async fn dispatch(this, app: borrow AppState) -> Result<void, EventError> {
+        let _ = this.options.socket().mapErr((e) => e.toEvent())?;
+        let dispatcher = app.events.get();
+        if (dispatcher.broadcasts.registration(typeId<E>()).isNull()) {
+            let name = typeName<E>();
+            return Err(EventError.owned(
+                String.format(
+                    $"the event `{name}` isn't registered for broadcasting: register it with `events.broadcast<{name}>()`",
+                ),
+            ));
+        }
+        return await dispatcher.dispatchWith<E>(app, this.value, this.options);
+    }
+}
+
+/// A channel to send a message on, which `Broadcasting.publicChannel`, `privateChannel` and `presenceChannel`
+/// return: Laravel for Rust's `PendingChannel`.
+public struct PendingChannel {
+    channel: Result<Channel, BroadcastError>;
+
+    /// Sends `payload`, a JSON object, as `name` through a queued delivery job, as events are broadcast. Subscribers
+    /// listen for `name`; no listener runs.
+    public fn send(this, name: StringView, payload: JsonValue) -> PendingSend => this.sending(name, payload, false);
+
+    /// Publishes the message at once, without a queued delivery job.
+    public fn sendNow(this, name: StringView, payload: JsonValue) -> PendingSend => this.sending(name, payload, true);
+
+    fn sending(this, name: StringView, payload: JsonValue, now: bool) -> PendingSend {
+        var options = BroadcastOptions.create();
+        let event = options.named(name);
+        return PendingSend { channel: this.channel, name: event, payload: payload, now: now, options: options };
+    }
+}
+
+/// A message on its way to a channel: Laravel for Rust's `PendingSend`, which its `.await` sends; here `dispatch`
+/// does. A broadcast fake records it, and `broadcastNamed` finds it by its name.
+public struct PendingSend {
+    channel: Result<Channel, BroadcastError>;
+    name: String?;
+    payload: JsonValue;
+    now: bool;
+    options: BroadcastOptions;
+
+    /// Leaves out the browser tab that sent `request`, as `PendingBroadcast.toOthers` does.
+    public fn toOthers(this, request: borrow Request) -> PendingSend {
+        var pending = this;
+        pending.options.toOthers(request);
+        return pending;
+    }
+
+    /// Leaves out the socket `socket`.
+    public fn exceptSocket(this, socket: StringView) -> PendingSend {
+        var pending = this;
+        pending.options.exceptSocket(socket);
+        return pending;
+    }
+
+    /// Publishes through the broadcast connection `name` instead of the default one.
+    public fn via(this, name: StringView) -> PendingSend {
+        var pending = this;
+        pending.options.connection = pending.options.named(name);
+        return pending;
+    }
+
+    /// Queues the delivery job on the queue connection `name`; no effect on `sendNow`.
+    public fn onConnection(this, name: StringView) -> PendingSend {
+        var pending = this;
+        pending.options.queueConnection = pending.options.named(name);
+        return pending;
+    }
+
+    /// Queues the delivery job on the queue `name`; no effect on `sendNow`.
+    public fn onQueue(this, name: StringView) -> PendingSend {
+        var pending = this;
+        pending.options.queue = pending.options.named(name);
+        return pending;
+    }
+
+    /// Sends the message. Fails when the channel name, the event name or a socket to leave out is invalid, when the
+    /// payload isn't a JSON object, when the connection isn't configured, or when the job can't be queued; `sendNow`
+    /// also fails when publishing does.
+    public async fn dispatch(this, app: borrow AppState) -> Result<void, BroadcastError> {
+        let channel = this.channel?;
+        let socket = this.options.socket()?;
+        let name = this.name ?? { return Err(BroadcastError.outOfMemory()); };
+        var channels = Vector<String>.create();
+        channels.push(channel.wireName().mapErr(broadcastMemory)?).mapErr(broadcastMemory)?;
+        if (!this.payload.isObject()) {
+            let shown = this.payload.toBytes().mapErr((e) => BroadcastError.outOfMemory())?;
+            let text = StringView.fromUtf8(shown.view()) ?? "";
+            return Err(
+                BroadcastError.owned(String.format($"a broadcast payload must be a JSON object, not `{text}`"), 500),
+            );
+        }
+        let bytes = this.payload.toBytes().mapErr((e) => BroadcastError.outOfMemory())?;
+        let data = String.from(StringView.fromUtf8(bytes.view()) ?? "").mapErr(broadcastMemory)?;
+        var message = BroadcastMessage.create(name.view(), channels, data)?;
+        message.socket = socket;
+        return await deliverBroadcast(app, message, borrow this.options, this.now, null);
+    }
+}
+
+/// Delivers `message`, its socket already resolved: records it in the newest fake, publishes it now, or queues its
+/// delivery job. Laravel for Rust's `broadcast::deliver`. The connection and the queue are checked first, so a fake
+/// refuses what publishing would.
+async fn deliverBroadcast(
+    app: borrow AppState,
+    message: BroadcastMessage,
+    options: borrow BroadcastOptions,
+    now: bool,
+    event: TypeId?,
+) -> Result<void, BroadcastError> {
+    let config = borrow app.settings.broadcasting;
+    let name = labelOf(borrow options.connection) ?? config.default.view();
+    let connection = config.usable(name)?;
+    var route: Route? = null;
+    if (!now) {
+        route = Some(routeOf(
+            borrow app.settings.queue,
+            labelOf(borrow options.queueConnection) ?? labelOf(borrow config.queueConnection),
+            labelOf(borrow options.queue) ?? labelOf(borrow config.queue),
+        ).mapErr(broadcastJob)?);
+    }
+    let broadcasts = borrow app.events.get().broadcasts;
+    match (broadcasts.activeFake()) {
+        Some(recording) => {
+            let payload = Json.parse(message.data.view().bytes()).mapErr((e) => BroadcastError.create("not JSON"))?;
+            let record = Broadcasted {
+                eventName: message.name,
+                wireChannels: message.channels,
+                data: payload,
+                socketId: message.socket,
+                connectionName: String.from(name).mapErr(broadcastMemory)?,
+                wasQueued: !now,
+            };
+            var records = locked(borrow recording.get().records);
+            records.data().push(RecordedBroadcast { event: event, record: record }).mapErr(broadcastMemory)?;
+            return Ok();
+        }
+        null => {}
+    }
+    match (route) {
+        null => { return await publishBroadcast(borrow connection, borrow message, app); }
+        Some(r) => {
+            let job = DeliverBroadcast { connection: String.from(name).mapErr(broadcastMemory)?, message: message };
+            let _ = (await Queue.dispatch(job).onConnection(
+                r.connection.view(),
+            ).onQueue(r.queue.view()).send(app)).mapErr(broadcastJob)?;
+            return Ok();
+        }
+    }
+}
+
+/// Publishes `message` through a connection: Laravel for Rust's `broadcast::publish`.
+async fn publishBroadcast(
+    kind: borrow BroadcastConnectionKind,
+    message: borrow BroadcastMessage,
+    app: borrow AppState,
+) -> Result<void, BroadcastError> {
+    match (kind) {
+        BroadcastConnectionKind.Reverb(settings) => { return await publishToReverb(settings, message, app.now()); }
+        BroadcastConnectionKind.Log => {
+            await logBroadcast(message);
+            return Ok();
+        }
+        BroadcastConnectionKind.Discard => { return Ok(); }
+    }
+}
+
+/// Writes the broadcast to the standard error, as Laravel for Rust's `log` connection logs it at `info`:
+/// `INFO laravel::broadcast: Broadcasting event event=order.shipped channels=private-orders.42 payload={..}`.
+async fn logBroadcast(message: borrow BroadcastMessage) {
+    match (loggedBroadcast(message)) {
+        Ok(line) => { let _ = await AsyncConsole.writeErrorLine(line.view()); }
+        Err(_) => { let _ = await AsyncConsole.writeErrorLine("laravel::broadcast: out of memory"); }
+    }
+}
+
+fn loggedBroadcast(message: borrow BroadcastMessage) -> Result<String, AllocError> {
+    var line = String.from("INFO laravel::broadcast: Broadcasting event event=")?;
+    line.append(message.name.view())?;
+    line.append(" channels=")?;
+    for (i in 0..message.channels.length) {
+        if (i > 0) {
+            line.append(", ")?;
+        }
+        line.append(message.channels[i].view())?;
+    }
+    line.append(" payload=")?;
+    line.append(message.data.view())?;
+    match (borrow message.socket) {
+        Some(s) => {
+            line.append(" socket_id=")?;
+            line.append(s.view())?;
+        }
+        null => {}
+    }
+    return Ok(line);
+}
+
+/// The job that publishes a queued broadcast: Laravel for Rust's `Delivery`, named `laravel.broadcast.deliver.v1`.
+/// Every application registers it.
+struct DeliverBroadcast {
+    connection: String;
+    message: BroadcastMessage;
+}
+
+impl ToJson for DeliverBroadcast {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("connection")?;
+        w.string(this.connection.view())?;
+        w.key("message")?;
+        this.message.toJson(w)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for DeliverBroadcast {
+    fn fromJson(value: borrow JsonValue) -> Result<DeliverBroadcast, DecodeError> => Ok(DeliverBroadcast {
+        connection: Decode.field<String>(value, "connection")?,
+        message: Decode.field<BroadcastMessage>(value, "message")?,
+    });
+}
+
+impl Job for DeliverBroadcast {
+    @effects() fn name() -> StringView => "laravel.broadcast.deliver.v1";
+
+    /// Three tries, one second and then five apart.
+    fn options(options: borrow mut JobOptions) {
+        options.tries(3).backoff([Span.seconds(1), Span.seconds(5)][..]);
+    }
+
+    /// Publishes the message. A refusal that retrying can't change fails the job at once; any other error retries it.
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let config = borrow app.settings.broadcasting;
+        let connection = config.usable(this.connection.view()).mapErr((e) => JobError.create(e.message()))?;
+        match (await publishBroadcast(borrow connection, borrow this.message, app)) {
+            Ok() => { return Ok(); }
+            Err(e) => {
+                if (e.isRefused()) {
+                    attempt.fail(JobError.create(e.message()));
+                    return Ok();
+                }
+                return Err(JobError.create(e.message()));
+            }
+        }
+    }
+}
+
+// ---- The registrations and the fakes
+
+/// A broadcast that a fake recorded.
+struct RecordedBroadcast {
+    event: TypeId?;
+    record: Broadcasted;
+}
+
+struct BroadcastRecording {
+    id: u64;
+    records: Mutex<Vector<RecordedBroadcast>>;
+}
+
+/// The application's broadcast events and broadcast fakes, which the event dispatcher keeps.
+struct Broadcaster {
+    registrations: Vector<BroadcastRegistration>;
+    fakes: Mutex<Vector<Arc<BroadcastRecording>>>;
+    nextFake: AtomicU64;
+    /// What keeps the application from starting: an undefined default connection, a default Reverb connection with
+    /// invalid settings, or an undefined queue connection.
+    problem: String?;
+
+    fn create(
+        registrations: Vector<BroadcastRegistration>,
+        settings: borrow Config,
+    ) -> Result<Broadcaster, AllocError> =>
+        Ok(Broadcaster {
+            registrations: registrations,
+            fakes: Mutex<Vector<Arc<BroadcastRecording>>>.create(Vector<Arc<BroadcastRecording>>.create())?,
+            nextFake: AtomicU64.create(1),
+            problem: settings.broadcasting.problem(borrow settings.queue)?,
+        });
+
+    fn registration(borrow this, id: TypeId) -> borrow(this) BroadcastRegistration? {
+        for (i in 0..this.registrations.length) {
+            if (this.registrations[i].event == id) {
+                return Some(borrow this.registrations[i]);
+            }
+        }
+        return null;
+    }
+
+    /// Broadcasts `event`, when its type is registered and it broadcasts this dispatch: Laravel for Rust's
+    /// `broadcast::dispatch`.
+    async fn dispatch(
+        borrow this,
+        app: borrow AppState,
+        id: TypeId,
+        event: borrow EventPayload,
+        options: borrow BroadcastOptions,
+    ) -> Result<void, BroadcastError> {
+        let registration = this.registration(id) ?? { return Ok(); };
+        var message = registration.preparer.prepare(event)? ?? { return Ok(); };
+        message.socket = options.socket()?;
+        return await deliverBroadcast(app, message, options, registration.now, Some(id));
+    }
+
+    fn activeFake(borrow this) -> Arc<BroadcastRecording>? {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        if (active.length == 0) {
+            return null;
+        }
+        return Some(active[active.length - 1].clone());
+    }
+
+    fn startFake(borrow this) -> Result<Arc<BroadcastRecording>, AllocError> {
+        let recording = Arc<BroadcastRecording>.create(BroadcastRecording {
+            id: this.nextFake.fetchAdd(1),
+            records: Mutex<Vector<RecordedBroadcast>>.create(Vector<RecordedBroadcast>.create())?,
+        })?;
+        var fakes = locked(borrow this.fakes);
+        fakes.data().push(recording.clone())?;
+        return Ok(recording);
+    }
+
+    fn endFake(borrow this, id: u64) {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        var i: usize = 0;
+        while (i < active.length) {
+            if (active[i].get().id == id) {
+                let _ = active.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// A broadcast that a `BroadcastFake` recorded: Laravel for Rust's `Broadcasted`.
+public struct Broadcasted {
+    eventName: String;
+    wireChannels: Vector<String>;
+    data: JsonValue;
+    socketId: String?;
+    connectionName: String;
+    wasQueued: bool;
+
+    /// The event name subscribers listen for.
+    public fn name(borrow this) -> StringView => this.eventName.view();
+
+    /// The channels, with their `private-` or `presence-` prefixes, such as `private-orders.42`.
+    public fn channels(borrow this) -> Slice<String> => this.wireChannels.view();
+
+    /// The JSON object subscribers receive.
+    public fn payload(borrow this) -> borrow(this) JsonValue => borrow this.data;
+
+    /// The socket left out of the broadcast, if any.
+    public fn socket(borrow this) -> StringView? => labelOf(borrow this.socketId);
+
+    /// The broadcast connection's name.
+    public fn connection(borrow this) -> StringView => this.connectionName.view();
+
+    /// Whether the broadcast would go through the queue, rather than publish at once.
+    public fn queued(borrow this) -> bool => this.wasQueued;
+
+    /// Whether its channels are `expected`, in order.
+    public fn channelsAre(borrow this, expected: Slice<StringView>) -> bool {
+        if (expected.length != this.wireChannels.length) {
+            return false;
+        }
+        for (i in 0..expected.length) {
+            if (this.wireChannels[i].view() != expected[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// A copy.
+    public fn clone(borrow this) -> Result<Broadcasted, AllocError> {
+        var channels = Vector<String>.create();
+        for (i in 0..this.wireChannels.length) {
+            channels.push(this.wireChannels[i].clone()?)?;
+        }
+        return Ok(Broadcasted {
+            eventName: this.eventName.clone()?,
+            wireChannels: channels,
+            data: this.data.clone()?,
+            socketId: match (borrow this.socketId) {
+                Some(s) => Some(s.clone()?),
+                null => null,
+            },
+            connectionName: this.connectionName.clone()?,
+            wasQueued: this.wasQueued,
+        });
+    }
+}
+
+/// Records the application's broadcasts instead of queueing or publishing them, until it is dropped:
+/// `let broadcasts = app.fakeBroadcasts()?;` then `broadcasts.assertBroadcasted<OrderShipped>()?`. Laravel for
+/// Rust's `broadcast::fake()`, whose assertions panic; these return a `TestFailure`. The events' listeners still run.
+/// A newer fake records until it is dropped.
+public struct BroadcastFake {
+    dispatcher: Arc<Dispatcher>;
+    recording: Arc<BroadcastRecording>;
+
+    drop {
+        this.dispatcher.get().broadcasts.endFake(this.recording.get().id);
+    }
+
+    /// The recorded broadcasts of events of type `E`, oldest first: Laravel for Rust's `broadcasted::<E>()`.
+    public fn broadcasted<E: Any>(borrow this) -> Result<Vector<Broadcasted>, AllocError> {
+        var found = Vector<Broadcasted>.create();
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (list[i].event == Some(typeId<E>())) {
+                found.push(list[i].record.clone()?)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    /// The recorded broadcasts named `name`, events' and messages' alike, oldest first: Laravel for Rust's
+    /// `broadcast_named`.
+    public fn broadcastNamed(borrow this, name: StringView) -> Result<Vector<Broadcasted>, AllocError> {
+        var found = Vector<Broadcasted>.create();
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (list[i].record.eventName.view() == name) {
+                found.push(list[i].record.clone()?)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    /// The number of recorded broadcasts of events of type `E`.
+    public fn broadcastedCount<E: Any>(borrow this) -> usize {
+        var count: usize = 0;
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (list[i].event == Some(typeId<E>())) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// An event of type `E` was broadcast at least once.
+    public fn assertBroadcasted<E: Any>(borrow this) -> Result<void, TestFailure> {
+        if (this.broadcastedCount<E>() > 0) {
+            return Ok();
+        }
+        let name = typeName<E>();
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"event `{name}` wasn't broadcast; recorded broadcasts: {recorded}")));
+    }
+
+    /// A broadcast of an event of type `E` `matches`.
+    public fn assertBroadcastedWhere<E: Any>(
+        borrow this,
+        matches: borrow @effects() fn(borrow Broadcasted) -> bool,
+    ) -> Result<void, TestFailure> {
+        let broadcasts = this.broadcasted<E>().mapErr(fakeMemory)?;
+        var payloads = String.from("[").mapErr(fakeMemory)?;
+        for (i in 0..broadcasts.length) {
+            if (matches(borrow broadcasts[i])) {
+                return Ok();
+            }
+            if (i > 0) {
+                payloads.append(", ").mapErr(fakeMemory)?;
+            }
+            let bytes = broadcasts[i].data.toBytes().mapErr((e) => TestFailure.create("out of memory"))?;
+            payloads.append("\"").mapErr(fakeMemory)?;
+            payloads.append(escapedDebug(StringView.fromUtf8(bytes.view()) ?? "").mapErr(fakeMemory)?.view())
+                .mapErr(fakeMemory)?;
+            payloads.append("\"").mapErr(fakeMemory)?;
+        }
+        payloads.append("]").mapErr(fakeMemory)?;
+        let name = typeName<E>();
+        return Err(fakeFailure(
+            String.format($"no matching broadcast of `{name}`; recorded payloads of this type: {payloads}"),
+        ));
+    }
+
+    /// Events of type `E` were broadcast exactly `expected` times, which may be zero.
+    public fn assertBroadcastedTimes<E: Any>(borrow this, expected: usize) -> Result<void, TestFailure> {
+        let actual = this.broadcastedCount<E>();
+        if (actual == expected) {
+            return Ok();
+        }
+        let name = typeName<E>();
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"unexpected broadcast count for `{name}`: expected {expected}, recorded {actual}; recorded broadcasts: {recorded}",
+        )));
+    }
+
+    /// No event of type `E` was broadcast.
+    public fn assertNotBroadcasted<E: Any>(borrow this) -> Result<void, TestFailure> =>
+        this.assertBroadcastedTimes<E>(0);
+
+    /// Nothing was broadcast, neither events nor messages.
+    public fn assertNothingBroadcasted(borrow this) -> Result<void, TestFailure> {
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        if (recorded.view() == "[]") {
+            return Ok();
+        }
+        return Err(fakeFailure(String.format($"unexpected broadcasts were recorded: {recorded}")));
+    }
+
+    /// The recorded broadcasts, as `["order.shipped on private-orders.42, shipping.west"]`.
+    fn recorded(borrow this) -> Result<String, AllocError> {
+        var text = String.from("[")?;
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (i > 0) {
+                text.append(", ")?;
+            }
+            let record = borrow list[i].record;
+            text.append("\"")?;
+            text.append(escapedDebug(record.eventName.view())?.view())?;
+            text.append(" on ")?;
+            for (c in 0..record.wireChannels.length) {
+                if (c > 0) {
+                    text.append(", ")?;
+                }
+                text.append(record.wireChannels[c].view())?;
+            }
+            text.append("\"")?;
+        }
+        text.append("]")?;
+        return Ok(text);
+    }
+}

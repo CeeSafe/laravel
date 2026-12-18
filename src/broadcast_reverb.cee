@@ -1,0 +1,164 @@
+// The Reverb connection: a broadcast posted to Reverb's Pusher-compatible HTTP API, signed with the application's
+// secret. Laravel for Rust's `broadcast::reverb`.
+import json;
+import httpclient.Method;
+import httpclient.Client;
+import httpclient.ClientOptions;
+import httpclient.Request;
+import httpclient.HttpErrors;
+import ceetls_web.TlsConfig;
+
+/// Publishes `message` to Reverb, one `POST /apps/{app_id}/events` for each hundred channels: Laravel for Rust's
+/// `reverb::publish`. A status outside 2xx is an error; a 4xx other than 408, 409 and 429 is a refusal that retrying
+/// can't change. The error leaves out the signed query string.
+async fn publishToReverb(
+    settings: borrow ReverbConnectionConfig,
+    message: borrow BroadcastMessage,
+    now: UnixTime,
+) -> Result<void, BroadcastError> {
+    let appId = settings.appId.view();
+    let path = String.format($"/apps/{appId}/events").mapErr(broadcastMemory)?;
+    var origin = settings.endpoint.view();
+    while (origin.endsWith("/")) {
+        origin = origin[0..origin.length - 1];
+    }
+    var start: usize = 0;
+    while (start < message.channels.length) {
+        let end = if (message.channels.length - start > 100) start + 100 else message.channels.length;
+        let body = reverbBody(
+            message,
+            message.channels.view()[start..end],
+        ).mapErr((e) => BroadcastError.outOfMemory())?;
+        let query = signedReverbQuery(settings, path.view(), body.view(), now.seconds).mapErr(broadcastMemory)?;
+        let p = path.view();
+        let q = query.view();
+        let url = String.format($"{origin}{p}?{q}").mapErr(broadcastMemory)?;
+        await postToReverb(settings, url.view(), body.view())?;
+        start = end;
+    }
+    return Ok();
+}
+
+/// The body of one request: `{"name", "channels", "data", "socket_id"}`, the last only when a socket is left out.
+fn reverbBody(message: borrow BroadcastMessage, channels: Slice<String>) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.compact();
+    w.beginObject()?;
+    w.key("name")?;
+    w.string(message.name.view())?;
+    w.key("channels")?;
+    w.beginArray()?;
+    for (i in 0..channels.length) {
+        w.string(channels[i].view())?;
+    }
+    w.endArray()?;
+    w.key("data")?;
+    w.string(message.data.view())?;
+    match (borrow message.socket) {
+        Some(s) => {
+            w.key("socket_id")?;
+            w.string(s.view())?;
+        }
+        null => {}
+    }
+    w.endObject()?;
+    return w.finish();
+}
+
+/// The signed query string of a request to `path` with `body`: Laravel for Rust's `signed_query`. The signature is
+/// HMAC-SHA256, under the secret, of `POST\n{path}\n{auth_key=..&auth_timestamp=..&auth_version=1.0&body_md5=..}`,
+/// in lowercase hexadecimal.
+fn signedReverbQuery(
+    settings: borrow ReverbConnectionConfig,
+    path: StringView,
+    body: Slice<u8>,
+    timestamp: i64,
+) -> Result<String, AllocError> {
+    let digest = Md5.of(body);
+    let md5 = hex(digest[..])?;
+    let key = settings.key.view();
+    let m = md5.view();
+    let canonical = String.format($"auth_key={key}&auth_timestamp={timestamp}&auth_version=1.0&body_md5={m}")?;
+    let c = canonical.view();
+    let signed = String.format($"POST\n{path}\n{c}")?;
+    let signature = signedWith(settings.secret.view().bytes(), signed.view().bytes())?;
+    var query = String.from("auth_key=")?;
+    appendQueryValue(mut query, key)?;
+    let tail = String.format($"&auth_timestamp={timestamp}&auth_version=1.0&body_md5={m}&auth_signature=")?;
+    query.append(tail.view())?;
+    query.append(signature.view())?;
+    return Ok(query);
+}
+
+/// Appends `value` to a query string, its bytes other than ASCII letters, digits and `-._~` percent-encoded.
+fn appendQueryValue(query: borrow mut String, value: StringView) -> Result<void, AllocError> {
+    let bytes = value.bytes();
+    for (i in 0..bytes.length) {
+        let b = bytes[i];
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' ||
+            b == '.' || b == '_' || b == '~';
+        if (plain) {
+            query.append(value[i..i + 1])?;
+        } else {
+            let escaped = String.format($"%{b:02X}")?;
+            query.append(escaped.view())?;
+        }
+    }
+    return Ok();
+}
+
+/// Sends one signed request.
+async fn postToReverb(
+    settings: borrow ReverbConnectionConfig,
+    url: StringView,
+    body: Slice<u8>,
+) -> Result<void, BroadcastError> {
+    var request = match (Request.create(Method.Post, url)) {
+        Ok(r) => r,
+        Err(e) => { return Err(reverbFailure(HttpErrors.describe(borrow e))); },
+    };
+    let headers = [request.header("Content-Type", "application/json"), request.header("Accept", "application/json")];
+    for (i in 0..headers.length) {
+        match (borrow headers[i]) {
+            Ok() => {}
+            Err(e) => { return Err(reverbFailure(HttpErrors.describe(e))); }
+        }
+    }
+    var options = ClientOptions.defaults();
+    let timeout = checkedTruncate<u64>(settings.timeout.inMilliseconds()) ?? 0;
+    if (timeout > 0) {
+        options.responseMs = timeout;
+        options.connectMs = timeout;
+        options.handshakeMs = timeout;
+    }
+    let client = if (url.startsWith("https://")) {
+        let tls = await Async.blocking(() => reverbTls())?;
+        Client.withTls(options, tls)
+    } else {
+        Client.create(options)
+    };
+    let response = match (await client.send(borrow request, body)) {
+        Ok(r) => r,
+        Err(e) => { return Err(reverbFailure(HttpErrors.describe(borrow e))); },
+    };
+    let status = response.status();
+    if (status < 200 || status >= 300) {
+        let text = String.format($"Reverb refused the broadcast with HTTP {status}");
+        let permanent = status >= 400 && status < 500 && status != 408 && status != 409 && status != 429;
+        if (permanent) {
+            return Err(BroadcastError.refused(text));
+        }
+        return Err(BroadcastError.owned(text, 500));
+    }
+    return Ok();
+}
+
+/// TLS settings that trust the system's certificates.
+fn reverbTls() -> Result<TlsConfig, BroadcastError> {
+    var tls = TlsConfig.client().mapErr((e) => reverbFailure("couldn't set up TLS"))?;
+    tls.trustSystem().mapErr((e) => reverbFailure("couldn't read the system's trusted certificates"))?;
+    return Ok(tls);
+}
+
+/// A transport failure, as Laravel for Rust wraps it; `reason` never holds the signed query string.
+fn reverbFailure(reason: StringView) -> BroadcastError =>
+    BroadcastError.owned(String.format($"couldn't send the broadcast to Reverb: {reason}"), 500);

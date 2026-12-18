@@ -1,0 +1,470 @@
+// Channel authorization: the `/broadcasting/auth` route that grants a browser's subscription to a private or presence
+// channel, signed with the broadcast connection's credentials. Laravel for Rust's `laravel::broadcast::Channels`,
+// whose callbacks take extractors; here a callback is a struct that implements `PrivateChannel` or `PresenceChannel`,
+// and it reads the channel's parameters from `ChannelParams`.
+import web_http;
+import httpserver.Context;
+import httpserver.Handler;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+/// Who joins a presence channel: an ID and the information other subscribers see. Laravel for Rust's `Member`.
+public struct PresenceMember {
+    id: String;
+    info: JsonValue;
+
+    /// A member with the nonempty ID `id` and `info`, such as `{"name": "Taylor"}`. Fails for an empty ID.
+    public fn create(id: StringView, info: JsonValue) -> Result<PresenceMember, BroadcastError> {
+        if (id.length == 0) {
+            return Err(BroadcastError.create("a presence member requires a nonempty ID"));
+        }
+        return Ok(PresenceMember { id: String.from(id).mapErr(broadcastMemory)?, info: info });
+    }
+
+    /// The member's ID.
+    public fn memberId(borrow this) -> StringView => this.id.view();
+
+    /// What other subscribers see about the member.
+    public fn memberInfo(borrow this) -> borrow(this) JsonValue => borrow this.info;
+}
+
+/// The values of a channel pattern's parameters, by name: `orders.{order}` matched by `orders.42` has `order` = `42`.
+/// Laravel for Rust's `Params`, as a channel callback takes it.
+public struct ChannelParams {
+    names: Vector<String>;
+    values: Vector<String>;
+
+    fn create() -> ChannelParams => ChannelParams { names: Vector<String>.create(), values: Vector<String>.create() };
+
+    fn add(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> {
+        this.names.push(String.from(name)?)?;
+        this.values.push(String.from(value)?)?;
+        return Ok();
+    }
+
+    /// The value of the parameter `name`, or null when the pattern has none of that name.
+    public fn get(borrow this, name: StringView) -> StringView? {
+        for (i in 0..this.names.length) {
+            if (this.names[i].view() == name) {
+                return Some(this.values[i].view());
+            }
+        }
+        return null;
+    }
+
+    /// The value of the parameter `name` as a number, or null when it isn't one.
+    public fn number(borrow this, name: StringView) -> u64? {
+        let text = this.get(name) ?? { return null; };
+        for (b in text.bytes()) {
+            if (b < '0' || b > '9') {
+                return null;
+            }
+        }
+        return text.parseInt<u64>();
+    }
+
+    /// The number of parameters.
+    public fn count(borrow this) -> usize => this.names.length;
+}
+
+/// Decides subscriptions to the private channels a pattern matches: Laravel for Rust's `Channels::private` callback.
+/// True allows the subscription; false denies it with a `403`. An error answers the request as a handler's error
+/// does, such as `statusError(503)`. The callback may read the request's input with `RequestInput.load`.
+public interface PrivateChannel {
+    async fn authorize(
+        borrow this,
+        channel: borrow ChannelParams,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<bool, HandlerError>;
+}
+
+/// Decides subscriptions to the presence channels a pattern matches: Laravel for Rust's `Channels::presence`
+/// callback. The `PresenceMember` that joins allows the subscription; null denies it with a `403`.
+public interface PresenceChannel {
+    async fn join(
+        borrow this,
+        channel: borrow ChannelParams,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<PresenceMember?, HandlerError>;
+}
+
+/// A part of a channel pattern between dots.
+enum Segment {
+    Literal(String),
+    Parameter(String),
+}
+
+enum ChannelCallback {
+    Private(Box<dyn PrivateChannel + Send + Share>),
+    Presence(Box<dyn PresenceChannel + Send + Share>),
+}
+
+struct ChannelRoute {
+    kind: ChannelKind;
+    pattern: String;
+    segments: Vector<Segment>;
+    callback: ChannelCallback;
+
+    /// The parameters when the route's pattern matches the whole of `name`, or null. A parameter matches one
+    /// nonempty segment.
+    fn captures(borrow this, name: StringView) -> Result<ChannelParams?, AllocError> {
+        var params = ChannelParams.create();
+        var rest = name;
+        for (i in 0..this.segments.length) {
+            var value = rest;
+            var more: StringView? = null;
+            match (rest.splitOnce(".")) {
+                Some(halves) => {
+                    value = halves.left;
+                    more = Some(halves.right);
+                }
+                null => {}
+            }
+            if (value.length == 0) {
+                return Ok(null);
+            }
+            match (borrow this.segments[i]) {
+                Segment.Literal(literal) => {
+                    if (literal.view() != value) {
+                        return Ok(null);
+                    }
+                }
+                Segment.Parameter(parameter) => { params.add(parameter.view(), value)?; }
+            }
+            let isLast = i + 1 == this.segments.length;
+            match (more) {
+                Some(r) => {
+                    if (isLast) {
+                        return Ok(null);
+                    }
+                    rest = r;
+                }
+                null => {
+                    if (!isLast) {
+                        return Ok(null);
+                    }
+                }
+            }
+        }
+        return Ok(Some(params));
+    }
+}
+
+/// The channels subscriptions are authorized for, and the route that authorizes them: Laravel for Rust's `Channels`.
+/// `routing.channels(channels)` serves it at `POST /broadcasting/auth` in the `web` group, with sessions and CSRF
+/// protection; it is also a handler for a route of your own. The first pattern of the requested kind that matches
+/// decides: a denial doesn't fall through to a later pattern.
+///
+/// ```
+/// fn channels(channel: borrow mut ChannelRoutes) -> Result<void, RouteError> {
+///     return channel.privateChannel("orders.{order}", OrderChannel {});
+/// }
+/// ```
+public struct ChannelRoutes {
+    routes: Vector<ChannelRoute>;
+    connectionName: String?;
+
+    /// No channels, signed with the default broadcast connection's credentials.
+    public fn create() -> ChannelRoutes =>
+        ChannelRoutes { routes: Vector<ChannelRoute>.create(), connectionName: null };
+
+    /// Authorizes subscriptions to the private channels that match `pattern`, such as `orders.{order}`, with
+    /// `callback`. Fails with `BadPattern` for an invalid pattern and `Conflict` for a private pattern already
+    /// registered.
+    public fn privateChannel<C: PrivateChannel + Send + Share>(
+        borrow mut this,
+        pattern: StringView,
+        callback: C,
+    ) -> Result<void, RouteError> {
+        let boxed: Box<dyn PrivateChannel + Send + Share> = Box.create(callback).mapErr((e) => RouteError.OutOfMemory)?;
+        return this.register(ChannelKind.Private, pattern, ChannelCallback.Private(boxed));
+    }
+
+    /// Authorizes subscriptions to the presence channels that match `pattern` with `callback`, which returns the
+    /// `PresenceMember` that joins.
+    public fn presenceChannel<C: PresenceChannel + Send + Share>(
+        borrow mut this,
+        pattern: StringView,
+        callback: C,
+    ) -> Result<void, RouteError> {
+        let boxed: Box<dyn PresenceChannel + Send + Share> = Box.create(callback).mapErr(
+            (e) => RouteError.OutOfMemory,
+        )?;
+        return this.register(ChannelKind.Presence, pattern, ChannelCallback.Presence(boxed));
+    }
+
+    /// Signs grants with the broadcast connection `name`'s credentials instead of the default connection's. The
+    /// browser can't choose the connection.
+    public fn via(borrow mut this, name: StringView) -> Result<void, RouteError> {
+        this.connectionName = Some(String.from(name).mapErr((e) => RouteError.OutOfMemory)?);
+        return Ok();
+    }
+
+    /// The number of patterns.
+    public fn count(borrow this) -> usize => this.routes.length;
+
+    fn register(
+        borrow mut this,
+        kind: ChannelKind,
+        pattern: StringView,
+        callback: ChannelCallback,
+    ) -> Result<void, RouteError> {
+        for (i in 0..this.routes.length) {
+            if (this.routes[i].kind == kind && this.routes[i].pattern.view() == pattern) {
+                return Err(RouteError.Conflict);
+            }
+        }
+        var segments = Vector<Segment>.create();
+        var names = Vector<String>.create();
+        for (segment in pattern.split(".")) {
+            if (segment.startsWith("{") && segment.endsWith("}") && segment.length >= 2) {
+                let name = segment[1..segment.length - 1];
+                if (!isParameterName(name)) {
+                    return Err(RouteError.BadPattern);
+                }
+                for (n in 0..names.length) {
+                    if (names[n].view() == name) {
+                        return Err(RouteError.BadPattern);
+                    }
+                }
+                names.push(
+                    String.from(name).mapErr((e) => RouteError.OutOfMemory)?,
+                ).mapErr((e) => RouteError.OutOfMemory)?;
+                segments.push(Segment.Parameter(String.from(name).mapErr((e) => RouteError.OutOfMemory)?))
+                    .mapErr((e) => RouteError.OutOfMemory)?;
+            } else {
+                if (!isChannelName(segment)) {
+                    return Err(RouteError.BadPattern);
+                }
+                segments.push(Segment.Literal(String.from(segment).mapErr((e) => RouteError.OutOfMemory)?))
+                    .mapErr((e) => RouteError.OutOfMemory)?;
+            }
+        }
+        this.routes.push(ChannelRoute {
+            kind: kind,
+            pattern: String.from(pattern).mapErr((e) => RouteError.OutOfMemory)?,
+            segments: segments,
+            callback: callback,
+        }).mapErr((e) => RouteError.OutOfMemory)?;
+        return Ok();
+    }
+}
+
+/// Whether `name` can name a pattern's parameter: ASCII letters, digits and underscores.
+fn isParameterName(name: StringView) -> bool {
+    if (name.length == 0) {
+        return false;
+    }
+    for (b in name.bytes()) {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z');
+        if (!letter && !(b >= '0' && b <= '9') && b != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The kind of channel a subscription asks for, whose name follows the kind's prefix, or the status that refuses it:
+/// Laravel for Rust's `requested_channel`. Public and encrypted channels are forbidden; an invalid name is a bad
+/// request.
+fn requestedChannel(wire: StringView) -> Result<ChannelKind, u16> {
+    if (wire.startsWith("private-encrypted-")) {
+        return Err(403);
+    }
+    let kind = if (wire.startsWith("private-")) {
+        ChannelKind.Private
+    } else if (wire.startsWith("presence-")) {
+        ChannelKind.Presence
+    } else {
+        return Err(403);
+    };
+    if (Channel.create(kind, wire[kind.prefix().length..]).isErr()) {
+        return Err(400);
+    }
+    return Ok(kind);
+}
+
+impl Handler<AppState> for ChannelRoutes {
+    /// Authorizes a subscription: reads `socket_id` and `channel_name`, finds the first pattern of the channel's kind
+    /// that matches, asks its callback, and answers the signed grant. Laravel for Rust's `Channels::authorize`.
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        exchange.header("cache-control", "no-store, private".bytes())?;
+        match (Session.current()) {
+            Some(session) => { session.reflash(); }
+            null => {}
+        }
+        let input = await RequestInput.load(request, exchange)?;
+        let socket = input.text("socket_id") ?? {
+            return await refuse(ctx, request, exchange, 400, "Broadcast authorization requires a `socket_id` string.");
+        };
+        if (!isSocketId(socket)) {
+            return await refuse(
+                ctx,
+                request,
+                exchange,
+                400,
+                "A broadcast socket ID must have the form `digits.digits`.",
+            );
+        }
+        let wire = input.text("channel_name") ?? {
+            return await refuse(
+                ctx,
+                request,
+                exchange,
+                400,
+                "Broadcast authorization requires a `channel_name` string.",
+            );
+        };
+        let kind = match (requestedChannel(wire)) {
+            Ok(found) => found,
+            Err(code) => {
+                let message = if (code == 400) "Invalid broadcast channel name." else "This action is unauthorized.";
+                return await refuse(ctx, request, exchange, code, message);
+            },
+        };
+        let name = wire[kind.prefix().length..];
+        var chosen: usize? = null;
+        var params = ChannelParams.create();
+        for (i in 0..this.routes.length) {
+            if (this.routes[i].kind != kind) {
+                continue;
+            }
+            match (this.routes[i].captures(name).mapErr((e) => HandlerError.Internal)?) {
+                Some(p) => {
+                    chosen = Some(i);
+                    params = p;
+                    break;
+                }
+                null => {}
+            }
+        }
+        let index = chosen ?? { return await forbid(ctx, request, exchange); };
+
+        let connection = labelOf(borrow this.connectionName) ?? ctx.state().settings.broadcasting.default.view();
+        let settings = match (ctx.state().settings.broadcasting.usable(connection)) {
+            Ok(BroadcastConnectionKind.Reverb(s)) => s,
+            Ok(_) => { return await forbid(ctx, request, exchange); },
+            Err(_) => { return Err(HandlerError.Internal); },
+        };
+
+        var member: PresenceMember? = null;
+        match (borrow this.routes[index].callback) {
+            ChannelCallback.Private(callback) => {
+                if (!(await callback.authorize(borrow params, ctx, request, exchange)?)) {
+                    return await forbid(ctx, request, exchange);
+                }
+            }
+            ChannelCallback.Presence(callback) => {
+                member = await callback.join(borrow params, ctx, request, exchange)?;
+                if (member.isNull()) {
+                    return await forbid(ctx, request, exchange);
+                }
+            }
+        }
+        let body = channelGrant(borrow settings, socket, wire, borrow member)?;
+        let ok = StatusCode.of(200) ?? { return Err(HandlerError.Internal); };
+        return await Reply.json(exchange, ok, body.view());
+    }
+}
+
+/// The grant's JSON: `{"auth": "{key}:{signature}"}`, with `channel_data` for a presence channel's member. The
+/// signature is HMAC-SHA256, under the secret, of `{socket}:{channel}`, or `{socket}:{channel}:{channel_data}`.
+/// Laravel for Rust's `broadcast::grant`.
+fn channelGrant(
+    settings: borrow ReverbConnectionConfig,
+    socket: StringView,
+    wire: StringView,
+    member: borrow PresenceMember?,
+) -> Result<Vector<u8>, HandlerError> {
+    var data: String? = null;
+    match (member) {
+        Some(m) => {
+            let bytes = memberData(m).mapErr((e) => HandlerError.Internal)?;
+            data = Some(String.from(StringView.fromUtf8(bytes.view()) ?? "").mapErr(grantMemory)?);
+        }
+        null => {}
+    }
+    let auth = grantAuth(settings, socket, wire, labelOf(borrow data)).mapErr(grantMemory)?;
+    return grantJson(auth.view(), labelOf(borrow data)).mapErr((e) => HandlerError.Internal);
+}
+
+fn grantMemory(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+/// A presence grant's `channel_data`: `{"user_id": …, "user_info": …}`, compact.
+fn memberData(member: borrow PresenceMember) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.compact();
+    w.beginObject()?;
+    w.key("user_id")?;
+    w.string(member.id.view())?;
+    w.key("user_info")?;
+    w.json(borrow member.info)?;
+    w.endObject()?;
+    return w.finish();
+}
+
+/// `{key}:{signature}`.
+fn grantAuth(
+    settings: borrow ReverbConnectionConfig,
+    socket: StringView,
+    wire: StringView,
+    data: StringView?,
+) -> Result<String, AllocError> {
+    var signed = String.from(socket)?;
+    signed.append(":")?;
+    signed.append(wire)?;
+    match (data) {
+        Some(d) => {
+            signed.append(":")?;
+            signed.append(d)?;
+        }
+        null => {}
+    }
+    let signature = signedWith(settings.secret.view().bytes(), signed.view().bytes())?;
+    var auth = settings.key.clone()?;
+    auth.append(":")?;
+    auth.append(signature.view())?;
+    return Ok(auth);
+}
+
+fn grantJson(auth: StringView, data: StringView?) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.compact();
+    w.beginObject()?;
+    w.key("auth")?;
+    w.string(auth)?;
+    match (data) {
+        Some(d) => {
+            w.key("channel_data")?;
+            w.string(d)?;
+        }
+        null => {}
+    }
+    w.endObject()?;
+    return w.finish();
+}
+
+async fn refuse(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+    code: u16,
+    message: StringView,
+) -> Result<void, HandlerError> {
+    let status = StatusCode.of(code) ?? { return Err(HandlerError.Internal); };
+    return await ErrorPage.send(ctx, request, exchange, status, message, false);
+}
+
+async fn forbid(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> => await refuse(ctx, request, exchange, 403, "This action is unauthorized.");
