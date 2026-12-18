@@ -10,8 +10,9 @@ migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so 
 sessions, CSRF protection, logging in, validation, redirects, route model binding and error pages. Phase 5 so far:
 events and listeners, the cache stores with their locks, rate limiting, the queue (jobs, the `sync` and `database`
 drivers, the worker and the failed-job commands), mail and notifications, and broadcasting (Reverb's HTTP API, the
-`log` and `discard` connections, the fake, and channel authorization). The plan for the rest is in the porting plan
-doc.
+`log` and `discard` connections, the fake, and channel authorization). Phase 6: the Reverb server, `reverb:start`,
+which serves the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` connection publishes to.
+The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -248,6 +249,21 @@ doc.
     `private-` and `presence-` channels against patterns such as `orders.{order}`, the first match's callback (an
     `impl PrivateChannel` or `PresenceChannel`, reading `ChannelParams`) decides, and the grant is signed with the
     connection's key and secret, with `channel_data` for a `PresenceMember`.
+  - The Reverb server (`crates/reverb`): `reverb:start [--host=] [--port=] [--path=] [--debug]` serves the
+    applications of `config.reverb` (`REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET` and the other `REVERB_APP_*`
+    settings, on `REVERB_SERVER_HOST`, `REVERB_SERVER_PORT` and `REVERB_SERVER_PATH`) until Ctrl+C, over `wss://` when
+    `REVERB_SERVER_TLS_CERT` (and `REVERB_SERVER_TLS_KEY`) name a certificate. Browsers connect to `/app/{key}` and get
+    `pusher:connection_established`; they subscribe to public, `private-` and `presence-` channels, the last two
+    checked against the signature the channel authorization route gave this socket, and `cache-` channels replay
+    their latest event. Presence channels list their members once each, however many tabs they have open, and tell
+    the others with `member_added` and `member_removed`; client events (whispers) reach the other subscribers of a
+    private or presence channel, as `REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM` allows. The connection quota, the channels
+    per connection, the message size, allowed origins (with `*` patterns) and the rate limit are the application's.
+    The HTTP API takes `POST /apps/{app}/events` and `batch_events`, `GET /apps/{app}/connections`, `channels`,
+    `channels/{channel}` and `channels/{channel}/users`, and `POST /apps/{app}/users/{user}/terminate_connections`,
+    each signed with the application's secret within ten minutes, with Laravel's validation messages, and `/up`.
+    `--debug` prints each connection, subscription and message. It is built on `httpserver_ws`'s hub and `web_ws`'s
+    sessions, with TLS from `ceetls_web`.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
@@ -378,16 +394,21 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   macros (`#[notification]`, `#[via]`), and a package channel's route and message are JSON rather than types of its
   own. Every package channel's queued message is the one job `laravel.notification.deliver.v1`, where Laravel for
   Rust names a job after its channel.
-- Broadcasting has no Reverb server (`crates/reverb`, the WebSocket side: Phase 6) and no `redis` or Pusher
-  connections. Events are registered by hand rather than with `#[event(broadcast(..))]`, so there is no shorthand
-  that broadcasts an event's public fields on interpolated channels, and a `Broadcast` implementation may allocate but
-  not do I/O (CEESAFE_GAPS.md). Broadcasts aren't held until a transaction commits, there are no Inertia broadcast
+- Broadcasting has no `redis` or Pusher connections. Events are registered by hand rather than with
+  `#[event(broadcast(..))]`, so there is no shorthand that broadcasts an event's public fields on interpolated
+  channels, and a `Broadcast` implementation may allocate but not do I/O (CEESAFE_GAPS.md). Broadcasts aren't held until a transaction commits, there are no Inertia broadcast
   props, and the payload is written when the event is dispatched, not when it is delivered. Channel callbacks are
   structs that read `ChannelParams` (`get`, `number`), not closures with extractors, so a parameter isn't bound to a
   model and there is no guest check before a callback runs. Encrypted channels (`private-encrypted-`) are refused, as
   in Laravel for Rust. `GET /broadcasting/auth` is a `404`, not a `405` (see "No `route.fallback`" above). The log
   connection writes a line to the standard error, as logging isn't ported. The types are `ChannelRoutes` and
   `PresenceMember`, as `Channels` and `Member` are taken in the package's one namespace.
+- The Reverb server keeps an application's channels behind one lock, where Laravel for Rust shards them and locks
+  each channel on its own. Keep-alive is WebSocket pings from `web_ws` every `REVERB_APP_PING_INTERVAL`, not
+  `pusher:ping` messages, so a browser that stops answering is closed without `pusher:error` `4201`. A connection
+  whose queue of 1,024 messages is full misses the messages that don't fit, where Laravel for Rust closes it
+  (CEESAFE_GAPS.md). There is no scaling across servers (Redis), as in Laravel for Rust, and `reverb:start` doesn't
+  raise the process's open-file limit.
 - Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
   per-IP keys: a handler calls the limiter with a key of its own.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key
