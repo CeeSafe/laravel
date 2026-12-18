@@ -8,7 +8,8 @@ Laravel's HTTP test helpers, and the skeleton's welcome page rendered through In
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
 migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
 sessions, CSRF protection, logging in, validation, redirects, route model binding and error pages. Phase 5 so far:
-events and listeners, the cache stores with their locks, and rate limiting. The plan for the rest is in the porting
+events and listeners, the cache stores with their locks, rate limiting, and the queue (jobs, the `sync` and
+`database` drivers, the worker and the failed-job commands). The plan for the rest is in the porting
 plan doc.
 
 ## What's here
@@ -170,6 +171,30 @@ plan doc.
   - Rate limiting: `ctx.state().rateLimiter()` with `attempt(key, Limit.perMinute(60))`, `check`, `hit` and `clear`,
     Laravel for Rust's generic cell rate algorithm on the default cache store: attempts come back one at a time, and
     a refused one says how long to wait (`TooManyAttempts.retryAfter()`, `httpError()` answers `429`).
+  - The queue: the `queue` section of the configuration (`QUEUE_CONNECTION`, the `database` connection's
+    `DB_QUEUE_CONNECTION`, `DB_QUEUE_TABLE` and `DB_QUEUE`, `DB_QUEUE_FAILED_CONNECTION` and `DB_QUEUE_FAILED_TABLE`),
+    with Laravel for Rust's connections: `database` (the default), `sync`, `discard`, `redis` and `sqs`. A job is a
+    struct with `impl Job` (its `name()`, `handle(attempt, app)`, and optionally `options(options)` for
+    `onQueue`, `tries`, `backoff`, `timeout` and `retryFor`, and `failed(error, attempt, app)`), and `ToJson` and
+    `FromJson` for its data; `.withJobs((jobs) => { jobs.register<ProcessPodcast>(); })` registers it, as `#[job]`
+    does. `await Queue.dispatch(job).onConnection("database").onQueue("podcasts").delay(Span.minutes(5)).send(app)`
+    sends one and returns its ID (a UUIDv7), `app.dispatchJob(job)` with the defaults, and `Queue.dispatchSync` runs
+    one now. `sync` runs a job at once and returns its failure after running its `failed` hook; `database` keeps it
+    in the skeleton's `jobs` table; in the `testing` environment every job goes to the default connection. An
+    attempt can `release(delay)`, `delete()` or `fail(error)`, and a job refused by the rate limiter
+    (`JobError.tooManyAttempts`) is released until the limit allows it. `queue:work [connection] [--queue=high,low]
+    [--sleep=3] [--max-jobs=] [--max-time=] [--stop-when-empty]` takes jobs in queue order, runs each under its
+    timeout while renewing its 60-second hold every 15 seconds, then retries it after its backoff while it has tries
+    (or until its `retryFor` passes), else fails it for good: into `failed_jobs`, with its `failed` hook run and
+    `JobFailed` dispatched. `JobProcessed` is dispatched after each attempt. A job whose worker died is taken again
+    once its hold lapses; one that no longer reads, or whose name isn't registered, fails for good. `queue:failed`,
+    `queue:retry {ids*|all}`, `queue:forget {id}`, `queue:flush [--hours=]`, `queue:clear [connection] [--queue=]`
+    (which asks first in production), and `queue:restart`, `queue:pause` and `queue:continue`, which signal running
+    workers through the default cache store. `app.fakeQueue()` records jobs instead while it lives, with `only<J>()`,
+    `except<J>()`, `pushed<J>()` (each with its ID, connection, queue and delay) and Laravel for Rust's assertions and
+    messages (`assertPushed`, `assertPushedWhere`, `assertPushedTimes`, `assertNotPushed`, `assertNotPushedWhere`,
+    `assertNothingPushed`). `app.runJob(job)` and `TestJob<J>.of(job).attempt(2).run(app)` run one attempt in a test,
+    with `assertSucceeded`, `assertReleased`, `assertReleasedAfter`, `assertDeleted` and `assertFailed`.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
@@ -184,8 +209,9 @@ plan doc.
   `src/models/user.cee`, `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, `src/config/database.cee`,
   the four migrations in `src/database/migrations/` (users, sessions, cache, jobs), the seeder in
   `src/database/seeders/mod.cee`, the example event and its listener in `src/events/mod.cee` and
-  `src/listeners/mod.cee`, and its tests, `tests/api.cee`, `tests/console.cee`, `tests/database.cee`,
-  `tests/events.cee`, `tests/models.cee`, `tests/seeders.cee` and `tests/welcome.cee`. Its default database is SQLite, in
+  `src/listeners/mod.cee`, an example job in `src/jobs/mod.cee` with `example:dispatch [id] [--fail]` to queue it
+  (`src/console/dispatch_example.cee`), and its tests, `tests/api.cee`, `tests/console.cee`, `tests/database.cee`,
+  `tests/events.cee`, `tests/jobs.cee`, `tests/models.cee`, `tests/seeders.cee` and `tests/welcome.cee`. Its default database is SQLite, in
   `database/database.sqlite`, which `migrate` creates. Its
   frontend (`resources/`, `public/`, `package.json`, `vite.config.ts`) is laravel/rust's, MIT licensed
   (`LICENSE.laravel-rust.md`), with the `cargo` scripts changed to `ceesafec`.
@@ -202,6 +228,7 @@ cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust'
 ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
 cp .env.example .env && out/app key:generate   # in skeleton/: APP_KEY, which web routes need; set DATABASE_URL too
 out/app migrate --seed && out/app migrate:status   # in skeleton/, with APP_ENV=local in .env
+out/app example:dispatch && out/app queue:work --stop-when-empty   # in skeleton/: queue a job, then run it
 LARAVEL_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:54329/laravel_test ceesafec test   # PostgreSQL too
 (cd gen/fixture && ceesafec test)      # models' queries; with LARAVEL_TEST_POSTGRES_URL, PostgreSQL too
 (cd gen && ceesafec build) && gen/out/laravel_gen skeleton   # after changing a model; --check only checks
@@ -274,6 +301,15 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `remember` and a lock's `get` take a callback that isn't async (CEESAFE_GAPS.md). The `database` store prunes during
   a write, not in a background task, and doesn't join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
+- The queue has no `redis` or `sqs` driver (there are no Redis or SQS clients): both connections are configured, and
+  refuse to dispatch saying so. There are no batches, chains, unique or debounced jobs, job middleware, `max_errors`,
+  context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
+  A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
+  for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
+  A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its
+  hold lapses. The worker writes its failures to the standard error where Laravel for Rust's would log and report
+  them, and failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
+  a copy read back from its JSON.
 - Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
   per-IP keys: a handler calls the limiter with a key of its own.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key
