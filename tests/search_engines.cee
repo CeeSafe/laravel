@@ -1,0 +1,585 @@
+// The HTTP search engines against fake servers on 127.0.0.1, against Laravel for Rust's tests/search_engines.rs: each
+// test checks the requests an engine sends and how Laravel reads the answers, as Meilisearch, Typesense and
+// Turbopuffer document them. Nothing here reaches anything but 127.0.0.1.
+import json;
+
+/// The posts table as an embedded model: Laravel for Rust's `#[model(searchable(embedding(dimensions = 3)))]`.
+struct EmbeddedPost {
+    id: u64;
+    title: String;
+    body: String;
+    author: String?;
+    published: bool;
+    rank: i64;
+    createdAt: UnixTime;
+    updatedAt: UnixTime;
+}
+
+impl Model for EmbeddedPost {
+    @effects() fn table() -> StringView => "posts";
+}
+
+impl ModelRow for EmbeddedPost {
+    @effects() fn columns() -> Slice<static, StringView> => POST_COLUMNS[..];
+
+    @effects(alloc) fn fromRow(rows: borrow Rows, row: usize) -> Result<EmbeddedPost, DbError> =>
+        Ok(EmbeddedPost {
+            id: ModelField.read<u64>(rows, row, "id")?,
+            title: ModelField.read<String>(rows, row, "title")?,
+            body: ModelField.read<String>(rows, row, "body")?,
+            author: ModelField.readOptional<String>(rows, row, "author")?,
+            published: ModelField.read<bool>(rows, row, "published")?,
+            rank: ModelField.read<i64>(rows, row, "rank")?,
+            createdAt: ModelField.read<UnixTime>(rows, row, "created_at")?,
+            updatedAt: ModelField.read<UnixTime>(rows, row, "updated_at")?,
+        });
+
+    @effects(alloc) fn values(borrow this) -> Result<ModelValues, DbError> =>
+        Ok(
+            ModelValues.create()
+                .with("id", this.id.toValue())
+                .with("title", this.title.toValue())
+                .with("body", this.body.toValue())
+                .with("author", ModelField.optionalValue<String>(borrow this.author))
+                .with("published", this.published.toValue())
+                .with("rank", this.rank.toValue())
+                .with("created_at", this.createdAt.toValue())
+                .with("updated_at", this.updatedAt.toValue()),
+        );
+
+    @effects() fn modelName() -> StringView => "EmbeddedPost";
+
+    @effects() fn isRequired(column: StringView) -> bool =>
+        column == "title" || column == "body" || column == "published" || column == "rank";
+}
+
+impl Searchable for EmbeddedPost {
+    @effects() fn searchMarks() -> StringView => "title, body";
+
+    @effects() fn searchIndex() -> StringView => "embedded_posts";
+
+    @effects() fn searchDimensions() -> u32 => 3;
+}
+
+impl SearchIndexed for EmbeddedPost {
+    @effects(alloc) fn searchFields() -> Result<Vector<SearchField>, AllocError> {
+        var fields = Vector<SearchField>.create();
+        fields.push(SearchField.of("title", SearchKind.Text, false, Some(SearchText.Contains), 1, false, false)?)?;
+        fields.push(SearchField.of("body", SearchKind.Text, false, Some(SearchText.Contains), 1, false, false)?)?;
+        return Ok(fields);
+    }
+
+    @effects() fn searchKeyKind() -> SearchKind => SearchKind.Integer;
+
+    @effects(alloc) fn searchKey(borrow this) -> Result<JsonValue, AllocError> => SearchValue.of<u64>(borrow this.id);
+
+    @effects(alloc) fn searchValues(borrow this) -> Result<JsonObject, AllocError> {
+        var values = JsonObject.create();
+        let _ = values.insert("title", SearchValue.of<String>(borrow this.title)?)?;
+        let _ = values.insert("body", SearchValue.of<String>(borrow this.body)?)?;
+        return Ok(values);
+    }
+}
+
+/// An embedder that embeds a text as its length, its count of `a`s, and 1: "Pasta\n\nCarbonara" is `[16, 5, 1]`.
+struct CountingEmbedder {}
+
+impl SearchEmbedder for CountingEmbedder {
+    async fn embed(borrow this, texts: Slice<String>) -> Result<Vector<Vector<f32>>, SearchError> {
+        var all = Vector<Vector<f32>>.create();
+        for (t in texts) {
+            var v = Vector<f32>.create();
+            var count: u16 = 0;
+            for (b in t.view().bytes()) {
+                if (b == 'a') {
+                    count += 1;
+                }
+            }
+            v.push(truncate<u16>(t.length) as f32).mapErr(searchMemory)?;
+            v.push(count as f32).mapErr(searchMemory)?;
+            v.push(1.0).mapErr(searchMemory)?;
+            all.push(v).mapErr(searchMemory)?;
+        }
+        return Ok(all);
+    }
+}
+
+/// The answers a fake engine gives, in order, each written as its status, a space and its JSON body.
+fn scripted(lines: Slice<StringView>) -> Vector<FakeAwsAnswer> {
+    var all = Vector<FakeAwsAnswer>.create();
+    for (line in lines) {
+        let split = line.splitOnce(" ") ?? { continue; };
+        let status = split.left.parseInt<u16>() ?? 500;
+        all.push(FakeAwsAnswer.of(status, split.right).with("Content-Type", "application/json"))!;
+    }
+    return all;
+}
+
+/// Fails with `error` unless a command's exit code is 0.
+fn ranCleanly(code: i32, error: StringView) -> Result<void, TestFailure> =>
+    if (code == 0) Ok() else Err(TestFailure.create(error));
+
+/// Checks that `actual` is the JSON `expected`, whatever the order of its keys.
+fn sameJsonText(expected: StringView, actual: StringView) -> Result<void, TestFailure> {
+    let wanted = Json.parse(expected.bytes()).mapErr((e) => TestFailure.create(expected))?;
+    let got = Json.parse(actual.bytes()).mapErr((e) => TestFailure.create(actual))?;
+    if (!wanted.equals(borrow got)) {
+        return Check.equalText(expected, actual);
+    }
+    return Ok();
+}
+
+/// `METHOD /path` of each request.
+fn requestLines(seen: borrow Vector<FakeAwsSeen>) -> String {
+    var out = String.create();
+    for (s in seen.view()) {
+        if (out.length > 0) {
+            out.append(" | ")!;
+        }
+        out.append(s.method.view())!;
+        out.append(" ")!;
+        out.append(s.path.view())!;
+    }
+    return out;
+}
+
+/// An application on a SQLite database in `temp`, with the posts seeded without syncing, and `settings` set.
+fn engineApp(temp: borrow TempDir, settings: Slice<StringView>) -> Result<Application, TestFailure> {
+    let url = temp.sqliteUrl()?;
+    let app = searchApp(url.view(), settings)?;
+    Async.run(seedWithoutSyncing(app))?;
+    return Ok(app);
+}
+
+async fn seedWithoutSyncing(app: borrow Application) -> Result<void, TestFailure> {
+    let manager = app.database().mapErr(noMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    db.withoutSyncing();
+    let seeded = await seedPosts(mut db);
+    let _ = await db.close();
+    return seeded.mapErr(dbFailed);
+}
+
+/// Opens the default connection, runs `body` on it and closes it.
+async fn withPostsDb(app: borrow Application) -> Result<Connection, TestFailure> {
+    let manager = app.database().mapErr(noMemory)?;
+    return (await manager.defaultConnection()).mapErr(dbFailed);
+}
+
+/// Meilisearch: a write sends the document, a search sends the filters, the orders and the options and keeps the
+/// engine's order, dropping a key whose row is gone, a delete sends the key, and `search:index` creates the index and
+/// sends the settings the marks derive, with `sort` first among the ranking rules, waiting for each task.
+@test
+fn meilisearchWritesSearchesAndDerivesSettingsFromTheMarks() -> Result<void, TestFailure> {
+    let answers = scripted([
+        "202 {\"taskUid\":1}",
+        "200 {\"hits\":[{\"id\":2},{\"id\":99},{\"id\":1}],\"totalHits\":3}",
+        "200 {\"hits\":[{\"id\":2},{\"id\":99},{\"id\":1}],\"totalHits\":3}",
+        "202 {\"taskUid\":4}",
+        "404 {\"message\":\"Index `posts` not found.\"}",
+        "202 {\"taskUid\":1}",
+        "200 {\"uid\":1,\"status\":\"succeeded\"}",
+        "200 {\"searchableAttributes\":[\"*\"],\"rankingRules\":[\"words\",\"typo\",\"proximity\",\"attributeRank\",\"sort\",\"wordPosition\",\"exactness\"]}",
+        "202 {\"taskUid\":2}",
+        "200 {\"uid\":2,\"status\":\"enqueued\"}",
+        "200 {\"uid\":2,\"status\":\"succeeded\"}",
+    ][..]);
+    let server = FakeAws.start(answers, "search", false);
+    let host = server.url();
+    let temp = TempDir.create()?;
+    let outcome = match (engineApp(borrow temp, ["SEARCH_ENGINE", "meilisearch", "MEILISEARCH_HOST", host.view(), "MEILISEARCH_KEY", "secret"][..])) {
+        Ok(app) => match (Async.run(meilisearchRound(app))) {
+            Ok() => {
+                let indexed = app.command("search:index Post");
+                ranCleanly(indexed.exitCode, indexed.errorOutput.view())
+            },
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    let seen = server.finish();
+    temp.remove();
+    outcome?;
+    Check.equalText(
+        "POST /indexes/posts/documents | POST /indexes/posts/search | POST /indexes/posts/search | POST /indexes/posts/documents/delete-batch | GET /indexes/posts | POST /indexes | GET /tasks/1 | GET /indexes/posts/settings | PATCH /indexes/posts/settings | GET /tasks/2 | GET /tasks/2",
+        requestLines(borrow seen).view(),
+    )?;
+    for (s in seen.view()) {
+        Check.equalText("Bearer secret", s.header("Authorization"))?;
+    }
+    Check.equalText("primaryKey=id", seen[0].query.view())?;
+    sameJsonText(
+        "[{\"id\":5,\"title\":\"Typesense notes\",\"body\":\"Collections\",\"author\":null,\"published\":true,\"rank\":7}]",
+        seen[0].bodyText(),
+    )?;
+    sameJsonText(
+        "{\"q\":\"rust\",\"filter\":\"published = true AND rank NOT IN [1, 2]\",\"sort\":[\"rank:desc\",\"id:desc\"],\"hitsPerPage\":1000,\"page\":1,\"attributesToRetrieve\":[\"id\"],\"matchingStrategy\":\"all\"}",
+        seen[1].bodyText(),
+    )?;
+    sameJsonText("{\"q\":\"rust\",\"hitsPerPage\":2,\"page\":1,\"attributesToRetrieve\":[\"id\"]}", seen[2].bodyText())?;
+    sameJsonText("[5]", seen[3].bodyText())?;
+    sameJsonText("{\"uid\":\"posts\",\"primaryKey\":\"id\"}", seen[5].bodyText())?;
+    return sameJsonText(
+        "{\"searchableAttributes\":[\"title\",\"body\",\"author\"],\"filterableAttributes\":[\"id\",\"published\",\"rank\"],\"sortableAttributes\":[\"id\",\"rank\"],\"rankingRules\":[\"sort\",\"words\",\"typo\",\"proximity\",\"attributeRank\",\"wordPosition\",\"exactness\"]}",
+        seen[8].bodyText(),
+    );
+}
+
+async fn meilisearchRound(app: borrow Application) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    let created = (await ModelWriter.insertOne<Post>(mut db, postRow("Typesense notes", "Collections", null, true, 7)))
+        .mapErr(dbFailed)?;
+    var options = JsonObject.create();
+    let _ = options.insert("matchingStrategy", JsonValue.string("all").mapErr(noMemory)?).mapErr(noMemory)?;
+    let found = (await Post.search("rust")
+        .filter(col("published").eq(true))
+        .filter(col("rank").isNotIn([1, 2][..]))
+        .orderBy(col("rank").desc())
+        .options(borrow options)
+        .get(mut db))
+        .mapErr(searchFailed)?;
+    // The engine's order holds, and 99, whose row is gone, is dropped.
+    Check.equalText("Go concurrency | Rust for web developers", titlesOf(borrow found)?.view())?;
+    let page = (await Post.search("rust").paginate(mut db, 1, 2)).mapErr(searchFailed)?;
+    Check.equalU64(3, page.total ?? 0)?;
+    (await ModelWriter.delete<Post>(created, mut db)).mapErr(dbFailed)?;
+    let _ = await db.close();
+    return Ok();
+}
+
+/// `search:import --fresh` flushes the index, then sends the rows `indexed` returns, 500 at a time by key, and
+/// `search:delete-index` deletes an index by its name, which gets the prefix.
+@test
+fn meilisearchImportsTheIndexedRows() -> Result<void, TestFailure> {
+    let answers = scripted([
+        "202 {\"taskUid\":1}",
+        "202 {\"taskUid\":2}",
+        "404 {\"message\":\"Index `staging_old_posts` not found.\"}",
+    ][..]);
+    let server = FakeAws.start(answers, "search", false);
+    let host = server.url();
+    let temp = TempDir.create()?;
+    var outputs = String.create();
+    let outcome = match (engineApp(borrow temp, ["SEARCH_ENGINE", "meilisearch", "MEILISEARCH_HOST", host.view(), "SEARCH_PREFIX", "staging_"][..])) {
+        Ok(app) => {
+            let imported = app.command("search:import posts --fresh");
+            let deleted = app.command("search:delete-index old_posts");
+            outputs.append(imported.errorOutput.view())!;
+            outputs.append(deleted.errorOutput.view())!;
+            ranCleanly(imported.exitCode + deleted.exitCode, imported.errorOutput.view())
+        },
+        Err(e) => Err(e),
+    };
+    let seen = server.finish();
+    temp.remove();
+    outcome?;
+    Check.isTrue(outputs.view().contains("3 `Post` rows imported into index `staging_posts`."), outputs.view())?;
+    Check.isTrue(outputs.view().contains("Index `staging_old_posts` doesn't exist, so there's nothing to delete."), outputs.view())?;
+    Check.equalText(
+        "DELETE /indexes/staging_posts/documents | POST /indexes/staging_posts/documents | GET /indexes/staging_old_posts",
+        requestLines(borrow seen).view(),
+    )?;
+    let body = Json.parse(seen[1].body.view()).mapErr((e) => TestFailure.create("JSON"))?;
+    Check.equalU64(3, body.length() as u64)?;
+    let first = body.at(0) ?? { return Check.fail("a document"); };
+    return Check.equalText("Rust for web developers", (first.get("title") ?? { return Check.fail("a title"); }).asStr() ?? "");
+}
+
+/// A model with embeddings sends each row's embedding from the application's embedder under `_vectors`, and a
+/// semantic or hybrid search sends the terms' embedding with Meilisearch's `hybrid` settings.
+@test
+fn meilisearchSendsTheApplicationsEmbeddings() -> Result<void, TestFailure> {
+    let answers = scripted([
+        "202 {\"taskUid\":1}",
+        "200 {\"hits\":[{\"id\":5}],\"totalHits\":1}",
+        "200 {\"hits\":[],\"totalHits\":0}",
+    ][..]);
+    let server = FakeAws.start(answers, "search", false);
+    let host = server.url();
+    let temp = TempDir.create()?;
+    let outcome = match (engineApp(borrow temp, ["SEARCH_ENGINE", "meilisearch", "MEILISEARCH_HOST", host.view()][..])) {
+        Ok(app) => Async.run(embeddedRound(app)),
+        Err(e) => Err(e),
+    };
+    let seen = server.finish();
+    temp.remove();
+    outcome?;
+    Check.equalText(
+        "POST /indexes/embedded_posts/documents | POST /indexes/embedded_posts/search | POST /indexes/embedded_posts/search",
+        requestLines(borrow seen).view(),
+    )?;
+    sameJsonText(
+        "[{\"id\":5,\"title\":\"Pasta\",\"body\":\"Carbonara\",\"_vectors\":{\"embedding\":[16.0,5.0,1.0]}}]",
+        seen[0].bodyText(),
+    )?;
+    sameJsonText(
+        "{\"q\":\"pasta\",\"vector\":[5.0,2.0,1.0],\"hybrid\":{\"embedder\":\"embedding\",\"semanticRatio\":1.0},\"rankingScoreThreshold\":0.5,\"hitsPerPage\":1000,\"page\":1,\"attributesToRetrieve\":[\"id\"]}",
+        seen[1].bodyText(),
+    )?;
+    return sameJsonText(
+        "{\"q\":\"pasta\",\"vector\":[5.0,2.0,1.0],\"hybrid\":{\"embedder\":\"embedding\",\"semanticRatio\":0.75},\"hitsPerPage\":1000,\"page\":1,\"attributesToRetrieve\":[\"id\"]}",
+        seen[2].bodyText(),
+    );
+}
+
+async fn embeddedRound(app: borrow Application) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    let row = ModelValues.create()
+        .with("title", ModelField.textValue("Pasta"))
+        .with("body", ModelField.textValue("Carbonara"))
+        .with("published", true.toValue())
+        .with("rank", (2 as i64).toValue());
+    let _ = (await ModelWriter.insertOne<EmbeddedPost>(mut db, row)).mapErr(dbFailed)?;
+    let found = (await EmbeddedPost.search("pasta").semantic().minSimilarity(0.5).get(mut db)).mapErr(searchFailed)?;
+    Check.equalU64(1, found.length as u64)?;
+    let none = (await EmbeddedPost.search("pasta").hybrid().weights(1.0, 3.0).get(mut db)).mapErr(searchFailed)?;
+    Check.equalU64(0, none.length as u64)?;
+    let _ = await db.close();
+    return Ok();
+}
+
+impl EmbeddedPost {
+    fn search(terms: StringView) -> SearchQuery<EmbeddedPost> => SearchQuery<EmbeddedPost>.create(terms);
+}
+
+/// Typesense: the first write to a missing collection creates it from the marks and writes again, a search sends
+/// Typesense's parameters and reads the text `id`s back as keys, a delete filters by the `id`s, and the key and text
+/// ranges are refused before any request.
+@test
+fn searchOnTypesenseCreatesTheCollectionOnTheFirstWriteAndReadsTextKeys() -> Result<void, TestFailure> {
+    let answers = scripted([
+        "404 {\"message\":\"Not Found\"}",
+        "201 {\"name\":\"posts\"}",
+        "200 {\"success\":true}",
+        "200 {\"found\":2,\"hits\":[{\"document\":{\"id\":\"2\"}},{\"document\":{\"id\":\"1\"}}]}",
+        "200 {\"num_deleted\":1}",
+    ][..]);
+    let server = FakeAws.start(answers, "search", false);
+    let port = String.format($"{server.port}")!;
+    let temp = TempDir.create()?;
+    let outcome = match (engineApp(borrow temp, ["SEARCH_ENGINE", "typesense", "TYPESENSE_HOST", "127.0.0.1", "TYPESENSE_PORT", port.view(), "TYPESENSE_API_KEY", "ts-key"][..])) {
+        Ok(app) => Async.run(typesenseRound(app)),
+        Err(e) => Err(e),
+    };
+    let seen = server.finish();
+    temp.remove();
+    outcome?;
+    Check.equalText(
+        "POST /collections/posts/documents/import | POST /collections | POST /collections/posts/documents/import | GET /collections/posts/documents/search | DELETE /collections/posts/documents",
+        requestLines(borrow seen).view(),
+    )?;
+    for (s in seen.view()) {
+        Check.equalText("ts-key", s.header("X-TYPESENSE-API-KEY"))?;
+    }
+    Check.equalText("upsert", seen[0].param("action").view())?;
+    sameJsonText(
+        "{\"title\":\"Typesense notes\",\"body\":\"Collections\",\"author\":null,\"published\":true,\"rank\":7,\"id\":\"5\"}",
+        seen[0].bodyText().trim(),
+    )?;
+    sameJsonText(
+        "{\"name\":\"posts\",\"fields\":[{\"name\":\"title\",\"type\":\"string\",\"facet\":false,\"optional\":false,\"sort\":false},{\"name\":\"body\",\"type\":\"string\",\"facet\":false,\"optional\":false,\"sort\":false},{\"name\":\"author\",\"type\":\"string\",\"facet\":false,\"optional\":true,\"sort\":false},{\"name\":\"published\",\"type\":\"bool\",\"facet\":true,\"optional\":false,\"sort\":false},{\"name\":\"rank\",\"type\":\"int64\",\"facet\":true,\"optional\":false,\"sort\":true}]}",
+        seen[1].bodyText(),
+    )?;
+    let search = borrow seen[3];
+    Check.equalText("rust", search.param("q").view())?;
+    Check.equalText("title,body,author", search.param("query_by").view())?;
+    Check.equalText("3,1,1", search.param("query_by_weights").view())?;
+    Check.equalText("published:=true && rank:>=2", search.param("filter_by").view())?;
+    Check.equalText("rank:desc", search.param("sort_by").view())?;
+    Check.equalText("id", search.param("include_fields").view())?;
+    Check.equalText("1", search.param("page").view())?;
+    Check.equalText("250", search.param("per_page").view())?;
+    return Check.equalText("id:=[`5`]", seen[4].param("filter_by").view());
+}
+
+async fn typesenseRound(app: borrow Application) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    let created = (await ModelWriter.insertOne<Post>(mut db, postRow("Typesense notes", "Collections", null, true, 7)))
+        .mapErr(dbFailed)?;
+    let found = (await Post.search("rust").filter(col("published").eq(true)).filter(col("rank").ge(2)).latest("rank").get(mut db))
+        .mapErr(searchFailed)?;
+    Check.equalText("Go concurrency | Rust for web developers", titlesOf(borrow found)?.view())?;
+    await searchFailsWith(
+        Post.search("rust").filter(col("id").gt(1)),
+        mut db,
+        "Typesense keeps the key of collection `posts` as each document's `id`, which it compares only as text; filter the key with `eq`, `ne`, `isIn` or `isNotIn`",
+    )?;
+    await searchFailsWith(
+        Post.search("rust").orderBy(col("id").desc()),
+        mut db,
+        "Typesense can't order a search of `Post` by its key, because it keeps the key as each document's text `id`, which it can't sort by; mark another column `sortable`, such as a timestamp, and order by it",
+    )?;
+    (await ModelWriter.delete<Post>(created, mut db)).mapErr(dbFailed)?;
+    let _ = await db.close();
+    return Ok();
+}
+
+/// Turbopuffer: a write sends the rows with the namespace's schema, a search ranks by each text field's BM25 score
+/// times its weight, one without terms orders by one attribute, a page counts the rows with the terms' tokens, and
+/// an order beside terms is refused.
+@test
+fn turbopufferRanksByWeightedBm25AndOrdersOnlyASearchWithoutTerms() -> Result<void, TestFailure> {
+    let answers = scripted([
+        "200 {\"status\":\"OK\"}",
+        "200 {\"rows\":[{\"id\":2},{\"id\":1}]}",
+        "200 {\"rows\":[{\"id\":2}]}",
+        "200 {\"rows\":[{\"id\":3},{\"id\":1}]}",
+        "200 {\"aggregations\":{\"count\":3}}",
+    ][..]);
+    let server = FakeAws.start(answers, "search", false);
+    let host = server.url();
+    let temp = TempDir.create()?;
+    let outcome = match (engineApp(borrow temp, ["SEARCH_ENGINE", "turbopuffer", "TURBOPUFFER_BASE_URL", host.view(), "TURBOPUFFER_API_KEY", "tpuf"][..])) {
+        Ok(app) => Async.run(turbopufferRound(app)),
+        Err(e) => Err(e),
+    };
+    let seen = server.finish();
+    temp.remove();
+    outcome?;
+    Check.equalText(
+        "POST /v2/namespaces/posts | POST /v2/namespaces/posts/query | POST /v2/namespaces/posts/query | POST /v2/namespaces/posts/query | POST /v2/namespaces/posts/query",
+        requestLines(borrow seen).view(),
+    )?;
+    Check.equalText("Bearer tpuf", seen[0].header("Authorization"))?;
+    sameJsonText(
+        "{\"upsert_rows\":[{\"title\":\"Typesense notes\",\"body\":\"Collections\",\"author\":null,\"published\":true,\"rank\":7,\"id\":5}],\"schema\":{\"id\":\"uint\",\"title\":{\"type\":\"string\",\"full_text_search\":true,\"filterable\":false},\"body\":{\"type\":\"string\",\"full_text_search\":true,\"filterable\":false},\"author\":{\"type\":\"string\",\"full_text_search\":true,\"filterable\":false},\"published\":\"bool\",\"rank\":\"int\"}}",
+        seen[0].bodyText(),
+    )?;
+    let bm25 = "[\"Sum\",[[\"Product\",3,[\"Sum\",[[\"title\",\"BM25\",\"rust go\"],[\"title\",\"BM25\",\"go\",{\"last_as_prefix\":true}]]]],[\"Sum\",[[\"body\",\"BM25\",\"rust go\"],[\"body\",\"BM25\",\"go\",{\"last_as_prefix\":true}]]],[\"Sum\",[[\"author\",\"BM25\",\"rust go\"],[\"author\",\"BM25\",\"go\",{\"last_as_prefix\":true}]]]]]";
+    sameJsonText(String.format($"\{\"rank_by\":{bm25},\"offset\":0,\"limit\":1000\}")!.view(), seen[1].bodyText())?;
+    sameJsonText(
+        "{\"rank_by\":[\"rank\",\"desc\"],\"filters\":[\"published\",\"Eq\",true],\"offset\":0,\"limit\":1000}",
+        seen[2].bodyText(),
+    )?;
+    sameJsonText(String.format($"\{\"rank_by\":{bm25},\"offset\":0,\"limit\":2\}")!.view(), seen[3].bodyText())?;
+    return sameJsonText(
+        "{\"aggregate_by\":{\"count\":[\"Count\"]},\"filters\":[\"Or\",[[\"title\",\"ContainsAnyToken\",\"rust go\",{\"last_as_prefix\":true}],[\"body\",\"ContainsAnyToken\",\"rust go\",{\"last_as_prefix\":true}],[\"author\",\"ContainsAnyToken\",\"rust go\",{\"last_as_prefix\":true}]]]}",
+        seen[4].bodyText(),
+    );
+}
+
+async fn turbopufferRound(app: borrow Application) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    let _ = (await ModelWriter.insertOne<Post>(mut db, postRow("Typesense notes", "Collections", null, true, 7)))
+        .mapErr(dbFailed)?;
+    let found = (await Post.search("rust go").get(mut db)).mapErr(searchFailed)?;
+    Check.equalText("Go concurrency | Rust for web developers", titlesOf(borrow found)?.view())?;
+    let ordered = (await Post.search("").filter(col("published").eq(true)).latest("rank").get(mut db)).mapErr(searchFailed)?;
+    Check.equalText("Go concurrency", titlesOf(borrow ordered)?.view())?;
+    let page = (await Post.search("rust go").paginate(mut db, 1, 2)).mapErr(searchFailed)?;
+    Check.equalU64(3, page.total ?? 0)?;
+    Check.equalText("Draft about rust | Rust for web developers", titlesOf(borrow page.items)?.view())?;
+    await searchFailsWith(
+        Post.search("rust").latest("rank"),
+        mut db,
+        "Turbopuffer can't order a search of `Post` with terms: it ranks it by its text's BM25 score or by one attribute, not both; remove `orderBy`, or search without terms",
+    )?;
+    let _ = await db.close();
+    return Ok();
+}
+
+/// The `discard` engine keeps nothing and finds nothing, and its commands have nothing to do.
+@test
+fn theDiscardSearchEngineKeepsAndFindsNothing() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let outcome = match (engineApp(borrow temp, ["SEARCH_ENGINE", "discard"][..])) {
+        Ok(app) => match (Async.run(discardRound(app))) {
+            Ok() => {
+                let indexed = app.command("search:index");
+                let said = indexed.errorOutput.view().contains("The `discard` engine keeps no indexes, so there's nothing to do.");
+                ranCleanly(if (said) 0 else 1, indexed.errorOutput.view())
+            },
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    temp.remove();
+    return outcome;
+}
+
+async fn discardRound(app: borrow Application) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    let _ = (await ModelWriter.insertOne<Post>(mut db, postRow("Typesense notes", "Collections", null, true, 7)))
+        .mapErr(dbFailed)?;
+    let found = (await Post.search("rust").get(mut db)).mapErr(searchFailed)?;
+    Check.equalU64(0, found.length as u64)?;
+    let _ = await db.close();
+    return Ok();
+}
+
+/// A write whose sync fails is still saved, a write in a transaction syncs once it commits and not after a rollback,
+/// an update syncs (on every update here, as `Post`'s `indexed` filters its rows), and with `SEARCH_QUEUE=true` a write
+/// syncs from a queued job, which the `sync` connection runs at once.
+@test
+fn searchSyncsWritesWhenTheyCommitAndAFailedSyncKeepsTheWrite() -> Result<void, TestFailure> {
+    let answers = scripted([
+        "500 {\"message\":\"down for maintenance\"}",
+        "202 {\"taskUid\":2}",
+        "202 {\"taskUid\":3}",
+        "202 {\"taskUid\":4}",
+        "202 {\"taskUid\":5}",
+    ][..]);
+    let server = FakeAws.start(answers, "search", false);
+    let host = server.url();
+    let temp = TempDir.create()?;
+    let outcome = match (engineApp(borrow temp, ["SEARCH_ENGINE", "meilisearch", "MEILISEARCH_HOST", host.view()][..])) {
+        Ok(app) => Async.run(transactionRound(app)),
+        Err(e) => Err(e),
+    };
+    let queued = match (outcome) {
+        Ok() => {
+            let url = temp.sqliteUrl()?;
+            match (searchApp(url.view(), ["SEARCH_ENGINE", "meilisearch", "MEILISEARCH_HOST", host.view(), "SEARCH_QUEUE", "true"][..])) {
+                Ok(app) => Async.run(queuedRound(app)),
+                Err(e) => Err(e),
+            }
+        },
+        Err(e) => Err(e),
+    };
+    let seen = server.finish();
+    temp.remove();
+    queued?;
+    Check.equalText(
+        "POST /indexes/posts/documents | POST /indexes/posts/documents | POST /indexes/posts/documents | POST /indexes/posts/documents | POST /indexes/posts/documents",
+        requestLines(borrow seen).view(),
+    )?;
+    Check.equalText("Committed", sentTitle(borrow seen[1])?.view())?;
+    Check.equalText("Committed", sentTitle(borrow seen[2])?.view())?;
+    Check.equalText("Renamed", sentTitle(borrow seen[3])?.view())?;
+    return Check.equalText("Queued", sentTitle(borrow seen[4])?.view());
+}
+
+/// The title of the first document a request sent.
+fn sentTitle(seen: borrow FakeAwsSeen) -> Result<String, TestFailure> {
+    let body = Json.parse(seen.body.view()).mapErr((e) => TestFailure.create("JSON"))?;
+    let first = body.at(0) ?? { return Err(TestFailure.create("a document")); };
+    let title = first.get("title") ?? { return Err(TestFailure.create("a title")); };
+    return String.from(title.asStr() ?? "").mapErr(noMemory);
+}
+
+async fn transactionRound(app: borrow Application) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    // The engine answers 500: the write is saved anyway.
+    let failed = (await ModelWriter.insertOne<Post>(mut db, postRow("Saved anyway", "Down", null, true, 1))).mapErr(dbFailed)?;
+    Check.equalU64(5, failed.id)?;
+    (await db.beginTransaction()).mapErr(dbFailed)?;
+    let _ = (await ModelWriter.insertOne<Post>(mut db, postRow("Rolled back", "Gone", null, true, 1))).mapErr(dbFailed)?;
+    (await db.rollBack()).mapErr(dbFailed)?;
+    (await db.beginTransaction()).mapErr(dbFailed)?;
+    var post = (await ModelWriter.insertOne<Post>(mut db, postRow("Committed", "Kept", null, true, 1))).mapErr(dbFailed)?;
+    (await db.commit()).mapErr(dbFailed)?;
+    // `Post`'s `indexed` filters its rows, so even an update of a column no mark names syncs.
+    let unmarked = ModelValues.create().with("updated_at", UnixTime { seconds: 1700000000, nanoseconds: 0 }.toValue());
+    (await ModelWriter.update<Post>(mut post, mut db, unmarked)).mapErr(dbFailed)?;
+    (await ModelWriter.update<Post>(mut post, mut db, ModelValues.create().with("title", ModelField.textValue("Renamed"))))
+        .mapErr(dbFailed)?;
+    let _ = await db.close();
+    return Ok();
+}
+
+async fn queuedRound(app: borrow Application) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    let _ = (await ModelWriter.insertOne<Post>(mut db, postRow("Queued", "From a job", null, true, 1))).mapErr(dbFailed)?;
+    let _ = await db.close();
+    return Ok();
+}

@@ -1,0 +1,576 @@
+// The `turbopuffer` engine: Turbopuffer namespaces over its HTTP API. Laravel for Rust's
+// `search/engines/turbopuffer.rs`. Each row's `id` holds the model's key. A search ranks rows by the BM25 score of the
+// text fields, each multiplied by its weight, and the first write to a missing namespace creates it.
+import json;
+import httpclient.Method;
+
+/// The most results Turbopuffer returns from one query, counting the ones it skips.
+const TURBOPUFFER_MAX_WINDOW: u64 = 10000;
+
+/// The attribute that holds the text Turbopuffer embeds with `TURBOPUFFER_EMBEDDING_MODEL`.
+const TURBOPUFFER_NATIVE_INPUT: StringView = "embedding_input";
+
+/// Turbopuffer's namespaces.
+struct Turbopuffer {
+    settings: TurbopufferSettings;
+    apiKey: String;
+
+    /// A request to `path` under the namespace `name`, with the API key as a bearer token.
+    fn namespaceCall(
+        borrow this,
+        method: Method,
+        name: StringView,
+        path: StringView,
+    ) -> Result<SearchCall, SearchError> {
+        let base = this.settings.url().mapErr(searchMemory)?;
+        let root = trimmedUrl(base.view());
+        let segment = urlSegment(name)?;
+        let url = String.format($"{root}/v2/namespaces/{segment}{path}").mapErr(searchMemory)?;
+        let key = this.apiKey.view();
+        let bearer = String.format($"Bearer {key}").mapErr(searchMemory)?;
+        return SearchCall.of(method, url).header("Authorization", bearer.view());
+    }
+
+    /// The model Turbopuffer embeds the namespace's text with, when the model declares no embeddings.
+    fn native(borrow this, index: borrow SearchIndex) -> StringView? {
+        if (index.dimensions.isSome()) {
+            return null;
+        }
+        return match (borrow this.settings.embeddingModel) {
+            Some(m) => Some(m.view()),
+            null => null,
+        };
+    }
+
+    async fn query(borrow this, index: borrow SearchIndex, body: JsonValue) -> Result<JsonValue?, SearchError> {
+        let call = this.namespaceCall(Method.Post, index.name.view(), "/query")?.json(body)?;
+        let answer = await call.found()? ?? { return Ok(null); };
+        if (answer.status == 202) {
+            let name = index.name.view();
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"Turbopuffer answered a query of namespace `{name}` with HTTP 202, because the index the query needs is still building; try again shortly",
+                    ),
+                ),
+            );
+        }
+        return Ok(Some(answer.json()?));
+    }
+
+    /// Writes to the namespace, creating it with the marks' schema when it's missing. A namespace with vectors
+    /// compares them by cosine distance.
+    async fn write(borrow this, index: borrow SearchIndex, body: JsonObject) -> Result<void, SearchError> {
+        checkNamespace(index.name.view())?;
+        var all = body;
+        jsonSet(mut all, "schema", this.schema(index)?)?;
+        if (index.dimensions.isSome() || this.native(index).isSome()) {
+            jsonSet(mut all, "distance_metric", jsonOfText("cosine_distance")?)?;
+        }
+        let call = this.namespaceCall(Method.Post, index.name.view(), "")?.json(JsonValue.Object(all))?;
+        let _ = await call.successful()?;
+        return Ok();
+    }
+
+    /// The namespace's schema, from the marks: `id` typed by the key, each other marked field typed by its column,
+    /// full-text search on each text field, which a filter mark makes filterable, and an ANN index on the embedding.
+    fn schema(borrow this, index: borrow SearchIndex) -> Result<JsonValue, SearchError> {
+        var schema = JsonObject.create();
+        let keyType = if (index.keyKind == SearchKind.Integer) "uint" else "string";
+        jsonSet(mut schema, "id", jsonOfText(keyType)?)?;
+        for (f in index.fields.view()) {
+            let name = f.name.view();
+            if (name == index.key.view() || name == "id") {
+                continue;
+            }
+            let kind = match (f.kind) {
+                SearchKind.Text => "string",
+                SearchKind.Integer => "int",
+                SearchKind.Timestamp => "int",
+                SearchKind.Float => "float",
+                SearchKind.Bool => "bool",
+            };
+            if (f.text.isSome() && f.kind == SearchKind.Text) {
+                var attribute = JsonObject.create();
+                jsonSet(mut attribute, "type", jsonOfText("string")?)?;
+                jsonSet(mut attribute, "full_text_search", JsonValue.fromBool(true))?;
+                jsonSet(mut attribute, "filterable", JsonValue.fromBool(f.filter))?;
+                jsonSet(mut schema, name, JsonValue.Object(attribute))?;
+            } else {
+                jsonSet(mut schema, name, jsonOfText(kind)?)?;
+            }
+        }
+        match (index.dimensions) {
+            Some(d) => {
+                var attribute = JsonObject.create();
+                jsonSet(mut attribute, "type", jsonOfText(String.format($"[{d}]f32").mapErr(searchMemory)?.view())?)?;
+                jsonSet(mut attribute, "ann", JsonValue.fromBool(true))?;
+                jsonSet(mut schema, EMBEDDING_COLUMN, JsonValue.Object(attribute))?;
+            }
+            null => {}
+        }
+        match (this.native(index)) {
+            Some(model) => {
+                var attribute = JsonObject.create();
+                jsonSet(mut attribute, "type", jsonOfText("string")?)?;
+                jsonSet(mut attribute, "embed", jsonOfText(model)?)?;
+                jsonSet(mut attribute, "filterable", JsonValue.fromBool(false))?;
+                jsonSet(mut schema, TURBOPUFFER_NATIVE_INPUT, JsonValue.Object(attribute))?;
+            }
+            null => {}
+        }
+        return Ok(JsonValue.Object(schema));
+    }
+
+    /// The query of a semantic or hybrid search's first `limit` matches. A semantic search ranks by the nearest
+    /// neighbors to the terms' embedding, and a hybrid search sends a BM25 query and that nearest-neighbor query in
+    /// one multi-query, which Turbopuffer fuses by reciprocal rank fusion with the search's weights.
+    fn semantic(
+        borrow this,
+        index: borrow SearchIndex,
+        search: borrow SearchRequest,
+        fields: Slice<usize>,
+        filters: borrow JsonValue?,
+        limit: u64,
+    ) -> Result<JsonValue, SearchError> {
+        var nearest = JsonValue.array();
+        if (index.dimensions.isSome()) {
+            nearest.push(jsonOfText(EMBEDDING_COLUMN)?).mapErr(searchMemory)?;
+            nearest.push(jsonOfText("ANN")?).mapErr(searchMemory)?;
+            let vector = match (borrow search.vector) {
+                Some(v) => jsonVector(v.view())?,
+                null => JsonValue.Null,
+            };
+            nearest.push(vector).mapErr(searchMemory)?;
+        } else if (this.native(index).isSome()) {
+            nearest.push(jsonOfText(TURBOPUFFER_NATIVE_INPUT)?).mapErr(searchMemory)?;
+            nearest.push(jsonOfText("ANN")?).mapErr(searchMemory)?;
+            var embed = JsonValue.array();
+            embed.push(jsonOfText("Embed")?).mapErr(searchMemory)?;
+            embed.push(jsonOfText(search.terms.view())?).mapErr(searchMemory)?;
+            nearest.push(embed).mapErr(searchMemory)?;
+        } else {
+            return Err(
+                needsEmbeddings(
+                    "Turbopuffer",
+                    index,
+                    "`TURBOPUFFER_EMBEDDING_MODEL` to a model Turbopuffer embeds with",
+                ),
+            );
+        }
+        if (search.mode != SearchMode.Hybrid) {
+            return turbopufferQuery(nearest, filters, limit, borrow search.options);
+        }
+        var queries = JsonValue.array();
+        queries.push(
+            turbopufferQuery(rankBy(index, fields, search.terms.view())?, filters, limit, borrow search.options)?,
+        )
+            .mapErr(searchMemory)?;
+        queries.push(turbopufferQuery(nearest, filters, limit, borrow search.options)?).mapErr(searchMemory)?;
+        var weights = JsonValue.array();
+        weights.push(JsonValue.fromF64(search.textWeight)).mapErr(searchMemory)?;
+        weights.push(JsonValue.fromF64(search.semanticWeight)).mapErr(searchMemory)?;
+        var rrf = JsonObject.create();
+        jsonSet(mut rrf, "weights", weights)?;
+        var rerank = JsonValue.array();
+        rerank.push(jsonOfText("RRF")?).mapErr(searchMemory)?;
+        rerank.push(JsonValue.Object(rrf)).mapErr(searchMemory)?;
+        var body = JsonObject.create();
+        jsonSet(mut body, "queries", queries)?;
+        jsonSet(mut body, "rerank_by", rerank)?;
+        return Ok(JsonValue.Object(body));
+    }
+}
+
+impl SearchEngine for Turbopuffer {
+    async fn upsert(
+        borrow this,
+        index: borrow SearchIndex,
+        documents: Slice<SearchDocument>,
+    ) -> Result<void, SearchError> {
+        var rows = JsonValue.array();
+        let native = this.native(index).isSome();
+        for (d in documents) {
+            var row = d.fields.clone().mapErr(searchMemory)?;
+            jsonSet(mut row, "id", d.key.clone().mapErr(searchMemory)?)?;
+            // Every row of a namespace with a vector attribute needs a vector, so a row without an embedding gets a
+            // zero vector, which ranks last by meaning and keeps the row in text searches.
+            match (index.dimensions) {
+                Some(dims) => {
+                    let missing = match (row.get(EMBEDDING_COLUMN)) {
+                        Some(v) => v.isNull(),
+                        null => true,
+                    };
+                    if (missing) {
+                        var zeros = JsonValue.array();
+                        for (i in 0..dims) {
+                            zeros.push(JsonValue.fromF64(0.0)).mapErr(searchMemory)?;
+                        }
+                        jsonSet(mut row, EMBEDDING_COLUMN, zeros)?;
+                    }
+                }
+                null => {}
+            }
+            // Turbopuffer refuses to embed an empty string, so a row without text embeds a space.
+            if (native) {
+                let text = d.text(index, true).mapErr(searchMemory)?;
+                let input = if (text.length == 0) " " else text.view();
+                jsonSet(mut row, TURBOPUFFER_NATIVE_INPUT, jsonOfText(input)?)?;
+            }
+            rows.push(JsonValue.Object(row)).mapErr(searchMemory)?;
+        }
+        var body = JsonObject.create();
+        jsonSet(mut body, "upsert_rows", rows)?;
+        return await this.write(index, body);
+    }
+
+    async fn delete(borrow this, index: borrow SearchIndex, keys: Slice<JsonValue>) -> Result<void, SearchError> {
+        var all = JsonValue.array();
+        for (k in keys) {
+            all.push(k.clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
+        }
+        var body = JsonObject.create();
+        jsonSet(mut body, "deletes", all)?;
+        let call = this.namespaceCall(Method.Post, index.name.view(), "")?.json(JsonValue.Object(body))?;
+        let _ = await call.found()?;
+        return Ok();
+    }
+
+    async fn search(
+        borrow this,
+        index: borrow SearchIndex,
+        search: borrow SearchRequest,
+    ) -> Result<SearchHits, SearchError> {
+        // Turbopuffer ranks a search by its text's BM25 score, or a search without terms by one attribute, the key by
+        // default.
+        let model = index.model.view();
+        let blank = search.terms.view().trim().length == 0;
+        if (search.sort.length > 1 && blank) {
+            let count = search.sort.length;
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"Turbopuffer orders a search of `{model}` by one attribute, and the search has {count}; order by one",
+                    ),
+                ),
+            );
+        }
+        if (search.sort.length > 0 && !blank) {
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"Turbopuffer can't order a search of `{model}` with terms: it ranks it by its text's BM25 score or by one attribute, not both; remove `orderBy`, or search without terms",
+                    ),
+                ),
+            );
+        }
+        if (search.isSemantic() && search.minSimilarity.isSome()) {
+            let name = index.name.view();
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"Turbopuffer has no similarity cutoff, so a search of namespace `{name}` can't use `minSimilarity`; remove `minSimilarity`, or use another engine",
+                    ),
+                ),
+            );
+        }
+        let fields = textFieldsOf(index)?;
+        if (fields.length == 0) {
+            return Err(noTextFields("Turbopuffer", index));
+        }
+        let filters = turbopufferFilters(index, search.filters.view())?;
+        let semantic = search.isSemantic();
+        let (offset, limit) = search.window();
+
+        // A page past the first 10,000 matches, such as one a reader typed into the URL, is empty, and still counts
+        // them.
+        var raw = JsonValue.object();
+        match (raw.asObjectMut()) {
+            Some(o) => { jsonSet(o, "rows", JsonValue.array())?; }
+            null => {}
+        }
+        var keys = Vector<JsonValue>.create();
+        if (offset < TURBOPUFFER_MAX_WINDOW && semantic) {
+            // A semantic or hybrid query has no offset, so it reads the matches up to the end of the page and keeps
+            // the page.
+            let end = (offset + limit).min(TURBOPUFFER_MAX_WINDOW);
+            let body = this.semantic(index, search, fields.view(), borrow filters, end)?;
+            let found = await this.query(index, body)? ?? { return Ok(SearchHits.none()); };
+            // A reranked multi-query answers with one list, under its first result.
+            let rows = match (found.get("rows")) {
+                Some(r) => if (r.isArray()) Some(r) else null,
+                null => null,
+            };
+            let all = rows ?? match (found.get("results")) {
+                Some(results) => match (results.at(0)) {
+                    Some(first) => first.get("rows"),
+                    null => null,
+                },
+                null => null,
+            };
+            match (all) {
+                Some(list) => {
+                    let ids = rowIds(list)?;
+                    for (i in 0..ids.length) {
+                        if ((i as u64) >= offset && (i as u64) < end) {
+                            keys.push(ids[i].clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
+                        }
+                    }
+                }
+                null => {}
+            }
+            raw = found;
+        } else if (offset < TURBOPUFFER_MAX_WINDOW) {
+            var body = JsonObject.create();
+            var ranking = JsonValue.array();
+            if (!blank) {
+                ranking = rankBy(index, fields.view(), search.terms.view())?;
+            } else if (search.sort.length == 1) {
+                let s = borrow search.sort[0];
+                let attribute = if (s.field.view() == index.key.view()) "id" else s.field.view();
+                ranking.push(jsonOfText(attribute)?).mapErr(searchMemory)?;
+                ranking.push(jsonOfText(if (s.descending) "desc" else "asc")?).mapErr(searchMemory)?;
+            } else {
+                ranking.push(jsonOfText("id")?).mapErr(searchMemory)?;
+                ranking.push(jsonOfText("asc")?).mapErr(searchMemory)?;
+            }
+            jsonSet(mut body, "rank_by", ranking)?;
+            match (borrow filters) {
+                Some(f) => { jsonSet(mut body, "filters", f.clone().mapErr(searchMemory)?)?; }
+                null => {}
+            }
+            jsonSet(mut body, "offset", JsonValue.fromU64(offset))?;
+            jsonSet(mut body, "limit", JsonValue.fromU64(limit.min(TURBOPUFFER_MAX_WINDOW - offset)))?;
+            jsonMerge(mut body, borrow search.options)?;
+            let found = await this.query(index, JsonValue.Object(body))? ?? { return Ok(SearchHits.none()); };
+            match (found.get("rows")) {
+                Some(list) => { keys = rowIds(list)?; }
+                null => {}
+            }
+            raw = found;
+        }
+        if (!search.count) {
+            let total = keys.length as u64;
+            return Ok(SearchHits { keys: keys, total: total, raw: raw });
+        }
+
+        // BM25 ranks only the rows with one of the terms' tokens or a word that starts with the last one, so the count
+        // matches those rows. Blank terms and a nearest-neighbor query rank every row, so they count every row.
+        var count = Vector<JsonValue>.create();
+        if (!blank && !semantic) {
+            var matches = Vector<JsonValue>.create();
+            for (at in fields.view()) {
+                var test = JsonValue.array();
+                test.push(jsonOfText(index.fields[at].name.view())?).mapErr(searchMemory)?;
+                test.push(jsonOfText("ContainsAnyToken")?).mapErr(searchMemory)?;
+                test.push(jsonOfText(search.terms.view())?).mapErr(searchMemory)?;
+                test.push(lastAsPrefix()?).mapErr(searchMemory)?;
+                matches.push(test).mapErr(searchMemory)?;
+            }
+            match (combined("Or", matches)?) {
+                Some(m) => { count.push(m).mapErr(searchMemory)?; }
+                null => {}
+            }
+        }
+        match (filters) {
+            Some(f) => { count.push(f).mapErr(searchMemory)?; }
+            null => {}
+        }
+        var aggregate = JsonObject.create();
+        var counter = JsonValue.array();
+        counter.push(jsonOfText("Count")?).mapErr(searchMemory)?;
+        jsonSet(mut aggregate, "count", counter)?;
+        var body = JsonObject.create();
+        jsonSet(mut body, "aggregate_by", JsonValue.Object(aggregate))?;
+        match (combined("And", count)?) {
+            Some(f) => { jsonSet(mut body, "filters", f)?; }
+            null => {}
+        }
+        let counted = await this.query(index, JsonValue.Object(body))?;
+        let total = match (counted) {
+            Some(c) => match (c.get("aggregations")) {
+                Some(a) => numberAt(a, "count") ?? 0,
+                null => 0,
+            },
+            null => 0,
+        };
+        return Ok(SearchHits { keys: keys, total: total.min(TURBOPUFFER_MAX_WINDOW), raw: raw });
+    }
+
+    async fn flush(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> {
+        // Flushing deletes the namespace, and the next write creates it again.
+        let _ = await this.deleteIndex(index.name.view())?;
+        return Ok();
+    }
+
+    /// Sends the marks' schema through a write, which creates the namespace when it's missing. Turbopuffer adds
+    /// attributes and changes their indexes in place, and refuses another type.
+    async fn syncIndex(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> {
+        var body = JsonObject.create();
+        jsonSet(mut body, "create_namespace", JsonValue.fromBool(true))?;
+        return await this.write(index, body);
+    }
+
+    async fn deleteIndex(borrow this, name: StringView) -> Result<bool, SearchError> {
+        let call = this.namespaceCall(Method.Delete, name, "")?;
+        return Ok((await call.found()?).isSome());
+    }
+}
+
+/// One query of `rankBy`, with the filters, the limit and the search's options.
+fn turbopufferQuery(
+    rankBy: JsonValue,
+    filters: borrow JsonValue?,
+    limit: u64,
+    options: borrow JsonObject,
+) -> Result<JsonValue, SearchError> {
+    var query = JsonObject.create();
+    jsonSet(mut query, "rank_by", rankBy)?;
+    match (filters) {
+        Some(f) => { jsonSet(mut query, "filters", f.clone().mapErr(searchMemory)?)?; }
+        null => {}
+    }
+    jsonSet(mut query, "limit", JsonValue.fromU64(limit))?;
+    jsonMerge(mut query, options)?;
+    return Ok(JsonValue.Object(query));
+}
+
+/// `{"last_as_prefix": true}`.
+fn lastAsPrefix() -> Result<JsonValue, SearchError> {
+    var option = JsonObject.create();
+    jsonSet(mut option, "last_as_prefix", JsonValue.fromBool(true))?;
+    return Ok(JsonValue.Object(option));
+}
+
+/// The BM25 ranking of `terms` in the text fields, each multiplied by its weight. Turbopuffer scores every prefix
+/// match 1.0, even a whole word, so each field adds a prefix match of the last word to the BM25 score of the whole
+/// terms: "carb" finds "carbonara", and whole words keep their BM25 order.
+fn rankBy(index: borrow SearchIndex, fields: Slice<usize>, terms: StringView) -> Result<JsonValue, SearchError> {
+    var last = terms;
+    for (word in terms.split(" ")) {
+        if (word.trim().length > 0) {
+            last = word.trim();
+        }
+    }
+    var ranks = Vector<JsonValue>.create();
+    for (at in fields) {
+        let f = borrow index.fields[at];
+        var whole = JsonValue.array();
+        whole.push(jsonOfText(f.name.view())?).mapErr(searchMemory)?;
+        whole.push(jsonOfText("BM25")?).mapErr(searchMemory)?;
+        whole.push(jsonOfText(terms)?).mapErr(searchMemory)?;
+        var prefix = JsonValue.array();
+        prefix.push(jsonOfText(f.name.view())?).mapErr(searchMemory)?;
+        prefix.push(jsonOfText("BM25")?).mapErr(searchMemory)?;
+        prefix.push(jsonOfText(last)?).mapErr(searchMemory)?;
+        prefix.push(lastAsPrefix()?).mapErr(searchMemory)?;
+        var parts = JsonValue.array();
+        parts.push(whole).mapErr(searchMemory)?;
+        parts.push(prefix).mapErr(searchMemory)?;
+        var bm25 = JsonValue.array();
+        bm25.push(jsonOfText("Sum")?).mapErr(searchMemory)?;
+        bm25.push(parts).mapErr(searchMemory)?;
+        if (f.weight == 1) {
+            ranks.push(bm25).mapErr(searchMemory)?;
+        } else {
+            var product = JsonValue.array();
+            product.push(jsonOfText("Product")?).mapErr(searchMemory)?;
+            product.push(JsonValue.fromU64(f.weight as u64)).mapErr(searchMemory)?;
+            product.push(bm25).mapErr(searchMemory)?;
+            ranks.push(product).mapErr(searchMemory)?;
+        }
+    }
+    if (ranks.length == 1) {
+        return Ok(ranks.pop() ?? JsonValue.Null);
+    }
+    var all = JsonValue.array();
+    for (r in ranks.drain()) {
+        all.push(r).mapErr(searchMemory)?;
+    }
+    var sum = JsonValue.array();
+    sum.push(jsonOfText("Sum")?).mapErr(searchMemory)?;
+    sum.push(all).mapErr(searchMemory)?;
+    return Ok(sum);
+}
+
+/// The `id`s of a query's rows.
+fn rowIds(rows: borrow JsonValue) -> Result<Vector<JsonValue>, SearchError> {
+    var ids = Vector<JsonValue>.create();
+    match (rows.asArray()) {
+        Some(list) => {
+            for (row in list.view()) {
+                let id = match (row.get("id")) {
+                    Some(i) => i.clone().mapErr(searchMemory)?,
+                    null => JsonValue.Null,
+                };
+                ids.push(id).mapErr(searchMemory)?;
+            }
+        }
+        null => {}
+    }
+    return Ok(ids);
+}
+
+/// Turbopuffer names a namespace with up to 128 letters, digits, `_`, `.` and `-`.
+fn checkNamespace(name: StringView) -> Result<void, SearchError> {
+    var valid = name.length >= 1 && name.length <= 128;
+    for (b in name.bytes()) {
+        let fits = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' ||
+            b == '.' || b == '-';
+        valid = valid && fits;
+    }
+    if (valid) {
+        return Ok();
+    }
+    return Err(
+        SearchError.owned(
+            String.format(
+                $"Turbopuffer can't name a namespace `{name}`: use up to 128 letters, digits, `_`, `.` and `-`, such as in `SEARCH_PREFIX` or `searchIndex()`",
+            ),
+        ),
+    );
+}
+
+/// The filters as a Turbopuffer filter, such as `["published", "Eq", true]`, or null without filters. The key is
+/// `id`.
+fn turbopufferFilters(index: borrow SearchIndex, filters: Slice<SearchFilter>) -> Result<JsonValue?, SearchError> {
+    var all = Vector<JsonValue>.create();
+    for (f in filters) {
+        let name = if (f.field.view() == index.key.view()) "id" else f.field.view();
+        let operator = match (f.operator) {
+            SearchOperator.Eq => "Eq",
+            SearchOperator.Ne => "NotEq",
+            SearchOperator.Lt => "Lt",
+            SearchOperator.Le => "Lte",
+            SearchOperator.Gt => "Gt",
+            SearchOperator.Ge => "Gte",
+            SearchOperator.In => "In",
+            SearchOperator.NotIn => "NotIn",
+        };
+        var test = JsonValue.array();
+        test.push(jsonOfText(name)?).mapErr(searchMemory)?;
+        test.push(jsonOfText(operator)?).mapErr(searchMemory)?;
+        test.push(f.value.clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
+        all.push(test).mapErr(searchMemory)?;
+    }
+    return combined("And", all);
+}
+
+/// One condition, or `[operator, items]` for several; null for none.
+fn combined(operator: StringView, items: Vector<JsonValue>) -> Result<JsonValue?, SearchError> {
+    var all = items;
+    if (all.length == 0) {
+        return Ok(null);
+    }
+    if (all.length == 1) {
+        return Ok(all.pop());
+    }
+    var list = JsonValue.array();
+    for (item in all.drain()) {
+        list.push(item).mapErr(searchMemory)?;
+    }
+    var both = JsonValue.array();
+    both.push(jsonOfText(operator)?).mapErr(searchMemory)?;
+    both.push(list).mapErr(searchMemory)?;
+    return Ok(Some(both));
+}

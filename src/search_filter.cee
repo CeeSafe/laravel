@@ -1,0 +1,190 @@
+// The filters and orders of a search, as every engine receives them, and the rules that turn a model query's
+// conditions and orders into them. Laravel for Rust's `search/filter.rs`.
+import json;
+
+/// The operator of a `SearchFilter`: Laravel for Rust's `search::Operator`.
+public enum SearchOperator {
+    /// `=`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// The field equals one of the values.
+    In,
+    /// The field equals none of the values.
+    NotIn,
+}
+
+/// A search's filter on one field of its index, which an engine translates into its own syntax: Laravel for Rust's
+/// `search::Filter`. A search keeps the documents that pass every one of its filters. The value is JSON as the index
+/// stores it (times are Unix seconds), an array for `In` and `NotIn`, and null for `eq(null)` and `ne(null)`.
+public struct SearchFilter {
+    /// The field's column name.
+    public field: String;
+    /// How the field compares with the value.
+    public operator: SearchOperator;
+    /// The value, or the array of values for `In` and `NotIn`.
+    public value: JsonValue;
+}
+
+/// A search's order by a field marked `sortable`: Laravel for Rust's `search::Sort`.
+public struct SearchSort {
+    /// The field's column name.
+    public field: String;
+    /// Whether the largest values come first.
+    public descending: bool;
+}
+
+/// Checks `condition`, a comparison of one marked column with a value, and translates it. Laravel for Rust's
+/// `Rules::filter`.
+fn searchFilterOf(
+    index: borrow SearchIndex,
+    table: StringView,
+    condition: borrow Condition,
+) -> Result<SearchFilter, SearchError> => match (borrow condition.kind) {
+    ConditionKind.Not(inner) => filterOfKind(index, table, borrow inner.kind, true),
+    kind => filterOfKind(index, table, kind, false),
+};
+
+fn filterOfKind(
+    index: borrow SearchIndex,
+    table: StringView,
+    kind: borrow ConditionKind,
+    negated: bool,
+) -> Result<SearchFilter, SearchError> {
+    let model = index.model.view();
+    var operator = SearchOperator.Eq;
+    var value = JsonValue.Null;
+    var owned = String.create();
+    match (kind) {
+        ConditionKind.Compare(left, comparison, right) => {
+            if (negated) {
+                return Err(unfilterable(model));
+            }
+            operator = match (comparison) {
+                Comparison.Equal => SearchOperator.Eq,
+                Comparison.NotEqual => SearchOperator.Ne,
+                Comparison.Less => SearchOperator.Lt,
+                Comparison.LessOrEqual => SearchOperator.Le,
+                Comparison.Greater => SearchOperator.Gt,
+                Comparison.GreaterOrEqual => SearchOperator.Ge,
+            };
+            value = match (borrow right.kind) {
+                ExprKind.Value(v) => searchJsonOf(v).mapErr(searchMemory)?,
+                _ => { return Err(unfilterable(model)); },
+            };
+            owned = ownColumnName(index, table, left)?;
+        }
+        ConditionKind.Null(left) => {
+            operator = if (negated) SearchOperator.Ne else SearchOperator.Eq;
+            owned = ownColumnName(index, table, left)?;
+        }
+        ConditionKind.In(left, items) => {
+            operator = if (negated) SearchOperator.NotIn else SearchOperator.In;
+            var all = JsonValue.array();
+            for (item in items.view()) {
+                let one = match (borrow item.kind) {
+                    ExprKind.Value(v) => searchJsonOf(v).mapErr(searchMemory)?,
+                    _ => { return Err(unfilterable(model)); },
+                };
+                all.push(one).mapErr(searchMemory)?;
+            }
+            value = all;
+            owned = ownColumnName(index, table, left)?;
+        }
+        _ => { return Err(unfilterable(model)); }
+    }
+    let name = owned.view();
+    let marked = match (index.field(name)) {
+        Some(f) => f.filter,
+        null => false,
+    };
+    if (name != index.key.view() && !marked) {
+        return Err(unmarked(index, name, "filter on", "filterable"));
+    }
+    return Ok(SearchFilter { field: owned, operator: operator, value: value });
+}
+
+/// Checks `order` and translates it. Laravel for Rust's `Rules::order`.
+fn searchSortOf(index: borrow SearchIndex, table: StringView, order: borrow Order) -> Result<SearchSort, SearchError> {
+    let model = index.model.view();
+    match (borrow order.expr.kind) {
+        ExprKind.Column(_) => {}
+        _ => {
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"a search of `{model}` can't order by an expression; order by a column marked `sortable`",
+                    ),
+                ),
+            );
+        }
+    }
+    let owned = ownColumnName(index, table, borrow order.expr)?;
+    let name = owned.view();
+    let marked = match (index.field(name)) {
+        Some(f) => f.sort,
+        null => false,
+    };
+    if (name != index.key.view() && !marked) {
+        return Err(unmarked(index, name, "order by", "sortable"));
+    }
+    return Ok(
+        SearchSort {
+            field: owned,
+            descending: order.direction == Direction.Desc,
+        },
+    );
+}
+
+/// The name of a column of the model's own table that `expr` names.
+fn ownColumnName(index: borrow SearchIndex, table: StringView, expr: borrow Expr) -> Result<String, SearchError> {
+    let model = index.model.view();
+    let c = match (borrow expr.kind) {
+        ExprKind.Column(c) => c,
+        _ => { return Err(unfilterable(model)); },
+    };
+    if (c.isJson() || c.isStar()) {
+        return Err(unfilterable(model));
+    }
+    let isOwn = c.qualifiers.length == 0 || (c.qualifiers.length == 1 && c.qualifiers[0].view() == table);
+    if (!isOwn) {
+        var written = String.create();
+        for (i in 0..c.qualifiers.length) {
+            written.append(c.qualifiers[i].view()).mapErr(searchMemory)?;
+            written.append(".").mapErr(searchMemory)?;
+        }
+        written.append(c.name.view()).mapErr(searchMemory)?;
+        return Err(
+            SearchError.owned(
+                String.format($"a search of `{model}` can only use the columns of `{table}`, not `{written}`"),
+            ),
+        );
+    }
+    return String.from(c.name.view()).mapErr(searchMemory);
+}
+
+/// The error of a filter that isn't one comparison of a column with a value.
+fn unfilterable(model: StringView) -> SearchError =>
+    SearchError.owned(
+        String.format(
+            $"a search of `{model}` filters on one field per `filter`, with `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `isIn`, `isNotIn`, `isNull` or `isNotNull` and a value; call `filter` once for each condition, put a condition that only SQL can run, such as `like`, in `indexed`, or, on Meilisearch, Typesense or Turbopuffer, pass the engine's own filter to `options`",
+        ),
+    );
+
+/// The error of a search that does `what` with the column `name`, which lacks the `mark`.
+fn unmarked(index: borrow SearchIndex, name: StringView, what: StringView, mark: StringView) -> SearchError {
+    let model = index.model.view();
+    return SearchError.owned(
+        String.format(
+            $"a search of `{model}` can't {what} `{name}`, which isn't marked `{mark}`; add `{name}({mark})` to `{model}`'s `searchMarks()`",
+        ),
+    );
+}

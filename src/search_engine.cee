@@ -1,0 +1,491 @@
+// The contract between a search and the engine that answers it, and the application's engine. Laravel for Rust's
+// `search/engine.rs`. An engine stores documents and answers searches with keys; it never sees a model or a model
+// query. The `database` engine is the exception: it has no index, so a search on it is a model query.
+import json;
+import web_http;
+
+/// What went wrong in a search, a sync or an engine: Laravel for Rust's `laravel::Error` from `laravel::search`.
+public struct SearchError {
+    text: String;
+
+    /// A failure with `reason`.
+    public fn create(reason: StringView) -> SearchError =>
+        SearchError { text: String.from(reason).ok() ?? String.create() };
+
+    /// A failure with a message that was formatted.
+    public fn owned(text: Result<String, AllocError>) -> SearchError => match (text) {
+        Ok(t) => SearchError { text: t },
+        Err(_) => SearchError.create("out of memory"),
+    };
+
+    fn outOfMemory() -> SearchError => SearchError.create("out of memory");
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// The error a handler returns for it, a 500: `.mapErr((e) => e.httpError())?`.
+    public fn httpError(borrow this) -> HandlerError => statusError(500);
+
+    /// The same error with `context` before its message, as `context: message`.
+    fn within(this, context: StringView) -> SearchError {
+        let reason = this.text.view();
+        return SearchError.owned(String.format($"{context}: {reason}"));
+    }
+}
+
+fn searchMemory(e: AllocError) -> SearchError => SearchError.outOfMemory();
+
+fn searchDb(e: DbError) -> SearchError => SearchError.create(e.message());
+
+fn searchJsonWrite(e: JsonWriteError) -> SearchError => SearchError.create(e.message());
+
+/// How a search ranks its matches: Laravel for Rust's `Ranking`.
+public enum SearchMode {
+    /// The documents whose text fields match the terms, most relevant first.
+    Text,
+    /// The documents closest to the terms' embedding, most similar first.
+    Semantic,
+    /// The text matches and the semantic matches, merged by the engine with each ranking's weight.
+    Hybrid,
+}
+
+impl SearchMode {
+    /// The name of a search of this mode in messages, such as `semantic search`.
+    fn name(this) -> StringView => match (this) {
+        SearchMode.Text => "text search",
+        SearchMode.Semantic => "semantic search",
+        SearchMode.Hybrid => "hybrid search",
+    };
+}
+
+/// What a search asks an engine: the terms, how to rank the matches, the filters, the orders, a window of results
+/// and the engine's own options. Laravel for Rust's `search::Search`.
+public struct SearchRequest {
+    /// The terms to match. Blank terms, which only a text search has, match every document.
+    public terms: String;
+    /// Whether the search matches the terms as text, by meaning, or both.
+    public mode: SearchMode;
+    /// The embedding of the terms, for a semantic or hybrid search of a model that declares embeddings; null when the
+    /// engine embeds the documents and the terms itself.
+    public vector: Vector<f32>?;
+    /// The least cosine similarity of a semantic match, from 0 to 1, or null for the engine's own cutoff.
+    public minSimilarity: f64?;
+    /// How much a hybrid search's text ranking counts.
+    public textWeight: f64;
+    /// How much a hybrid search's semantic ranking counts.
+    public semanticWeight: f64;
+    /// The filters, each of which a document must pass.
+    public filters: Vector<SearchFilter>;
+    /// The orders, first to last. Without them, the engine ranks by relevance.
+    public sort: Vector<SearchSort>;
+    /// How many results to skip.
+    public offset: u64;
+    /// How many results to return, or null for the first 1,000.
+    public limit: u64?;
+    /// Whether the caller reads `SearchHits.total`, as `paginate` does. An engine that counts with a second request,
+    /// such as Turbopuffer, skips it otherwise and reports how many keys it found.
+    public count: bool;
+    /// The options that `options(..)` gave, which an engine merges into its request.
+    public options: JsonObject;
+
+    /// Whether the search ranks by meaning: semantic or hybrid.
+    public fn isSemantic(borrow this) -> bool => this.mode != SearchMode.Text;
+
+    /// The window of results: how many to skip, and how many to return.
+    fn window(borrow this) -> (u64, u64) => (this.offset, this.limit ?? DEFAULT_LIMIT);
+
+    /// How much of a semantic or hybrid search's ranking is semantic: 1 for a semantic search, and the semantic
+    /// weight's share of both weights for a hybrid one.
+    fn semanticRatio(borrow this) -> f64 =>
+        if (this.mode == SearchMode.Hybrid) this.semanticWeight / (this.textWeight + this.semanticWeight) else 1.0;
+}
+
+/// How many results a search returns without `limit`.
+const DEFAULT_LIMIT: u64 = 1000;
+
+/// What an engine found: the keys in its order, how many documents match in all, and its whole response. Laravel for
+/// Rust's `Hits`.
+public struct SearchHits {
+    /// The keys of the documents found, in the engine's order. A key may be the text of an integer key, such as
+    /// `"5"`, as some engines store keys.
+    public keys: Vector<JsonValue>;
+    /// How many documents match in all, of which `keys` is one window.
+    public total: u64;
+    /// The engine's response, which `raw` returns.
+    public raw: JsonValue;
+
+    /// Hits with `keys` and the `total` that match, and no response.
+    public fn of(keys: Vector<JsonValue>, total: u64) -> SearchHits =>
+        SearchHits { keys: keys, total: total, raw: JsonValue.Null };
+
+    /// No hits, as from an index that doesn't exist.
+    public fn none() -> SearchHits => SearchHits.of(Vector<JsonValue>.create(), 0);
+}
+
+/// A search engine, which stores each index's documents and answers searches with their keys: Laravel for Rust's
+/// `search::Engine`. Implement it to add an engine, and register it with
+/// `.withSearch((search) => { search.extend("algolia", Algolia {..}); })`; `SEARCH_ENGINE=algolia` then chooses it.
+/// Every method receives the `SearchIndex`, which names the index and lists its fields with their roles. Laravel
+/// checks each search's filters and orders before the engine sees them.
+public interface SearchEngine {
+    /// Adds `documents` to the index, replacing those with the same keys. An engine that creates its indexes on
+    /// demand creates the index first.
+    async fn upsert(
+        borrow this,
+        index: borrow SearchIndex,
+        documents: Slice<SearchDocument>,
+    ) -> Result<void, SearchError>;
+
+    /// Removes the documents with `keys`. Missing keys and a missing index aren't errors.
+    async fn delete(borrow this, index: borrow SearchIndex, keys: Slice<JsonValue>) -> Result<void, SearchError>;
+
+    /// The keys of the documents that match `search`, in the engine's order.
+    async fn search(
+        borrow this,
+        index: borrow SearchIndex,
+        search: borrow SearchRequest,
+    ) -> Result<SearchHits, SearchError>;
+
+    /// Removes every document from the index. A missing index isn't an error.
+    async fn flush(borrow this, index: borrow SearchIndex) -> Result<void, SearchError>;
+
+    /// Creates the index when it's missing, and sends the settings its fields derive, as `search:index` does. Running
+    /// it again leaves the index as it is.
+    async fn syncIndex(borrow this, index: borrow SearchIndex) -> Result<void, SearchError>;
+
+    /// Deletes the index `name` with its documents and settings, and says whether it existed.
+    async fn deleteIndex(borrow this, name: StringView) -> Result<bool, SearchError>;
+}
+
+/// The application's embedder, which turns text into embeddings for semantic and hybrid searches and for syncing a
+/// model with `searchDimensions()`: Laravel for Rust's `app.search().embed_with(..)`. Laravel calls it with at most
+/// 100 texts at a time, and it returns one embedding of each text, in order, each with the model's dimensions.
+public interface SearchEmbedder {
+    /// One embedding of each of `texts`.
+    async fn embed(borrow this, texts: Slice<String>) -> Result<Vector<Vector<f32>>, SearchError>;
+}
+
+/// Keeps nothing and finds nothing: the `discard` engine.
+struct DiscardSearch {}
+
+impl SearchEngine for DiscardSearch {
+    async fn upsert(
+        borrow this,
+        index: borrow SearchIndex,
+        documents: Slice<SearchDocument>,
+    ) -> Result<void, SearchError> =>
+        Ok();
+
+    async fn delete(borrow this, index: borrow SearchIndex, keys: Slice<JsonValue>) -> Result<void, SearchError> =>
+        Ok();
+
+    async fn search(
+        borrow this,
+        index: borrow SearchIndex,
+        search: borrow SearchRequest,
+    ) -> Result<SearchHits, SearchError> =>
+        Ok(SearchHits.none());
+
+    async fn flush(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> => Ok();
+
+    async fn syncIndex(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> => Ok();
+
+    async fn deleteIndex(borrow this, name: StringView) -> Result<bool, SearchError> => Ok(false);
+}
+
+/// An engine the application registered by name.
+struct NamedSearchEngine {
+    name: String;
+    engine: Box<dyn SearchEngine + Send + Share>;
+}
+
+/// The application's searchable models, its own engines and its embedder, which `ApplicationBuilder.withSearch`
+/// registers. Laravel for Rust collects `#[model(searchable)]` models by itself, and `app.search()` registers engines
+/// and the embedder.
+public struct SearchRegistry {
+    models: Vector<Box<dyn ErasedSearchable + Send + Share>>;
+    engines: Vector<NamedSearchEngine>;
+    embedder: Box<dyn SearchEmbedder + Send + Share>?;
+    failed: bool;
+
+    fn create() -> SearchRegistry => SearchRegistry {
+        models: Vector<Box<dyn ErasedSearchable + Send + Share>>.create(),
+        engines: Vector<NamedSearchEngine>.create(),
+        embedder: null,
+        failed: false,
+    };
+
+    /// Registers the searchable model `M`, so that its writes sync and the commands can name it:
+    /// `search.model<Post>();`.
+    public fn model<M: SearchIndexed + Send + Share>(borrow mut this) {
+        let added = match (Box.create(SearchableType<M> {})) {
+            Ok(b) => {
+                let boxed: Box<dyn ErasedSearchable + Send + Share> = b;
+                this.models.push(boxed)
+            },
+            Err(e) => Err(e),
+        };
+        if (added.isErr()) {
+            this.failed = true;
+        }
+    }
+
+    /// Registers `engine` as the engine `name`, which `SEARCH_ENGINE` then names, in any letter case. A later
+    /// registration of the name replaces an earlier one. Laravel for Rust's `app.search().extend(name, ..)`.
+    public fn extend<E: SearchEngine + Send + Share>(borrow mut this, name: StringView, engine: E) {
+        let lower = lowered(name).ok() ?? {
+            this.failed = true;
+            return;
+        };
+        let boxed: Box<dyn SearchEngine + Send + Share> = Box.create(engine).ok() ?? {
+            this.failed = true;
+            return;
+        };
+        for (i in 0..this.engines.length) {
+            if (this.engines[i].name.view() == lower.view()) {
+                let _ = this.engines.remove(i);
+                break;
+            }
+        }
+        if (this.engines.push(NamedSearchEngine { name: lower, engine: boxed }).isErr()) {
+            this.failed = true;
+        }
+    }
+
+    /// Registers the embedder, which a later registration replaces. Laravel for Rust's `app.search().embed_with(..)`.
+    public fn embedWith<E: SearchEmbedder + Send + Share>(borrow mut this, embedder: E) {
+        match (Box.create(embedder)) {
+            Ok(b) => {
+                let boxed: Box<dyn SearchEmbedder + Send + Share> = b;
+                this.embedder = Some(boxed);
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+}
+
+/// The application's engine, its searchable models and its embedder. Laravel for Rust's `Engines`.
+struct SearchManager {
+    models: Vector<Box<dyn ErasedSearchable + Send + Share>>;
+    /// The engine with an index; null for the `database` engine, which has none.
+    engine: Box<dyn SearchEngine + Send + Share>?;
+    /// Why the configured engine can't be used, such as a Typesense engine without an API key: each use fails with it.
+    unusable: String?;
+    /// Why the application can't start: an engine that isn't registered, or two models with one index.
+    problem: String?;
+    embedder: Box<dyn SearchEmbedder + Send + Share>?;
+    settings: SearchConfig;
+
+    fn create(settings: borrow SearchConfig, registry: SearchRegistry) -> Result<SearchManager, AllocError> {
+        var all = registry;
+        var engine: Box<dyn SearchEngine + Send + Share>? = null;
+        var unusable: String? = null;
+        var problem: String? = null;
+        match (borrow settings.engine) {
+            SearchEngineKind.Database => {}
+            SearchEngineKind.Discard => {
+                let boxed: Box<dyn SearchEngine + Send + Share> = Box.create(DiscardSearch {})?;
+                engine = Some(boxed);
+            }
+            SearchEngineKind.Meilisearch(s) => {
+                let boxed: Box<dyn SearchEngine + Send + Share> = Box.create(Meilisearch { settings: s.copied()? })?;
+                engine = Some(boxed);
+            }
+            SearchEngineKind.Typesense(s) => {
+                match (borrow s.apiKey) {
+                    Some(k) => {
+                        let boxed: Box<dyn SearchEngine + Send + Share> = Box.create(
+                            Typesense { settings: s.copied()?, apiKey: String.from(k.view())? },
+                        )?;
+                        engine = Some(boxed);
+                    }
+                    null => {
+                        unusable = Some(
+                            String.from("the `typesense` search engine needs an API key; set `TYPESENSE_API_KEY`")?,
+                        );
+                    }
+                }
+            }
+            SearchEngineKind.Turbopuffer(s) => {
+                match (borrow s.apiKey) {
+                    Some(k) => {
+                        let boxed: Box<dyn SearchEngine + Send + Share> = Box.create(
+                            Turbopuffer { settings: s.copied()?, apiKey: String.from(k.view())? },
+                        )?;
+                        engine = Some(boxed);
+                    }
+                    null => {
+                        unusable = Some(
+                            String.from(
+                                "the `turbopuffer` search engine needs an API key; set `TURBOPUFFER_API_KEY`",
+                            )?,
+                        );
+                    }
+                }
+            }
+            SearchEngineKind.Custom(name) => {
+                var found: usize? = null;
+                for (i in 0..all.engines.length) {
+                    if (all.engines[i].name.view() == name.view()) {
+                        found = Some(i);
+                    }
+                }
+                match (found) {
+                    Some(i) => { engine = Some(all.engines.remove(i).engine); }
+                    null => {
+                        let driver = name.view();
+                        problem = Some(
+                            String.format(
+                                $"`SEARCH_ENGINE` is set to `{driver}`, which isn't a search engine: use `database`, `discard`, `meilisearch`, `turbopuffer`, `typesense`, or an engine registered with `search.extend(\"{driver}\", ..)`",
+                            )?,
+                        );
+                        unusable = Some(String.format($"search engine `{driver}` isn't registered")?);
+                    }
+                }
+            }
+        }
+        // A queued sync finds its model by the index's name, so two models can't share one.
+        for (i in 0..all.models.length) {
+            for (j in 0..i) {
+                if (problem.isNull() && all.models[i].indexName() == all.models[j].indexName()) {
+                    let index = all.models[i].indexName();
+                    let one = all.models[j].modelName();
+                    let two = all.models[i].modelName();
+                    problem = Some(
+                        String.format(
+                            $"searchable models `{one}` and `{two}` both have the index `{index}`; give one another with `searchIndex()`",
+                        )?,
+                    );
+                }
+            }
+        }
+        return Ok(SearchManager {
+            models: all.models,
+            engine: engine,
+            unusable: unusable,
+            problem: problem,
+            embedder: all.embedder,
+            settings: settings.copied()?,
+        });
+    }
+
+    /// The place of the registration of the model named `name`.
+    fn forModel(borrow this, name: StringView) -> usize? {
+        for (i in 0..this.models.length) {
+            if (this.models[i].modelName() == name) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// The searchable model whose struct or index is named `name`. The index's name may include `SEARCH_PREFIX`, as
+    /// the commands print it, or leave it out.
+    fn named(borrow this, name: StringView) -> usize? {
+        let prefix = this.settings.prefix.view();
+        for (i in 0..this.models.length) {
+            let model = borrow this.models[i];
+            let index = model.indexName();
+            let prefixed = name.length == prefix.length + index.length && name.startsWith(prefix) &&
+                name.endsWith(index);
+            if (model.modelName() == name || index == name || prefixed) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Fails when the configured engine can't be used, such as Typesense without an API key.
+    fn usable(borrow this) -> Result<void, SearchError> => match (borrow this.unusable) {
+        Some(u) => Err(SearchError.create(u.view())),
+        null => Ok(),
+    };
+
+    /// Whether searches and syncs go to the `discard` engine, which keeps nothing, so nothing embeds.
+    fn discards(borrow this) -> bool => match (borrow this.settings.engine) {
+        SearchEngineKind.Discard => true,
+        _ => false,
+    };
+
+    /// Whether the engine is the `database` engine, which searches each model's table.
+    fn onDatabase(borrow this) -> bool => match (borrow this.settings.engine) {
+        SearchEngineKind.Database => true,
+        _ => false,
+    };
+}
+
+/// How many texts Laravel passes the embedder at once.
+const EMBED_BATCH: usize = 100;
+
+/// The embeddings of `texts` from the application's embedder, at most 100 at a time, after checking that there's one
+/// for each text with the dimensions the model declares. Laravel for Rust's `semantic::embed`.
+async fn searchEmbed(
+    manager: borrow SearchManager,
+    index: borrow SearchIndex,
+    what: StringView,
+    texts: Vector<String>,
+) -> Result<Vector<Vector<f32>>, SearchError> {
+    let model = index.model.view();
+    let embedder = match (borrow manager.embedder) {
+        Some(e) => e,
+        null => {
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"a {what} of `{model}` needs embeddings, and the application has no embedder; register one with `search.embedWith(..)` that calls your embedding provider",
+                    ),
+                ),
+            );
+        },
+    };
+    let dimensions = index.dimensions ?? { return Err(noEmbeddingField(what, model)); };
+    var all = Vector<Vector<f32>>.create();
+    var start: usize = 0;
+    while (start < texts.length) {
+        let end = (start + EMBED_BATCH).min(texts.length);
+        let count = end - start;
+        let vectors = match (await embedder.embed(texts.view()[start..end])) {
+            Ok(v) => v,
+            Err(e) => {
+                let context = String.format($"embedding {count} texts for `{model}`").mapErr(searchMemory)?;
+                return Err(e.within(context.view()));
+            },
+        };
+        if (vectors.length != count) {
+            let got = vectors.length;
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"the embedder returned {got} embeddings for {count} texts of `{model}`; return one embedding for each text, in order",
+                    ),
+                ),
+            );
+        }
+        for (v in vectors.view()) {
+            if (v.length != dimensions as usize) {
+                let got = v.length;
+                return Err(
+                    SearchError.owned(
+                        String.format(
+                            $"the embedder returned an embedding of {got} dimensions for `{model}`, which declares {dimensions} in `searchDimensions()`; declare the dimensions your embedding model returns",
+                        ),
+                    ),
+                );
+            }
+        }
+        var batch = vectors;
+        for (v in batch.drain()) {
+            all.push(v).mapErr(searchMemory)?;
+        }
+        start = end;
+    }
+    return Ok(all);
+}
+
+/// The error of a search of `model`, as `what` describes, that compares embeddings when the model declares none.
+fn noEmbeddingField(what: StringView, model: StringView) -> SearchError =>
+    SearchError.owned(
+        String.format(
+            $"a {what} of `{model}` compares embeddings, but `{model}` declares none; declare them with `searchDimensions()` and register an embedder with `search.embedWith(..)`, or search with Meilisearch, Typesense or Turbopuffer and set its embedding variable, so the engine embeds the documents itself",
+        ),
+    );

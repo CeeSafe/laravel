@@ -1,0 +1,307 @@
+// What a searchable model declares: its index and the role of each marked field. Laravel for Rust's
+// `search/index.rs` and `#[model(searchable)]`.
+import json;
+
+/// How a search matches a text field: Laravel for Rust's `search::Text`.
+public enum SearchText {
+    /// `title`: the field contains the terms. Laravel for Rust's `#[search]`.
+    Contains,
+    /// `email(prefix)`: the field starts with the terms.
+    Prefix,
+    /// `body(full_text)`: the field has the terms' words, through a full-text index.
+    FullText,
+}
+
+/// The type of a field's values in the index: Laravel for Rust's `search::Kind`.
+public enum SearchKind {
+    /// A `String`.
+    Text,
+    /// An `i32`, `i64` or `u64`.
+    Integer,
+    /// An `f64`, stored as a JSON number.
+    Float,
+    /// A `bool`.
+    Bool,
+    /// A `UnixTime`, stored as Unix seconds.
+    Timestamp,
+}
+
+/// A field that the model's `searchMarks()` marks, with the roles its marks give it: Laravel for Rust's
+/// `search::Field`.
+public struct SearchField {
+    /// The column's name.
+    public name: String;
+    /// The type of the field's values.
+    public kind: SearchKind;
+    /// Whether the field may hold no value, as a field with `?` does.
+    public optional: bool;
+    /// How a search matches the field as text, or null when it doesn't.
+    public text: SearchText?;
+    /// How much a match in this field counts against matches in other text fields: 1 by default.
+    public weight: u32;
+    /// Whether a search may filter on the field.
+    public filter: bool;
+    /// Whether a search may order by the field.
+    public sort: bool;
+
+    /// A field with its roles, as `laravel-gen` writes it from the marks.
+    public fn of(
+        name: StringView,
+        kind: SearchKind,
+        optional: bool,
+        text: SearchText?,
+        weight: u32,
+        filter: bool,
+        sort: bool,
+    ) -> Result<SearchField, AllocError> => Ok(SearchField {
+        name: String.from(name)?,
+        kind: kind,
+        optional: optional,
+        text: text,
+        weight: weight,
+        filter: filter,
+        sort: sort,
+    });
+}
+
+/// The column of an embedding model's documents that holds each row's embedding: Laravel for Rust's
+/// `EMBEDDING_COLUMN`.
+public const EMBEDDING_COLUMN: StringView = "embedding";
+
+/// A searchable model's index: its name, its key, and its marked fields, which every engine reads to build its
+/// settings. Laravel for Rust's `search::Index`.
+public struct SearchIndex {
+    /// The index's name, with `SEARCH_PREFIX`, such as `posts`.
+    public name: String;
+    /// The model's struct name, such as `Post`, for messages.
+    public model: String;
+    /// The model's key column, which every document holds: `id`.
+    public key: String;
+    /// The type of the model's key.
+    public keyKind: SearchKind;
+    /// The marked fields, in field order.
+    public fields: Vector<SearchField>;
+    /// The dimensions of the embeddings of a model whose rows the application embeds, as its
+    /// `searchDimensions()` says. Each document then holds the row's embedding under `EMBEDDING_COLUMN`, when the
+    /// row's text isn't blank.
+    public dimensions: u32?;
+
+    /// The index of `M`, named with `prefix`.
+    public fn of<M: SearchIndexed + Send>(prefix: StringView) -> Result<SearchIndex, AllocError> {
+        let named = M.searchIndex();
+        let base = if (named.length == 0) M.table() else named;
+        let dimensions = M.searchDimensions();
+        return Ok(SearchIndex {
+            name: String.format($"{prefix}{base}")?,
+            model: String.from(M.modelName())?,
+            key: String.from("id")?,
+            keyKind: M.searchKeyKind(),
+            fields: M.searchFields()?,
+            dimensions: if (dimensions == 0) null else Some(dimensions),
+        });
+    }
+
+    /// The marked field named `name`.
+    public fn field(borrow this, name: StringView) -> borrow(this) SearchField? {
+        for (i in 0..this.fields.length) {
+            if (this.fields[i].name.view() == name) {
+                return Some(borrow this.fields[i]);
+            }
+        }
+        return null;
+    }
+
+    /// Whether the field named `name` may hold no value. The key always has one.
+    public fn optional(borrow this, name: StringView) -> bool => match (this.field(name)) {
+        Some(f) => f.optional,
+        null => false,
+    };
+
+    /// Whether a search matches the field named `name` as text.
+    fn isText(borrow this, name: StringView) -> bool => match (this.field(name)) {
+        Some(f) => f.kind == SearchKind.Text,
+        null => false,
+    };
+}
+
+/// A model's row as an index stores it: the key, and each marked field's value by its column name. Times are Unix
+/// seconds. Laravel for Rust's `search::Document`.
+public struct SearchDocument {
+    /// The model's key, such as `5`.
+    public key: JsonValue;
+    /// The marked fields' values, by column name.
+    public fields: JsonObject;
+
+    /// The values of `index`'s text fields, highest weight first when `byWeight`, else in field order, joined with
+    /// blank lines and skipping blank ones.
+    public fn text(borrow this, index: borrow SearchIndex, byWeight: bool) -> Result<String, AllocError> {
+        var out = String.create();
+        let order = textFieldOrder(index, byWeight)?;
+        for (at in order) {
+            let name = index.fields[at].name.view();
+            let value = this.fields.get(name) ?? { continue; };
+            let text = value.asStr() ?? { continue; };
+            if (text.trim().length == 0) {
+                continue;
+            }
+            if (out.length > 0) {
+                out.append("\n\n")?;
+            }
+            out.append(text)?;
+        }
+        return Ok(out);
+    }
+
+    fn copied(borrow this) -> Result<SearchDocument, AllocError> =>
+        Ok(SearchDocument { key: this.key.clone()?, fields: this.fields.clone()? });
+}
+
+/// The places of `index`'s text fields: highest weight first when `byWeight`, keeping field order among equals.
+fn textFieldOrder(index: borrow SearchIndex, byWeight: bool) -> Result<Vector<usize>, AllocError> {
+    var order = Vector<usize>.create();
+    for (i in 0..index.fields.length) {
+        if (index.fields[i].text.isSome()) {
+            order.push(i)?;
+        }
+    }
+    if (byWeight) {
+        // An insertion sort, which keeps field order among equal weights.
+        for (i in 1..order.length) {
+            var j = i;
+            while (j > 0 && index.fields[order[j - 1]].weight < index.fields[order[j]].weight) {
+                let moved = order[j];
+                order[j] = order[j - 1];
+                order[j - 1] = moved;
+                j -= 1;
+            }
+        }
+    }
+    return Ok(order);
+}
+
+/// A model whose rows a search finds: Laravel for Rust's `Searchable` and `#[model(searchable)]`. The model writes
+/// `impl Searchable for Post` with its marks, and `laravel-gen` writes `impl SearchIndexed` and `Post.search(terms)`
+/// from them:
+///
+/// ```
+/// impl Searchable for Post {
+///     @effects() fn searchMarks() -> StringView =>
+///         "title(weight = 3), body(full_text), published(filterable), created_at(filterable, sortable)";
+/// }
+/// ```
+///
+/// | Mark | The column is | Laravel for Rust |
+/// | --- | --- | --- |
+/// | `title` | Text that contains the terms | `#[search]` |
+/// | `email(prefix)` | Text that starts with the terms | `#[search(prefix)]` |
+/// | `body(full_text)` | Long text with a full-text index | `#[search(full_text)]` |
+/// | `title(weight = 3)` | Text whose matches rank higher | `#[search(weight = 3)]` |
+/// | `author(text, filterable)` | Text a search matches and filters on | `#[search(text, filterable)]` |
+/// | `published(filterable)` | A value a search may filter on | `#[search(filterable)]` |
+/// | `rank(sortable)` | A value a search may order by | `#[search(sortable)]` |
+///
+/// The application registers each searchable model with `.withSearch((search) => { search.model<Post>(); })`, as
+/// CeeSafe has no macros to find them.
+public interface Searchable: ModelRow {
+    /// The marked columns, separated by commas, each with its marks in parentheses, as in the table above.
+    /// `laravel-gen` reads it, so it must be a literal.
+    @effects() fn searchMarks() -> StringView;
+
+    /// The index's name, before `SEARCH_PREFIX`: the table's by default. Laravel for Rust's
+    /// `#[model(searchable(index = ".."))]`.
+    @effects() fn searchIndex() -> StringView => "";
+
+    /// The dimensions of the embeddings that the application's embedder makes of each row, for semantic and hybrid
+    /// searches, or 0 for none: Laravel for Rust's `#[model(searchable(embedding(dimensions = 1536)))]`.
+    @effects() fn searchDimensions() -> u32 => 0;
+
+    /// Narrows the query that decides which rows the index holds, such as `query.filter(col("published").eq(true))`:
+    /// syncing and importing read rows through it, and a search on the `database` engine starts from it. The default
+    /// leaves it as it is. Laravel for Rust's `indexed`, which takes the model's query; here it is the query builder's,
+    /// as `ModelQuery.scope` takes.
+    @effects(alloc) fn indexed(query: Builder) -> Builder => query;
+
+    /// Whether an update that changed the columns `changes` should sync the model, or null for Laravel's rule: sync
+    /// when the update changes the key or a marked column, and on every update when `indexed` filters the rows or
+    /// the model is embedded. Laravel for Rust's `needs_reindex`.
+    @effects(alloc) fn needsReindex(borrow this, changes: Slice<StringView>) -> bool? => null;
+
+    /// The text that a sync embeds for this row, for a model with `searchDimensions()`, or null for the text fields
+    /// joined with blank lines. Laravel for Rust's `embedding_input`.
+    @effects(alloc) fn embeddingInput(borrow this) -> Result<String?, AllocError> => Ok(null);
+}
+
+/// What `laravel-gen` writes for a searchable model from its marks: the fields, the key's type, and each row's
+/// values as the index stores them. Laravel for Rust's `__Declared`.
+public interface SearchIndexed: Searchable {
+    /// The marked fields, in field order.
+    @effects(alloc) fn searchFields() -> Result<Vector<SearchField>, AllocError>;
+
+    /// The type of the key `id`.
+    @effects() fn searchKeyKind() -> SearchKind;
+
+    /// The key as an index stores it.
+    @effects(alloc) fn searchKey(borrow this) -> Result<JsonValue, AllocError>;
+
+    /// The marked fields' values, by column name, as an index stores them.
+    @effects(alloc) fn searchValues(borrow this) -> Result<JsonObject, AllocError>;
+}
+
+/// A type a marked column can have.
+public interface SearchColumn {
+    /// The value as an index stores it.
+    @effects(alloc) fn searchJson(borrow this) -> Result<JsonValue, AllocError>;
+}
+
+impl SearchColumn for String {
+    @effects(alloc) fn searchJson(borrow this) -> Result<JsonValue, AllocError> => JsonValue.string(this.view());
+}
+
+impl SearchColumn for i32 {
+    @effects(alloc) fn searchJson(borrow this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromI64(this as i64));
+}
+
+impl SearchColumn for i64 {
+    @effects(alloc) fn searchJson(borrow this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromI64(this));
+}
+
+impl SearchColumn for u64 {
+    @effects(alloc) fn searchJson(borrow this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromU64(this));
+}
+
+impl SearchColumn for f64 {
+    @effects(alloc) fn searchJson(borrow this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromF64(this));
+}
+
+impl SearchColumn for bool {
+    @effects(alloc) fn searchJson(borrow this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromBool(this));
+}
+
+impl SearchColumn for UnixTime {
+    @effects(alloc) fn searchJson(borrow this) -> Result<JsonValue, AllocError> => Ok(JsonValue.fromI64(this.seconds));
+}
+
+/// What `laravel-gen`'s code calls for each marked field.
+public struct SearchValue {
+    /// A field's value as an index stores it.
+    @effects(alloc)
+    public fn of<T: SearchColumn>(value: borrow T) -> Result<JsonValue, AllocError> => value.searchJson();
+
+    /// An optional field's value, or null.
+    @effects(alloc)
+    public fn optional<T: SearchColumn>(value: borrow T?) -> Result<JsonValue, AllocError> => match (value) {
+        Some(v) => v.searchJson(),
+        null => Ok(JsonValue.Null),
+    };
+}
+
+/// A database value as an index stores it: times as Unix seconds. Laravel for Rust's `index::json`.
+fn searchJsonOf(value: borrow Value) -> Result<JsonValue, AllocError> => match (value) {
+    Value.Null => Ok(JsonValue.Null),
+    Value.Integer(n) => Ok(JsonValue.fromI64(n)),
+    Value.Real(f) => Ok(JsonValue.fromF64(f)),
+    Value.Text(t) => JsonValue.string(t.view()),
+    Value.Blob(_) => Ok(JsonValue.Null),
+    Value.Boolean(b) => Ok(JsonValue.fromBool(b)),
+    Value.Timestamp(t) => Ok(JsonValue.fromI64(t.seconds)),
+};

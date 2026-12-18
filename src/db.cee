@@ -230,6 +230,26 @@ public struct Connection {
     factories: FactoryState;
     /// The seeding run, while `db:seed` runs one.
     seeding: SeedRun?;
+    /// The application whose `app.database()` opened it, which model writes sync searchable models' indexes through.
+    context: AppState?;
+    /// The searchable rows written in the open transaction, which sync when it commits.
+    pendingSyncs: Vector<PendingSync>;
+    /// How many rows were pending when each open transaction began, so a rollback drops what it wrote.
+    syncMarks: Vector<usize>;
+    /// Whether model writes skip syncing their indexes (`withoutSyncing`).
+    syncPaused: bool;
+
+    /// Stops model writes on this connection from syncing searchable models' indexes until `withSyncing`, such as in a
+    /// seeder that imports afterward: Laravel for Rust's `search::without_syncing`. A write made meanwhile stays
+    /// unsynced even when its transaction commits later. `Search.sync` still syncs, as it is called on purpose.
+    public fn withoutSyncing(borrow mut this) {
+        this.syncPaused = true;
+    }
+
+    /// Makes model writes on this connection sync searchable models' indexes again, as they do by default.
+    public fn withSyncing(borrow mut this) {
+        this.syncPaused = false;
+    }
 
     /// Now, by which models' timestamps are set: the system's time, or the frozen time.
     public fn now(borrow this) -> UnixTime => this.frozenAt ?? Clock.now();
@@ -394,6 +414,7 @@ public struct Connection {
             await this.savepoint("SAVEPOINT", this.transactions)?;
         }
         this.transactions += 1;
+        this.syncMarks.push(this.pendingSyncs.length).mapErr(allocFailed)?;
         return Ok();
     }
 
@@ -411,12 +432,20 @@ public struct Connection {
             await this.unprepared("COMMIT")?;
         }
         this.transactions -= 1;
+        let _ = this.syncMarks.pop();
+        if (this.transactions == 0) {
+            await syncCommitted(this);
+        }
         return Ok();
     }
 
     /// Rolls back the transaction or savepoint that the last `beginTransaction` started.
     public async fn rollBack(borrow mut this) -> Result<void, DbError> {
         this.transactions -= 1;
+        let kept = this.syncMarks.pop() ?? 0;
+        while (this.pendingSyncs.length > kept) {
+            let _ = this.pendingSyncs.pop();
+        }
         if (this.transactions > 0) {
             let depth = this.transactions;
             await this.savepoint("ROLLBACK TO SAVEPOINT", depth)?;
@@ -757,6 +786,8 @@ public struct DatabaseManager {
     frozenAt: UnixTime?;
     /// Hashes the passwords that models are written with.
     hasher: Hasher;
+    /// The application whose `app.database()` made it, which its connections write models through.
+    context: AppState?;
 
     /// A manager for the connections `config` defines; a SQLite path that is relative is under `basePath`.
     public fn create(config: borrow DatabaseConfig, basePath: StringView) -> Result<DatabaseManager, AllocError> {
@@ -780,6 +811,7 @@ public struct DatabaseManager {
                 basePath: String.from(basePath)?,
                 frozenAt: null,
                 hasher: Hasher.create(12),
+                context: null,
             },
         );
     }
@@ -836,6 +868,10 @@ public struct DatabaseManager {
         };
         connection.frozenAt = this.frozenAt;
         connection.hasher = this.hasher;
+        match (borrow this.context) {
+            Some(c) => { connection.context = Some(c.copied().mapErr(allocFailed)?); }
+            null => {}
+        }
         for (k in 0..config.initSql.length) {
             await connection.unprepared(config.initSql[k].view())?;
         }
@@ -889,6 +925,10 @@ public struct DatabaseManager {
             insertedId: null,
             factories: FactoryState.create(),
             seeding: null,
+            context: null,
+            pendingSyncs: Vector<PendingSync>.create(),
+            syncMarks: Vector<usize>.create(),
+            syncPaused: false,
         };
         if (options.foreignKeys) {
             await connection.unprepared("PRAGMA foreign_keys = ON")?;
@@ -917,6 +957,10 @@ async fn openPostgres(name: StringView, config: borrow ConnectionConfig) -> Resu
         insertedId: null,
         factories: FactoryState.create(),
         seeding: null,
+        context: null,
+        pendingSyncs: Vector<PendingSync>.create(),
+        syncMarks: Vector<usize>.create(),
+        syncPaused: false,
     };
     // As Laravel for Rust does: a column without a time zone holds UTC, whatever zone the server is in.
     await connection.unprepared("SET TIME ZONE 'UTC'")?;
@@ -945,6 +989,10 @@ async fn openMySql(name: StringView, config: borrow ConnectionConfig, driver: Dr
         insertedId: null,
         factories: FactoryState.create(),
         seeding: null,
+        context: null,
+        pendingSyncs: Vector<PendingSync>.create(),
+        syncMarks: Vector<usize>.create(),
+        syncPaused: false,
     };
     await connection.unprepared("SET time_zone = '+00:00'")?;
     return Ok(connection);

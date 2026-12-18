@@ -1,0 +1,287 @@
+// What the HTTP engines share: their requests through the CeeSafe httpclient package, and the helpers of Laravel for
+// Rust's `search/engines/mod.rs`.
+import json;
+import httpclient.Method;
+import httpclient.Client;
+import httpclient.ClientOptions;
+import httpclient.Request;
+import httpclient.HttpErrors;
+import ceetls_web.TlsConfig;
+
+/// An engine's answer: its status and its body.
+struct SearchAnswer {
+    status: u16;
+    body: Vector<u8>;
+
+    /// The body as JSON.
+    fn json(borrow this) -> Result<JsonValue, SearchError> => match (Json.parse(this.body.view())) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(SearchError.create("the search engine's answer isn't JSON")),
+    };
+
+    fn text(borrow this) -> StringView => StringView.fromUtf8(this.body.view()) ?? "";
+}
+
+/// A header field of a request.
+struct SearchHeader {
+    name: String;
+    value: String;
+}
+
+/// A request to send: its method, URL, header fields and body.
+struct SearchCall {
+    method: Method;
+    url: String;
+    headers: Vector<SearchHeader>;
+    body: Vector<u8>;
+    contentType: String;
+
+    fn of(method: Method, url: String) -> SearchCall => SearchCall {
+        method: method,
+        url: url,
+        headers: Vector<SearchHeader>.create(),
+        body: Vector<u8>.create(),
+        contentType: String.create(),
+    };
+
+    /// The request with the header field `name: value`.
+    fn header(this, name: StringView, value: StringView) -> Result<SearchCall, SearchError> {
+        var call = this;
+        call.headers.push(
+            SearchHeader {
+                name: String.from(name).mapErr(searchMemory)?,
+                value: String.from(value).mapErr(searchMemory)?,
+            },
+        ).mapErr(searchMemory)?;
+        return Ok(call);
+    }
+
+    /// The request with `value` as its JSON body.
+    fn json(this, value: JsonValue) -> Result<SearchCall, SearchError> {
+        var call = this;
+        call.body = jsonBytes(borrow value)?;
+        call.contentType = String.from("application/json").mapErr(searchMemory)?;
+        return Ok(call);
+    }
+
+    /// The request with `text` as its body, of the type `contentType`.
+    fn text(this, text: StringView, contentType: StringView) -> Result<SearchCall, SearchError> {
+        var call = this;
+        call.body.clear();
+        call.body.extend(text.bytes()).mapErr(searchMemory)?;
+        call.contentType = String.from(contentType).mapErr(searchMemory)?;
+        return Ok(call);
+    }
+
+    /// Sends the request and reads the whole answer.
+    async fn send(borrow this) -> Result<SearchAnswer, SearchError> {
+        let shown = withoutQuery(this.url.view());
+        var request = match (Request.create(this.method, this.url.view())) {
+            Ok(r) => r,
+            Err(e) => { return Err(unreachable(shown, HttpErrors.describe(borrow e))); },
+        };
+        for (i in 0..this.headers.length) {
+            match (request.header(this.headers[i].name.view(), this.headers[i].value.view())) {
+                Ok() => {}
+                Err(e) => { return Err(unreachable(shown, HttpErrors.describe(borrow e))); }
+            }
+        }
+        if (this.contentType.length > 0) {
+            match (request.header("Content-Type", this.contentType.view())) {
+                Ok() => {}
+                Err(e) => { return Err(unreachable(shown, HttpErrors.describe(borrow e))); }
+            }
+        }
+        match (request.header("Accept", "application/json")) {
+            Ok() => {}
+            Err(e) => { return Err(unreachable(shown, HttpErrors.describe(borrow e))); }
+        }
+        let options = ClientOptions.defaults();
+        let client = if (this.url.view().startsWith("https://")) {
+            let tls = await Async.blocking(() => searchTls())?;
+            Client.withTls(options, tls)
+        } else {
+            Client.create(options)
+        };
+        let response = match (await client.send(borrow request, this.body.view())) {
+            Ok(r) => r,
+            Err(e) => { return Err(unreachable(shown, HttpErrors.describe(borrow e))); },
+        };
+        var body = Vector<u8>.create();
+        body.extend(response.body()).mapErr(searchMemory)?;
+        return Ok(SearchAnswer { status: response.status(), body: body });
+    }
+
+    /// Sends the request, and fails unless the answer's status is 2xx.
+    async fn successful(borrow this) -> Result<SearchAnswer, SearchError> {
+        let answer = await this.send()?;
+        return checkedAnswer(this.url.view(), answer);
+    }
+
+    /// Sends the request: null for a `404`, which means the index doesn't exist, and a failure for any other status
+    /// outside 2xx.
+    async fn found(borrow this) -> Result<SearchAnswer?, SearchError> {
+        let answer = await this.send()?;
+        if (answer.status == 404) {
+            return Ok(null);
+        }
+        return Ok(Some(checkedAnswer(this.url.view(), answer)?));
+    }
+}
+
+/// `answer`, or a failure when its status is outside 2xx, as Laravel for Rust's `ensure_successful` says it.
+fn checkedAnswer(url: StringView, answer: SearchAnswer) -> Result<SearchAnswer, SearchError> {
+    if (answer.status >= 200 && answer.status < 300) {
+        return Ok(answer);
+    }
+    let shown = withoutQuery(url);
+    let status = answer.status;
+    let body = answer.text().trim();
+    if (body.length == 0) {
+        return Err(SearchError.owned(String.format($"the HTTP request to {shown} returned {status}")));
+    }
+    let summary = if (body.length > 200) body[..200] else body;
+    return Err(SearchError.owned(String.format($"the HTTP request to {shown} returned {status}: {summary}")));
+}
+
+fn unreachable(url: StringView, reason: StringView) -> SearchError =>
+    SearchError.owned(String.format($"the HTTP request to {url} failed: {reason}"));
+
+fn withoutQuery(url: StringView) -> StringView => match (url.indexOf("?")) {
+    Some(at) => url[..at],
+    null => url,
+};
+
+/// TLS settings that trust the system's certificates.
+fn searchTls() -> Result<TlsConfig, SearchError> {
+    var tls = TlsConfig.client().mapErr((e) => SearchError.create("couldn't set up TLS"))?;
+    tls.trustSystem().mapErr((e) => SearchError.create("couldn't read the system's trusted certificates"))?;
+    return Ok(tls);
+}
+
+/// `value` as compact JSON.
+fn jsonBytes(value: borrow JsonValue) -> Result<Vector<u8>, SearchError> {
+    var w = JsonWriter.compact();
+    w.json(value).mapErr(searchJsonWrite)?;
+    return w.finish().mapErr(searchJsonWrite);
+}
+
+/// `value` as compact JSON text.
+fn encodedJson(value: borrow JsonValue) -> Result<String, SearchError> {
+    let bytes = jsonBytes(value)?;
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "").mapErr(searchMemory);
+}
+
+/// An index name as a URL path segment.
+fn urlSegment(name: StringView) -> Result<String, SearchError> => percentEncoded(name);
+
+/// `text` with every byte but letters, digits, `-`, `_`, `.` and `~` written as `%XX`.
+fn percentEncoded(text: StringView) -> Result<String, SearchError> {
+    var out = String.create();
+    for (b in text.bytes()) {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' ||
+            b == '_' || b == '.' || b == '~';
+        if (plain) {
+            out.appendChar(b as u32).mapErr(searchMemory)?;
+        } else {
+            let hex = String.format($"%{b:02X}").mapErr(searchMemory)?;
+            out.append(hex.view()).mapErr(searchMemory)?;
+        }
+    }
+    return Ok(out);
+}
+
+/// Adds `name=value` to the query string `query`, each percent-encoded, after `?` or `&`.
+fn queryParam(query: borrow mut String, name: StringView, value: StringView) -> Result<void, SearchError> {
+    query.append(if (query.length == 0) "?" else "&").mapErr(searchMemory)?;
+    query.append(percentEncoded(name)?.view()).mapErr(searchMemory)?;
+    query.append("=").mapErr(searchMemory)?;
+    query.append(percentEncoded(value)?.view()).mapErr(searchMemory)?;
+    return Ok();
+}
+
+/// `url` without the slashes it ends with.
+fn trimmedUrl(url: StringView) -> StringView {
+    var u = url;
+    while (u.endsWith("/")) {
+        u = u[0..u.length - 1];
+    }
+    return u;
+}
+
+// ---- Building JSON
+
+fn jsonOfText(text: StringView) -> Result<JsonValue, SearchError> => JsonValue.string(text).mapErr(searchMemory);
+
+/// An array of the texts `items`.
+fn jsonStrings(items: Slice<StringView>) -> Result<JsonValue, SearchError> {
+    var all = JsonValue.array();
+    for (item in items) {
+        all.push(jsonOfText(item)?).mapErr(searchMemory)?;
+    }
+    return Ok(all);
+}
+
+/// Sets `key` to `value` in the object `target`.
+fn jsonSet(target: borrow mut JsonObject, key: StringView, value: JsonValue) -> Result<void, SearchError> {
+    let _ = target.insert(key, value).mapErr(searchMemory)?;
+    return Ok();
+}
+
+/// Sets every option of `options` on `target`, replacing what it had.
+fn jsonMerge(target: borrow mut JsonObject, options: borrow JsonObject) -> Result<void, SearchError> {
+    for (i in 0..options.length()) {
+        jsonSet(target, options.keyAt(i), options.valueAt(i).clone().mapErr(searchMemory)?)?;
+    }
+    return Ok();
+}
+
+/// An array of the numbers of `vector`.
+fn jsonVector(vector: Slice<f32>) -> Result<JsonValue, SearchError> {
+    var all = JsonValue.array();
+    for (n in vector) {
+        all.push(JsonValue.fromF64(n as f64)).mapErr(searchMemory)?;
+    }
+    return Ok(all);
+}
+
+/// The key as text, as Typesense and some filters need it.
+fn keyText(key: borrow JsonValue) -> Result<String, SearchError> => match (key.asStr()) {
+    Some(t) => String.from(t).mapErr(searchMemory),
+    null => encodedJson(key),
+};
+
+/// The text fields of `index`, highest weight first, keeping field order among equals.
+fn textFieldsOf(index: borrow SearchIndex) -> Result<Vector<usize>, SearchError> =>
+    textFieldOrder(index, true).mapErr(searchMemory);
+
+/// The error of an engine that matches only text fields, on an index without one.
+fn noTextFields(engine: StringView, index: borrow SearchIndex) -> SearchError {
+    let name = index.name.view();
+    return SearchError.owned(
+        String.format(
+            $"{engine} matches only text fields, and index `{name}` has none; mark a `String` column in `searchMarks()`",
+        ),
+    );
+}
+
+/// The error of a semantic or hybrid search on `engine` of a model that declares no embeddings, when the engine
+/// doesn't embed either. `native` says how the engine would.
+fn needsEmbeddings(engine: StringView, index: borrow SearchIndex, native: StringView) -> SearchError {
+    let model = index.model.view();
+    return SearchError.owned(
+        String.format(
+            $"a semantic or hybrid search of `{model}` on {engine} needs embeddings; declare them with `searchDimensions()` and register an embedder with `search.embedWith(..)`, or set {native}",
+        ),
+    );
+}
+
+/// A number as Rust writes an `f64`: `0.5`, `1`.
+fn numberText(n: f64) -> Result<String, SearchError> {
+    let number = JsonValue.fromF64(n);
+    let written = encodedJson(borrow number)?;
+    if (written.view().endsWith(".0")) {
+        return String.from(written.view()[..written.length - 2]).mapErr(searchMemory);
+    }
+    return Ok(written);
+}

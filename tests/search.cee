@@ -1,0 +1,452 @@
+// Full-text search on the `database` engine, against Laravel for Rust's tests/search.rs: a searchable model written by
+// hand as `laravel-gen` would write it, its text, prefix and full-text marks, its filters and orders, and the rules
+// a search follows on every engine.
+import json;
+
+/// A post: a searchable model, written by hand as `laravel-gen` writes one from its marks.
+struct Post {
+    id: u64;
+    title: String;
+    body: String;
+    author: String?;
+    published: bool;
+    rank: i64;
+    createdAt: UnixTime;
+    updatedAt: UnixTime;
+}
+
+impl Model for Post {
+    @effects() fn table() -> StringView => "posts";
+}
+
+static POST_COLUMNS: [StringView; 8] = ["id", "title", "body", "author", "published", "rank", "created_at", "updated_at"];
+
+impl ModelRow for Post {
+    @effects() fn columns() -> Slice<static, StringView> => POST_COLUMNS[..];
+
+    @effects(alloc) fn fromRow(rows: borrow Rows, row: usize) -> Result<Post, DbError> =>
+        Ok(Post {
+            id: ModelField.read<u64>(rows, row, "id")?,
+            title: ModelField.read<String>(rows, row, "title")?,
+            body: ModelField.read<String>(rows, row, "body")?,
+            author: ModelField.readOptional<String>(rows, row, "author")?,
+            published: ModelField.read<bool>(rows, row, "published")?,
+            rank: ModelField.read<i64>(rows, row, "rank")?,
+            createdAt: ModelField.read<UnixTime>(rows, row, "created_at")?,
+            updatedAt: ModelField.read<UnixTime>(rows, row, "updated_at")?,
+        });
+
+    @effects(alloc) fn values(borrow this) -> Result<ModelValues, DbError> =>
+        Ok(
+            ModelValues.create()
+                .with("id", this.id.toValue())
+                .with("title", this.title.toValue())
+                .with("body", this.body.toValue())
+                .with("author", ModelField.optionalValue<String>(borrow this.author))
+                .with("published", this.published.toValue())
+                .with("rank", this.rank.toValue())
+                .with("created_at", this.createdAt.toValue())
+                .with("updated_at", this.updatedAt.toValue()),
+        );
+
+    @effects() fn modelName() -> StringView => "Post";
+
+    @effects() fn isRequired(column: StringView) -> bool =>
+        column == "title" || column == "body" || column == "published" || column == "rank";
+}
+
+impl Searchable for Post {
+    @effects() fn searchMarks() -> StringView =>
+        "title(weight = 3), body(full_text), author(prefix), published(filterable), rank(filterable, sortable)";
+
+    /// The index holds the posts whose rank isn't negative.
+    @effects(alloc) fn indexed(query: Builder) -> Builder => query.filter(col("rank").ge(0));
+}
+
+impl SearchIndexed for Post {
+    @effects(alloc) fn searchFields() -> Result<Vector<SearchField>, AllocError> {
+        var fields = Vector<SearchField>.create();
+        fields.push(SearchField.of("title", SearchKind.Text, false, Some(SearchText.Contains), 3, false, false)?)?;
+        fields.push(SearchField.of("body", SearchKind.Text, false, Some(SearchText.FullText), 1, false, false)?)?;
+        fields.push(SearchField.of("author", SearchKind.Text, true, Some(SearchText.Prefix), 1, false, false)?)?;
+        fields.push(SearchField.of("published", SearchKind.Bool, false, null, 1, true, false)?)?;
+        fields.push(SearchField.of("rank", SearchKind.Integer, false, null, 1, true, true)?)?;
+        return Ok(fields);
+    }
+
+    @effects() fn searchKeyKind() -> SearchKind => SearchKind.Integer;
+
+    @effects(alloc) fn searchKey(borrow this) -> Result<JsonValue, AllocError> => SearchValue.of<u64>(borrow this.id);
+
+    @effects(alloc) fn searchValues(borrow this) -> Result<JsonObject, AllocError> {
+        var values = JsonObject.create();
+        let _ = values.insert("title", SearchValue.of<String>(borrow this.title)?)?;
+        let _ = values.insert("body", SearchValue.of<String>(borrow this.body)?)?;
+        let _ = values.insert("author", SearchValue.optional<String>(borrow this.author)?)?;
+        let _ = values.insert("published", SearchValue.of<bool>(borrow this.published)?)?;
+        let _ = values.insert("rank", SearchValue.of<i64>(borrow this.rank)?)?;
+        return Ok(values);
+    }
+}
+
+impl Post {
+    fn search(terms: StringView) -> SearchQuery<Post> => SearchQuery<Post>.create(terms);
+}
+
+struct CreatePosts {}
+
+impl Migration for CreatePosts {
+    @effects() fn name(borrow this) -> StringView => "0001_01_01_000000_create_posts_table";
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.create(db, "posts", (table) => {
+            table.id();
+            table.string("title");
+            table.text("body");
+            table.string("author").nullable();
+            table.boolean("published");
+            table.bigInteger("rank");
+            table.timestamps();
+        });
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> => await Schema.dropIfExists(db, "posts");
+}
+
+fn searchFailed(e: SearchError) -> TestFailure => TestFailure.create(e.message());
+
+/// An application on a SQLite database in `url`, with `Post` searchable, and `settings` set in its environment.
+fn searchApp(url: StringView, settings: Slice<StringView>) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
+        env.set("CACHE_STORE", "memory").isOk() && env.set("QUEUE_CONNECTION", "sync").isOk();
+    Check.isTrue(set, "the environment")?;
+    var i: usize = 0;
+    while (i + 1 < settings.length) {
+        Check.isTrue(env.set(settings[i], settings[i + 1]).isOk(), "the environment")?;
+        i += 2;
+    }
+    let app = Application.configure()
+        .withEnv(env)
+        .withMigrations((migrations) => { migrations.add(CreatePosts {}); })
+        .withSearch((search) => {
+            search.model<Post>();
+            search.model<EmbeddedPost>();
+            search.embedWith(CountingEmbedder {});
+        })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"))?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    return Ok(app);
+}
+
+/// The row of a post.
+fn postRow(title: StringView, body: StringView, author: StringView?, published: bool, rank: i64) -> ModelValues =>
+    ModelValues.create()
+        .with("title", ModelField.textValue(title))
+        .with("body", ModelField.textValue(body))
+        .with("author", ModelField.optionalTextValue(author))
+        .with("published", published.toValue())
+        .with("rank", rank.toValue());
+
+/// Creates the posts every search test reads, through `ModelWriter`, as a model's `create` does.
+async fn seedPosts(db: borrow mut Connection) -> Result<void, DbError> {
+    let _ = await ModelWriter.insertOne<Post>(db, postRow("Rust for web developers", "Ownership", "taylor@laravel.com", true, 3))?;
+    let _ = await ModelWriter.insertOne<Post>(db, postRow("Go concurrency", "Rust and Go compared, with channels", "abigail@laravel.com", true, 5))?;
+    let _ = await ModelWriter.insertOne<Post>(db, postRow("Draft about rust", "Unfinished", null, false, 1))?;
+    let _ = await ModelWriter.insertOne<Post>(db, postRow("Hidden rust post", "Negative rank", null, true, -1))?;
+    return Ok();
+}
+
+fn titlesOf(posts: borrow Vector<Post>) -> Result<String, TestFailure> {
+    var out = String.create();
+    for (p in posts.view()) {
+        if (out.length > 0) {
+            out.append(" | ").mapErr(noMemory)?;
+        }
+        out.append(p.title.view()).mapErr(noMemory)?;
+    }
+    return Ok(out);
+}
+
+/// Runs `body` on a fresh database with the posts seeded.
+fn onPosts(body: fn(borrow Application) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = match (searchApp(url.view(), [][..])) {
+        Ok(app) => match (Async.run(seededPosts(app))) {
+            Ok() => body(app),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    temp.remove();
+    return result;
+}
+
+async fn seededPosts(app: borrow Application) -> Result<void, TestFailure> {
+    let manager = app.database().mapErr(noMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let seeded = await seedPosts(mut db);
+    let _ = await db.close();
+    return seeded.mapErr(dbFailed);
+}
+
+/// A search matches a text field that contains the terms, a prefix field that starts with them, and a full-text
+/// field's words, newest key first, and leaves out the rows `indexed` leaves out.
+@test
+fn searchMatchesTextPrefixesAndFullText() -> Result<void, TestFailure> => onPosts((app) => Async.run(matchesText(app)));
+
+async fn matchesText(app: borrow Application) -> Result<void, TestFailure> {
+    let manager = app.database().mapErr(noMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let rust = (await Post.search("rust").get(mut db)).mapErr(searchFailed)?;
+    Check.equalText("Draft about rust | Go concurrency | Rust for web developers", titlesOf(borrow rust)?.view())?;
+    let byAuthor = (await Post.search("abigail").get(mut db)).mapErr(searchFailed)?;
+    Check.equalText("Go concurrency", titlesOf(borrow byAuthor)?.view())?;
+    // A prefix field matches only at its start.
+    let middle = (await Post.search("laravel.com").get(mut db)).mapErr(searchFailed)?;
+    Check.equalU64(0, middle.length as u64)?;
+    let everything = (await Post.search("  ").get(mut db)).mapErr(searchFailed)?;
+    Check.equalU64(3, everything.length as u64)?;
+    let first = (await Post.search("ownership").first(mut db)).mapErr(searchFailed)?;
+    Check.equalText("Rust for web developers", (first ?? { return Check.fail("a post"); }).title.view())?;
+    let _ = await db.close();
+    return Ok();
+}
+
+/// A search takes the model query's comparisons and orders of marked columns.
+@test
+fn searchAppliesFiltersAndOrders() -> Result<void, TestFailure> => onPosts((app) => Async.run(appliesFilters(app)));
+
+async fn appliesFilters(app: borrow Application) -> Result<void, TestFailure> {
+    let manager = app.database().mapErr(noMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let published = (await Post.search("rust").filter(col("published").eq(true)).orderBy(col("rank").asc()).get(mut db))
+        .mapErr(searchFailed)?;
+    Check.equalText("Rust for web developers | Go concurrency", titlesOf(borrow published)?.view())?;
+    let ranked = (await Post.search("rust").filter(col("rank").isIn([1, 5][..])).latest("rank").get(mut db))
+        .mapErr(searchFailed)?;
+    Check.equalText("Go concurrency | Draft about rust", titlesOf(borrow ranked)?.view())?;
+    let keys = (await Post.search("rust").filter(col("rank").gt(2)).keys(mut db)).mapErr(searchFailed)?;
+    Check.equalU64(2, keys.length as u64)?;
+    let limited = (await Post.search("rust").limit(1).get(mut db)).mapErr(searchFailed)?;
+    Check.equalText("Draft about rust", titlesOf(borrow limited)?.view())?;
+    let unpublished = (await Post.search("").filter(col("published").ne(true)).get(mut db)).mapErr(searchFailed)?;
+    Check.equalText("Draft about rust", titlesOf(borrow unpublished)?.view())?;
+    let byKey = (await Post.search("rust").filter(col("posts.id").eq(1)).get(mut db)).mapErr(searchFailed)?;
+    Check.equalText("Rust for web developers", titlesOf(borrow byKey)?.view())?;
+    let some = true;
+    let conditional = (await Post.search("rust")
+        .when(some, (search) => search.filter(col("published").eq(false)))
+        .get(mut db))
+        .mapErr(searchFailed)?;
+    Check.equalText("Draft about rust", titlesOf(borrow conditional)?.view())?;
+    let _ = await db.close();
+    return Ok();
+}
+
+/// What only SQL can run, an unmarked column, and options that only an engine reads fail when the search runs, with
+/// Laravel for Rust's messages.
+@test
+fn searchRejectsWhatOnlySqlCanRun() -> Result<void, TestFailure> => onPosts((app) => Async.run(rejects(app)));
+
+async fn searchFailsWith(search: SearchQuery<Post>, db: borrow mut Connection, expected: StringView) -> Result<void, TestFailure> {
+    match (await search.get(db)) {
+        Ok(_) => { return Check.fail(expected); }
+        Err(e) => { return Check.equalText(expected, e.message()); }
+    }
+}
+
+async fn rejects(app: borrow Application) -> Result<void, TestFailure> {
+    let manager = app.database().mapErr(noMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let sqlOnly = "a search of `Post` filters on one field per `filter`, with `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `isIn`, `isNotIn`, `isNull` or `isNotNull` and a value; call `filter` once for each condition, put a condition that only SQL can run, such as `like`, in `indexed`, or, on Meilisearch, Typesense or Turbopuffer, pass the engine's own filter to `options`";
+    await searchFailsWith(Post.search("rust").filter(col("title").like("%rust%")), mut db, sqlOnly)?;
+    await searchFailsWith(Post.search("rust").filter(col("rank").gt(1).and(col("published").eq(true))), mut db, sqlOnly)?;
+    await searchFailsWith(Post.search("rust").filter(col("rank").between(1, 3)), mut db, sqlOnly)?;
+    await searchFailsWith(
+        Post.search("rust").filter(col("body").eq("x")),
+        mut db,
+        "a search of `Post` can't filter on `body`, which isn't marked `filterable`; add `body(filterable)` to `Post`'s `searchMarks()`",
+    )?;
+    await searchFailsWith(
+        Post.search("rust").orderBy(col("title").desc()),
+        mut db,
+        "a search of `Post` can't order by `title`, which isn't marked `sortable`; add `title(sortable)` to `Post`'s `searchMarks()`",
+    )?;
+    await searchFailsWith(
+        Post.search("rust").filter(col("users.rank").eq(1)),
+        mut db,
+        "a search of `Post` can only use the columns of `posts`, not `users.rank`",
+    )?;
+    var options = JsonObject.create();
+    let _ = options.insert("matchingStrategy", JsonValue.string("all").mapErr(noMemory)?).mapErr(noMemory)?;
+    await searchFailsWith(
+        Post.search("rust").options(borrow options),
+        mut db,
+        "the `database` engine runs a search of `Post` as a query, so it has no request for `options`; use `filter` and `limit`, or set `SEARCH_ENGINE` to an engine that keeps an index",
+    )?;
+    await searchFailsWith(
+        Post.search("rust").minSimilarity(0.5),
+        mut db,
+        "`minSimilarity` sets the least similarity of a semantic or hybrid search, but the search of `Post` is a text search; call `semantic` or `hybrid`, or remove `minSimilarity`",
+    )?;
+    await searchFailsWith(
+        Post.search("rust").weights(1.0, 2.0),
+        mut db,
+        "`weights` weighs a hybrid search's text and semantic rankings, but the search of `Post` is a text search; call `hybrid`, or remove `weights`",
+    )?;
+    await searchFailsWith(
+        Post.search("  ").semantic(),
+        mut db,
+        "a semantic search of `Post` compares the meaning of its terms, and they're empty; handle an empty query before calling `semantic`, such as by searching with text alone",
+    )?;
+    await searchFailsWith(
+        Post.search("rust").hybrid().latest("rank"),
+        mut db,
+        "a hybrid search of `Post` ranks its matches by similarity, so it can't also order them by `rank`; remove `orderBy`, `latest` or `oldest`, or search with text alone",
+    )?;
+    await searchFailsWith(
+        Post.search("rust").semantic().minSimilarity(1.5),
+        mut db,
+        "`minSimilarity` takes a cosine similarity from 0 to 1, but the search of `Post` passed 1.5",
+    )?;
+    await searchFailsWith(
+        Post.search("rust").hybrid().weights(0.0, 1.0),
+        mut db,
+        "`weights` takes positive weights, but the search of `Post` passed 0 and 1",
+    )?;
+    await searchFailsWith(
+        Post.search("rust").semantic(),
+        mut db,
+        "a semantic search of `Post` compares embeddings, but `Post` declares none; declare them with `searchDimensions()` and register an embedder with `search.embedWith(..)`, or search with Meilisearch, Typesense or Turbopuffer and set its embedding variable, so the engine embeds the documents itself",
+    )?;
+    match (await Post.search("rust").raw(mut db)) {
+        Ok(_) => { return Check.fail("raw on the database engine"); }
+        Err(e) => {
+            Check.equalText(
+                "the `database` engine runs a search of `Post` as a query, so it has no response for `raw`; use `get` or `keys`",
+                e.message(),
+            )?;
+        }
+    }
+    let _ = await db.close();
+    return Ok();
+}
+
+/// A page counts every match, and a simple page knows only whether another follows.
+@test
+fn searchPagesCountTheirMatches() -> Result<void, TestFailure> => onPosts((app) => Async.run(searchPages(app)));
+
+async fn searchPages(app: borrow Application) -> Result<void, TestFailure> {
+    let manager = app.database().mapErr(noMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let first = (await Post.search("rust").paginate(mut db, 1, 2)).mapErr(searchFailed)?;
+    Check.equalU64(3, first.total ?? 0)?;
+    Check.isTrue(first.more, "a second page")?;
+    Check.equalText("Draft about rust | Go concurrency", titlesOf(borrow first.items)?.view())?;
+    let second = (await Post.search("rust").paginate(mut db, 2, 2)).mapErr(searchFailed)?;
+    Check.equalText("Rust for web developers", titlesOf(borrow second.items)?.view())?;
+    Check.isTrue(!second.more, "no third page")?;
+    let beyond = (await Post.search("rust").paginate(mut db, 9, 2)).mapErr(searchFailed)?;
+    Check.equalU64(0, beyond.items.length as u64)?;
+    let simple = (await Post.search("rust").simplePaginate(mut db, 1, 2)).mapErr(searchFailed)?;
+    Check.isTrue(simple.total.isNull() && simple.more && simple.items.length == 2, "a simple page")?;
+    let last = (await Post.search("rust").simplePaginate(mut db, 2, 2)).mapErr(searchFailed)?;
+    Check.isTrue(!last.more && last.items.length == 1, "the last simple page")?;
+    let _ = await db.close();
+    return Ok();
+}
+
+/// The commands have nothing to do on the `database` engine, which keeps no index, and name the searchable models when
+/// one isn't found.
+@test
+fn theDatabaseSearchEngineHasNoIndexToImport() -> Result<void, TestFailure> => onPosts((app) => {
+    let imported = app.command("search:import Post");
+    Check.isTrue(imported.exitCode == 0, imported.errorOutput.view())?;
+    Check.isTrue(
+        imported.errorOutput.view().contains("The `database` engine keeps no indexes, so there's nothing to do."),
+        imported.errorOutput.view(),
+    )?;
+    let flushed = app.command("search:flush posts");
+    Check.isTrue(flushed.exitCode == 0, flushed.errorOutput.view())?;
+    let synced = app.command("search:index");
+    Check.isTrue(synced.errorOutput.view().contains("The `database` engine keeps no indexes"), synced.errorOutput.view())?;
+    let unknown = app.command("search:import Comment");
+    Check.isTrue(unknown.exitCode == 1, "an unknown model fails")?;
+    return Check.isTrue(
+        unknown.errorOutput.view().contains("no searchable model is called `Comment`; the searchable models are `EmbeddedPost`, `Post`"),
+        unknown.errorOutput.view(),
+    );
+});
+
+/// An engine that isn't registered keeps the application from starting, and two models with one index too.
+@test
+fn anUnregisteredSearchEngineIsReported() -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("SEARCH_ENGINE", "Algolia").isOk(), "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withSearch((search) => { search.model<Post>(); })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"))?;
+    Check.equalText(
+        "`SEARCH_ENGINE` is set to `algolia`, which isn't a search engine: use `database`, `discard`, `meilisearch`, `turbopuffer`, `typesense`, or an engine registered with `search.extend(\"algolia\", ..)`",
+        app.invalidSearch() ?? "",
+    )?;
+    let twice = Application.configure()
+        .withEnv(Env.create())
+        .withSearch((search) => {
+            search.model<Post>();
+            search.model<Post>();
+        })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"))?;
+    return Check.equalText(
+        "searchable models `Post` and `Post` both have the index `posts`; give one another with `searchIndex()`",
+        twice.invalidSearch() ?? "",
+    );
+}
+
+/// `SEARCH_ENGINE`, `SEARCH_PREFIX`, `SEARCH_QUEUE` and the engines' own variables, with Laravel for Rust's defaults.
+@test
+fn theSearchSectionReadsItsVariables() -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("SEARCH_ENGINE", "Typesense").isOk() && env.set("SEARCH_PREFIX", "staging_").isOk() &&
+        env.set("SEARCH_QUEUE", "true").isOk() && env.set("TYPESENSE_API_KEY", "xyz").isOk() &&
+        env.set("TYPESENSE_PORT", "443").isOk(), "the environment")?;
+    let config = SearchConfig.fromEnv(mut env).mapErr(noMemory)?;
+    Check.equalText("typesense", config.engine.driver())?;
+    Check.equalText("staging_", config.prefix.view())?;
+    Check.isTrue(config.queue, "SEARCH_QUEUE")?;
+    match (borrow config.engine) {
+        SearchEngineKind.Typesense(t) => {
+            Check.equalText("http://localhost:443", t.url().mapErr(noMemory)?.view())?;
+            Check.equalText("xyz", match (borrow t.apiKey) {
+                Some(k) => k.view(),
+                null => "",
+            })?;
+        }
+        _ => { return Check.fail("the typesense engine"); }
+    }
+    var defaults = Env.create();
+    let plain = SearchConfig.fromEnv(mut defaults).mapErr(noMemory)?;
+    Check.equalText("database", plain.engine.driver())?;
+    Check.isTrue(!plain.queue && plain.prefix.length == 0, "the defaults")?;
+    var meili = Env.create();
+    Check.isTrue(meili.set("SEARCH_ENGINE", "meilisearch").isOk() &&
+        meili.set("MEILISEARCH_EMBEDDING_SOURCE", "openAi").isOk() &&
+        meili.set("MEILISEARCH_EMBEDDING_MODEL", "text-embedding-3-small").isOk(), "the environment")?;
+    let _ = SearchConfig.fromEnv(mut meili).mapErr(noMemory)?;
+    match (meili.validate()) {
+        Ok() => { return Check.fail("an OpenAI embedder without a key is a problem"); }
+        Err(e) => {
+            let message = e.message().mapErr(noMemory)?;
+            return Check.isTrue(
+                message.view().contains("`MEILISEARCH_EMBEDDING_SOURCE` is set to `openAi`, but `MEILISEARCH_EMBEDDING_API_KEY` isn't set"),
+                message.view(),
+            );
+        }
+    }
+}

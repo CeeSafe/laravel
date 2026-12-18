@@ -1,0 +1,576 @@
+// The search that `Post.search(terms)` starts, and the rules its filters and orders follow on every engine. Laravel
+// for Rust's `search/query.rs`, with the `database` engine of `search/engine.rs`.
+import json;
+
+/// The least similarity of a semantic match on the `database` engine without `minSimilarity`.
+const DEFAULT_MIN_SIMILARITY: f64 = 0.4;
+
+/// A search of model `M`'s index, which `Post.search(terms)` starts: Laravel for Rust's `search::Query`. Narrow it with
+/// `filter`, order it with `orderBy`, `latest` or `oldest`, and run it with `get`, `first`, `keys`, `raw`, `paginate`
+/// or `simplePaginate` on a connection of `app.database()`, which knows the application's engine:
+///
+/// ```
+/// let posts = await Post.search("rust")
+///     .filter(col("published").eq(true))
+///     .latest("created_at")
+///     .limit(20)
+///     .get(mut db)?;
+/// ```
+///
+/// A search takes the conditions and orders of a model query, but an engine other than a database can't run SQL. So
+/// a filter compares a column marked `filterable`, or the key, with a value through `eq`, `ne`, `lt`, `le`, `gt`, `ge`,
+/// `isIn`, `isNotIn`, `isNull` or `isNotNull`, one comparison per `filter`, and an order names a column marked
+/// `sortable`. Any other filter or order, such as one combined with `and`, `or` or `negate`, fails when the search
+/// runs, on every engine, with an error that names the mark or the condition to change. Blank terms match every
+/// indexed row that passes the filters. `semantic` and `hybrid` rank the results by meaning instead.
+public struct SearchQuery<M: SearchIndexed + Send> {
+    terms: String;
+    filters: Vector<Condition>;
+    orders: Vector<Order>;
+    most: u64?;
+    extra: JsonObject;
+    mode: SearchMode;
+    similarity: f64?;
+    weighted: bool;
+    textWeight: f64;
+    semanticWeight: f64;
+    outOfMemory: bool;
+
+    /// A search of `M` for `terms`, which `laravel-gen`'s `Post.search(terms)` starts.
+    public fn create(terms: StringView) -> SearchQuery<M> {
+        let owned = String.from(terms);
+        let failed = owned.isErr();
+        return SearchQuery<M> {
+            terms: match (owned) {
+                Ok(t) => t,
+                Err(_) => String.create(),
+            },
+            filters: Vector<Condition>.create(),
+            orders: Vector<Order>.create(),
+            most: null,
+            extra: JsonObject.create(),
+            mode: SearchMode.Text,
+            similarity: null,
+            weighted: false,
+            textWeight: 1.0,
+            semanticWeight: 1.0,
+            outOfMemory: failed,
+        };
+    }
+
+    /// Keeps the results that meet `condition`, a comparison of one column marked `filterable`, or the key, with a
+    /// value. Each call adds to the earlier conditions with `and`.
+    public fn filter<C: IntoCondition>(this, condition: C) -> SearchQuery<M> {
+        var search = this;
+        if (search.filters.push(condition.intoCondition()).isErr()) {
+            search.outOfMemory = true;
+        }
+        return search;
+    }
+
+    /// Orders the results by a column marked `sortable`, such as `col("created_at").desc()`. Each call adds to the
+    /// earlier orders. Without an order, the most relevant results come first.
+    public fn orderBy<O: IntoOrder>(this, order: O) -> SearchQuery<M> {
+        var search = this;
+        if (search.orders.push(order.intoOrder()).isErr()) {
+            search.outOfMemory = true;
+        }
+        return search;
+    }
+
+    /// Orders the results by `column`, newest first.
+    public fn latest<C: IntoColumn>(this, column: C) -> SearchQuery<M> => this.orderBy(column.intoColumn().desc());
+
+    /// Orders the results by `column`, oldest first.
+    public fn oldest<C: IntoColumn>(this, column: C) -> SearchQuery<M> => this.orderBy(column.intoColumn().asc());
+
+    /// Ranks the results by meaning: by the similarity of each row's embedding to the terms' embedding, most similar
+    /// first. The model needs `searchDimensions()` and the application an embedder (`search.embedWith(..)`), or the
+    /// engine its own embedding model. Meilisearch and Typesense apply no cutoff without `minSimilarity`, and
+    /// Turbopuffer has none. Similarity is the order, so a search that also has an order fails when it runs.
+    public fn semantic(this) -> SearchQuery<M> {
+        var search = this;
+        search.mode = SearchMode.Semantic;
+        return search;
+    }
+
+    /// Ranks the results by both text and meaning, each ranking counting as `weights` says; each engine merges the two
+    /// its own way. It needs what `semantic` needs.
+    public fn hybrid(this) -> SearchQuery<M> {
+        var search = this;
+        search.mode = SearchMode.Hybrid;
+        return search;
+    }
+
+    /// Keeps the semantic matches whose cosine similarity to the terms is at least `similarity`, from 0 to 1.
+    /// Meilisearch takes it as a ranking score threshold, and Typesense as a distance threshold of `1 - similarity`.
+    /// Turbopuffer has no similarity cutoff, so a search there with it fails when it runs.
+    public fn minSimilarity(this, similarity: f64) -> SearchQuery<M> {
+        var search = this;
+        search.similarity = Some(similarity);
+        return search;
+    }
+
+    /// Sets how much a hybrid search's text ranking and semantic ranking count, each a positive number: 1 and 1 by
+    /// default, so `weights(1.0, 2.0)` counts the semantic ranking twice as much.
+    public fn weights(this, text: f64, semantic: f64) -> SearchQuery<M> {
+        var search = this;
+        search.weighted = true;
+        search.textWeight = text;
+        search.semanticWeight = semantic;
+        return search;
+    }
+
+    /// Applies `clauses` when `condition` holds: `.when(publishedOnly, (search) => search.filter(..))`.
+    public fn when(
+        this,
+        condition: bool,
+        clauses: @effects(alloc) fn(SearchQuery<M>) -> SearchQuery<M>,
+    ) -> SearchQuery<M> =>
+        if (condition) clauses(this) else this;
+
+    /// Returns at most `limit` results from `get` and `keys`.
+    public fn limit(this, limit: u64) -> SearchQuery<M> {
+        var search = this;
+        search.most = Some(limit);
+        return search;
+    }
+
+    /// Merges `options` into the request the engine sends, such as `{"matchingStrategy": "all"}` for Meilisearch or
+    /// `{"num_typos": 0}` for Typesense. An option replaces Laravel's value of the same name, and each call adds to the
+    /// earlier options. The search fails on the `database` engine, which runs a query rather than sending a request.
+    public fn options(this, options: borrow JsonObject) -> SearchQuery<M> {
+        var search = this;
+        for (i in 0..options.length()) {
+            match (options.valueAt(i).clone()) {
+                Ok(v) => {
+                    if (search.extra.insert(options.keyAt(i), v).isErr()) {
+                        search.outOfMemory = true;
+                    }
+                }
+                Err(_) => { search.outOfMemory = true; }
+            }
+        }
+        return search;
+    }
+
+    /// The results, in the engine's order. A key whose row is gone, or that `indexed` no longer returns, has no model.
+    public async fn get(this, db: borrow mut Connection) -> Result<Vector<M>, SearchError> {
+        let limit = this.most;
+        match (await this.prepare(db, 0, limit, false)?) {
+            PreparedSearch.Database(query) => {
+                return (await searchLimited<M>(query, limit).get(db)).mapErr(searchDb);
+            }
+            PreparedSearch.Engine(hits, kind) => { return await loadModels<M>(db, hits.keys.view(), kind); }
+        }
+    }
+
+    /// The first result, or null when nothing matches.
+    public async fn first(this, db: borrow mut Connection) -> Result<M?, SearchError> {
+        var found = await this.limit(1).get(db)?;
+        return Ok(if (found.length == 0) null else found.pop());
+    }
+
+    /// The keys of the results, in the engine's order, without loading the models.
+    public async fn keys(this, db: borrow mut Connection) -> Result<Vector<Value>, SearchError> {
+        let limit = this.most;
+        match (await this.prepare(db, 0, limit, false)?) {
+            PreparedSearch.Database(query) => {
+                return (await searchLimited<M>(query, limit).pluck(db, "id")).mapErr(searchDb);
+            }
+            PreparedSearch.Engine(hits, kind) => {
+                var keys = Vector<Value>.create();
+                for (k in hits.keys.view()) {
+                    keys.push(keyValueOf(k, kind)?).mapErr(searchMemory)?;
+                }
+                return Ok(keys);
+            }
+        }
+    }
+
+    /// The engine's whole response to the search, as JSON, without loading models. It fails on the `database`
+    /// engine, which runs a query rather than sending a request.
+    public async fn raw(this, db: borrow mut Connection) -> Result<JsonValue, SearchError> {
+        let limit = this.most;
+        match (await this.prepare(db, 0, limit, false)?) {
+            PreparedSearch.Database(_) => {
+                let model = M.modelName();
+                return Err(
+                    SearchError.owned(
+                        String.format(
+                            $"the `database` engine runs a search of `{model}` as a query, so it has no response for `raw`; use `get` or `keys`",
+                        ),
+                    ),
+                );
+            }
+            PreparedSearch.Engine(hits, _) => { return Ok(hits.raw); }
+        }
+    }
+
+    /// Page `page`, counting from 1, of `perPage` results, with the total the engine counts. It ignores `limit`.
+    /// Laravel for Rust's `paginate`, without the request's query string, as pagination isn't ported.
+    public async fn paginate(
+        this,
+        db: borrow mut Connection,
+        page: u64,
+        perPage: u64,
+    ) -> Result<SearchPage<M>, SearchError> {
+        let offset = (if (page == 0) 0 else page - 1).saturatingMul(perPage);
+        match (await this.prepare(db, offset, Some(perPage), true)?) {
+            PreparedSearch.Database(query) => {
+                let total = (await query.count(db)).mapErr(searchDb)?;
+                let items = if (offset < total) (await query.offset(offset).limit(perPage).get(db)).mapErr(searchDb)?
+                    else Vector<M>.create();
+                return Ok(
+                    SearchPage<M> {
+                        items: items,
+                        total: Some(total),
+                        page: page.max(1),
+                        perPage: perPage,
+                        more: offset + perPage < total,
+                    },
+                );
+            }
+            PreparedSearch.Engine(hits, kind) => {
+                let items = await loadModels<M>(db, hits.keys.view(), kind)?;
+                let total = hits.total;
+                return Ok(
+                    SearchPage<M> {
+                        items: items,
+                        total: Some(total),
+                        page: page.max(1),
+                        perPage: perPage,
+                        more: offset + perPage < total,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Page `page` of `perPage` results, which knows only whether another page follows, without counting every
+    /// result. Laravel for Rust's `simple_paginate`.
+    public async fn simplePaginate(
+        this,
+        db: borrow mut Connection,
+        page: u64,
+        perPage: u64,
+    ) -> Result<SearchPage<M>, SearchError> {
+        let offset = (if (page == 0) 0 else page - 1).saturatingMul(perPage);
+        match (await this.prepare(db, offset, Some(perPage + 1), false)?) {
+            PreparedSearch.Database(query) => {
+                var items = (await query.offset(offset).limit(perPage + 1).get(db)).mapErr(searchDb)?;
+                let more = items.length as u64 > perPage;
+                if (more) {
+                    let _ = items.pop();
+                }
+                return Ok(SearchPage<M> { items: items, total: null, page: page.max(1), perPage: perPage, more: more });
+            }
+            PreparedSearch.Engine(hits, kind) => {
+                var items = await loadModels<M>(db, hits.keys.view(), kind)?;
+                let more = hits.keys.length as u64 > perPage;
+                while (items.length as u64 > perPage) {
+                    let _ = items.pop();
+                }
+                return Ok(SearchPage<M> { items: items, total: null, page: page.max(1), perPage: perPage, more: more });
+            }
+        }
+    }
+
+    /// Checks the search against the rules every engine follows, then answers it: with the model query the `database`
+    /// engine runs, or with the engine's hits for `limit` results after `offset`.
+    async fn prepare(
+        this,
+        db: borrow mut Connection,
+        offset: u64,
+        limit: u64?,
+        count: bool,
+    ) -> Result<PreparedSearch<M>, SearchError> {
+        if (this.outOfMemory) {
+            return Err(SearchError.outOfMemory());
+        }
+        let model = M.modelName();
+        let what = this.mode.name();
+        // Blank terms match every indexed row in a text search, but there's no meaning to compare.
+        if (this.mode != SearchMode.Text && this.terms.view().trim().length == 0) {
+            let call = if (this.mode == SearchMode.Semantic) "semantic" else "hybrid";
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"a {what} of `{model}` compares the meaning of its terms, and they're empty; handle an empty query before calling `{call}`, such as by searching with text alone",
+                    ),
+                ),
+            );
+        }
+        let app = match (borrow db.context) {
+            Some(c) => Some(c.copied().mapErr(searchMemory)?),
+            null => null,
+        };
+        let prefix = match (borrow app) {
+            Some(a) => searchOf(a).settings.prefix.view(),
+            null => "",
+        };
+        let index = SearchIndex.of<M>(prefix).mapErr(searchMemory)?;
+        let table = M.table();
+        var filters = Vector<SearchFilter>.create();
+        for (c in this.filters.view()) {
+            filters.push(searchFilterOf(borrow index, table, c)?).mapErr(searchMemory)?;
+        }
+        var sort = Vector<SearchSort>.create();
+        for (o in this.orders.view()) {
+            sort.push(searchSortOf(borrow index, table, o)?).mapErr(searchMemory)?;
+        }
+        this.checkMode(sort.view())?;
+        let manager = match (borrow app) {
+            Some(a) => Some(searchOf(a)),
+            null => null,
+        };
+        match (manager) {
+            Some(m) => {
+                match (borrow m.problem) {
+                    Some(p) => { return Err(SearchError.create(p.view())); }
+                    null => {}
+                }
+                m.usable()?;
+            }
+            null => {}
+        }
+        let onDatabase = match (manager) {
+            Some(m) => m.engine.isNull(),
+            null => true,
+        };
+        if (onDatabase) {
+            if (this.extra.length() > 0) {
+                return Err(
+                    SearchError.owned(
+                        String.format(
+                            $"the `database` engine runs a search of `{model}` as a query, so it has no request for `options`; use `filter` and `limit`, or set `SEARCH_ENGINE` to an engine that keeps an index",
+                        ),
+                    ),
+                );
+            }
+            if (this.mode != SearchMode.Text) {
+                // The database compares the model's own embeddings, which this port doesn't store.
+                if (index.dimensions.isNull()) {
+                    return Err(noEmbeddingField(what, model));
+                }
+                return Err(
+                    SearchError.owned(
+                        String.format(
+                            $"the `database` engine can't run a {what} of `{model}` yet, as the query builder has no vector comparisons (CEESAFE_GAPS.md); set `SEARCH_ENGINE` to an engine that keeps an index",
+                        ),
+                    ),
+                );
+            }
+            let query = databaseSearch<M>(borrow index, this.terms.view(), this.filters, this.orders)?;
+            return Ok(PreparedSearch.Database(query));
+        }
+        let search = manager ?? { return Err(SearchError.create("no search engine")); };
+        var vector: Vector<f32>? = null;
+        if (this.mode != SearchMode.Text && index.dimensions.isSome() && !search.discards()) {
+            var texts = Vector<String>.create();
+            texts.push(String.from(this.terms.view()).mapErr(searchMemory)?).mapErr(searchMemory)?;
+            var vectors = await searchEmbed(search, borrow index, what, texts)?;
+            vector = vectors.pop();
+        }
+        let request = SearchRequest {
+            terms: this.terms,
+            mode: this.mode,
+            vector: vector,
+            minSimilarity: this.similarity,
+            textWeight: this.textWeight,
+            semanticWeight: this.semanticWeight,
+            filters: filters,
+            sort: sort,
+            offset: offset,
+            limit: limit,
+            count: count,
+            options: this.extra,
+        };
+        let engine = match (borrow search.engine) {
+            Some(e) => e,
+            null => { return Err(SearchError.create("no search engine")); },
+        };
+        let hits = await engine.search(borrow index, borrow request)?;
+        return Ok(PreparedSearch.Engine(hits, index.keyKind));
+    }
+
+    /// Fails unless the mode, the orders, the similarity and the weights agree: a text search has no similarity or
+    /// weights, a semantic or hybrid search no order and a similarity from 0 to 1, and only a hybrid search positive
+    /// weights.
+    fn checkMode(borrow this, sort: Slice<SearchSort>) -> Result<void, SearchError> {
+        let model = M.modelName();
+        let what = this.mode.name();
+        if (this.mode == SearchMode.Text) {
+            if (this.similarity.isSome()) {
+                return Err(
+                    SearchError.owned(
+                        String.format(
+                            $"`minSimilarity` sets the least similarity of a semantic or hybrid search, but the search of `{model}` is a text search; call `semantic` or `hybrid`, or remove `minSimilarity`",
+                        ),
+                    ),
+                );
+            }
+        } else if (sort.length > 0) {
+            let field = sort[0].field.view();
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"a {what} of `{model}` ranks its matches by similarity, so it can't also order them by `{field}`; remove `orderBy`, `latest` or `oldest`, or search with text alone",
+                    ),
+                ),
+            );
+        }
+        match (this.similarity) {
+            Some(s) => {
+                if (!(s >= 0.0 && s <= 1.0)) {
+                    let shown = numberText(s)?;
+                    return Err(
+                        SearchError.owned(
+                            String.format(
+                                $"`minSimilarity` takes a cosine similarity from 0 to 1, but the search of `{model}` passed {shown}",
+                            ),
+                        ),
+                    );
+                }
+            }
+            null => {}
+        }
+        if (this.weighted && this.mode != SearchMode.Hybrid) {
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"`weights` weighs a hybrid search's text and semantic rankings, but the search of `{model}` is a {what}; call `hybrid`, or remove `weights`",
+                    ),
+                ),
+            );
+        }
+        if (this.weighted && !(this.textWeight > 0.0 && this.semanticWeight > 0.0)) {
+            let text = numberText(this.textWeight)?;
+            let meaning = numberText(this.semanticWeight)?;
+            return Err(
+                SearchError.owned(
+                    String.format(
+                        $"`weights` takes positive weights, but the search of `{model}` passed {text} and {meaning}",
+                    ),
+                ),
+            );
+        }
+        return Ok();
+    }
+}
+
+/// What answers a search: the model query that the `database` engine runs, or an engine's hits with the key's type.
+enum PreparedSearch<M: SearchIndexed + Send> {
+    Database(ModelQuery<M>),
+    Engine(SearchHits, SearchKind),
+}
+
+/// A page of a search's results: Laravel for Rust's `Paginator` and `SimplePaginator`, without their links.
+public struct SearchPage<M> {
+    /// The page's models, in the engine's order.
+    public items: Vector<M>;
+    /// How many results match in all, or null for a page of `simplePaginate`.
+    public total: u64?;
+    /// The page's number, counting from 1.
+    public page: u64;
+    /// How many results a page holds.
+    public perPage: u64;
+    /// Whether another page follows.
+    public more: bool;
+}
+
+/// The query that answers a text search on the `database` engine, without its window: the model's `indexed` query
+/// with the text conditions, the filters and the orders, which the database runs as they are, then the newest keys
+/// first. A row
+/// matches when one of its text fields holds the whole terms, in any letter case, and blank terms match every row.
+/// Laravel for Rust's `engine::database::query`, without its full-text index: a `full_text` column matches as a
+/// plain one, on every database, as the query builder has no full-text search (CEESAFE_GAPS.md).
+fn databaseSearch<M: SearchIndexed + Send>(
+    index: borrow SearchIndex,
+    terms: StringView,
+    filters: Vector<Condition>,
+    orders: Vector<Order>,
+) -> Result<ModelQuery<M>, SearchError> {
+    let table = M.table();
+    var matches = Vector<Condition>.create();
+    var hasText = false;
+    let trimmed = terms.trim();
+    for (f in index.fields.view()) {
+        let style = f.text ?? { continue; };
+        hasText = true;
+        if (trimmed.length == 0) {
+            continue;
+        }
+        let name = f.name.view();
+        let column = col(String.format($"{table}.{name}").mapErr(searchMemory)?.view());
+        let condition = if (style == SearchText.Prefix) column.startsWith(trimmed) else column.contains(trimmed);
+        matches.push(condition).mapErr(searchMemory)?;
+    }
+    if (!hasText) {
+        let model = M.modelName();
+        return Err(
+            SearchError.owned(
+                String.format(
+                    $"`{model}` has no column that a search matches as text; mark one in `searchMarks()`, as `title`, `title(prefix)` or `title(full_text)`",
+                ),
+            ),
+        );
+    }
+    var query = indexedQuery<M>();
+    if (matches.length > 0) {
+        query = query.filter(Condition.of(ConditionKind.Any(matches)));
+    }
+    var given = filters;
+    for (c in given.drain()) {
+        query = query.filter(c);
+    }
+    var sorted = orders;
+    for (o in sorted.drain()) {
+        query = query.orderBy(o);
+    }
+    query = query.orderBy(col(String.format($"{table}.id").mapErr(searchMemory)?.view()).desc());
+    return Ok(query);
+}
+
+/// `query` with at most `limit` rows, when there is a limit.
+fn searchLimited<M: SearchIndexed + Send>(query: ModelQuery<M>, limit: u64?) -> ModelQuery<M> => match (limit) {
+    Some(l) => query.limit(l),
+    null => query,
+};
+
+/// Loads the models that `keys` name through the model's `indexed` query, in the order of `keys`. A key whose row is
+/// gone, or that `indexed` no longer returns, has no model.
+async fn loadModels<M: SearchIndexed + Send>(
+    db: borrow mut Connection,
+    keys: Slice<JsonValue>,
+    kind: SearchKind,
+) -> Result<Vector<M>, SearchError> {
+    if (keys.length == 0) {
+        return Ok(Vector<M>.create());
+    }
+    var models = (await indexedQuery<M>().filter(keyIn(keys, kind)?).get(db)).mapErr(searchDb)?;
+    var shown = Vector<String>.create();
+    for (m in models.view()) {
+        shown.push(encodedJson(borrow m.searchKey().mapErr(searchMemory)?)?).mapErr(searchMemory)?;
+    }
+    var slots = Vector<M?>.create();
+    for (m in models.drain()) {
+        slots.push(Some(m)).mapErr(searchMemory)?;
+    }
+    var ordered = Vector<M>.create();
+    for (k in keys) {
+        let wanted = encodedJson(borrow keyJson(borrow keyValueOf(k, kind)?).mapErr(searchMemory)?)?;
+        for (i in 0..shown.length) {
+            if (shown[i].view() == wanted.view() && slots[i].isSome()) {
+                let found = slots.remove(i);
+                let _ = shown.remove(i);
+                match (found) {
+                    Some(m) => { ordered.push(m).mapErr(searchMemory)?; }
+                    null => {}
+                }
+                break;
+            }
+        }
+    }
+    return Ok(ordered);
+}

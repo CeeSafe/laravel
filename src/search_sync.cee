@@ -1,0 +1,654 @@
+// Keeping each searchable model's index in step with its table. Laravel for Rust's `search/sync.rs`. A model write
+// on a connection of `app.database()` syncs the row once its transaction commits, under its lock or from a queued
+// job. A sync reads the rows through the model's `indexed` query when it runs: the rows it finds go into the index,
+// and the keys it doesn't find leave it, so a late or repeated sync still leaves the index matching the database.
+import json;
+
+/// How many rows a bulk sync or an import reads and writes at a time.
+const SYNC_CHUNK: usize = 500;
+
+/// A searchable model, as the application registers it: the typed work behind a name. Laravel for Rust's
+/// `__Registration`.
+interface ErasedSearchable {
+    /// The model's struct name, such as `Post`.
+    @effects() fn modelName(borrow this) -> StringView;
+
+    /// The index's name, without `SEARCH_PREFIX`.
+    @effects() fn indexName(borrow this) -> StringView;
+
+    /// The model's index, named with `prefix`.
+    @effects(alloc) fn index(borrow this, prefix: StringView) -> Result<SearchIndex, AllocError>;
+
+    /// Whether an update whose model now holds `values`, and which changed `changes`, should sync the row.
+    @effects(alloc) fn needsReindex(
+        borrow this,
+        values: borrow ModelValues,
+        changes: Slice<StringView>,
+    ) -> Result<bool, DbError>;
+
+    /// Reads `keys` through `indexed`, upserts the rows it returns and deletes the keys it doesn't.
+    async fn write(
+        borrow this,
+        app: borrow AppState,
+        db: borrow mut Connection,
+        keys: Slice<JsonValue>,
+    ) -> Result<void, SearchError>;
+
+    /// Indexes every row `indexed` returns, after flushing the index when `fresh`.
+    async fn importRows(
+        borrow this,
+        app: borrow AppState,
+        db: borrow mut Connection,
+        fresh: bool,
+    ) -> Result<Imported, SearchError>;
+}
+
+struct SearchableType<M> {}
+
+impl<M: SearchIndexed + Send> ErasedSearchable for SearchableType<M> {
+    @effects() fn modelName(borrow this) -> StringView => M.modelName();
+
+    @effects() fn indexName(borrow this) -> StringView {
+        let named = M.searchIndex();
+        return if (named.length == 0) M.table() else named;
+    }
+
+    @effects(alloc) fn index(borrow this, prefix: StringView) -> Result<SearchIndex, AllocError> =>
+        SearchIndex.of<M>(prefix);
+
+    @effects(alloc) fn needsReindex(
+        borrow this,
+        values: borrow ModelValues,
+        changes: Slice<StringView>,
+    ) -> Result<bool, DbError> {
+        let model = modelFrom<M>(values.copied()?)?;
+        match (model.needsReindex(changes)) {
+            Some(decided) => { return Ok(decided); }
+            null => {}
+        }
+        // Laravel can't tell which columns `indexed` or an embedding's text read, so those sync on every update.
+        if (M.searchDimensions() > 0 || indexedFilters<M>()) {
+            return Ok(true);
+        }
+        let fields = M.searchFields().mapErr(allocFailed)?;
+        for (changed in changes) {
+            if (changed == "id") {
+                return Ok(true);
+            }
+            for (f in fields.view()) {
+                if (f.name.view() == changed) {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
+    }
+
+    async fn write(
+        borrow this,
+        app: borrow AppState,
+        db: borrow mut Connection,
+        keys: Slice<JsonValue>,
+    ) -> Result<void, SearchError> => await writeRows<M>(app, db, keys);
+
+    async fn importRows(
+        borrow this,
+        app: borrow AppState,
+        db: borrow mut Connection,
+        fresh: bool,
+    ) -> Result<Imported, SearchError> =>
+        await importAll<M>(app, db, fresh);
+}
+
+/// Whether the model's `indexed` adds conditions to its query.
+@effects(alloc)
+fn indexedFilters<M: SearchIndexed + Send>() -> bool => M.indexed(DB.table(M.table())).query.filters.length > 0;
+
+/// The model query that decides which rows of `M` the index holds.
+fn indexedQuery<M: SearchIndexed + Send>() -> ModelQuery<M> =>
+    ModelQuery<M> { builder: M.indexed(DB.table(M.table())) };
+
+/// What `search:import` did.
+enum Imported {
+    /// The `database` engine searches the table, so there's nothing to import.
+    Nothing,
+    /// The `discard` engine keeps nothing, so nothing is indexed or embedded.
+    Discarded,
+    /// The rows went to the index, or to the queue when `queued`.
+    Rows(u64, bool),
+}
+
+/// A model write that syncs once its transaction commits.
+struct PendingSync {
+    model: String;
+    key: JsonValue;
+}
+
+/// A database value of a key as JSON, as an index keeps it.
+fn keyJson(value: borrow Value) -> Result<JsonValue, AllocError> => searchJsonOf(value);
+
+/// The key `key` as the database value of a key of type `kind`. An engine that stores keys as text, such as
+/// Typesense, returns `"5"` for the integer key 5.
+fn keyValueOf(key: borrow JsonValue, kind: SearchKind) -> Result<Value, SearchError> {
+    match (key.asI64()) {
+        Some(n) => { return Ok(Value.Integer(n)); }
+        null => {}
+    }
+    let text = key.asStr() ?? {
+        let shown = encodedJson(key)?;
+        return Err(SearchError.owned(String.format($"the search engine returned the key {shown}, which isn't a key")));
+    };
+    if (kind == SearchKind.Integer) {
+        let n = text.parseInt<i64>() ?? {
+            return Err(
+                SearchError.owned(
+                    String.format($"the search engine returned the key \"{text}\", which isn't a number"),
+                ),
+            );
+        };
+        return Ok(Value.Integer(n));
+    }
+    return Value.text(text).mapErr(searchMemory);
+}
+
+/// The condition that the key is one of `keys`.
+fn keyIn(keys: Slice<JsonValue>, kind: SearchKind) -> Result<Condition, SearchError> {
+    var items = Vector<Expr>.create();
+    for (k in keys) {
+        items.push(keyValueOf(k, kind)?.intoExpr()).mapErr(searchMemory)?;
+    }
+    return Ok(Condition.of(ConditionKind.In(col("id"), items)));
+}
+
+/// The search manager of `app`.
+fn searchOf(app: borrow AppState) -> borrow(app) SearchManager => app.searching.get();
+
+/// What `ModelWriter` calls after it wrote a model whose row holds `values`: syncs a searchable model's row, at once or
+/// once its transaction commits. `changes` are the columns an update changed, and null for a create or a delete. The
+/// write is saved, so a sync that fails doesn't fail it: the failure is written to the standard error, as Laravel for
+/// Rust reports it, and `search:import` or `Search.sync` sends the index the rows it missed.
+async fn searchWritten<M: ModelRow + Send>(
+    db: borrow mut Connection,
+    values: borrow ModelValues,
+    changes: Slice<StringView>?,
+) -> Result<void, DbError> {
+    if (db.syncPaused) {
+        return Ok();
+    }
+    let app = match (borrow db.context) {
+        Some(c) => c.copied().mapErr(allocFailed)?,
+        null => { return Ok(); },
+    };
+    let manager = searchOf(borrow app);
+    let at = manager.forModel(M.modelName()) ?? { return Ok(); };
+    let registration = borrow manager.models[at];
+    match (changes) {
+        Some(c) => {
+            if (!registration.needsReindex(values, c)?) {
+                return Ok();
+            }
+        }
+        null => {}
+    }
+    let found = values.find("id") ?? { return Ok(); };
+    let key = keyJson(found).mapErr(allocFailed)?;
+    if (db.inTransaction()) {
+        db.pendingSyncs.push(PendingSync { model: String.from(M.modelName()).mapErr(allocFailed)?, key: key })
+            .mapErr(allocFailed)?;
+        return Ok();
+    }
+    await syncWritten(borrow app, db, at, key);
+    return Ok();
+}
+
+/// Syncs the writes of the transaction that `db` just committed.
+async fn syncCommitted(db: borrow mut Connection) {
+    if (db.pendingSyncs.length == 0) {
+        return;
+    }
+    let app = match (borrow db.context) {
+        Some(c) => match (c.copied()) {
+            Ok(a) => a,
+            Err(_) => { return; },
+        },
+        null => {
+            db.pendingSyncs.clear();
+            return;
+        },
+    };
+    var pending = Vector<PendingSync>.create();
+    for (p in db.pendingSyncs.drain()) {
+        if (pending.push(p).isErr()) {
+            return;
+        }
+    }
+    let manager = searchOf(borrow app);
+    for (p in pending.drain()) {
+        match (manager.forModel(p.model.view())) {
+            Some(at) => { await syncWritten(borrow app, db, at, p.key); }
+            null => {}
+        }
+    }
+}
+
+/// Syncs one written row, inline under its lock or from a queued job, and writes a failure to the standard error.
+async fn syncWritten(app: borrow AppState, db: borrow mut Connection, at: usize, key: JsonValue) {
+    match (await syncWrittenRow(app, db, at, key)) {
+        Ok() => {}
+        Err(e) => {
+            let manager = searchOf(app);
+            let model = manager.models[at].modelName();
+            let reason = e.message();
+            match (String.format(
+                $"the write of `{model}` is saved, but syncing it failed, so the index may be stale; sync the row again with `Search.sync`, or run `search:import {model}`: {reason}",
+            )) {
+                Ok(line) => { let _ = await AsyncConsole.writeErrorLine(line.view()); }
+                Err(_) => { let _ = await AsyncConsole.writeErrorLine("laravel::search: out of memory"); }
+            }
+        }
+    }
+}
+
+async fn syncWrittenRow(
+    app: borrow AppState,
+    db: borrow mut Connection,
+    at: usize,
+    key: JsonValue,
+) -> Result<void, SearchError> {
+    let manager = searchOf(app);
+    if (manager.engine.isNull() && manager.unusable.isNull()) {
+        return Ok();
+    }
+    manager.usable()?;
+    var keys = Vector<JsonValue>.create();
+    keys.push(key).mapErr(searchMemory)?;
+    if (manager.settings.queue) {
+        return await dispatchSync(app, manager.models[at].indexName(), keys);
+    }
+    let _ = await syncRow(app, db, at, keys.view(), true)?;
+    return Ok();
+}
+
+/// How long a sync may hold a row's lock.
+fn syncLockSpan() -> Span => Span.seconds(60);
+
+/// Syncs one row under its lock, so a slow sync that read the row earlier can't overwrite a newer one. When another
+/// sync holds the lock, waits up to 10 seconds for it when `block`, and otherwise gives up and says so with false.
+async fn syncRow(
+    app: borrow AppState,
+    db: borrow mut Connection,
+    at: usize,
+    keys: Slice<JsonValue>,
+    block: bool,
+) -> Result<bool, SearchError> {
+    let manager = searchOf(app);
+    let registration = borrow manager.models[at];
+    let index = registration.index(manager.settings.prefix.view()).mapErr(searchMemory)?;
+    let name = index.name.view();
+    let shown = encodedJson(borrow keys[0])?;
+    let lockName = String.format($"laravel:search:{name}:{shown}").mapErr(searchMemory)?;
+    let cache = app.cache();
+    let lock = cache.lock(lockName.view(), syncLockSpan()).mapErr((e) => SearchError.create(e.message()))?;
+    if (block) {
+        (await lock.block(Span.seconds(10))).mapErr((e) => SearchError.create(e.message()))?;
+    } else if (!(await lock.acquire()).mapErr((e) => SearchError.create(e.message()))?) {
+        return Ok(false);
+    }
+    let written = await registration.write(app, db, keys);
+    let _ = await lock.release();
+    written?;
+    return Ok(true);
+}
+
+/// Reads `keys` through `indexed`, embeds and upserts the rows it returns, and deletes the keys it doesn't. On the
+/// `database` engine there is no index, so it does nothing.
+async fn writeRows<M: SearchIndexed + Send>(
+    app: borrow AppState,
+    db: borrow mut Connection,
+    keys: Slice<JsonValue>,
+) -> Result<void, SearchError> {
+    let manager = searchOf(app);
+    manager.usable()?;
+    let engine = match (borrow manager.engine) {
+        Some(e) => e,
+        null => { return Ok(); },
+    };
+    let index = SearchIndex.of<M>(manager.settings.prefix.view()).mapErr(searchMemory)?;
+    let models = (await indexedQuery<M>().filter(keyIn(keys, index.keyKind)?).get(db)).mapErr(searchDb)?;
+    var found = Vector<String>.create();
+    for (m in models.view()) {
+        found.push(encodedJson(borrow m.searchKey().mapErr(searchMemory)?)?).mapErr(searchMemory)?;
+    }
+    var missing = Vector<JsonValue>.create();
+    for (k in keys) {
+        let shown = encodedJson(k)?;
+        var present = false;
+        for (f in found.view()) {
+            present = present || f.view() == shown.view();
+        }
+        if (!present) {
+            missing.push(k.clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
+        }
+    }
+    await indexModels<M>(manager, borrow index, models.view())?;
+    if (missing.length > 0) {
+        await engine.delete(borrow index, missing.view())?;
+    }
+    return Ok();
+}
+
+/// Embeds `models`, for a model the application embeds, and upserts their documents.
+async fn indexModels<M: SearchIndexed + Send>(
+    manager: borrow SearchManager,
+    index: borrow SearchIndex,
+    models: Slice<M>,
+) -> Result<void, SearchError> {
+    let engine = match (borrow manager.engine) {
+        Some(e) => e,
+        null => { return Ok(); },
+    };
+    if (models.length == 0) {
+        return Ok();
+    }
+    var documents = Vector<SearchDocument>.create();
+    for (m in models) {
+        documents.push(
+            SearchDocument { key: m.searchKey().mapErr(searchMemory)?, fields: m.searchValues().mapErr(searchMemory)? },
+        ).mapErr(searchMemory)?;
+    }
+    await embedDocuments<M>(manager, index, models, mut documents)?;
+    return await engine.upsert(index, documents.view());
+}
+
+/// Embeds each row's `embeddingInput`, or its text fields in field order, into its document, for a model with
+/// `searchDimensions()`. A row with blank text isn't embedded: its document holds no embedding. The `discard` engine
+/// embeds nothing.
+async fn embedDocuments<M: SearchIndexed + Send>(
+    manager: borrow SearchManager,
+    index: borrow SearchIndex,
+    models: Slice<M>,
+    documents: borrow mut Vector<SearchDocument>,
+) -> Result<void, SearchError> {
+    if (index.dimensions.isNull() || manager.discards()) {
+        return Ok();
+    }
+    var texts = Vector<String>.create();
+    var embedded = Vector<usize>.create();
+    for (i in 0..models.length) {
+        let text = match (models[i].embeddingInput().mapErr(searchMemory)?) {
+            Some(t) => t,
+            null => documents[i].text(index, false).mapErr(searchMemory)?,
+        };
+        if (text.view().trim().length > 0) {
+            texts.push(text).mapErr(searchMemory)?;
+            embedded.push(i).mapErr(searchMemory)?;
+        }
+    }
+    if (texts.length == 0) {
+        return Ok();
+    }
+    var vectors = await searchEmbed(manager, index, "sync", texts)?;
+    var n: usize = 0;
+    for (v in vectors.drain()) {
+        let at = embedded[n];
+        n += 1;
+        jsonSet(mut documents[at].fields, EMBEDDING_COLUMN, jsonVector(v.view())?)?;
+    }
+    return Ok();
+}
+
+/// Indexes every row of `M` that `indexed` returns, 500 at a time by key, after flushing the index when `fresh`.
+async fn importAll<M: SearchIndexed + Send>(
+    app: borrow AppState,
+    db: borrow mut Connection,
+    fresh: bool,
+) -> Result<Imported, SearchError> {
+    let manager = searchOf(app);
+    if (manager.discards()) {
+        return Ok(Imported.Discarded);
+    }
+    manager.usable()?;
+    let engine = match (borrow manager.engine) {
+        Some(e) => e,
+        null => { return Ok(Imported.Nothing); },
+    };
+    let index = SearchIndex.of<M>(manager.settings.prefix.view()).mapErr(searchMemory)?;
+    if (fresh) {
+        await engine.flush(borrow index)?;
+    }
+    let queued = manager.settings.queue;
+    var rows: u64 = 0;
+    var after: Value? = null;
+    loop {
+        var page = indexedQuery<M>();
+        match (borrow after) {
+            Some(last) => { page = page.filter(col("id").gt(copyOfValue(last).mapErr(searchMemory)?)); }
+            null => {}
+        }
+        let models = (await page.orderBy(col("id").asc()).limit(SYNC_CHUNK as u64).get(db)).mapErr(searchDb)?;
+        if (models.length == 0) {
+            break;
+        }
+        let last = models[models.length - 1].values().mapErr(searchDb)?;
+        after = match (last.find("id")) {
+            Some(v) => Some(copyOfValue(v).mapErr(searchMemory)?),
+            null => null,
+        };
+        rows += models.length as u64;
+        if (queued) {
+            var keys = Vector<JsonValue>.create();
+            for (m in models.view()) {
+                keys.push(m.searchKey().mapErr(searchMemory)?).mapErr(searchMemory)?;
+            }
+            await dispatchSync(app, index.name.view()[manager.settings.prefix.length..], keys)?;
+        } else {
+            await indexModels<M>(manager, borrow index, models.view())?;
+        }
+        if (models.length < SYNC_CHUNK) {
+            break;
+        }
+    }
+    return Ok(Imported.Rows(rows, queued));
+}
+
+/// Queues the sync of up to 500 rows of the model whose index is `index`, without `SEARCH_PREFIX`.
+async fn dispatchSync(app: borrow AppState, index: StringView, keys: Vector<JsonValue>) -> Result<void, SearchError> {
+    let job = SyncSearchRows { index: String.from(index).mapErr(searchMemory)?, keys: keys };
+    let _ = (await Queue.dispatch(job).send(app)).mapErr((e) => SearchError.create(e.message()))?;
+    return Ok();
+}
+
+/// Makes the index match the database for rows of searchable models: Laravel for Rust's `search::sync`. Writes
+/// through the query builder, `insert` and `upsert` don't sync, so sync their rows yourself. Each sync reads the rows
+/// through the model's `indexed` query, indexes the rows it finds and removes the others; with `SEARCH_QUEUE=true` it
+/// queues a job for each 500 rows instead. On the `database` engine the index is the table, so there's nothing to
+/// sync. The connection must come from `app.database()`, which knows the application's engine.
+public struct Search {
+    /// Syncs `models`: `await Search.sync<Post>(mut db, posts.view())?`.
+    public async fn sync<M: SearchIndexed + Send>(
+        db: borrow mut Connection,
+        models: Slice<M>,
+    ) -> Result<void, SearchError> {
+        var keys = Vector<JsonValue>.create();
+        for (m in models) {
+            keys.push(m.searchKey().mapErr(searchMemory)?).mapErr(searchMemory)?;
+        }
+        return await syncKeys<M>(db, keys);
+    }
+
+    /// Syncs the rows of `query`: `await Search.syncQuery(mut db, Post.query().filter(col("user_id").eq(7)))?`.
+    public async fn syncQuery<M: SearchIndexed + Send>(
+        db: borrow mut Connection,
+        query: ModelQuery<M>,
+    ) -> Result<void, SearchError> {
+        let found = (await query.pluck(db, "id")).mapErr(searchDb)?;
+        var keys = Vector<JsonValue>.create();
+        for (v in found.view()) {
+            keys.push(keyJson(v).mapErr(searchMemory)?).mapErr(searchMemory)?;
+        }
+        return await syncKeys<M>(db, keys);
+    }
+}
+
+async fn syncKeys<M: SearchIndexed + Send>(
+    db: borrow mut Connection,
+    keys: Vector<JsonValue>,
+) -> Result<void, SearchError> {
+    let app = match (borrow db.context) {
+        Some(c) => c.copied().mapErr(searchMemory)?,
+        null => { return Ok(); },
+    };
+    let manager = searchOf(borrow app);
+    if (manager.engine.isNull() && manager.unusable.isNull()) {
+        return Ok();
+    }
+    manager.usable()?;
+    let index = SearchIndex.of<M>("").mapErr(searchMemory)?;
+    var start: usize = 0;
+    while (start < keys.length) {
+        let end = (start + SYNC_CHUNK).min(keys.length);
+        if (manager.settings.queue) {
+            var chunk = Vector<JsonValue>.create();
+            for (k in keys.view()[start..end]) {
+                chunk.push(k.clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
+            }
+            await dispatchSync(borrow app, index.name.view(), chunk)?;
+        } else {
+            await writeRows<M>(borrow app, db, keys.view()[start..end])?;
+        }
+        start = end;
+    }
+    return Ok();
+}
+
+/// The queued sync of rows: one written row, or up to 500 rows from `Search.sync` or `search:import`. Laravel for
+/// Rust's `SyncRows`, which the worker runs as `laravel.search.sync`.
+struct SyncSearchRows {
+    /// The model's index, without `SEARCH_PREFIX`.
+    index: String;
+    keys: Vector<JsonValue>;
+}
+
+impl ToJson for SyncSearchRows {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("index")?;
+        w.string(this.index.view())?;
+        w.key("keys")?;
+        w.beginArray()?;
+        for (k in this.keys.view()) {
+            w.json(k)?;
+        }
+        w.endArray()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for SyncSearchRows {
+    fn fromJson(value: borrow JsonValue) -> Result<SyncSearchRows, DecodeError> {
+        let index = Decode.field<String>(value, "index")?;
+        var keys = Vector<JsonValue>.create();
+        match (value.get("keys")) {
+            Some(k) => {
+                match (k.asArray()) {
+                    Some(list) => {
+                        for (item in list.view()) {
+                            keys.push(item.clone().mapErr((e) => DecodeError.outOfMemory())?)
+                                .mapErr((e) => DecodeError.outOfMemory())?;
+                        }
+                    }
+                    null => { return Err(DecodeError.invalid("`keys` must be an array")); }
+                }
+            }
+            null => { return Err(DecodeError.missingField("keys")); }
+        }
+        return Ok(SyncSearchRows { index: index, keys: keys });
+    }
+}
+
+impl Job for SyncSearchRows {
+    @effects() fn name() -> StringView => "laravel.search.sync";
+
+    /// A row's sync releases itself for a second while another sync of the row holds its lock, and each release
+    /// counts as one of its tries. A failed sync waits 1, 5, then 30 seconds before each retry, so it outlasts an
+    /// engine that fails for a moment.
+    fn options(options: borrow mut JobOptions) {
+        options.tries(10).backoff([Span.seconds(1), Span.seconds(5), Span.seconds(30)][..]);
+    }
+
+    /// A failure names the model and the rows, so the failed job says which rows to sync again.
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let manager = searchOf(app);
+        var at: usize? = null;
+        for (i in 0..manager.models.length) {
+            if (manager.models[i].indexName() == this.index.view()) {
+                at = Some(i);
+            }
+        }
+        let index = this.index.view();
+        let found = at ?? {
+            return Err(
+                JobError.create(
+                    String.format(
+                        $"no searchable model has the index `{index}`: was it renamed after the sync was queued?",
+                    ).mapErr(jobMemory)?.view(),
+                ),
+            );
+        };
+        let model = manager.models[found].modelName();
+        let databases = app.database().mapErr(jobMemory)?;
+        var db = (await databases.defaultConnection()).mapErr((e) => JobError.create(e.message()))?;
+        let result = if (this.keys.length == 1) await syncRow(app, mut db, found, this.keys.view(), false)
+            else await syncChunk(app, mut db, found, this.keys.view());
+        let _ = await db.close();
+        match (result) {
+            Ok(true) => { return Ok(); }
+            Ok(false) => {
+                attempt.release(Span.seconds(1));
+                return Ok();
+            }
+            Err(e) => {
+                let reason = e.message();
+                let rows = describeKeys(this.keys.view()).mapErr(jobMemory)?;
+                return Err(
+                    JobError.create(String.format($"syncing `{model}` {rows}: {reason}").mapErr(jobMemory)?.view()),
+                );
+            }
+        }
+    }
+}
+
+async fn syncChunk(
+    app: borrow AppState,
+    db: borrow mut Connection,
+    at: usize,
+    keys: Slice<JsonValue>,
+) -> Result<bool, SearchError> {
+    let manager = searchOf(app);
+    if (manager.engine.isNull() && manager.unusable.isNull()) {
+        return Ok(true);
+    }
+    await manager.models[at].write(app, db, keys)?;
+    return Ok(true);
+}
+
+/// The rows a sync names in a failure: `5`, or `3 rows, with the keys 1, 2, 3 and 7 more`.
+fn describeKeys(keys: Slice<JsonValue>) -> Result<String, AllocError> {
+    if (keys.length == 1) {
+        return (encodedJson(borrow keys[0])).mapErr((e) => AllocError.OutOfMemory);
+    }
+    var out = String.create();
+    out.appendNumber(keys.length)?;
+    out.append(" rows, with the keys ")?;
+    for (i in 0..keys.length.min(3)) {
+        if (i > 0) {
+            out.append(", ")?;
+        }
+        out.append((encodedJson(borrow keys[i])).mapErr((e) => AllocError.OutOfMemory)?.view())?;
+    }
+    if (keys.length > 3) {
+        let more = keys.length - 3;
+        out.append(String.format($" and {more} more")?.view())?;
+    }
+    return Ok(out);
+}

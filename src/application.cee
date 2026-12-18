@@ -14,7 +14,8 @@ import httpserver_static.FilesOptions;
 /// What every request can reach through `ctx.state()`: the application's configuration and directory, its Inertia
 /// middleware, its database connections, its events and its cache.
 public struct AppState {
-    settings: Config;
+    /// Shared, so that a copy of the state (`copied`) is cheap.
+    settings: Arc<Config>;
     base: String;
     inertia: Box<dyn InertiaMiddleware + Send + Share>?;
     web: Arc<WebServices>;
@@ -28,27 +29,50 @@ public struct AppState {
     redisConnections: Arc<RedisManager>;
     storage: Arc<StorageManager>;
     workflowRuns: Arc<WorkflowManager>;
+    searching: Arc<SearchManager>;
+
+    /// A copy that shares this state's services, for a connection of `database()` to write models through. It has no
+    /// Inertia middleware, which only requests use.
+    fn copied(borrow this) -> Result<AppState, AllocError> => Ok(AppState {
+        settings: this.settings.clone(),
+        base: String.from(this.base.view())?,
+        inertia: null,
+        web: this.web.clone(),
+        events: this.events.clone(),
+        caches: this.caches.clone(),
+        clock: this.clock.clone(),
+        queues: this.queues.clone(),
+        mail: this.mail.clone(),
+        notifications: this.notifications.clone(),
+        flags: this.flags.clone(),
+        redisConnections: this.redisConnections.clone(),
+        storage: this.storage.clone(),
+        workflowRuns: this.workflowRuns.clone(),
+        searching: this.searching.clone(),
+    });
 
     /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
-    public fn name(borrow this) -> StringView => this.settings.app.name.view();
+    public fn name(borrow this) -> StringView => this.settings.get().app.name.view();
 
     /// The application's configuration: Laravel for Rust's `config()`.
-    public fn config(borrow this) -> borrow(this) Config => borrow this.settings;
+    public fn config(borrow this) -> borrow(this) Config => this.settings.get();
 
     /// Hashes and checks passwords with the configuration's rounds. Laravel for Rust's `laravel::hash`.
-    public fn hasher(borrow this) -> Hasher => Hasher.create(this.settings.hashing.rounds);
+    public fn hasher(borrow this) -> Hasher => Hasher.create(this.settings.get().hashing.rounds);
 
     /// The application's database connections, for a handler: `var db = await ctx.state().database()?
     /// .defaultConnection()?;`, closed with `db.close()` when done. Laravel for Rust's `db::default_connection()`.
     public fn database(borrow this) -> Result<DatabaseManager, AllocError> {
-        var manager = DatabaseManager.create(borrow this.settings.database, this.base.view())?;
+        var manager = DatabaseManager.create(borrow this.settings.get().database, this.base.view())?;
         manager.hasher = this.hasher();
+        manager.context = Some(this.copied()?);
         return Ok(manager);
     }
 
     /// Encrypts and decrypts with the application's key, and decrypts with its previous ones. Laravel for Rust's
     /// `laravel::crypt`.
-    public fn encrypter(borrow this) -> Result<Encrypter, KeyError> => Encrypter.fromConfig(borrow this.settings.app);
+    public fn encrypter(borrow this) -> Result<Encrypter, KeyError> =>
+        Encrypter.fromConfig(borrow this.settings.get().app);
 
     /// The directory that holds `resources/` and `public/`: the current directory unless
     /// `ApplicationBuilder.withBasePath` set one.
@@ -120,7 +144,7 @@ public struct AppState {
     public fn workflows(borrow this) -> Workflows => Workflows { state: this };
 
     /// Whether the application runs in the `testing` environment, where every job goes to the default connection.
-    fn isTesting(borrow this) -> bool => this.settings.app.env == AppEnvironment.Testing;
+    fn isTesting(borrow this) -> bool => this.settings.get().app.env == AppEnvironment.Testing;
 
     /// Whether the application has an Inertia middleware (`withInertia`).
     fn hasInertiaMiddleware(borrow this) -> bool => this.inertia.isSome();
@@ -184,6 +208,7 @@ public struct Application {
             featureStores: Vector<NamedFeatureStore>.create(),
             workflows: WorkflowRegistry.create(),
             workflowStores: Vector<NamedWorkflowStore>.create(),
+            search: SearchRegistry.create(),
             jobs: frameworkJobs(),
             mailDrivers: Vector<MailDriver>.create(),
             notificationChannels: Vector<NamedChannel>.create(),
@@ -254,6 +279,11 @@ public struct Application {
     /// refuse to run, and each use of the store fails with the same message.
     public fn invalidWorkflows(borrow this) -> StringView? =>
         labelOf(borrow this.app.state().workflowRuns.get().problem);
+
+    /// When `SEARCH_ENGINE` names an engine that isn't registered, or two searchable models have one index, why.
+    /// Laravel for Rust doesn't start such an application; here `run` reports it and stops, and each search, sync and
+    /// `search:*` command fails.
+    public fn invalidSearch(borrow this) -> StringView? => labelOf(borrow this.app.state().searching.get().problem);
 
     /// The application's workflow runs, for a test or a command: `AppState.workflows`.
     public fn workflows(borrow this) -> Workflows => this.app.state().workflows();
@@ -423,6 +453,7 @@ public struct Application {
     public fn database(borrow this) -> Result<DatabaseManager, AllocError> {
         var manager = DatabaseManager.create(borrow this.config().database, this.basePath())?;
         manager.hasher = this.hasher();
+        manager.context = Some(this.app.state().copied()?);
         if (this.isTimeFrozen()) {
             manager.frozenAt = Some(this.now());
         }
@@ -616,6 +647,13 @@ public struct Application {
             null => {}
         }
         match (this.invalidWorkflows()) {
+            Some(p) => {
+                Console.writeErrorLine(p);
+                return 1;
+            }
+            null => {}
+        }
+        match (this.invalidSearch()) {
             Some(p) => {
                 Console.writeErrorLine(p);
                 return 1;
@@ -867,6 +905,7 @@ public struct ApplicationBuilder {
     featureStores: Vector<NamedFeatureStore>;
     workflows: WorkflowRegistry;
     workflowStores: Vector<NamedWorkflowStore>;
+    search: SearchRegistry;
     jobs: Jobs;
     mailDrivers: Vector<MailDriver>;
     notificationChannels: Vector<NamedChannel>;
@@ -1005,6 +1044,18 @@ public struct ApplicationBuilder {
         var b = this;
         declare(mut b.workflows);
         if (b.workflows.failed) {
+            b.outOfMemory = true;
+        }
+        return b;
+    }
+
+    /// Registers the application's searchable models, its own search engines and its embedder: `.withSearch((search)
+    /// => { search.model<Post>(); })`. Laravel for Rust finds the models `#[model(searchable)]` marks by itself. Two
+    /// models with one index, or a `SEARCH_ENGINE` that isn't registered, are reported when the application runs.
+    public fn withSearch(this, declare: borrow @effects(alloc) fn(borrow mut SearchRegistry)) -> ApplicationBuilder {
+        var b = this;
+        declare(mut b.search);
+        if (b.search.failed) {
             b.outOfMemory = true;
         }
         return b;
@@ -1344,9 +1395,12 @@ public struct ApplicationBuilder {
             )
                 .mapErr(routeMemory)?,
         ).mapErr(routeMemory)?;
+        let searching = Arc<SearchManager>.create(
+            SearchManager.create(borrow settings.search, builder.search).mapErr(routeMemory)?,
+        ).mapErr(routeMemory)?;
         let inertia = builder.inertia.isSome();
         let state = AppState {
-            settings: settings,
+            settings: Arc<Config>.create(settings).mapErr(routeMemory)?,
             base: base,
             inertia: builder.inertia,
             web: web,
@@ -1360,6 +1414,7 @@ public struct ApplicationBuilder {
             redisConnections: redisManager,
             storage: storage,
             workflowRuns: workflowRuns,
+            searching: searching,
         };
         var app = App<AppState>.create(state, Limits.defaults())?;
         app.use(Box.create(SaveWebRequest { inertia: inertia }).mapErr(routeMemory)?)?;

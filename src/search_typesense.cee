@@ -1,0 +1,680 @@
+// The `typesense` engine: Typesense collections over its HTTP API. Laravel for Rust's
+// `search/engines/typesense.rs`. Every Typesense document has a text `id`, which holds the model's key; the
+// collection's schema comes from the marks, and the first write to a missing collection creates it.
+import json;
+import httpclient.Method;
+
+/// The most results Typesense returns from one request.
+const TYPESENSE_MAX_PER_PAGE: u64 = 250;
+
+/// How many nearest neighbors a semantic or hybrid search asks for at least, so it counts up to that many matches.
+const TYPESENSE_NEIGHBORS: u64 = 1000;
+
+/// A Typesense server's collections.
+struct Typesense {
+    settings: TypesenseSettings;
+    apiKey: String;
+
+    /// A request to `path` under the server, with the API key.
+    fn call(borrow this, method: Method, path: StringView) -> Result<SearchCall, SearchError> {
+        let base = this.settings.url().mapErr(searchMemory)?;
+        let url = String.format($"{base}{path}").mapErr(searchMemory)?;
+        return SearchCall.of(method, url).header("X-TYPESENSE-API-KEY", this.apiKey.view());
+    }
+
+    /// A request to `path` under the collection `name`.
+    fn collectionCall(
+        borrow this,
+        method: Method,
+        name: StringView,
+        path: StringView,
+    ) -> Result<SearchCall, SearchError> {
+        let segment = urlSegment(name)?;
+        let full = String.format($"/collections/{segment}{path}").mapErr(searchMemory)?;
+        return this.call(method, full.view());
+    }
+
+    async fn create(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> {
+        let call = this.call(Method.Post, "/collections")?.json(this.schema(index)?)?;
+        let answer = await call.send()?;
+        // `409` means the collection exists, perhaps from another worker's first write.
+        if (answer.status != 409) {
+            let _ = checkedAnswer(call.url.view(), answer)?;
+        }
+        return Ok();
+    }
+
+    /// Imports the JSON lines of `body`; null when the collection is missing.
+    async fn importLines(borrow this, index: borrow SearchIndex, body: StringView) -> Result<String?, SearchError> {
+        var query = String.create();
+        queryParam(mut query, "action", "upsert")?;
+        let path = String.format($"/documents/import{query}").mapErr(searchMemory)?;
+        let call = this.collectionCall(Method.Post, index.name.view(), path.view())?.text(body, "text/plain")?;
+        let answer = await call.found()? ?? { return Ok(null); };
+        return Ok(Some(String.from(answer.text()).mapErr(searchMemory)?));
+    }
+
+    /// The collection's schema, from the marks: each field's type from its column's, `facet` for a filter, `sort`
+    /// for a sort, and an optional `float[]` `embedding` with the model's dimensions. Typesense's `id` is the key, so
+    /// it isn't a field. With `TYPESENSE_EMBEDDING_MODEL`, a model without embeddings gets an `embedding` field that
+    /// Typesense embeds from the text fields.
+    fn schema(borrow this, index: borrow SearchIndex) -> Result<JsonValue, SearchError> {
+        var fields = JsonValue.array();
+        for (f in index.fields.view()) {
+            if (f.name.view() == "id") {
+                continue;
+            }
+            // `sort` is explicit, because Typesense sorts numbers by default, so dropping the mark changes the field.
+            var field = JsonObject.create();
+            jsonSet(mut field, "name", jsonOfText(f.name.view())?)?;
+            jsonSet(mut field, "type", jsonOfText(typesenseKind(f.kind))?)?;
+            jsonSet(mut field, "facet", JsonValue.fromBool(f.filter))?;
+            jsonSet(mut field, "optional", JsonValue.fromBool(f.optional))?;
+            jsonSet(mut field, "sort", JsonValue.fromBool(f.sort))?;
+            fields.push(JsonValue.Object(field)).mapErr(searchMemory)?;
+        }
+        match (index.dimensions) {
+            Some(d) => {
+                var field = JsonObject.create();
+                jsonSet(mut field, "name", jsonOfText(EMBEDDING_COLUMN)?)?;
+                jsonSet(mut field, "type", jsonOfText("float[]")?)?;
+                jsonSet(mut field, "num_dim", JsonValue.fromU64(d as u64))?;
+                jsonSet(mut field, "optional", JsonValue.fromBool(true))?;
+                fields.push(JsonValue.Object(field)).mapErr(searchMemory)?;
+            }
+            null => {
+                match (borrow this.settings.embeddingModel) {
+                    Some(model) => {
+                        var from = JsonValue.array();
+                        for (at in typesenseQueried(index)?.view()) {
+                            from.push(jsonOfText(index.fields[at].name.view())?).mapErr(searchMemory)?;
+                        }
+                        var config = JsonObject.create();
+                        jsonSet(mut config, "model_name", jsonOfText(model.view())?)?;
+                        match (borrow this.settings.embeddingApiKey) {
+                            Some(k) => { jsonSet(mut config, "api_key", jsonOfText(k.view())?)?; }
+                            null => {}
+                        }
+                        var embed = JsonObject.create();
+                        jsonSet(mut embed, "from", from)?;
+                        jsonSet(mut embed, "model_config", JsonValue.Object(config))?;
+                        var field = JsonObject.create();
+                        jsonSet(mut field, "name", jsonOfText(EMBEDDING_COLUMN)?)?;
+                        jsonSet(mut field, "type", jsonOfText("float[]")?)?;
+                        jsonSet(mut field, "embed", JsonValue.Object(embed))?;
+                        fields.push(JsonValue.Object(field)).mapErr(searchMemory)?;
+                    }
+                    null => {}
+                }
+            }
+        }
+        var schema = JsonObject.create();
+        jsonSet(mut schema, "name", jsonOfText(index.name.view())?)?;
+        jsonSet(mut schema, "fields", fields)?;
+        return Ok(JsonValue.Object(schema));
+    }
+
+    /// Sets the parameters of a semantic or hybrid search, and says whether the search has a vector query. With the
+    /// application's embeddings, a semantic search matches every document by its vector, and a hybrid search queries
+    /// the text fields beside it. With Typesense's embeddings, a semantic search queries the `embedding` field with
+    /// the terms, and a hybrid search queries it after the text fields, with a weight of 0.
+    fn semantic(
+        borrow this,
+        index: borrow SearchIndex,
+        search: borrow SearchRequest,
+        parameters: borrow mut JsonObject,
+    ) -> Result<bool, SearchError> {
+        if (!search.isSemantic()) {
+            return Ok(false);
+        }
+        let hybrid = search.mode == SearchMode.Hybrid;
+        var components = String.create();
+        if (index.dimensions.isSome()) {
+            if (!hybrid) {
+                jsonSet(parameters, "q", jsonOfText("*")?)?;
+            }
+            match (borrow search.vector) {
+                Some(v) => {
+                    for (i in 0..v.length) {
+                        if (i > 0) {
+                            components.append(",").mapErr(searchMemory)?;
+                        }
+                        components.append(numberText(v[i] as f64)?.view()).mapErr(searchMemory)?;
+                    }
+                }
+                null => {}
+            }
+        } else if (this.settings.embeddingModel.isSome()) {
+            if (!hybrid) {
+                // Remote embedders refuse a prefix search of the embedding field.
+                jsonSet(parameters, "query_by", jsonOfText(EMBEDDING_COLUMN)?)?;
+                let _ = parameters.remove("query_by_weights");
+                jsonSet(parameters, "prefix", jsonOfText("false")?)?;
+            } else {
+                let queryBy = typesenseParameter(parameters, "query_by")?;
+                var count: usize = 0;
+                for (part in queryBy.view().split(",")) {
+                    count += 1;
+                }
+                jsonSet(
+                    parameters,
+                    "query_by",
+                    jsonOfText(String.format($"{queryBy},{EMBEDDING_COLUMN}").mapErr(searchMemory)?.view())?,
+                )?;
+                if (parameters.get("query_by_weights").isSome()) {
+                    let weights = typesenseParameter(parameters, "query_by_weights")?;
+                    jsonSet(
+                        parameters,
+                        "query_by_weights",
+                        jsonOfText(String.format($"{weights},0").mapErr(searchMemory)?.view())?,
+                    )?;
+                }
+                var prefix = String.create();
+                for (i in 0..count) {
+                    prefix.append("true,").mapErr(searchMemory)?;
+                }
+                prefix.append("false").mapErr(searchMemory)?;
+                jsonSet(parameters, "prefix", jsonOfText(prefix.view())?)?;
+            }
+        } else {
+            return Err(
+                needsEmbeddings(
+                    "Typesense",
+                    index,
+                    "`TYPESENSE_EMBEDDING_MODEL` to a model Typesense embeds with, such as `ts/all-MiniLM-L12-v2`",
+                ),
+            );
+        }
+        let (offset, limit) = search.window();
+        let neighbors = (offset + limit).max(TYPESENSE_NEIGHBORS);
+        var options = String.format($"k: {neighbors}").mapErr(searchMemory)?;
+        if (hybrid) {
+            let alpha = numberText(search.semanticRatio())?;
+            options.append(String.format($", alpha: {alpha}").mapErr(searchMemory)?.view()).mapErr(searchMemory)?;
+        }
+        match (search.minSimilarity) {
+            Some(m) => {
+                let threshold = numberText(1.0 - m)?;
+                options.append(String.format($", distance_threshold: {threshold}").mapErr(searchMemory)?.view())
+                    .mapErr(searchMemory)?;
+            }
+            null => {}
+        }
+        let query = String.format($"{EMBEDDING_COLUMN}:([{components}], {options})").mapErr(searchMemory)?;
+        jsonSet(parameters, "vector_query", jsonOfText(query.view())?)?;
+        jsonSet(parameters, "exclude_fields", jsonOfText(EMBEDDING_COLUMN)?)?;
+        return Ok(true);
+    }
+
+    /// One page of the search with `parameters`, or null when the collection is missing. A search with a vector query
+    /// goes through `multi_search` in a JSON body, because an embedding overflows a query string.
+    async fn page(
+        borrow this,
+        index: borrow SearchIndex,
+        parameters: JsonObject,
+        vector: bool,
+    ) -> Result<JsonValue?, SearchError> {
+        if (!vector) {
+            var query = String.create();
+            for (i in 0..parameters.length()) {
+                let text = parameterText(parameters.valueAt(i))?;
+                queryParam(mut query, parameters.keyAt(i), text.view())?;
+            }
+            let path = String.format($"/documents/search{query}").mapErr(searchMemory)?;
+            let call = this.collectionCall(Method.Get, index.name.view(), path.view())?;
+            return match (await call.found()?) {
+                Some(answer) => Ok(Some(answer.json()?)),
+                null => Ok(null),
+            };
+        }
+        var one = JsonObject.create();
+        for (i in 0..parameters.length()) {
+            let text = parameterText(parameters.valueAt(i))?;
+            jsonSet(mut one, parameters.keyAt(i), jsonOfText(text.view())?)?;
+        }
+        jsonSet(mut one, "collection", jsonOfText(index.name.view())?)?;
+        var searches = JsonValue.array();
+        searches.push(JsonValue.Object(one)).mapErr(searchMemory)?;
+        var body = JsonObject.create();
+        jsonSet(mut body, "searches", searches)?;
+        let call = this.call(Method.Post, "/multi_search")?.json(JsonValue.Object(body))?;
+        var answer = (await call.successful()?).json()?;
+        let first = match (answer.get("results")) {
+            Some(r) => match (r.at(0)) {
+                Some(v) => v.clone().mapErr(searchMemory)?,
+                null => JsonValue.Null,
+            },
+            null => JsonValue.Null,
+        };
+        return multiSearchResult(index, first);
+    }
+}
+
+impl SearchEngine for Typesense {
+    async fn upsert(
+        borrow this,
+        index: borrow SearchIndex,
+        documents: Slice<SearchDocument>,
+    ) -> Result<void, SearchError> {
+        // An upsert without the optional vector keeps the document's old one in the vector index, so a row that lost
+        // its embedding is deleted first, and imported again without one.
+        if (index.dimensions.isSome()) {
+            var unembedded = Vector<JsonValue>.create();
+            for (d in documents) {
+                let missing = match (d.fields.get(EMBEDDING_COLUMN)) {
+                    Some(v) => v.isNull(),
+                    null => true,
+                };
+                if (missing) {
+                    unembedded.push(d.key.clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
+                }
+            }
+            await this.delete(index, unembedded.view())?;
+        }
+        var body = String.create();
+        for (d in documents) {
+            var object = d.fields.clone().mapErr(searchMemory)?;
+            let dropsVector = match (object.get(EMBEDDING_COLUMN)) {
+                Some(v) => v.isNull(),
+                null => false,
+            };
+            if (dropsVector) {
+                let _ = object.remove(EMBEDDING_COLUMN);
+            }
+            jsonSet(mut object, "id", jsonOfText(keyText(borrow d.key)?.view())?)?;
+            let line = encodedJson(borrow JsonValue.Object(object))?;
+            body.append(line.view()).mapErr(searchMemory)?;
+            body.append("\n").mapErr(searchMemory)?;
+        }
+        let results = match (await this.importLines(index, body.view())?) {
+            Some(r) => r,
+            null => {
+                await this.create(index)?;
+                (await this.importLines(index, body.view())?) ?? String.create()
+            },
+        };
+        for (line in results.view().split("\n")) {
+            if (line.trim().length == 0) {
+                continue;
+            }
+            let result = match (Json.parse(line.bytes())) {
+                Ok(v) => v,
+                Err(_) => { return Err(SearchError.create("Typesense's import answer isn't JSON lines")); },
+            };
+            let succeeded = match (result.get("success")) {
+                Some(s) => s.asBool() ?? false,
+                null => false,
+            };
+            if (!succeeded) {
+                let name = index.name.view();
+                let reason = match (result.get("error")) {
+                    Some(e) => e.asStr() ?? line,
+                    null => line,
+                };
+                return Err(
+                    SearchError.owned(String.format($"Typesense didn't import a document into `{name}`: {reason}")),
+                );
+            }
+        }
+        return Ok();
+    }
+
+    async fn delete(borrow this, index: borrow SearchIndex, keys: Slice<JsonValue>) -> Result<void, SearchError> {
+        if (keys.length == 0) {
+            return Ok();
+        }
+        var ids = String.create();
+        for (i in 0..keys.length) {
+            if (i > 0) {
+                ids.append(",").mapErr(searchMemory)?;
+            }
+            ids.append(typesenseQuote(keyText(borrow keys[i])?.view())?.view()).mapErr(searchMemory)?;
+        }
+        var query = String.create();
+        queryParam(mut query, "filter_by", String.format($"id:=[{ids}]").mapErr(searchMemory)?.view())?;
+        let path = String.format($"/documents{query}").mapErr(searchMemory)?;
+        let call = this.collectionCall(Method.Delete, index.name.view(), path.view())?;
+        let _ = await call.found()?;
+        return Ok();
+    }
+
+    async fn search(
+        borrow this,
+        index: borrow SearchIndex,
+        search: borrow SearchRequest,
+    ) -> Result<SearchHits, SearchError> {
+        var parameters = typesenseTextParameters(index, search)?;
+        let vector = this.semantic(index, search, mut parameters)?;
+        // Typesense returns at most 250 results a request, so a longer window takes several. A request that starts
+        // at a multiple of its size pages by `page` and `per_page`, and any other by `offset` and `limit`.
+        let (offset, limit) = search.window();
+        var keys = Vector<JsonValue>.create();
+        var first: JsonValue? = null;
+        var total: u64 = 0;
+        var start = offset;
+        while (start < offset + limit) {
+            let wanted = (offset + limit - start).min(TYPESENSE_MAX_PER_PAGE);
+            var page = parameters.clone().mapErr(searchMemory)?;
+            if (start % wanted == 0) {
+                jsonSet(mut page, "page", JsonValue.fromU64(start / wanted + 1))?;
+                jsonSet(mut page, "per_page", JsonValue.fromU64(wanted))?;
+            } else {
+                jsonSet(mut page, "offset", JsonValue.fromU64(start))?;
+                jsonSet(mut page, "limit", JsonValue.fromU64(wanted))?;
+            }
+            jsonMerge(mut page, borrow search.options)?;
+            start += wanted;
+            let raw = await this.page(index, page, vector)? ?? { return Ok(SearchHits.none()); };
+            var found: u64 = 0;
+            match (raw.get("hits")) {
+                Some(hits) => {
+                    match (hits.asArray()) {
+                        Some(list) => {
+                            for (hit in list.view()) {
+                                let id = match (hit.get("document")) {
+                                    Some(d) => match (d.get("id")) {
+                                        Some(i) => i.clone().mapErr(searchMemory)?,
+                                        null => JsonValue.Null,
+                                    },
+                                    null => JsonValue.Null,
+                                };
+                                keys.push(id).mapErr(searchMemory)?;
+                                found += 1;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            total = numberAt(borrow raw, "found") ?? 0;
+            if (first.isNull()) {
+                first = Some(raw);
+            }
+            if (found < wanted) {
+                break;
+            }
+        }
+        return Ok(SearchHits { keys: keys, total: total, raw: first ?? JsonValue.Null });
+    }
+
+    async fn flush(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> {
+        // Truncating deletes the documents and keeps the collection and its fields.
+        var query = String.create();
+        queryParam(mut query, "truncate", "true")?;
+        let path = String.format($"/documents{query}").mapErr(searchMemory)?;
+        let call = this.collectionCall(Method.Delete, index.name.view(), path.view())?;
+        let _ = await call.found()?;
+        return Ok();
+    }
+
+    /// Creates the collection when it's missing. When it exists, adds the fields of the marks' schema that the
+    /// collection lacks, as optional fields, because the documents it holds lack them, and leaves the others, so a
+    /// field whose type changed fails Typesense's next write of it.
+    async fn syncIndex(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> {
+        let call = this.collectionCall(Method.Get, index.name.view(), "")?;
+        let answer = await call.found()? ?? { return await this.create(index); };
+        let existing = answer.json()?;
+        let schema = this.schema(index)?;
+        var missing = JsonValue.array();
+        let wantedFields = match (schema.get("fields")) {
+            Some(f) => f.asArray(),
+            null => null,
+        };
+        let currentFields = match (existing.get("fields")) {
+            Some(f) => f.asArray(),
+            null => null,
+        };
+        match (wantedFields) {
+            Some(list) => {
+                for (field in list.view()) {
+                    let name = match (field.get("name")) {
+                        Some(n) => n.asStr() ?? "",
+                        null => "",
+                    };
+                    var present = false;
+                    match (currentFields) {
+                        Some(current) => {
+                            for (c in current.view()) {
+                                let other = match (c.get("name")) {
+                                    Some(n) => n.asStr() ?? "",
+                                    null => "",
+                                };
+                                present = present || other == name;
+                            }
+                        }
+                        null => {}
+                    }
+                    if (present) {
+                        continue;
+                    }
+                    var added = field.clone().mapErr(searchMemory)?;
+                    match (added.asObjectMut()) {
+                        Some(o) => {
+                            if (o.get("optional").isSome()) {
+                                jsonSet(o, "optional", JsonValue.fromBool(true))?;
+                            }
+                        }
+                        null => {}
+                    }
+                    missing.push(added).mapErr(searchMemory)?;
+                }
+            }
+            null => {}
+        }
+        if (missing.length() == 0) {
+            return Ok();
+        }
+        var body = JsonObject.create();
+        jsonSet(mut body, "fields", missing)?;
+        let patch = this.collectionCall(Method.Patch, index.name.view(), "")?.json(JsonValue.Object(body))?;
+        let _ = await patch.successful()?;
+        return Ok();
+    }
+
+    async fn deleteIndex(borrow this, name: StringView) -> Result<bool, SearchError> {
+        let call = this.collectionCall(Method.Delete, name, "")?;
+        return Ok((await call.found()?).isSome());
+    }
+}
+
+/// One result of a `multi_search`, or null when the collection is missing.
+fn multiSearchResult(index: borrow SearchIndex, result: JsonValue) -> Result<JsonValue?, SearchError> {
+    let error = result.get("error");
+    let code = numberAt(borrow result, "code");
+    let noError = match (error) {
+        Some(e) => e.isNull(),
+        null => true,
+    };
+    if (noError && result.isObject()) {
+        return Ok(Some(result));
+    }
+    if (code == Some(404)) {
+        return Ok(null);
+    }
+    let name = index.name.view();
+    let status = code ?? 0;
+    let reason = match (error) {
+        Some(e) => e.asStr() ?? "no search result",
+        null => "no search result",
+    };
+    return Err(
+        SearchError.owned(
+            String.format($"Typesense answered a search of collection `{name}` with HTTP {status}: {reason}"),
+        ),
+    );
+}
+
+/// A parameter's value as a query string sends it.
+fn parameterText(value: borrow JsonValue) -> Result<String, SearchError> => match (value.asStr()) {
+    Some(t) => String.from(t).mapErr(searchMemory),
+    null => encodedJson(value),
+};
+
+/// The text at `key` of `parameters`, or nothing.
+fn typesenseParameter(parameters: borrow JsonObject, key: StringView) -> Result<String, SearchError> {
+    let text = match (parameters.get(key)) {
+        Some(v) => v.asStr() ?? "",
+        null => "",
+    };
+    return String.from(text).mapErr(searchMemory);
+}
+
+/// The parameters of a text search: the terms, the text fields with their weights, the filters and the orders.
+fn typesenseTextParameters(index: borrow SearchIndex, search: borrow SearchRequest) -> Result<JsonObject, SearchError> {
+    let fields = typesenseQueried(index)?;
+    if (fields.length == 0) {
+        return Err(noTextFields("Typesense", index));
+    }
+    var parameters = JsonObject.create();
+    // Typesense matches every document with `*`.
+    let terms = if (search.terms.view().trim().length == 0) "*" else search.terms.view();
+    jsonSet(mut parameters, "q", jsonOfText(terms)?)?;
+    var names = String.create();
+    var weights = String.create();
+    var weighted = false;
+    for (i in 0..fields.length) {
+        let f = borrow index.fields[fields[i]];
+        if (i > 0) {
+            names.append(",").mapErr(searchMemory)?;
+            weights.append(",").mapErr(searchMemory)?;
+        }
+        names.append(f.name.view()).mapErr(searchMemory)?;
+        weights.appendNumber(f.weight).mapErr(searchMemory)?;
+        weighted = weighted || f.weight != 1;
+    }
+    jsonSet(mut parameters, "query_by", jsonOfText(names.view())?)?;
+    if (weighted) {
+        jsonSet(mut parameters, "query_by_weights", jsonOfText(weights.view())?)?;
+    }
+    if (search.filters.length > 0) {
+        var filters = String.create();
+        for (i in 0..search.filters.length) {
+            if (i > 0) {
+                filters.append(" && ").mapErr(searchMemory)?;
+            }
+            filters.append(typesenseFilter(index, borrow search.filters[i])?.view()).mapErr(searchMemory)?;
+        }
+        jsonSet(mut parameters, "filter_by", jsonOfText(filters.view())?)?;
+    }
+    if (search.sort.length > 0) {
+        var sort = String.create();
+        for (i in 0..search.sort.length) {
+            let s = borrow search.sort[i];
+            if (s.field.view() == index.key.view()) {
+                let model = index.model.view();
+                return Err(
+                    SearchError.owned(
+                        String.format(
+                            $"Typesense can't order a search of `{model}` by its key, because it keeps the key as each document's text `id`, which it can't sort by; mark another column `sortable`, such as a timestamp, and order by it",
+                        ),
+                    ),
+                );
+            }
+            if (i > 0) {
+                sort.append(",").mapErr(searchMemory)?;
+            }
+            let field = s.field.view();
+            let direction = if (s.descending) "desc" else "asc";
+            sort.append(String.format($"{field}:{direction}").mapErr(searchMemory)?.view()).mapErr(searchMemory)?;
+        }
+        jsonSet(mut parameters, "sort_by", jsonOfText(sort.view())?)?;
+    }
+    jsonSet(mut parameters, "include_fields", jsonOfText("id")?)?;
+    return Ok(parameters);
+}
+
+/// The text fields that a search queries: those other than `id`, highest weight first.
+fn typesenseQueried(index: borrow SearchIndex) -> Result<Vector<usize>, SearchError> {
+    var kept = Vector<usize>.create();
+    for (at in textFieldsOf(index)?.view()) {
+        if (index.fields[at].name.view() != "id") {
+            kept.push(at).mapErr(searchMemory)?;
+        }
+    }
+    return Ok(kept);
+}
+
+fn typesenseKind(kind: SearchKind) -> StringView => match (kind) {
+    SearchKind.Text => "string",
+    SearchKind.Integer => "int64",
+    SearchKind.Timestamp => "int64",
+    SearchKind.Float => "float",
+    SearchKind.Bool => "bool",
+};
+
+/// The filter as a condition of a Typesense `filter_by`, such as `rank:>2`.
+fn typesenseFilter(index: borrow SearchIndex, filter: borrow SearchFilter) -> Result<String, SearchError> {
+    let field = filter.field.view();
+    let isKey = field == index.key.view();
+    let name = if (isKey) "id" else field;
+    let ranged = filter.operator != SearchOperator.Eq && filter.operator != SearchOperator.In &&
+        filter.operator != SearchOperator.Ne && filter.operator != SearchOperator.NotIn;
+    if (ranged && isKey) {
+        let collection = index.name.view();
+        return Err(
+            SearchError.owned(
+                String.format(
+                    $"Typesense keeps the key of collection `{collection}` as each document's `id`, which it compares only as text; filter the key with `eq`, `ne`, `isIn` or `isNotIn`",
+                ),
+            ),
+        );
+    }
+    if (ranged && index.isText(field)) {
+        return Err(
+            SearchError.owned(
+                String.format(
+                    $"Typesense can't compare the text of `{field}` with `lt`, `le`, `gt` or `ge`; filter `{field}` with `eq` or `isIn`, or search with another engine",
+                ),
+            ),
+        );
+    }
+    let symbol = match (filter.operator) {
+        SearchOperator.Eq => ":=",
+        SearchOperator.In => ":=",
+        SearchOperator.Ne => ":!=",
+        SearchOperator.NotIn => ":!=",
+        SearchOperator.Lt => ":<",
+        SearchOperator.Le => ":<=",
+        SearchOperator.Gt => ":>",
+        SearchOperator.Ge => ":>=",
+    };
+    var value = String.create();
+    match (filter.value.asArray()) {
+        Some(items) => {
+            value.append("[").mapErr(searchMemory)?;
+            for (i in 0..items.length) {
+                if (i > 0) {
+                    value.append(",").mapErr(searchMemory)?;
+                }
+                value.append(typesenseValue(borrow items[i], isKey)?.view()).mapErr(searchMemory)?;
+            }
+            value.append("]").mapErr(searchMemory)?;
+        }
+        null => { value.append(typesenseValue(borrow filter.value, isKey)?.view()).mapErr(searchMemory)?; }
+    }
+    return String.format($"{name}{symbol}{value}").mapErr(searchMemory);
+}
+
+/// A value in `filter_by`. Text, and the key, which is each document's text `id`, is wrapped in backticks, so commas
+/// and operators in it stay text.
+fn typesenseValue(value: borrow JsonValue, isKey: bool) -> Result<String, SearchError> {
+    if (isKey) {
+        return typesenseQuote(keyText(value)?.view());
+    }
+    return match (value.asStr()) {
+        Some(t) => typesenseQuote(t),
+        null => encodedJson(value),
+    };
+}
+
+fn typesenseQuote(text: StringView) -> Result<String, SearchError> {
+    if (text.contains("`")) {
+        return Err(
+            SearchError.owned(
+                String.format($"Typesense can't filter by \"{text}\", because it has no way to escape its backtick"),
+            ),
+        );
+    }
+    return String.format($"`{text}`").mapErr(searchMemory);
+}

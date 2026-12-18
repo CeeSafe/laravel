@@ -1,0 +1,517 @@
+// The `meilisearch` engine: Meilisearch indexes over its HTTP API. Laravel for Rust's `search/engines/meilisearch.rs`.
+import json;
+import httpclient.Method;
+
+/// Meilisearch's ranking rules before an index's settings change them.
+const MEILISEARCH_RULES: StringView = "words typo proximity attribute sort exactness";
+
+/// The name of the embedder that `search:index` sets up from `MEILISEARCH_EMBEDDING_SOURCE`.
+const LARAVEL_EMBEDDER: StringView = "laravel";
+
+/// A Meilisearch server's indexes.
+struct Meilisearch {
+    settings: MeilisearchSettings;
+
+    /// A request to `path` under the host, with the API key as a bearer token when there is one.
+    fn call(borrow this, method: Method, path: StringView) -> Result<SearchCall, SearchError> {
+        let host = trimmedUrl(this.settings.host.view());
+        let url = String.format($"{host}{path}").mapErr(searchMemory)?;
+        let call = SearchCall.of(method, url);
+        match (borrow this.settings.key) {
+            Some(k) => {
+                let key = k.view();
+                let bearer = String.format($"Bearer {key}").mapErr(searchMemory)?;
+                return call.header("Authorization", bearer.view());
+            }
+            null => { return Ok(call); }
+        }
+    }
+
+    /// A request to `path` under the index `name`.
+    fn indexCall(borrow this, method: Method, name: StringView, path: StringView) -> Result<SearchCall, SearchError> {
+        let segment = urlSegment(name)?;
+        let full = String.format($"/indexes/{segment}{path}").mapErr(searchMemory)?;
+        return this.call(method, full.view());
+    }
+
+    /// Adds the parameters of a semantic or hybrid search to `body`: the embedder with its semantic ratio, the terms'
+    /// embedding when the application embeds, and the least similarity as the ranking score threshold.
+    fn semantic(
+        borrow this,
+        index: borrow SearchIndex,
+        search: borrow SearchRequest,
+        body: borrow mut JsonObject,
+    ) -> Result<void, SearchError> {
+        if (!search.isSemantic()) {
+            return Ok();
+        }
+        var embedder = String.create();
+        if (index.dimensions.isSome()) {
+            let vector = match (borrow search.vector) {
+                Some(v) => jsonVector(v.view())?,
+                null => JsonValue.Null,
+            };
+            jsonSet(body, "vector", vector)?;
+            embedder.append(EMBEDDING_COLUMN).mapErr(searchMemory)?;
+        } else {
+            match (borrow this.settings.embedder) {
+                Some(MeilisearchEmbedder.Named(name)) => { embedder.append(name.view()).mapErr(searchMemory)?; }
+                Some(_) => { embedder.append(LARAVEL_EMBEDDER).mapErr(searchMemory)?; }
+                null => {
+                    return Err(
+                        needsEmbeddings(
+                            "Meilisearch",
+                            index,
+                            "`MEILISEARCH_EMBEDDING_SOURCE` to `huggingFace` or `openAi` so `search:index` sets up an embedder, or `MEILISEARCH_EMBEDDER` to an embedder in the index's settings",
+                        ),
+                    );
+                }
+            }
+        }
+        var hybrid = JsonObject.create();
+        jsonSet(mut hybrid, "embedder", jsonOfText(embedder.view())?)?;
+        jsonSet(mut hybrid, "semanticRatio", JsonValue.fromF64(search.semanticRatio()))?;
+        jsonSet(body, "hybrid", JsonValue.Object(hybrid))?;
+        match (search.minSimilarity) {
+            Some(m) => { jsonSet(body, "rankingScoreThreshold", JsonValue.fromF64(m))?; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// Waits for the task `uid`, which does `what`, to finish. Another process creating the index first counts as
+    /// created.
+    async fn finished(borrow this, uid: borrow JsonValue?, what: StringView) -> Result<void, SearchError> {
+        let id = match (uid) {
+            Some(u) => encodedJson(u)?,
+            null => String.from("null").mapErr(searchMemory)?,
+        };
+        let path = String.format($"/tasks/{id}").mapErr(searchMemory)?;
+        loop {
+            let call = this.call(Method.Get, path.view())?;
+            let task = (await call.successful()?).json()?;
+            let status = match (task.get("status")) {
+                Some(s) => s.asStr() ?? "",
+                null => "",
+            };
+            if (status == "succeeded") {
+                return Ok();
+            }
+            if (status == "failed" || status == "canceled") {
+                let error = task.get("error");
+                let code = match (error) {
+                    Some(e) => match (e.get("code")) {
+                        Some(c) => c.asStr() ?? "",
+                        null => "",
+                    },
+                    null => "",
+                };
+                if (code == "index_already_exists") {
+                    return Ok();
+                }
+                let message = match (error) {
+                    Some(e) => match (e.get("message")) {
+                        Some(m) => m.asStr() ?? status,
+                        null => status,
+                    },
+                    null => status,
+                };
+                return Err(SearchError.owned(String.format($"Meilisearch didn't {what}: {message}")));
+            }
+            if (status == "enqueued" || status == "processing") {
+                let _ = await Timer.sleep(50);
+                continue;
+            }
+            let shown = encodedJson(borrow task)?;
+            return Err(
+                SearchError.owned(String.format($"Meilisearch's answer to `GET /tasks/{id}` isn't a task: {shown}")),
+            );
+        }
+    }
+}
+
+impl SearchEngine for Meilisearch {
+    async fn upsert(
+        borrow this,
+        index: borrow SearchIndex,
+        documents: Slice<SearchDocument>,
+    ) -> Result<void, SearchError> {
+        var all = JsonValue.array();
+        for (document in documents) {
+            var object = document.fields.clone().mapErr(searchMemory)?;
+            jsonSet(mut object, index.key.view(), document.key.clone().mapErr(searchMemory)?)?;
+            // Meilisearch reads a userProvided embedder's vectors from `_vectors`, and `null` for a row without one.
+            if (index.dimensions.isSome()) {
+                let vector = object.remove(EMBEDDING_COLUMN) ?? JsonValue.Null;
+                var vectors = JsonObject.create();
+                jsonSet(mut vectors, EMBEDDING_COLUMN, vector)?;
+                jsonSet(mut object, "_vectors", JsonValue.Object(vectors))?;
+            }
+            all.push(JsonValue.Object(object)).mapErr(searchMemory)?;
+        }
+        var query = String.create();
+        queryParam(mut query, "primaryKey", index.key.view())?;
+        let path = String.format($"/documents{query}").mapErr(searchMemory)?;
+        let call = this.indexCall(Method.Post, index.name.view(), path.view())?.json(all)?;
+        let _ = await call.successful()?;
+        return Ok();
+    }
+
+    async fn delete(borrow this, index: borrow SearchIndex, keys: Slice<JsonValue>) -> Result<void, SearchError> {
+        var all = JsonValue.array();
+        for (k in keys) {
+            all.push(k.clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
+        }
+        let call = this.indexCall(Method.Post, index.name.view(), "/documents/delete-batch")?.json(all)?;
+        let _ = await call.found()?;
+        return Ok();
+    }
+
+    async fn search(
+        borrow this,
+        index: borrow SearchIndex,
+        search: borrow SearchRequest,
+    ) -> Result<SearchHits, SearchError> {
+        let (offset, limit) = search.window();
+        var body = JsonObject.create();
+        jsonSet(mut body, "q", jsonOfText(search.terms.view())?)?;
+        if (search.filters.length > 0) {
+            let expression = meilisearchFilter(search.filters.view())?;
+            jsonSet(mut body, "filter", jsonOfText(expression.view())?)?;
+        }
+        if (search.sort.length > 0) {
+            var sort = JsonValue.array();
+            var byKey = false;
+            for (s in search.sort.view()) {
+                let field = s.field.view();
+                let direction = if (s.descending) "desc" else "asc";
+                byKey = byKey || field == index.key.view();
+                sort.push(jsonOfText(String.format($"{field}:{direction}").mapErr(searchMemory)?.view())?)
+                    .mapErr(searchMemory)?;
+            }
+            // Meilisearch lists rows that tie on the order in its own order, so the key breaks the tie, newest first,
+            // as on the `database` engine.
+            if (!byKey) {
+                let key = index.key.view();
+                sort.push(jsonOfText(String.format($"{key}:desc").mapErr(searchMemory)?.view())?).mapErr(searchMemory)?;
+            }
+            jsonSet(mut body, "sort", sort)?;
+        }
+        this.semantic(index, search, mut body)?;
+        // `page` and `hitsPerPage` make Meilisearch count every match, so `totalHits` is exact.
+        if (limit > 0 && offset % limit == 0) {
+            jsonSet(mut body, "hitsPerPage", JsonValue.fromU64(limit))?;
+            jsonSet(mut body, "page", JsonValue.fromU64(offset / limit + 1))?;
+        } else {
+            jsonSet(mut body, "offset", JsonValue.fromU64(offset))?;
+            jsonSet(mut body, "limit", JsonValue.fromU64(limit))?;
+        }
+        jsonSet(mut body, "attributesToRetrieve", jsonStrings([index.key.view()][..])?)?;
+        jsonMerge(mut body, borrow search.options)?;
+        let call = this.indexCall(Method.Post, index.name.view(), "/search")?.json(JsonValue.Object(body))?;
+        let answer = await call.found()? ?? { return Ok(SearchHits.none()); };
+        let raw = answer.json()?;
+        var keys = Vector<JsonValue>.create();
+        match (raw.get("hits")) {
+            Some(hits) => {
+                match (hits.asArray()) {
+                    Some(list) => {
+                        for (hit in list.view()) {
+                            let key = match (hit.get(index.key.view())) {
+                                Some(k) => k.clone().mapErr(searchMemory)?,
+                                null => JsonValue.Null,
+                            };
+                            keys.push(key).mapErr(searchMemory)?;
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        let total = numberAt(borrow raw, "totalHits") ?? numberAt(borrow raw, "estimatedTotalHits") ?? 0;
+        return Ok(SearchHits { keys: keys, total: total, raw: raw });
+    }
+
+    async fn flush(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> {
+        let call = this.indexCall(Method.Delete, index.name.view(), "/documents")?;
+        let _ = await call.found()?;
+        return Ok();
+    }
+
+    /// Creates the index when it's missing, and sends the settings the marks derive. `sort` moves ahead of the
+    /// index's other ranking rules, so an order decides and relevance only breaks ties. An embedder goes only when it
+    /// differs from the index's. The command waits for each task, so searches after a deploy see the new settings.
+    async fn syncIndex(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> {
+        let name = index.name.view();
+        let existing = this.indexCall(Method.Get, name, "")?;
+        if ((await existing.found()?).isNull()) {
+            var create = JsonObject.create();
+            jsonSet(mut create, "uid", jsonOfText(name)?)?;
+            jsonSet(mut create, "primaryKey", jsonOfText(index.key.view())?)?;
+            let call = this.call(Method.Post, "/indexes")?.json(JsonValue.Object(create))?;
+            let task = (await call.successful()?).json()?;
+            let what = String.format($"create index `{name}`").mapErr(searchMemory)?;
+            await this.finished(task.get("taskUid"), what.view())?;
+        }
+        let read = this.indexCall(Method.Get, name, "/settings")?;
+        let current = (await read.successful()?).json()?;
+
+        var ranking = JsonValue.array();
+        ranking.push(jsonOfText("sort")?).mapErr(searchMemory)?;
+        let rules = match (current.get("rankingRules")) {
+            Some(r) => r.asArray(),
+            null => null,
+        };
+        match (rules) {
+            Some(list) => {
+                for (rule in list.view()) {
+                    if ((rule.asStr() ?? "") != "sort") {
+                        ranking.push(rule.clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
+                    }
+                }
+            }
+            null => {
+                for (rule in MEILISEARCH_RULES.split(" ")) {
+                    if (rule != "sort") {
+                        ranking.push(jsonOfText(rule)?).mapErr(searchMemory)?;
+                    }
+                }
+            }
+        }
+        var wanted = meilisearchSettings(index, borrow this.settings.embedder)?;
+        jsonSet(mut wanted, "rankingRules", ranking)?;
+        let currentEmbedders = current.get("embedders");
+        // Laravel owns the `laravel` embedder, so it goes once the configuration drops it.
+        let hasLaravel = match (currentEmbedders) {
+            Some(e) => e.get(LARAVEL_EMBEDDER).isSome(),
+            null => false,
+        };
+        if (hasLaravel) {
+            if (wanted.get("embedders").isNull()) {
+                jsonSet(mut wanted, "embedders", JsonValue.object())?;
+            }
+            match (wanted.getMut("embedders")) {
+                Some(e) => {
+                    match (e.asObjectMut()) {
+                        Some(o) => {
+                            if (o.get(LARAVEL_EMBEDDER).isNull()) {
+                                jsonSet(o, LARAVEL_EMBEDDER, JsonValue.Null)?;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        var emptied = false;
+        match (wanted.getMut("embedders")) {
+            Some(e) => {
+                match (e.asObjectMut()) {
+                    Some(o) => {
+                        var i: usize = 0;
+                        while (i < o.length()) {
+                            let embedderName = String.from(o.keyAt(i)).mapErr(searchMemory)?;
+                            let existingOne = match (currentEmbedders) {
+                                Some(c) => c.get(embedderName.view()),
+                                null => null,
+                            };
+                            if (sameEmbedder(o.valueAt(i), existingOne)) {
+                                let _ = o.remove(embedderName.view());
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        emptied = o.length() == 0;
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        if (emptied) {
+            let _ = wanted.remove("embedders");
+        }
+        let patch = this.indexCall(Method.Patch, name, "/settings")?.json(JsonValue.Object(wanted))?;
+        let task = (await patch.successful()?).json()?;
+        let what = String.format($"update the settings of index `{name}`").mapErr(searchMemory)?;
+        return await this.finished(task.get("taskUid"), what.view());
+    }
+
+    async fn deleteIndex(borrow this, name: StringView) -> Result<bool, SearchError> {
+        // Meilisearch accepts the deletion of a missing index as a task that fails later, so ask first.
+        let existing = this.indexCall(Method.Get, name, "")?;
+        if ((await existing.found()?).isNull()) {
+            return Ok(false);
+        }
+        let call = this.indexCall(Method.Delete, name, "")?;
+        let _ = await call.found()?;
+        return Ok(true);
+    }
+}
+
+/// The settings that the marks derive: the text fields to search, highest weight first, then the key and the fields
+/// to filter on, the key and the fields to sort by, and a `userProvided` embedder named `embedding` for a model that
+/// declares embeddings. A model without them gets the configured Hugging Face or OpenAI embedder, named `laravel`,
+/// which embeds the text fields in field order, joined with blank lines.
+fn meilisearchSettings(
+    index: borrow SearchIndex,
+    embedder: borrow MeilisearchEmbedder?,
+) -> Result<JsonObject, SearchError> {
+    var settings = JsonObject.create();
+    var searchable = JsonValue.array();
+    let order = textFieldsOf(index)?;
+    for (at in order.view()) {
+        searchable.push(jsonOfText(index.fields[at].name.view())?).mapErr(searchMemory)?;
+    }
+    jsonSet(mut settings, "searchableAttributes", searchable)?;
+    var filterable = JsonValue.array();
+    var sortable = JsonValue.array();
+    filterable.push(jsonOfText(index.key.view())?).mapErr(searchMemory)?;
+    sortable.push(jsonOfText(index.key.view())?).mapErr(searchMemory)?;
+    for (f in index.fields.view()) {
+        if (f.name.view() == index.key.view()) {
+            continue;
+        }
+        if (f.filter) {
+            filterable.push(jsonOfText(f.name.view())?).mapErr(searchMemory)?;
+        }
+        if (f.sort) {
+            sortable.push(jsonOfText(f.name.view())?).mapErr(searchMemory)?;
+        }
+    }
+    jsonSet(mut settings, "filterableAttributes", filterable)?;
+    jsonSet(mut settings, "sortableAttributes", sortable)?;
+    match (index.dimensions) {
+        Some(d) => {
+            var userProvided = JsonObject.create();
+            jsonSet(mut userProvided, "source", jsonOfText("userProvided")?)?;
+            jsonSet(mut userProvided, "dimensions", JsonValue.fromU64(d as u64))?;
+            var embedders = JsonObject.create();
+            jsonSet(mut embedders, EMBEDDING_COLUMN, JsonValue.Object(userProvided))?;
+            jsonSet(mut settings, "embedders", JsonValue.Object(embedders))?;
+            return Ok(settings);
+        }
+        null => {}
+    }
+    var template = String.create();
+    for (f in index.fields.view()) {
+        if (f.text.isNull()) {
+            continue;
+        }
+        if (template.length > 0) {
+            template.append("\n\n").mapErr(searchMemory)?;
+        }
+        let name = f.name.view();
+        template.append(String.format($"\{\{doc.{name}\}\}").mapErr(searchMemory)?.view()).mapErr(searchMemory)?;
+    }
+    var native = JsonObject.create();
+    match (embedder) {
+        Some(MeilisearchEmbedder.HuggingFace(model)) => {
+            jsonSet(mut native, "source", jsonOfText("huggingFace")?)?;
+            jsonSet(mut native, "model", jsonOfText(model.view())?)?;
+        }
+        Some(MeilisearchEmbedder.OpenAi(model, key)) => {
+            jsonSet(mut native, "source", jsonOfText("openAi")?)?;
+            jsonSet(mut native, "model", jsonOfText(model.view())?)?;
+            jsonSet(mut native, "apiKey", jsonOfText(key.view())?)?;
+        }
+        _ => { return Ok(settings); }
+    }
+    jsonSet(mut native, "documentTemplate", jsonOfText(template.view())?)?;
+    var embedders = JsonObject.create();
+    jsonSet(mut embedders, LARAVEL_EMBEDDER, JsonValue.Object(native))?;
+    jsonSet(mut settings, "embedders", JsonValue.Object(embedders))?;
+    return Ok(settings);
+}
+
+/// Whether the index's `current` embedder already is `wanted`. Meilisearch answers with the defaults of the fields
+/// Laravel leaves out and its `apiKey` masked, so only the fields Laravel sends are compared, without the key. A
+/// removed embedder is null, which differs from any.
+fn sameEmbedder(wanted: borrow JsonValue, current: borrow JsonValue?) -> bool {
+    let fields = wanted.asObject() ?? { return false; };
+    let existing = current ?? { return false; };
+    for (i in 0..fields.length()) {
+        let field = fields.keyAt(i);
+        if (field == "apiKey") {
+            continue;
+        }
+        let same = match (existing.get(field)) {
+            Some(v) => v.equals(fields.valueAt(i)),
+            null => false,
+        };
+        if (!same) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The filters as a Meilisearch filter expression, such as `published = true AND rank > 2`.
+fn meilisearchFilter(filters: Slice<SearchFilter>) -> Result<String, SearchError> {
+    var out = String.create();
+    for (filter in filters) {
+        if (out.length > 0) {
+            out.append(" AND ").mapErr(searchMemory)?;
+        }
+        let field = filter.field.view();
+        if (filter.value.isNull() && filter.operator == SearchOperator.Eq) {
+            out.append(String.format($"{field} IS NULL").mapErr(searchMemory)?.view()).mapErr(searchMemory)?;
+            continue;
+        }
+        if (filter.value.isNull() && filter.operator == SearchOperator.Ne) {
+            out.append(String.format($"{field} IS NOT NULL").mapErr(searchMemory)?.view()).mapErr(searchMemory)?;
+            continue;
+        }
+        let symbol = match (filter.operator) {
+            SearchOperator.Eq => "=",
+            SearchOperator.Ne => "!=",
+            SearchOperator.Lt => "<",
+            SearchOperator.Le => "<=",
+            SearchOperator.Gt => ">",
+            SearchOperator.Ge => ">=",
+            SearchOperator.In => "IN",
+            SearchOperator.NotIn => "NOT IN",
+        };
+        var value = String.create();
+        match (filter.value.asArray()) {
+            Some(items) => {
+                value.append("[").mapErr(searchMemory)?;
+                for (i in 0..items.length) {
+                    if (i > 0) {
+                        value.append(", ").mapErr(searchMemory)?;
+                    }
+                    value.append(meilisearchValue(borrow items[i])?.view()).mapErr(searchMemory)?;
+                }
+                value.append("]").mapErr(searchMemory)?;
+            }
+            null => { value.append(meilisearchValue(borrow filter.value)?.view()).mapErr(searchMemory)?; }
+        }
+        out.append(String.format($"{field} {symbol} {value}").mapErr(searchMemory)?.view()).mapErr(searchMemory)?;
+    }
+    return Ok(out);
+}
+
+/// A value in a filter expression. Text is quoted, with `"` and `\` escaped.
+fn meilisearchValue(value: borrow JsonValue) -> Result<String, SearchError> {
+    let text = value.asStr() ?? { return encodedJson(value); };
+    var out = String.from("\"").mapErr(searchMemory)?;
+    for (c in text.chars()) {
+        if (c.value == 92) {
+            out.append("\\\\").mapErr(searchMemory)?;
+        } else if (c.value == 34) {
+            out.append("\\\"").mapErr(searchMemory)?;
+        } else {
+            out.appendChar(c.value).mapErr(searchMemory)?;
+        }
+    }
+    out.append("\"").mapErr(searchMemory)?;
+    return Ok(out);
+}
+
+/// The whole number at `key` of `object`.
+fn numberAt(object: borrow JsonValue, key: StringView) -> u64? => match (object.get(key)) {
+    Some(v) => v.asU64(),
+    null => null,
+};
