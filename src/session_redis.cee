@@ -1,0 +1,80 @@
+// The `redis` session driver: Laravel for Rust's `session::redis`. Each session is one Redis key, the cache's prefix
+// and the session's ID, which expires when the session's lifetime has passed since it was last written.
+
+/// Keeps each session's payload in Redis, through `SESSION_CONNECTION`'s Redis connection, else the default one.
+/// Laravel for Rust's `RedisStore`. Redis expires a session by its own clock, so the application's frozen time
+/// (`travelTo`) doesn't move it.
+struct RedisSessionStore {
+    redis: Arc<RedisManager>;
+    connection: String?;
+    /// The cache's prefix: `CACHE_PREFIX`.
+    prefix: String;
+    lifetimeSeconds: u64;
+
+    fn name(borrow this) -> StringView => labelOf(borrow this.connection) ?? this.redis.get().defaultConnectionName();
+
+    async fn lease(borrow this) -> Result<redis.RedisLease, SessionError> =>
+        (await this.redis.get().acquire(this.name())).mapErr(sessionRedis);
+
+    fn key(borrow this, id: StringView) -> Result<String, SessionError> {
+        var key = String.from(this.prefix.view()).mapErr(sessionMemory)?;
+        key.append(id).mapErr(sessionMemory)?;
+        return Ok(key);
+    }
+
+    fn failed(borrow this, c: borrow redis.RedisConnection, e: redis.RedisError) -> SessionError =>
+        sessionRedis(redisCommandFailed(this.name(), c, e));
+}
+
+fn sessionRedis(e: RedisFailure) -> SessionError => SessionError.create(e.message());
+
+impl SessionStore for RedisSessionStore {
+    async fn read(
+        borrow this,
+        id: StringView,
+        lifetimeSeconds: u64,
+        now: UnixTime,
+    ) -> Result<String?, SessionError> {
+        let key = this.key(id)?;
+        var lease = await this.lease()?;
+        let c = lease.connection();
+        return match (await c.get(key.view())) {
+            Ok(payload) => Ok(payload),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn write(
+        borrow this,
+        id: StringView,
+        payload: StringView,
+        identity: borrow SessionIdentity,
+        write: SessionWrite,
+        now: UnixTime,
+    ) -> Result<void, SessionError> {
+        let key = this.key(id)?;
+        let lifetime = Span.seconds(saturatingTruncate<i64>(this.lifetimeSeconds));
+        var options = redis.SetOptions.create().expireMillis(redisMilliseconds(lifetime));
+        // Only a session that is still stored is written again, so that a request in flight while its user logs out
+        // can't store it again.
+        if (write == SessionWrite.Existing) {
+            options = options.ifPresent();
+        }
+        var lease = await this.lease()?;
+        let c = lease.connection();
+        return match (await c.setWith(key.view(), payload, options)) {
+            Ok(_) => Ok(),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn destroy(borrow this, id: StringView) -> Result<void, SessionError> {
+        let key = this.key(id)?;
+        var lease = await this.lease()?;
+        let c = lease.connection();
+        return match (await c.del(key.view())) {
+            Ok(_) => Ok(),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+}

@@ -1,0 +1,199 @@
+// The `redis` section of the configuration: the application's Redis connections, by name. Laravel for Rust's
+// `laravel::config::redis`, with its `Redis` and `ConnectionConfig`.
+
+/// The URL every connection uses when neither `REDIS_URL` nor `REDIS_HOST` is set.
+const LOCAL_REDIS_URL: StringView = "redis://127.0.0.1:6379";
+
+/// One Redis connection's settings: the server's URL, its database, credentials, and timeouts. Laravel for Rust's
+/// `config::redis::ConnectionConfig`, for one server (there are no clusters yet, CEESAFE_GAPS.md).
+public struct RedisConnectionConfig {
+    /// The server, as a URL: `redis://[[user]:password@]host[:port][/db]`, `rediss://` for TLS, or
+    /// `redis+unix:///path/redis.sock` (and `unix://`) for a Unix socket. The URL's path selects the database unless
+    /// `database` does.
+    public url: String;
+    /// The database to select instead of the URL's.
+    public database: u32?;
+    /// The user to log in as instead of the URL's: `REDIS_USERNAME`.
+    public username: String?;
+    /// The password instead of the URL's: `REDIS_PASSWORD`.
+    public password: String?;
+    /// How long opening a connection may take: a second.
+    public connectTimeout: Span;
+    /// How long a command may wait for its reply, or null to wait for ever: five seconds. A worker's blocking wait
+    /// for jobs extends it by its own wait.
+    public responseTimeout: Span?;
+    /// The most connections the application opens to the server at once, shared by every task: 16. Laravel for Rust
+    /// multiplexes one connection; this client sends one command at a time on a connection, so it pools them.
+    public maxConnections: usize;
+
+    /// A connection to `url`, with Laravel for Rust's defaults. Laravel for Rust's `ConnectionConfig::new`.
+    public fn create(url: StringView) -> Result<RedisConnectionConfig, AllocError> => Ok(RedisConnectionConfig {
+        url: String.from(url)?,
+        database: null,
+        username: null,
+        password: null,
+        connectTimeout: Span.seconds(1),
+        responseTimeout: Some(Span.seconds(5)),
+        maxConnections: 16,
+    });
+
+    /// The same connection with database `database` selected. Laravel for Rust's `database`.
+    public fn withDatabase(this, database: u32) -> RedisConnectionConfig {
+        var config = this;
+        config.database = Some(database);
+        return config;
+    }
+
+    /// A copy of the settings.
+    public fn copy(borrow this) -> Result<RedisConnectionConfig, AllocError> => Ok(RedisConnectionConfig {
+        url: String.from(this.url.view())?,
+        database: this.database,
+        username: copiedText(borrow this.username)?,
+        password: copiedText(borrow this.password)?,
+        connectTimeout: this.connectTimeout,
+        responseTimeout: this.responseTimeout,
+        maxConnections: this.maxConnections,
+    });
+}
+
+/// A Redis connection and its name.
+public struct NamedRedisConnection {
+    public name: String;
+    public config: RedisConnectionConfig;
+}
+
+/// The application's Redis connections: `config.redis`. Laravel for Rust's `config::redis::Redis`.
+///
+/// | Connection | Variables | Default |
+/// | --- | --- | --- |
+/// | `default` | `REDIS_URL`, `REDIS_DB` | `redis://127.0.0.1:6379`, database 0 |
+/// | `cache` | `REDIS_URL`, `REDIS_CACHE_DB` | `redis://127.0.0.1:6379`, database 1 |
+///
+/// When `REDIS_URL` isn't set, PHP Laravel's `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME` and `REDIS_PASSWORD` make
+/// the URL, as its `config/database.php` does; Laravel for Rust reads only `REDIS_URL`. Reading the configuration
+/// opens no connection.
+public struct RedisSectionConfig {
+    /// The connection `ctx.state().redis().defaultConnection()` uses: "default".
+    public default: String;
+    /// The connections, in name order.
+    public connections: Vector<NamedRedisConnection>;
+
+    /// The section with Laravel for Rust's defaults: `default` and `cache` on the local server, databases 0 and 1.
+    public fn defaults() -> Result<RedisSectionConfig, AllocError> {
+        let local = RedisConnectionConfig.create(LOCAL_REDIS_URL)?;
+        return RedisSectionConfig.onServer(local, Some(0), Some(1));
+    }
+
+    /// The section from `env`, starting from its defaults. When `REDIS_URL` names a database, such as the `2` in
+    /// `redis://redis.internal:6379/2`, both connections use it and `REDIS_DB` and `REDIS_CACHE_DB` are ignored.
+    /// Laravel for Rust's `Redis::from_env`.
+    public fn fromEnv(env: borrow mut Env) -> Result<RedisSectionConfig, AllocError> {
+        var server = RedisConnectionConfig.create(LOCAL_REDIS_URL)?;
+        let port = env.port("REDIS_PORT") ?? 6379;
+        match (env.text("REDIS_URL")) {
+            Some(url) => { server.url = String.from(url)?; }
+            null => {
+                let host = env.text("REDIS_HOST") ?? "127.0.0.1";
+                server.url = if (host.indexOf(
+                    ":",
+                ).isSome() && !host.startsWith(
+                    "[",
+                )) String.format($"redis://[{host}]:{port}")? else String.format($"redis://{host}:{port}")?;
+            }
+        }
+        server.username = ownedText(env.text("REDIS_USERNAME"))?;
+        server.password = ownedText(env.text("REDIS_PASSWORD"))?;
+        let database = env.numberAtMost("REDIS_DB", 0xFFFF_FFFF);
+        let cacheDatabase = env.numberAtMost("REDIS_CACHE_DB", 0xFFFF_FFFF);
+        if (selectsDatabase(server.url.view())) {
+            return RedisSectionConfig.onServer(server, null, null);
+        }
+        let db = truncate<u32>(database ?? 0);
+        let cacheDb = truncate<u32>(cacheDatabase ?? 1);
+        return RedisSectionConfig.onServer(server, Some(db), Some(cacheDb));
+    }
+
+    fn onServer(
+        server: RedisConnectionConfig,
+        database: u32?,
+        cacheDatabase: u32?,
+    ) -> Result<RedisSectionConfig, AllocError> {
+        var redis = RedisSectionConfig {
+            default: String.from("default")?,
+            connections: Vector<NamedRedisConnection>.create(),
+        };
+        var cache = server.copy()?;
+        cache.database = cacheDatabase;
+        var main = server;
+        main.database = database;
+        redis.addConnection("cache", cache)?;
+        redis.addConnection("default", main)?;
+        return Ok(redis);
+    }
+
+    /// Adds the connection `name`, replacing any connection with that name. Laravel for Rust's `add_connection`.
+    public fn addConnection(
+        borrow mut this,
+        name: StringView,
+        connection: RedisConnectionConfig,
+    ) -> Result<void, AllocError> {
+        for (i in 0..this.connections.length) {
+            if (this.connections[i].name.view() == name) {
+                this.connections[i].config = connection;
+                return Ok();
+            }
+        }
+        var at: usize = 0;
+        while (at < this.connections.length && this.connections[at].name.view().compare(name) < 0) {
+            at += 1;
+        }
+        this.connections.insert(at, NamedRedisConnection { name: String.from(name)?, config: connection })?;
+        return Ok();
+    }
+
+    /// The connection `name`'s settings.
+    public fn connection(borrow this, name: StringView) -> borrow(this) RedisConnectionConfig? {
+        for (i in 0..this.connections.length) {
+            if (this.connections[i].name.view() == name) {
+                return Some(borrow this.connections[i].config);
+            }
+        }
+        return null;
+    }
+}
+
+/// Whether `url` selects a database itself: a path after the host, or a Unix socket's `db` in the query. Laravel for
+/// Rust's `selects_database`.
+fn selectsDatabase(url: StringView) -> bool {
+    let schemeEnd = url.indexOf("://") ?? { return false; };
+    let scheme = url[..schemeEnd];
+    var rest = url[schemeEnd + 3..];
+    var query = "";
+    match (rest.indexOf("#")) {
+        Some(h) => { rest = rest[..h]; }
+        null => {}
+    }
+    match (rest.indexOf("?")) {
+        Some(q) => {
+            query = rest[q + 1..];
+            rest = rest[..q];
+        }
+        null => {}
+    }
+    if (scheme.endsWith("unix")) {
+        for (pair in query.split("&")) {
+            if (pair == "db" || pair.startsWith("db=")) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let slash = rest.indexOf("/") ?? { return false; };
+    let path = rest[slash..];
+    for (b in path.bytes()) {
+        if (b != 47) {
+            return true;
+        }
+    }
+    return false;
+}

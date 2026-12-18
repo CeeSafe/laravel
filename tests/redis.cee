@@ -1,0 +1,562 @@
+// `laravel::redis` and the `redis` cache store, session driver and queue driver, against Laravel for Rust's
+// tests/redis.rs, tests/cache_redis.rs, tests/session_redis.rs and tests/queue_redis.rs. The live tests start their own
+// /usr/bin/redis-server on 127.0.0.1, on a free port, with nothing saved to disk and a temporary directory of its own,
+// and stop it when the test ends; where redis-server isn't installed they pass without running. The tests of
+// clusters, subscriptions, command logging, lost connections and the top-level helpers aren't ported, as neither are
+// those parts.
+
+const REDIS_SERVER_PATH: StringView = "/usr/bin/redis-server";
+
+fn redisTestMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn redisTestFailed(e: RedisFailure) -> TestFailure => TestFailure.create(e.message());
+
+fn redisClientFailed(e: redis.RedisError) -> TestFailure => TestFailure.create(redis.RedisErrors.describe(e));
+
+/// A redis-server of the test's own, which it stops, and whose directory it removes, when it drops.
+struct RedisTestServer {
+    child: ChildProcess;
+    port: u16;
+    dir: String;
+
+    drop {
+        let _ = this.child.kill();
+        let _ = this.child.wait();
+        match (Directory.list(this.dir.view())) {
+            Ok(names) => {
+                for (name in names.view()) {
+                    match (String.format($"{this.dir}/{name}")) {
+                        Ok(path) => { let _ = File.remove(path.view()); }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        let _ = Directory.remove(this.dir.view());
+    }
+}
+
+impl RedisTestServer {
+    /// A server on a free port, or null when redis-server isn't installed.
+    fn start() -> Result<RedisTestServer?, TestFailure> {
+        match (File.open(REDIS_SERVER_PATH)) {
+            Ok(_) => {}
+            Err(_) => {
+                Console.writeLine("skipped: /usr/bin/redis-server is not installed");
+                return Ok(null);
+            }
+        }
+        let dir = Directory.temporary().mapErr((e) => TestFailure.create("no temporary directory"))?;
+        let listener = TcpListener.bind("127.0.0.1", 0).mapErr((e) => TestFailure.create("no free port"))?;
+        let port = listener.port().mapErr((e) => TestFailure.create("no free port"))?;
+        let _ = listener;
+        let portText = String.format($"{port}").mapErr(redisTestMemory)?;
+        var args = Vector<StringView>.create();
+        for (arg in ["--port", portText.view(), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir"]) {
+            args.push(arg).mapErr(redisTestMemory)?;
+        }
+        args.push(dir.view()).mapErr(redisTestMemory)?;
+        let child = Process.spawn(REDIS_SERVER_PATH, args, ChildOptions.quiet()).mapErr(
+            (e) => TestFailure.create("redis-server could not be started"),
+        )?;
+        let server = RedisTestServer { child: child, port: port, dir: dir };
+        for (i in 0..500) {
+            match (TcpStream.connect("127.0.0.1", server.port)) {
+                Ok(_) => { return Ok(Some(server)); }
+                Err(_) => { Thread.sleep(10); }
+            }
+        }
+        return Err(TestFailure.create("redis-server did not start"));
+    }
+
+    /// `redis://127.0.0.1:port`.
+    fn url(borrow this) -> Result<String, TestFailure> => String.format($"redis://127.0.0.1:{this.port}").mapErr(
+        redisTestMemory,
+    );
+}
+
+/// An environment that sets each `NAME=value` of `pairs`.
+fn redisEnv(pairs: Slice<StringView>) -> Result<Env, TestFailure> {
+    var env = Env.create();
+    for (pair in pairs) {
+        let at = pair.indexOf("=") ?? { return Err(TestFailure.create(pair)); };
+        Check.isTrue(env.set(pair[..at], pair[at + 1..]).isOk(), pair)?;
+    }
+    return Ok(env);
+}
+
+/// What the application's connection `name` holds at `key`, as GET reads it.
+async fn rawGet(app: borrow Application, name: StringView, key: StringView) -> Result<String?, TestFailure> {
+    var lease = (await app.redis().acquire(name)).mapErr(redisTestFailed)?;
+    let c = lease.connection();
+    return (await c.get(key)).mapErr(redisClientFailed);
+}
+
+/// How long `key` has left on the connection `name`, in milliseconds: -2 when it isn't there, -1 for ever.
+async fn rawExpiry(app: borrow Application, name: StringView, key: StringView) -> Result<i64, TestFailure> {
+    var lease = (await app.redis().acquire(name)).mapErr(redisTestFailed)?;
+    let c = lease.connection();
+    return (await c.pttl(key)).mapErr(redisClientFailed);
+}
+
+fn livesFor(ms: i64, low: i64, high: i64, what: StringView) -> Result<void, TestFailure> {
+    if (ms >= low && ms <= high) {
+        return Ok();
+    }
+    let message = String.format($"{what}: {ms} milliseconds left").mapErr(redisTestMemory)?;
+    return Check.fail(message.view());
+}
+
+// The configuration and the manager.
+
+/// `REDIS_URL`, `REDIS_DB` and `REDIS_CACHE_DB`, as Laravel for Rust reads them, and PHP Laravel's `REDIS_HOST` and
+/// the rest when there's no URL.
+@test
+fn theRedisSectionReadsTheEnvironment() -> Result<void, TestFailure> {
+    var none = Env.create();
+    let defaults = RedisSectionConfig.fromEnv(mut none).mapErr(redisTestMemory)?;
+    Check.equalText("default", defaults.default.view())?;
+    let main = defaults.connection("default") ?? { return Check.fail("the default connection"); };
+    Check.equalText("redis://127.0.0.1:6379", main.url.view())?;
+    Check.isTrue(main.database == Some(0) && main.password.isNull(), "database 0, without a password")?;
+    let cache = defaults.connection("cache") ?? { return Check.fail("the cache connection"); };
+    Check.isTrue(cache.database == Some(1), "the cache's database is 1")?;
+
+    var numbered = redisEnv(["REDIS_URL=redis://cache.internal:6380", "REDIS_DB=3", "REDIS_CACHE_DB=4"][..])?;
+    let chosen = RedisSectionConfig.fromEnv(mut numbered).mapErr(redisTestMemory)?;
+    let chosenMain = chosen.connection("default") ?? { return Check.fail("the default connection"); };
+    Check.equalText("redis://cache.internal:6380", chosenMain.url.view())?;
+    Check.isTrue(chosenMain.database == Some(3), "REDIS_DB")?;
+    let chosenCache = chosen.connection("cache") ?? { return Check.fail("the cache connection"); };
+    Check.isTrue(chosenCache.database == Some(4), "REDIS_CACHE_DB")?;
+
+    var inUrl = redisEnv(["REDIS_URL=redis://cache.internal:6380/2", "REDIS_DB=3", "REDIS_CACHE_DB=4"][..])?;
+    let selected = RedisSectionConfig.fromEnv(mut inUrl).mapErr(redisTestMemory)?;
+    let selectedCache = selected.connection("cache") ?? { return Check.fail("the cache connection"); };
+    Check.isTrue(selectedCache.database.isNull(), "the URL's database wins")?;
+    var socket = redisEnv(["REDIS_URL=redis+unix:///run/redis.sock?db=5"][..])?;
+    let unix = RedisSectionConfig.fromEnv(mut socket).mapErr(redisTestMemory)?;
+    let unixMain = unix.connection("default") ?? { return Check.fail("the default connection"); };
+    Check.isTrue(unixMain.database.isNull(), "a socket's `db` selects the database")?;
+
+    var hosted = redisEnv(["REDIS_HOST=::1", "REDIS_PORT=6390", "REDIS_PASSWORD=secret", "REDIS_USERNAME=app"][..])?;
+    let byHost = RedisSectionConfig.fromEnv(mut hosted).mapErr(redisTestMemory)?;
+    let hostMain = byHost.connection("default") ?? { return Check.fail("the default connection"); };
+    Check.equalText("redis://[::1]:6390", hostMain.url.view())?;
+    Check.isTrue(isTextOf(borrow hostMain.password, "secret") && isTextOf(borrow hostMain.username, "app"), "credentials")?;
+    return Check.isTrue(byHost.connection("missing").isNull(), "no other connections");
+}
+
+fn isTextOf(text: borrow (String?), expected: StringView) -> bool {
+    match (text) {
+        Some(t) => { return t.view() == expected; }
+        null => { return false; }
+    }
+}
+
+/// Laravel for Rust's `lookups_fail_for_undefined_and_invalid_connections_without_revealing_credentials`.
+@test
+fn lookupsFailForUndefinedAndInvalidConnectionsWithoutRevealingCredentials() -> Result<void, TestFailure> {
+    var section = RedisSectionConfig {
+        default: String.from("default").mapErr(redisTestMemory)?,
+        connections: Vector<NamedRedisConnection>.create(),
+    };
+    section.addConnection(
+        "broken",
+        RedisConnectionConfig.create("http://user:secret@cache.internal").mapErr(redisTestMemory)?,
+    ).mapErr(redisTestMemory)?;
+    section.addConnection(
+        "reports",
+        RedisConnectionConfig.create("redis://cache.internal:6379").mapErr(redisTestMemory)?.withDatabase(2),
+    ).mapErr(redisTestMemory)?;
+    let manager = RedisManager.create(borrow section).mapErr(redisTestMemory)?;
+    Check.isTrue(manager.has("reports") && !manager.has("default"), "the connections")?;
+    Check.isTrue(manager.connection("reports").isOk(), "looking a connection up opens nothing")?;
+    match (manager.connection("missing")) {
+        Ok(_) => { return Check.fail("`missing` isn't defined"); }
+        Err(e) => { Check.equalText("Redis connection `missing` isn't defined", e.message())?; }
+    }
+    match (manager.connection("broken")) {
+        Ok(_) => { return Check.fail("`broken` is invalid"); }
+        Err(e) => {
+            Check.isTrue(e.message().startsWith("Redis connection `broken` is invalid: "), e.message())?;
+            Check.isFalse(e.message().contains("secret"), e.message())?;
+        }
+    }
+    match (manager.defaultConnection()) {
+        Ok(_) => { return Check.fail("there's no `default`"); }
+        Err(e) => { return Check.equalText("Redis connection `default` isn't defined", e.message()); }
+    }
+}
+
+/// Laravel for Rust's `failures_name_the_redis_connection_that_failed`: nothing listens on port 1.
+@test
+fn failuresNameTheRedisConnectionThatFailed() -> Result<void, TestFailure> {
+    let env = redisEnv(
+        ["REDIS_URL=redis://127.0.0.1:1", "CACHE_STORE=redis", "SESSION_DRIVER=redis", "QUEUE_CONNECTION=redis"][..],
+    )?;
+    let app = Application.configure().withEnv(env).create().mapErr(
+        (e) => TestFailure.create("the application could not be created"),
+    )?;
+    match (Async.run(app.cache().get<i64>("name"))) {
+        Ok(_) => { return Check.fail("nothing answers"); }
+        Err(e) => { Check.isTrue(e.message().startsWith("Redis connection `cache` failed: "), e.message())?; }
+    }
+    let lock = cached(app.cache().lock("reports", Span.minutes(1)))?;
+    match (Async.run(lock.acquire())) {
+        Ok(_) => { return Check.fail("nothing answers"); }
+        Err(e) => { Check.isTrue(e.message().startsWith("Redis connection `default` failed: "), e.message())?; }
+    }
+    let cleared = app.command("cache:clear");
+    Check.equalI64(1, cleared.exitCode as i64)?;
+    Check.isTrue(cleared.errorOutput.view().contains("Redis connection `cache` failed: "), cleared.errorOutput.view())?;
+    match (Async.run(app.dispatchJob(Ping {}))) {
+        Ok(_) => { return Check.fail("nothing answers"); }
+        Err(e) => { return Check.isTrue(e.message().startsWith("Redis connection `default` failed: "), e.message()); }
+    }
+}
+
+// The cache store.
+
+/// An application on `server` whose default store is `redis`: values on its `cache` connection, database 1, and locks
+/// on its `default` connection, database 0.
+fn redisCacheApp(server: borrow RedisTestServer) -> Result<Application, TestFailure> {
+    let url = server.url()?;
+    let line = String.format($"REDIS_URL={url}").mapErr(redisTestMemory)?;
+    let env = redisEnv([line.view(), "CACHE_STORE=redis"][..])?;
+    let app = Application.configure().withEnv(env).create().mapErr(
+        (e) => TestFailure.create("the application could not be created"),
+    )?;
+    Check.isTrue(app.invalidCache().isNull(), app.invalidCache() ?? "")?;
+    return Ok(app);
+}
+
+/// Laravel for Rust's `values_contract`, without `forever` lifetimes, which this port's stores don't take.
+async fn redisValuesContract(app: borrow Application) -> Result<void, TestFailure> {
+    let cache = app.cache();
+    Check.equalText("redis", cache.name())?;
+    let minute = Span.minutes(1);
+    let hour = Span.hours(1);
+
+    cached(await cache.put("user", borrow Names.of(["Taylor"][..])?, minute))?;
+    let user = cached(await cache.get<Names>("user"))? ?? { return Check.fail("the user is cached"); };
+    Check.isTrue(user.list.length == 1 && user.list[0].view() == "Taylor", "the user")?;
+    Check.isTrue((await cache.get<i64>("user")).isErr(), "another type is an error")?;
+    let raw = await rawGet(app, "cache", "laravel_cache_user")? ?? { return Check.fail("the raw value"); };
+    Check.equalText("[\"Taylor\"]", raw.view())?;
+    livesFor(await rawExpiry(app, "cache", "laravel_cache_user")?, 59000, 60000, "the user's lifetime")?;
+    Check.isTrue((await rawGet(app, "default", "laravel_cache_user")?).isNull(), "values aren't on the lock connection")?;
+
+    let first = cacheText("first")?;
+    let second = cacheText("second")?;
+    Check.isTrue(cached(await cache.add("claim", borrow first, minute))?, "the first claim")?;
+    Check.isFalse(cached(await cache.add("claim", borrow second, minute))?, "the second claim")?;
+    let claim = cached(await cache.get<String>("claim"))? ?? { return Check.fail("the claim"); };
+    Check.equalText("first", claim.view())?;
+
+    expectI64(cached(await cache.increment("missing", 1))?, null, "a missing counter")?;
+    Check.isTrue((await rawGet(app, "cache", "laravel_cache_missing")?).isNull(), "incrementing never creates a key")?;
+    expectI64(Some(cached(await cache.incrementOrAdd("visits", 3, minute))?), Some(3), "the first visits")?;
+    expectI64(Some(cached(await cache.incrementOrAdd("visits", 2, hour))?), Some(5), "the next visits")?;
+    expectI64(cached(await cache.decrement("visits", 1))?, Some(4), "decremented")?;
+    livesFor(
+        await rawExpiry(app, "cache", "laravel_cache_visits")?,
+        59000,
+        60000,
+        "counters keep the expiry they were added with",
+    )?;
+    Check.isTrue((await cache.increment("user", 1)).isErr(), "a list isn't a counter")?;
+    let max: i64 = 9223372036854775807;
+    cached(await cache.put("big", borrow max, minute))?;
+    match (await cache.increment("big", 1)) {
+        Ok(_) => { return Check.fail("an overflow is an error"); }
+        Err(e) => { Check.isTrue(e.message().contains("overflows"), e.message())?; }
+    }
+    let many = cacheText("many")?;
+    cached(await cache.put("count", borrow many, minute))?;
+    match (await cache.incrementOrAdd("count", 1, minute)) {
+        Ok(_) => { return Check.fail("text isn't a counter"); }
+        Err(e) => { Check.isTrue(e.message().contains("isn't an integer"), e.message())?; }
+    }
+
+    let one: i64 = 1;
+    let two: i64 = 2;
+    cached(await cache.put("a", borrow one, minute))?;
+    cached(await cache.put("b", borrow two, minute))?;
+    let found = cached(await cache.many<i64>(["b", "missing", "a"][..]))?;
+    Check.isTrue(found.length == 3 && found[0] == Some(2) && found[1].isNull() && found[2] == Some(1), "many")?;
+
+    Check.isTrue(cached(await cache.touch("a", hour))?, "a value is touched")?;
+    livesFor(await rawExpiry(app, "cache", "laravel_cache_a")?, 3540000, 3600000, "a touched value")?;
+    Check.isFalse(cached(await cache.touch("missing", hour))?, "a missing value isn't touched")?;
+
+    cached(await cache.put("brief", borrow one, Span.milliseconds(50)))?;
+    let _ = await Timer.sleep(100);
+    Check.isTrue(cached(await cache.get<i64>("brief"))?.isNull(), "values expire on Redis's clock")?;
+
+    Check.isTrue(cached(await cache.forget("a"))?, "a value is removed")?;
+    Check.isFalse(cached(await cache.forget("a"))?, "a removed value")?;
+
+    let lock = cached(cache.lock("reports", minute))?;
+    Check.isTrue(cached(await lock.acquire())?, "the lock is taken")?;
+    cached(await cache.flush())?;
+    Check.isTrue(cached(await cache.get<i64>("b"))?.isNull(), "the store is flushed")?;
+    Check.isTrue(cached(await lock.isOwned())?, "flushing keeps locks on the lock connection")?;
+    Check.isTrue(cached(await lock.release())?, "the lock is released")?;
+    return Ok();
+}
+
+/// Laravel for Rust's `values_are_kept_on_the_cache_connection_under_the_prefix`.
+@test
+fn redisValuesAreKeptOnTheCacheConnectionUnderThePrefix() -> Result<void, TestFailure> {
+    let server = RedisTestServer.start()? ?? { return Ok(); };
+    let app = redisCacheApp(server)?;
+    Async.run(redisValuesContract(app))?;
+
+    // `cache:clear` empties the cache connection's database.
+    let one: i64 = 1;
+    cached(Async.run(app.cache().put("kept", borrow one, Span.minutes(1))))?;
+    let cleared = app.command("cache:clear");
+    Check.equalI64(0, cleared.exitCode as i64)?;
+    Check.isTrue(cleared.errorOutput.view().contains("Cache store `redis` cleared."), cleared.errorOutput.view())?;
+    return Check.isFalse(cached(Async.run(app.cache().has("kept")))?, "the store is cleared");
+}
+
+/// Laravel for Rust's `locks_contract`, without `forever` lifetimes.
+async fn redisLocksContract(app: borrow Application) -> Result<void, TestFailure> {
+    let cache = app.cache();
+    let minute = Span.minutes(1);
+    let first = cached(cache.lock("reports", minute))?;
+    let second = cached(cache.lock("reports", minute))?;
+    Check.isTrue(cached(await first.acquire())?, "the first owner takes the lock")?;
+    Check.isFalse(cached(await second.acquire())?, "the second owner waits")?;
+    Check.isFalse(cached(await first.acquire())?, "an owner can't acquire a lock it holds")?;
+    let owner = await rawGet(app, "default", "laravel_cache_reports")? ?? { return Check.fail("the lock's owner"); };
+    Check.equalText(first.owner(), owner.view())?;
+    Check.isTrue((await rawGet(app, "cache", "laravel_cache_reports")?).isNull(), "locks aren't on the cache connection")?;
+    livesFor(await rawExpiry(app, "default", "laravel_cache_reports")?, 59000, 60000, "the lock's lifetime")?;
+
+    Check.isFalse(cached(await second.release())?, "only the owner releases")?;
+    Check.isFalse(cached(await second.refresh())?, "only the owner refreshes")?;
+    Check.isTrue(cached(await first.isOwned())? && !cached(await second.isOwned())?, "ownership")?;
+
+    let restored = cached(cache.restoreLock("reports", first.owner()))?;
+    Check.isTrue(cached(await restored.refreshFor(Span.hours(1)))?, "the restored lock is refreshed")?;
+    livesFor(await rawExpiry(app, "default", "laravel_cache_reports")?, 3540000, 3600000, "the refreshed lock")?;
+    Check.isTrue(cached(await restored.release())?, "the restored lock is released")?;
+    Check.isFalse(cached(await first.isLocked())?, "the lock is free")?;
+
+    Check.isTrue(cached(await second.acquire())?, "the second owner takes it")?;
+    cached(await first.forceRelease())?;
+    return Check.isFalse(cached(await second.isLocked())?, "forcing releases anyone's lock");
+}
+
+/// Laravel for Rust's `locks_are_kept_on_the_lock_connection_under_the_prefix`.
+@test
+fn redisLocksAreKeptOnTheLockConnectionUnderThePrefix() -> Result<void, TestFailure> {
+    let server = RedisTestServer.start()? ?? { return Ok(); };
+    let app = redisCacheApp(server)?;
+    return Async.run(redisLocksContract(app));
+}
+
+// The session driver.
+
+/// An application on `server` whose sessions are kept on its `default` connection.
+fn redisSessionApp(server: borrow RedisTestServer) -> Result<Application, TestFailure> {
+    let url = server.url()?;
+    let line = String.format($"REDIS_URL={url}").mapErr(redisTestMemory)?;
+    var keyed = redisEnv([line.view(), "SESSION_DRIVER=redis"][..])?;
+    Check.isTrue(keyed.set("APP_KEY", SEVENS).isOk(), "the key")?;
+    let built = Application.configure()
+        .withEnv(keyed)
+        .withConfig((config) => { config.session.lotteryWins = 0; })
+        .withRouting((routing) => { routing.web(visits); })
+        .create();
+    return built.mapErr((e) => testFailure("the application could not be created"));
+}
+
+/// Laravel for Rust's `sessions_are_kept_on_the_session_connection_for_their_lifetime`, on the default connection.
+async fn redisSessionContract(app: borrow Application) -> Result<void, TestFailure> {
+    let none = TestResponse { code: 200, fields: Vector<TestHeader>.create(), content: Vector<u8>.create() };
+    let first = await visit(app, "POST", "/remember", none, "Taylor")?;
+    let id = String.from(bodyOf(first)).mapErr(redisTestMemory)?;
+    shows(await visit(app, "GET", "/show", first, "")?, id.view(), "Taylor")?;
+    let stored = String.format($"laravel_cache_{id}").mapErr(redisTestMemory)?;
+    Check.isTrue((await rawGet(app, "default", stored.view())?).isSome(), "the session is kept")?;
+    Check.isTrue((await rawGet(app, "cache", stored.view())?).isNull(), "not on the cache connection")?;
+    livesFor(await rawExpiry(app, "default", stored.view())?, 7140000, 7200000, "the session's lifetime")?;
+
+    let login = await visit(app, "POST", "/login", first, "")?;
+    Check.isTrue(bodyOf(login) != id.view(), "signing in gives a new ID")?;
+    Check.isTrue((await rawGet(app, "default", stored.view())?).isNull(), "regenerating destroys the old ID's session")?;
+    shows(await visit(app, "GET", "/show", login, "")?, bodyOf(login), "Taylor")?;
+
+    STARTED.store(0);
+    RELEASED.store(0);
+    var signedOut: TestResponse? = null;
+    await logsOutDuringARequest(app, login, mut signedOut)?;
+    let logout = signedOut ?? { return Check.fail("there was no logout"); };
+    Check.isTrue(bodyOf(logout) != bodyOf(login), "signing out gives a new ID")?;
+    let loginId = bodyOf(login);
+    let loggedIn = String.format($"laravel_cache_{loginId}").mapErr(redisTestMemory)?;
+    Check.isTrue(
+        (await rawGet(app, "default", loggedIn.view())?).isNull(),
+        "a request in flight during logout doesn't store the invalidated session again",
+    )?;
+    return showsAnother(await visit(app, "GET", "/show", first, "")?, id.view());
+}
+
+@test
+fn redisSessionsAreKeptForTheirLifetime() -> Result<void, TestFailure> {
+    let server = RedisTestServer.start()? ?? { return Ok(); };
+    let app = redisSessionApp(server)?;
+    return Async.run(redisSessionContract(app));
+}
+
+// The queue driver.
+
+/// An application on `server` whose default queue connection is `redis`, with its failed jobs in the SQLite database
+/// at `url`, and its time frozen at `WORKER_NOW`.
+fn redisWorkerApp(server: borrow RedisTestServer, url: StringView) -> Result<Application, TestFailure> {
+    let redisUrl = server.url()?;
+    let redisLine = String.format($"REDIS_URL={redisUrl}").mapErr(redisTestMemory)?;
+    let databaseLine = String.format($"DATABASE_URL={url}").mapErr(redisTestMemory)?;
+    let env = redisEnv(
+        [redisLine.view(), databaseLine.view(), "DB_CONNECTION=primary", "QUEUE_CONNECTION=redis", "CACHE_STORE=memory"][..],
+    )?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withJobs((jobs) => {
+            jobs.register<Flaky>();
+            jobs.register<Poll>();
+            jobs.register<Note>();
+        })
+        .withEvents((events) => {
+            events.listen<JobProcessed, SeesProcessed>(SeesProcessed {});
+            events.listen<JobFailed, SeesFailed>(SeesFailed {});
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidQueue().isNull(), app.invalidQueue() ?? "")?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+/// `queues:{queue}` and `suffix`.
+fn queueKeyOf(queue: StringView, suffix: StringView) -> Result<String, TestFailure> {
+    var key = String.from("queues:{").mapErr(redisTestMemory)?;
+    key.append(queue).mapErr(redisTestMemory)?;
+    key.append("}").mapErr(redisTestMemory)?;
+    key.append(suffix).mapErr(redisTestMemory)?;
+    return Ok(key);
+}
+
+/// The queue `queue`'s keys: `available delayed reserved payloads notify`, as counts.
+async fn redisQueueCounts(app: borrow Application, queue: StringView) -> Result<String, TestFailure> {
+    var lease = (await app.redis().acquire("default")).mapErr(redisTestFailed)?;
+    let c = lease.connection();
+    let base = queueKeyOf(queue, "")?;
+    let available = (await c.llen(base.view())).mapErr(redisClientFailed)?;
+    let delayedKey = String.format($"{base}:delayed").mapErr(redisTestMemory)?;
+    let delayed = (await c.zcard(delayedKey.view())).mapErr(redisClientFailed)?;
+    let reservedKey = String.format($"{base}:reserved").mapErr(redisTestMemory)?;
+    let reserved = (await c.zcard(reservedKey.view())).mapErr(redisClientFailed)?;
+    let payloadsKey = String.format($"{base}:payloads").mapErr(redisTestMemory)?;
+    let payloads = (await c.hlen(payloadsKey.view())).mapErr(redisClientFailed)?;
+    let notifyKey = String.format($"{base}:notify").mapErr(redisTestMemory)?;
+    let notify = (await c.llen(notifyKey.view())).mapErr(redisClientFailed)?;
+    return String.format($"{available} {delayed} {reserved} {payloads} {notify}").mapErr(redisTestMemory);
+}
+
+fn queueCounts(app: borrow Application, queue: StringView) -> Result<String, TestFailure> =>
+    Async.run(redisQueueCounts(app, queue));
+
+/// How many of `queue`'s delayed jobs are due exactly `seconds` after `WORKER_NOW`.
+async fn redisDueAt(app: borrow Application, queue: StringView, seconds: i64) -> Result<u64, TestFailure> {
+    var lease = (await app.redis().acquire("default")).mapErr(redisTestFailed)?;
+    let c = lease.connection();
+    let key = queueKeyOf(queue, ":delayed")?;
+    let ms = (WORKER_NOW + seconds) * 1000;
+    let score = String.format($"{ms}").mapErr(redisTestMemory)?;
+    return (await c.zcount(key.view(), score.view(), score.view())).mapErr(redisClientFailed);
+}
+
+fn dueAt(app: borrow Application, queue: StringView, seconds: i64) -> Result<u64, TestFailure> =>
+    Async.run(redisDueAt(app, queue, seconds));
+
+/// Laravel for Rust's `failed_attempts_wait_out_their_backoff_then_fail_for_good`, as tests/queue_worker.cee's
+/// `workerContractOn` runs it on the `database` connection.
+fn redisWorkerContractOn(server: borrow RedisTestServer, url: StringView) -> Result<void, TestFailure> {
+    var app = redisWorkerApp(server, url)?;
+    let first = pushedNow(app, Flaky { id: 1, failures: 2 })?;
+    let second = pushedNow(app, Flaky { id: 2, failures: 5 })?;
+    Check.isTrue(first.view() != second.view(), "each job has its own ID")?;
+    Check.equalText("2 0 0 2 2", queueCounts(app, "default")?.view())?;
+
+    let result = worked(app, "")?;
+    errorShows(borrow result, "Processing jobs from `redis:default`.")?;
+    Check.equalI64(2, countOf(result.errorOutput.view(), " retrying  "))?;
+    Check.equalText("0 2 0 2 0", queueCounts(app, "default")?.view())?;
+    Check.equalU64(2, dueAt(app, "default", 10)?)?;
+
+    app.travelTo(workerAt(WORKER_NOW + 10));
+    let _ = worked(app, "")?;
+    Check.equalU64(2, dueAt(app, "default", 70)?)?;
+
+    app.travelTo(workerAt(WORKER_NOW + 70));
+    let last = worked(app, "")?;
+    errorShows(borrow last, "flaky failed  ")?;
+    Check.equalText("0 0 0 0 0", queueCounts(app, "default")?.view())?;
+    Check.equalText(
+        "flaky 1 ran as attempt 1 | flaky 2 ran as attempt 1 | flaky 1 ran as attempt 2 | flaky 2 ran as attempt 2 | flaky 1 ran as attempt 3 | flaky 2 ran as attempt 3 | failed hook for flaky 2: flaky 2 broke",
+        records(app)?.view(),
+    )?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(1, failures.length as u64)?;
+    Check.equalText(second.view(), failures[0].jobId.view())?;
+    Check.equalText("redis", failures[0].connection.view())?;
+    Check.equalText("default", failures[0].queue.view())?;
+
+    let retryLine = String.format($"queue:retry {second}").mapErr(queueMemory)?;
+    errorShows(borrow succeeded(app, retryLine.view())?, "` retried.")?;
+    Check.equalU64(0, keptFailures(app)?.length as u64)?;
+    Check.equalText("1 0 0 1 1", queueCounts(app, "default")?.view())?;
+    errorShows(borrow succeeded(app, "queue:clear --force")?, "1 job cleared from `redis:default`.")?;
+    Check.equalText("0 0 0 0 0", queueCounts(app, "default")?.view())?;
+
+    // Priority order, then `--max-jobs`.
+    let state = app.app.state();
+    for (pair in [["low 1", "low"], ["high 1", "high"], ["low 2", "low"], ["high 2", "high"]]) {
+        let _ = Async.run(Queue.dispatch(noteOf(pair[0])?).onQueue(pair[1]).send(state)).mapErr(jobFailed)?;
+    }
+    let priority = worked(app, "--queue=high,low --max-jobs=3")?;
+    errorShows(borrow priority, "Processing jobs from `redis:high`, `redis:low`.")?;
+    Check.isTrue(records(app)?.view().endsWith("high 1 | high 2 | low 1"), records(app)?.view())?;
+    Check.equalText("1 0 0 1 1", queueCounts(app, "low")?.view())?;
+    let _ = worked(app, "--queue=low")?;
+    Check.isTrue(records(app)?.view().endsWith("low 1 | low 2"), records(app)?.view())?;
+
+    // A delayed job waits on the application's clock.
+    let _ = Async.run(Queue.dispatch(noteOf("later")?).delay(Span.minutes(1)).send(state)).mapErr(jobFailed)?;
+    Check.equalText("0 1 0 1 0", queueCounts(app, "default")?.view())?;
+    let _ = worked(app, "")?;
+    Check.isFalse(records(app)?.view().contains("later"), "the delayed job waits")?;
+    app.travelTo(workerAt(WORKER_NOW + 130));
+    let _ = worked(app, "")?;
+    Check.isTrue(records(app)?.view().endsWith("later"), records(app)?.view())?;
+    return Check.equalText("0 0 0 0 0", queueCounts(app, "default")?.view());
+}
+
+@test
+fn redisWorkersRetryFailAndRecoverJobs() -> Result<void, TestFailure> {
+    let server = RedisTestServer.start()? ?? { return Ok(); };
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = redisWorkerContractOn(server, url.view());
+    temp.remove();
+    return result;
+}

@@ -1,0 +1,354 @@
+// The `redis` cache store: Laravel for Rust's `cache::redis::RedisStore`. Values and locks are kept in Redis under
+// their prefixed keys, values through the `cache` connection and locks through the `default` one, each expiring by
+// Redis's own clock. Counters, compare-and-swap and lock releases are Lua scripts, so each is one atomic step.
+
+const INCREMENT_SCRIPT: StringView = """
+    if redis.call('exists', KEYS[1]) == 1 then return redis.call('incrby', KEYS[1], ARGV[1]) end
+    return false
+    """;
+
+const INCREMENT_OR_ADD_SCRIPT: StringView = """
+    redis.call('set', KEYS[1], 0, 'NX', 'PX', ARGV[2])
+    return redis.call('incrby', KEYS[1], ARGV[1])
+    """;
+
+const COMPARE_AND_SWAP_SCRIPT: StringView = """
+    local current = redis.call('get', KEYS[1])
+    if (ARGV[1] == '1' and current == ARGV[2]) or (ARGV[1] == '0' and not current) then
+        redis.call('set', KEYS[1], ARGV[3], 'PX', ARGV[4])
+        return 1
+    end
+    return 0
+    """;
+
+const RELEASE_LOCK_SCRIPT: StringView = """
+    if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end
+    return 0
+    """;
+
+const REFRESH_LOCK_SCRIPT: StringView = """
+    if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end
+    return 0
+    """;
+
+/// Keeps values and locks in Redis. Laravel for Rust's `RedisStore`. Redis expires them on its own clock, so the
+/// application's frozen time (`travelTo`) doesn't move them.
+struct RedisCacheStore {
+    redis: Arc<RedisManager>;
+    /// The Redis connection for values: `REDIS_CACHE_CONNECTION`, else "cache".
+    connection: String;
+    /// The Redis connection for locks: `REDIS_CACHE_LOCK_CONNECTION`, else "default".
+    lockConnection: String;
+    increment: redis.RedisScript;
+    incrementOrAdd: redis.RedisScript;
+    compareAndSwap: redis.RedisScript;
+    releaseLock: redis.RedisScript;
+    refreshLock: redis.RedisScript;
+
+    fn create(
+        redisManager: Arc<RedisManager>,
+        config: borrow RedisCacheConfig,
+    ) -> Result<RedisCacheStore, AllocError> =>
+        Ok(RedisCacheStore {
+            redis: redisManager,
+            connection: String.from(config.connection.view())?,
+            lockConnection: String.from(config.lockConnection.view())?,
+            increment: redisScript(INCREMENT_SCRIPT)?,
+            incrementOrAdd: redisScript(INCREMENT_OR_ADD_SCRIPT)?,
+            compareAndSwap: redisScript(COMPARE_AND_SWAP_SCRIPT)?,
+            releaseLock: redisScript(RELEASE_LOCK_SCRIPT)?,
+            refreshLock: redisScript(REFRESH_LOCK_SCRIPT)?,
+        });
+
+    /// A connection for values.
+    async fn values(borrow this) -> Result<redis.RedisLease, CacheError> =>
+        (await this.redis.get().acquire(this.connection.view())).mapErr(cacheRedis);
+
+    /// A connection for locks.
+    async fn locks(borrow this) -> Result<redis.RedisLease, CacheError> =>
+        (await this.redis.get().acquire(this.lockConnection.view())).mapErr(cacheRedis);
+
+    /// The value of `KEYS[1]` after a counter script: the store's own error when the value isn't an integer or
+    /// would overflow, as Redis works, else the connection's.
+    fn counterError(borrow this, key: StringView, c: borrow redis.RedisConnection, e: redis.RedisError) -> CacheError {
+        match (e) {
+            redis.RedisError.Server(_) => {
+                let reply = c.lastError();
+                if (reply.contains("not an integer")) {
+                    return unusableValue(String.format($"the cached value of `{key}` isn't an integer"));
+                }
+                if (reply.contains("overflow")) {
+                    return unusableValue(String.format($"incrementing the cached value of `{key}` overflows"));
+                }
+            }
+            _ => {}
+        }
+        return cacheRedis(redisCommandFailed(this.connection.view(), c, e));
+    }
+
+    fn failed(borrow this, c: borrow redis.RedisConnection, e: redis.RedisError) -> CacheError =>
+        cacheRedis(redisCommandFailed(this.connection.view(), c, e));
+
+    fn lockFailed(borrow this, c: borrow redis.RedisConnection, e: redis.RedisError) -> CacheError =>
+        cacheRedis(redisCommandFailed(this.lockConnection.view(), c, e));
+}
+
+fn redisScript(source: StringView) -> Result<redis.RedisScript, AllocError> =>
+    match (redis.RedisScript.create(source)) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(AllocError.OutOfMemory),
+    };
+
+fn cacheRedis(e: RedisFailure) -> CacheError => CacheError.create(e.message());
+
+/// An integer reply, or null for Lua's `false`.
+fn optionalInteger(reply: borrow redis.RedisValue) -> i64? {
+    if (reply.isNull()) {
+        return null;
+    }
+    match (reply.boolean()) {
+        Some(false) => {
+            match (reply.integer()) {
+                Some(n) => { return Some(n); }
+                null => { return null; }
+            }
+        }
+        _ => {}
+    }
+    return reply.integer();
+}
+
+/// Whether a script answered 1.
+fn answeredOne(reply: borrow redis.RedisValue) -> bool => (reply.integer() ?? 0) == 1;
+
+impl CacheStore for RedisCacheStore {
+    async fn get(borrow this, key: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        var lease = await this.values()?;
+        let c = lease.connection();
+        return match (await c.get(key)) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn put(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<void, CacheError> {
+        var lease = await this.values()?;
+        let c = lease.connection();
+        return match (await c.pSetEx(key, value, redisMilliseconds(ttl))) {
+            Ok() => Ok(),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn add(
+        borrow this,
+        key: StringView,
+        value: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        var lease = await this.values()?;
+        let c = lease.connection();
+        let options = redis.SetOptions.create().ifAbsent().expireMillis(redisMilliseconds(ttl));
+        return match (await c.setWith(key, value, options)) {
+            Ok(stored) => Ok(stored),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn increment(borrow this, key: StringView, by: i64, now: UnixTime) -> Result<i64?, CacheError> {
+        let amount = integerText(by)?;
+        var lease = await this.values()?;
+        let c = lease.connection();
+        return match (await c.runScript(borrow this.increment, [key][..], [amount.view()][..])) {
+            Ok(reply) => Ok(optionalInteger(borrow reply)),
+            Err(e) => Err(this.counterError(key, c, e)),
+        };
+    }
+
+    async fn forget(borrow this, key: StringView, now: UnixTime) -> Result<bool, CacheError> {
+        var lease = await this.values()?;
+        let c = lease.connection();
+        return match (await c.del(key)) {
+            Ok(existed) => Ok(existed),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn flush(borrow this) -> Result<void, CacheError> {
+        var lease = await this.values()?;
+        let c = lease.connection();
+        return match (await c.flushDb()) {
+            Ok() => Ok(),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn incrementOrAdd(
+        borrow this,
+        key: StringView,
+        by: i64,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<i64, CacheError> {
+        let amount = integerText(by)?;
+        let ms = redisMilliseconds(ttl);
+        let lifetime = String.format($"{ms}").mapErr(cacheMemory)?;
+        var lease = await this.values()?;
+        let c = lease.connection();
+        return match (await c.runScript(borrow this.incrementOrAdd, [key][..], [amount.view(), lifetime.view()][..])) {
+            Ok(reply) => match (reply.integer()) {
+                Some(n) => Ok(n),
+                null => Err(
+                    cacheFailure(
+                        String.format($"Redis answered `{key}`'s increment with a value that isn't an integer"),
+                    ),
+                ),
+            },
+            Err(e) => Err(this.counterError(key, c, e)),
+        };
+    }
+
+    async fn compareAndSwap(
+        borrow this,
+        key: StringView,
+        current: StringView?,
+        new: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        let ms = redisMilliseconds(ttl);
+        let lifetime = String.format($"{ms}").mapErr(cacheMemory)?;
+        let args = [if (current.isSome()) "1" else "0", current ?? "", new, lifetime.view()];
+        var lease = await this.values()?;
+        let c = lease.connection();
+        return match (await c.runScript(borrow this.compareAndSwap, [key][..], args[..])) {
+            Ok(reply) => Ok(answeredOne(borrow reply)),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn touch(borrow this, key: StringView, ttl: Span, now: UnixTime) -> Result<bool, CacheError> {
+        let ms = redisMilliseconds(ttl);
+        var lease = await this.values()?;
+        let c = lease.connection();
+        return match (await c.pexpire(key, saturatingTruncate<i64>(ms))) {
+            Ok(had) => Ok(had),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn many(borrow this, keys: Slice<String>, now: UnixTime) -> Result<Vector<String?>, CacheError> {
+        if (keys.length == 0) {
+            return Ok(Vector<String?>.create());
+        }
+        var views = Vector<StringView>.create();
+        for (i in 0..keys.length) {
+            views.push(keys[i].view()).mapErr(cacheMemory)?;
+        }
+        var lease = await this.values()?;
+        let c = lease.connection();
+        return match (await c.mget(views.view())) {
+            Ok(values) => Ok(values),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    async fn putMany(borrow this, entries: Slice<CacheEntry>, ttl: Span, now: UnixTime) -> Result<void, CacheError> {
+        if (entries.length == 0) {
+            return Ok();
+        }
+        let ms = redisMilliseconds(ttl);
+        var pipeline = redis.RedisPipeline.create();
+        for (i in 0..entries.length) {
+            var cmd = redis.RedisCommand.create("SET").mapErr(cacheRedisSetup)?;
+            cmd.arg(entries[i].key.view()).mapErr(cacheRedisSetup)?;
+            cmd.arg(entries[i].value.view()).mapErr(cacheRedisSetup)?;
+            cmd.arg("PX").mapErr(cacheRedisSetup)?;
+            cmd.uint(ms).mapErr(cacheRedisSetup)?;
+            pipeline.add(borrow cmd).mapErr(cacheRedisSetup)?;
+        }
+        var lease = await this.values()?;
+        let c = lease.connection();
+        let replies = match (await c.pipeline(borrow pipeline)) {
+            Ok(r) => r,
+            Err(e) => { return Err(this.failed(c, e)); },
+        };
+        for (r in replies.view()) {
+            if (r.isError()) {
+                let reply = r.text() ?? "an error";
+                let name = this.connection.view();
+                return Err(cacheFailure(String.format($"Redis connection `{name}` failed: {reply}")));
+            }
+        }
+        return Ok();
+    }
+
+    async fn acquireLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        var lease = await this.locks()?;
+        let c = lease.connection();
+        let options = redis.SetOptions.create().ifAbsent().expireMillis(redisMilliseconds(ttl));
+        return match (await c.setWith(name, owner, options)) {
+            Ok(taken) => Ok(taken),
+            Err(e) => Err(this.lockFailed(c, e)),
+        };
+    }
+
+    async fn releaseLock(borrow this, name: StringView, owner: StringView, now: UnixTime) -> Result<bool, CacheError> {
+        var lease = await this.locks()?;
+        let c = lease.connection();
+        return match (await c.runScript(borrow this.releaseLock, [name][..], [owner][..])) {
+            Ok(reply) => Ok(answeredOne(borrow reply)),
+            Err(e) => Err(this.lockFailed(c, e)),
+        };
+    }
+
+    async fn forceReleaseLock(borrow this, name: StringView) -> Result<void, CacheError> {
+        var lease = await this.locks()?;
+        let c = lease.connection();
+        return match (await c.del(name)) {
+            Ok(_) => Ok(),
+            Err(e) => Err(this.lockFailed(c, e)),
+        };
+    }
+
+    async fn refreshLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        let ms = redisMilliseconds(ttl);
+        let lifetime = String.format($"{ms}").mapErr(cacheMemory)?;
+        var lease = await this.locks()?;
+        let c = lease.connection();
+        return match (await c.runScript(borrow this.refreshLock, [name][..], [owner, lifetime.view()][..])) {
+            Ok(reply) => Ok(answeredOne(borrow reply)),
+            Err(e) => Err(this.lockFailed(c, e)),
+        };
+    }
+
+    async fn lockOwner(borrow this, name: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        var lease = await this.locks()?;
+        let c = lease.connection();
+        return match (await c.get(name)) {
+            Ok(owner) => Ok(owner),
+            Err(e) => Err(this.lockFailed(c, e)),
+        };
+    }
+}
+
+fn cacheRedisSetup(e: redis.RedisError) -> CacheError => CacheError.create(redis.RedisErrors.describe(e));

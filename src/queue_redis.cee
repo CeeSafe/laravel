@@ -1,0 +1,436 @@
+// The `redis` queue driver: Laravel for Rust's `queue::redis`. Each queue keeps its jobs under keys that share the
+// queue's name as a hash tag, as a Redis Cluster would keep them on one node:
+//
+// | Key | Type | Holds |
+// | --- | --- | --- |
+// | `queues:{name}` | List | The available jobs, in the order they became available |
+// | `queues:{name}:delayed` | Sorted set | The jobs waiting out a delay, scored by when they're due |
+// | `queues:{name}:reserved` | Sorted set | The reserved jobs, scored by when their reservations lapse |
+// | `queues:{name}:payloads` | Hash | Each job's payload |
+// | `queues:{name}:attempts` | Hash | How many times each job has been reserved |
+// | `queues:{name}:notify` | List | A token for each available job, which waiting workers block on |
+//
+// Every change is one Lua script, so it is atomic. Times are milliseconds since 1970 on the application's clock, which
+// the scripts compare, so a frozen clock (`travelTo`) moves the queue's delays and holds too.
+
+/// Declares the six keys each script takes.
+const QUEUE_KEYS: StringView = """
+    local available, delayed, reserved = KEYS[1], KEYS[2], KEYS[3]
+    local payloads, attempts, notify = KEYS[4], KEYS[5], KEYS[6]
+
+    """;
+
+const PUSH_SCRIPT: StringView = """
+    local id = ARGV[1]
+    redis.call('hset', payloads, id, ARGV[2])
+    if ARGV[3] then
+        redis.call('zadd', delayed, ARGV[3], id)
+    else
+        redis.call('rpush', available, id)
+        redis.call('rpush', notify, 1)
+    end
+    """;
+
+const RESERVE_SCRIPT: StringView = """
+    -- A hundred at a time, so a large delayed dispatch coming due doesn't block the server.
+    local due = redis.call('zrangebyscore', delayed, '-inf', ARGV[1], 'limit', 0, 100)
+    if #due > 0 then
+        redis.call('zremrangebyrank', delayed, 0, #due - 1)
+        for _, id in ipairs(due) do
+            redis.call('rpush', available, id)
+            redis.call('rpush', notify, 1)
+        end
+    end
+
+    local id = redis.call('zrangebyscore', reserved, '-inf', ARGV[1], 'limit', 0, 1)[1]
+    if id then
+        if ARGV[3] == '0' and redis.call('llen', available) > redis.call('llen', notify) then
+            redis.call('rpush', notify, 1)
+        end
+    else
+        id = redis.call('lpop', available)
+        if not id then
+            redis.call('del', notify)
+            return false
+        end
+        if ARGV[3] ~= '0' then
+            redis.call('lpop', notify)
+        end
+    end
+
+    redis.call('zadd', reserved, ARGV[2], id)
+    return {id, redis.call('hincrby', attempts, id, 1), redis.call('hget', payloads, id)}
+    """;
+
+/// Ends a script that changes a reserved job unless the reservation is still the caller's: its attempt, and held.
+const OWNED_CHECK: StringView = """
+    if redis.call('hget', attempts, ARGV[1]) ~= ARGV[2] or not redis.call('zscore', reserved, ARGV[1]) then
+        return 0
+    end
+
+    """;
+
+const RENEW_SCRIPT: StringView = """
+    redis.call('zadd', reserved, ARGV[3], ARGV[1])
+    return 1
+    """;
+
+const DELETE_SCRIPT: StringView = """
+    redis.call('zrem', reserved, ARGV[1])
+    redis.call('hdel', payloads, ARGV[1])
+    redis.call('hdel', attempts, ARGV[1])
+    return 1
+    """;
+
+const RELEASE_SCRIPT: StringView = """
+    redis.call('zrem', reserved, ARGV[1])
+    if ARGV[3] then
+        redis.call('zadd', delayed, ARGV[3], ARGV[1])
+    else
+        redis.call('rpush', available, ARGV[1])
+        redis.call('rpush', notify, 1)
+    end
+    return 1
+    """;
+
+const CLEAR_SCRIPT: StringView = """
+    local count = redis.call('llen', available) + redis.call('zcard', delayed) + redis.call('zcard', reserved)
+    redis.call('del', available, delayed, reserved, payloads, attempts, notify)
+    return count
+    """;
+
+/// A script of `body` after the keys' names, and after the ownership check when `owned`.
+fn queueScript(body: StringView, owned: bool) -> Result<redis.RedisScript, JobError> {
+    var source = String.from(QUEUE_KEYS).mapErr(jobMemory)?;
+    if (owned) {
+        source.append(OWNED_CHECK).mapErr(jobMemory)?;
+    }
+    source.append(body).mapErr(jobMemory)?;
+    return match (redis.RedisScript.create(source.view())) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(JobError.outOfMemory()),
+    };
+}
+
+/// The key of `queue` with `suffix`: `queues:{emails}:delayed`.
+fn queueKey(queue: StringView, suffix: StringView) -> Result<String, JobError> {
+    var key = String.from("queues:{").mapErr(jobMemory)?;
+    key.append(queue).mapErr(jobMemory)?;
+    key.append("}").mapErr(jobMemory)?;
+    key.append(suffix).mapErr(jobMemory)?;
+    return Ok(key);
+}
+
+/// The six keys of `queue`, in the order the scripts name them.
+fn queueKeys(queue: StringView) -> Result<Vector<String>, JobError> {
+    var keys = Vector<String>.create();
+    for (suffix in ["", ":delayed", ":reserved", ":payloads", ":attempts", ":notify"]) {
+        keys.push(queueKey(queue, suffix)?).mapErr(jobMemory)?;
+    }
+    return Ok(keys);
+}
+
+/// `now` plus `delay` in milliseconds since 1970: rounded down without a delay, and up with one, so a job is never
+/// due early. Laravel for Rust's `unix_millis`.
+fn unixMillis(now: UnixTime, delay: Span) -> u64 {
+    let nanos = nanosOf(now).saturatingAdd(delay.inNanoseconds().max(0));
+    if (nanos <= 0) {
+        return 0;
+    }
+    let whole = nanos / 1000000;
+    if (delay.isPositive() && nanos % 1000000 != 0) {
+        return truncate<u64>(whole) + 1;
+    }
+    return truncate<u64>(whole);
+}
+
+fn millisText(ms: u64) -> Result<String, JobError> => String.format($"{ms}").mapErr(jobMemory);
+
+/// A connection's jobs in Redis: Laravel for Rust's `RedisDriver`.
+struct RedisJobs {
+    /// The Redis connection: `REDIS_QUEUE_CONNECTION`, else "default".
+    connection: String;
+    /// How long a worker waits for a job to be pushed when none is available, or null not to wait.
+    blockFor: Span?;
+
+    fn of(config: borrow RedisQueueConfig) -> Result<RedisJobs, AllocError> {
+        var blockFor: Span? = null;
+        match (config.blockFor) {
+            Some(b) => {
+                if (b.isPositive()) {
+                    blockFor = Some(b);
+                }
+            }
+            null => {}
+        }
+        return Ok(RedisJobs { connection: String.from(config.connection.view())?, blockFor: blockFor });
+    }
+
+    async fn lease(borrow this, app: borrow AppState) -> Result<redis.RedisLease, JobError> =>
+        (await app.redis().acquire(this.connection.view())).mapErr(jobRedis);
+
+    fn failed(borrow this, c: borrow redis.RedisConnection, e: redis.RedisError) -> JobError =>
+        jobRedis(redisCommandFailed(this.connection.view(), c, e));
+
+    /// Runs `script` with `queue`'s keys and `args`.
+    async fn run(
+        borrow this,
+        app: borrow AppState,
+        script: borrow redis.RedisScript,
+        queue: StringView,
+        args: Slice<StringView>,
+    ) -> Result<redis.RedisValue, JobError> {
+        let keys = queueKeys(queue)?;
+        let keyViews = viewsOf(borrow keys).mapErr(jobMemory)?;
+        var lease = await this.lease(app)?;
+        let c = lease.connection();
+        return match (await c.runScript(script, keyViews.view(), args)) {
+            Ok(reply) => Ok(reply),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    /// Adds a job to `queue`, for a worker to take after `delay`.
+    async fn push(
+        borrow this,
+        app: borrow AppState,
+        queue: StringView,
+        payload: StringView,
+        delay: Span,
+        now: UnixTime,
+    ) -> Result<void, JobError> {
+        let script = queueScript(PUSH_SCRIPT, false)?;
+        let id = newJobId(now)?;
+        if (delay.isPositive()) {
+            let due = millisText(unixMillis(now, delay))?;
+            let _ = await this.run(app, borrow script, queue, [id.view(), payload, due.view()][..])?;
+        } else {
+            let _ = await this.run(app, borrow script, queue, [id.view(), payload][..])?;
+        }
+        return Ok();
+    }
+
+    /// Takes the first free job of the first of `queues` that has one: a due delayed job moves to its queue first,
+    /// and a job whose hold lapsed is taken again before a new one. With `blockFor`, waits that long for a job to be
+    /// pushed when there is none.
+    async fn reserve(
+        borrow this,
+        app: borrow AppState,
+        queues: Slice<String>,
+        now: UnixTime,
+    ) -> Result<ReservedJob?, JobError> {
+        if (queues.length == 0) {
+            return Ok(null);
+        }
+        match (await this.take(app, queues, null, now)?) {
+            Some(job) => { return Ok(Some(job)); }
+            null => {}
+        }
+        let wait = this.blockFor ?? { return Ok(null); };
+        let woken = await this.wait(app, queues, wait)? ?? { return Ok(null); };
+        let job = await this.take(app, queues, Some(woken.view()), app.now())?;
+        // The waited queue's token goes back when a queue before it won, or nothing was taken.
+        let restore = match (borrow job) {
+            Some(j) => queueKey(j.queue.view(), ":notify")?.view() != woken.view(),
+            null => true,
+        };
+        if (restore) {
+            var lease = await this.lease(app)?;
+            let c = lease.connection();
+            match (await c.rpush(woken.view(), ["1"][..])) {
+                Ok(_) => {}
+                Err(e) => { return Err(this.failed(c, e)); }
+            }
+        }
+        return Ok(job);
+    }
+
+    /// The reserve script on each of `queues` in turn. A worker woken by `woken`'s token already took it.
+    async fn take(
+        borrow this,
+        app: borrow AppState,
+        queues: Slice<String>,
+        woken: StringView?,
+        now: UnixTime,
+    ) -> Result<ReservedJob?, JobError> {
+        let script = queueScript(RESERVE_SCRIPT, false)?;
+        let nowMs = millisText(unixMillis(now, Span.zero()))?;
+        let lapse = millisText(unixMillis(now, Span.seconds(LEASE_SECONDS)))?;
+        for (q in 0..queues.length) {
+            let queue = queues[q].view();
+            let notify = queueKey(queue, ":notify")?;
+            let popNotify = match (woken) {
+                Some(w) => if (w == notify.view()) "0" else "1",
+                null => "1",
+            };
+            let reply = await this.run(app, borrow script, queue, [nowMs.view(), lapse.view(), popNotify][..])?;
+            if (reply.isNull()) {
+                continue;
+            }
+            let items = reply.items() ?? { continue; };
+            if (items.length != 3) {
+                return Err(
+                    JobError.create("the Redis queue's reserve script answered with something other than a job"),
+                );
+            }
+            let attempts = items[1].integer() ?? 0;
+            return Ok(Some(ReservedJob {
+                id: 0,
+                key: String.from(items[0].text() ?? "").mapErr(jobMemory)?,
+                queue: String.from(queue).mapErr(jobMemory)?,
+                payload: String.from(items[2].text() ?? "").mapErr(jobMemory)?,
+                attempts: if (attempts < 0) 0 else saturatingTruncate<u32>(attempts),
+            }));
+        }
+        return Ok(null);
+    }
+
+    /// Waits up to `wait` for a token on any of `queues`' notify lists, on a connection of its own, and gives the
+    /// list it came from.
+    async fn wait(borrow this, app: borrow AppState, queues: Slice<String>, wait: Span) -> Result<String?, JobError> {
+        var keys = Vector<String>.create();
+        for (q in 0..queues.length) {
+            keys.push(queueKey(queues[q].view(), ":notify")?).mapErr(jobMemory)?;
+        }
+        let keyViews = viewsOf(borrow keys).mapErr(jobMemory)?;
+        let seconds = round<f64>(wait.inMilliseconds()) / 1000.0;
+        var lease = await this.lease(app)?;
+        let c = lease.connection();
+        return match (await c.blpop(keyViews.view(), seconds)) {
+            Ok(Some(pair)) => Ok(Some(pair.key)),
+            Ok(null) => Ok(null),
+            Err(e) => Err(this.failed(c, e)),
+        };
+    }
+
+    /// Runs `body` on `job` while its reservation is still the worker's: whether it was.
+    async fn owned(
+        borrow this,
+        app: borrow AppState,
+        body: StringView,
+        job: borrow ReservedJob,
+        extra: StringView?,
+    ) -> Result<bool, JobError> {
+        let script = queueScript(body, true)?;
+        let attempts = String.format($"{job.attempts}").mapErr(jobMemory)?;
+        let reply = match (extra) {
+            Some(x) => await this.run(app, borrow script, job.queue.view(), [job.key.view(), attempts.view(), x][..])?,
+            null => await this.run(app, borrow script, job.queue.view(), [job.key.view(), attempts.view()][..])?,
+        };
+        return Ok((reply.integer() ?? 0) == 1);
+    }
+
+    /// Deletes `job`: false when another worker took it over meanwhile.
+    async fn delete(borrow this, app: borrow AppState, job: borrow ReservedJob) -> Result<bool, JobError> =>
+        await this.owned(app, DELETE_SCRIPT, job, null);
+
+    /// Puts `job` back, for a worker to take after `delay`: false when another worker took it over meanwhile.
+    async fn release(
+        borrow this,
+        app: borrow AppState,
+        job: borrow ReservedJob,
+        delay: Span,
+        now: UnixTime,
+    ) -> Result<bool, JobError> {
+        if (delay.isPositive()) {
+            let due = millisText(unixMillis(now, delay))?;
+            return await this.owned(app, RELEASE_SCRIPT, job, Some(due.view()));
+        }
+        return await this.owned(app, RELEASE_SCRIPT, job, null);
+    }
+
+    /// Holds `job` for another lease: false when it was released, or another worker took it over.
+    async fn renew(
+        borrow this,
+        app: borrow AppState,
+        job: borrow ReservedJob,
+        now: UnixTime,
+    ) -> Result<bool, JobError> {
+        let lapse = millisText(unixMillis(now, Span.seconds(LEASE_SECONDS)))?;
+        return await this.owned(app, RENEW_SCRIPT, job, Some(lapse.view()));
+    }
+
+    /// Deletes every job of `queue`, running ones too, and returns how many there were.
+    async fn clear(borrow this, app: borrow AppState, queue: StringView) -> Result<u64, JobError> {
+        let script = queueScript(CLEAR_SCRIPT, false)?;
+        let reply = await this.run(app, borrow script, queue, [][..])?;
+        let count = reply.integer() ?? 0;
+        return Ok(if (count < 0) 0 else truncate<u64>(count));
+    }
+}
+
+fn jobRedis(e: RedisFailure) -> JobError => JobError.create(e.message());
+
+/// Where a connection keeps the jobs a worker takes: a database table, or Redis.
+enum JobStore {
+    Database(DatabaseJobs),
+    Redis(RedisJobs),
+}
+
+impl JobStore {
+    /// The store of the connection `kind`, or null when it keeps no jobs.
+    fn of(kind: borrow QueueConnectionKind) -> Result<JobStore?, AllocError> {
+        match (kind) {
+            QueueConnectionKind.Database(database) => {
+                return Ok(Some(JobStore.Database(DatabaseJobs.of(database)?)));
+            }
+            QueueConnectionKind.Redis(r) => { return Ok(Some(JobStore.Redis(RedisJobs.of(r)?))); }
+            _ => { return Ok(null); }
+        }
+    }
+
+    async fn push(
+        borrow this,
+        app: borrow AppState,
+        queue: StringView,
+        payload: StringView,
+        delay: Span,
+        now: UnixTime,
+    ) -> Result<void, JobError> => match (this) {
+        JobStore.Database(d) => await d.push(app, queue, payload, delay, now),
+        JobStore.Redis(r) => await r.push(app, queue, payload, delay, now),
+    };
+
+    async fn reserve(
+        borrow this,
+        app: borrow AppState,
+        queues: Slice<String>,
+        now: UnixTime,
+    ) -> Result<ReservedJob?, JobError> => match (this) {
+        JobStore.Database(d) => await d.reserve(app, queues, now),
+        JobStore.Redis(r) => await r.reserve(app, queues, now),
+    };
+
+    async fn delete(borrow this, app: borrow AppState, job: borrow ReservedJob) -> Result<bool, JobError> =>
+        match (this) {
+            JobStore.Database(d) => await d.delete(app, job),
+            JobStore.Redis(r) => await r.delete(app, job),
+        };
+
+    async fn release(
+        borrow this,
+        app: borrow AppState,
+        job: borrow ReservedJob,
+        delay: Span,
+        now: UnixTime,
+    ) -> Result<bool, JobError> => match (this) {
+        JobStore.Database(d) => await d.release(app, job, delay, now),
+        JobStore.Redis(r) => await r.release(app, job, delay, now),
+    };
+
+    async fn renew(
+        borrow this,
+        app: borrow AppState,
+        job: borrow ReservedJob,
+        now: UnixTime,
+    ) -> Result<bool, JobError> =>
+        match (this) {
+            JobStore.Database(d) => await d.renew(app, job, now),
+            JobStore.Redis(r) => await r.renew(app, job, now),
+        };
+
+    async fn clear(borrow this, app: borrow AppState, queue: StringView) -> Result<u64, JobError> => match (this) {
+        JobStore.Database(d) => await d.clear(app, queue),
+        JobStore.Redis(r) => await r.clear(app, queue),
+    };
+}
