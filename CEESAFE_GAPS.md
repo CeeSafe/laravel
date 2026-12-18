@@ -11,7 +11,8 @@ CeeSafeLibs main (b4bd46d). This package still builds with 0.95.100 until it mov
 
 Status 2026-12-18: everything the 2026-12-17 status listed on branches is merged into the repos' main branches and
 released in ceesafec 0.95.108, and this package now builds with it (`ceesafec = ">=0.95.108"`), on CeeSafe/httpserver
-0733d46, CeeSafe.Web 7cf72e0, CeeSafe/sqlite 8b052fc, CeeSafe/PostgresClient efb53c2 and CeeSafe/CeeSafeLibs 4cb2fed.
+0733d46, CeeSafe.Web 7cf72e0, CeeSafe/sqlite 8b052fc, CeeSafe/PostgresClient ab36ce9 (efb53c2 re-pinned to
+CeeSafeLibs 4cb2fed) and CeeSafe/CeeSafeLibs 4cb2fed. `laravel` has no `[patch]` any more.
 The rows below say, for each gap, where it was fixed and what this package does now. What those fixes settled, and
 whether this package uses them:
 
@@ -26,7 +27,7 @@ whether this package uses them:
 | CeeSafe.Web 7cf72e0 (Web ADRs 0033, 0034) | a response head that grows to 16 KiB; `Exchange.restart` for error replies | The head, by itself; `Exchange.restart` not yet |
 | httpserver 0733d46 (its ADRs 0001–0005) | fallback routes, an error hook, cron unions and `L`/`W`/`#`, named zones, `ViteAssets`, `Body.load` and `routeWithout` | All but `ViteAssets` (below), `Body.load` and `routeWithout` |
 | sqlite 8b052fc | the pragma's schema argument, shared in-memory databases, an async layer, interrupts | All but interrupts |
-| PostgresClient efb53c2 | git dependencies, `connectReporting` with the server's SQLSTATE | Yes |
+| PostgresClient efb53c2, ab36ce9 | git dependencies, `connectReporting` with the server's SQLSTATE; sha256 and encoding at CeeSafeLibs 4cb2fed, bcrypt's commit (PostgresClient PR #3) | Yes; the `[patch]` is gone |
 | CeeSafeLibs 4cb2fed | bcrypt 0.2.0, json 0.2.0 (`Json.literal`), and new packages: pool, inflect, jinja, mime, smtp, args, fake, sigv4, idna, url, validate, time, tzdata | bcrypt, inflect (`constrained`), fake (`Faker`), validate and url (`email`, `url`), time (the scheduler's zones). Not yet: pool, jinja, args, mime, smtp, sigv4 |
 
 Still open: the rows below not marked fixed, and the refusals above.
@@ -76,7 +77,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | **Fixed in 0.95.108** (ADR 0385); not used: `hidden()` stays one text, because laravel-gen reads the literal and the model API would change. A function without reference parameters can't return a slice of a literal (N0245): the array must be a `static`. | papercut | `$hidden = ["password", "remember_token"]`. | `hidden()` returns the names in one text, separated by commas. |
 | **Fixed in 0.95.108** (ADR 0393, `parse --dump-ast=json`); laravel-gen still reads the old form. `ceesafec parse --dump-ast` leaves out doc comments, and its format isn't specified; there is no JSON form. | papercut | `laravel-gen` reads models from it. | Settings are functions in `impl Model`; an unknown form is an error, not a guess. |
 | **Refused** by ADR 0386. No type aliases. | papercut | `withDatabase(section)`, whose function type (`@effects(alloc) fn(borrow mut DatabaseConfig, borrow mut Env) -> Result<void, AllocError>`) is a field, a parameter and an optional. | Written out each time. |
-| **Fixed in 0.95.108** (ADR 0392, `laravel = { path = "..", patches = true }`); the skeleton, the fixture and the differential take `laravel`'s `[patch]` that way. A `[patch]` applies only in the package being built, not in a package that depends on the one that has it. | workaround | The skeleton depends on `laravel`, which needs a patch for `postgres` (below). | The skeleton's `ceesafe.toml` repeats `laravel`'s `[patch]`. |
+| **Fixed in 0.95.108** (ADR 0392, `laravel = { path = "..", patches = true }`); the skeleton, the fixture and the differential took `laravel`'s `[patch]` that way until PostgresClient ab36ce9 made the patch unneeded; none of them has one now. A `[patch]` applies only in the package being built, not in a package that depends on the one that has it. | workaround | The skeleton depends on `laravel`, which needs a patch for `postgres` (below). | The skeleton's `ceesafe.toml` repeats `laravel`'s `[patch]`. |
 | **Fixed in 0.95.108** ; a nested select is a `Box<Select>`, and `NestedSelect` is gone. **Compiler limit**, in 0.95.102: an instantiation is refused (N0266, "made of more than 1048576 types and members") for ordinary mutually recursive types, with no polymorphic recursion. `typeWeight` (`src/check/lazy_instances.cee`) counts a member each time it occurs, and doesn't keep a count that met a type inside itself (`weightCuts`), so types in a cycle are counted again along every path. The count also depends on which type is reached first, so an unrelated change, or an app that uses the package, can bring the error. Counting each distinct type once, or keeping one count for a whole cycle, would avoid it. | workaround | The query builder: a `Select` holds expressions and conditions, and both can hold a `Select`. Generic code over it, such as `ModelQuery<M>`, reached the limit. | A nested select is a `Box<dyn NestedSelect>` (`src/query.cee`), which ends the cycle; it costs a virtual call. |
 | A value of a type parameter `R` that a stored `fn(borrow mut Faker) -> R` returns counts as borrowing the argument, so the next call with the same `borrow mut` is N0241. The bound `R: Send` ends that, but the message doesn't say so. | papercut | A factory's definition and states, called in turn with one `Faker`. | `Factory<M, R: ModelRowValues + Send>`. |
 | Stored closures capture nothing (a capturing one is a `Box<dyn fn>`). | papercut | `.state(move \|user, _\| user.name(name))`. | A factory's states capture nothing; a value from outside goes in with `with(User.row()...)`. |
@@ -141,11 +142,11 @@ Checked against e13adbf, then 8b052fc.
 
 ## PostgresClient (CeeSafe/PostgresClient)
 
-Checked against 20306f9, then efb53c2.
+Checked against 20306f9, then efb53c2, then ab36ce9.
 
 | Gap | Kind | Laravel needs it for | Here |
 |---|---|---|---|
-| **Fixed in PostgresClient efb53c2** (git dependencies). It pins them at another commit than bcrypt does (N0326), so `laravel` keeps a `[patch]` for both, which its dependents take with `patches = true`. Its `ceesafe.toml` names `sha256` and `encoding` by paths beside its checkout (`../../CeeSafeLibs/...`), which a git dependency can't follow (N0322, ADR 0152). | workaround | Depending on it by git, as the brief asked. | `[patch]` entries take both from CeeSafeLibs at json's commit, in `laravel`'s and the skeleton's manifests. |
+| **Fixed in PostgresClient efb53c2** (git dependencies) **and ab36ce9** (PR #3: sha256 and encoding at CeeSafeLibs 4cb2fed, the commit bcrypt 0.2.0 uses), so `laravel` and its dependents have no `[patch]`. Before ab36ce9 it pinned them at another commit than bcrypt does (N0326), and `laravel` kept a `[patch]` for both. ceetls, its TLS dependency, has no CeeSafeLibs dependencies. Its `ceesafe.toml` names `sha256` and `encoding` by paths beside its checkout (`../../CeeSafeLibs/...`), which a git dependency can't follow (N0322, ADR 0152). | workaround | Depending on it by git, as the brief asked. | `[patch]` entries take both from CeeSafeLibs at json's commit, in `laravel`'s and the skeleton's manifests. |
 | **Fixed in PostgresClient efb53c2** (`connectReporting`); errors carry the server's message, and `migrate` creates a missing database (SQLSTATE 3D000), as Laravel for Rust does. A failed `PgConnection.connect` keeps only an error kind ("the server reported an error", "socket error"), not the server's message or SQLSTATE; `lastError()` needs a connection. | blocker | `migrate` creating a missing database: Laravel for Rust tells "database does not exist" (3D000) apart from other failures. Also every connection error message. | `migrate` doesn't create a missing database; the error says only the kind, the connection's name and the driver. |
 
 ## Libraries that don't exist yet
