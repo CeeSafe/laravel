@@ -83,6 +83,10 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | A raw `"""` literal can't be on one line: its opening `"""` must end its line (N0011). | papercut | Short JSON in tests, `"""{"email": "a@b.co"}"""`. | Three lines each, or an escaped string. |
 | A string literal can't meet an interface bound (N0267): with `fn with<V: IntoJson>(key, value: V)`, `.with("k", "lit")` is refused, so a literal has to become a `String` or a `JsonValue` first. | papercut | `json!`-style objects built by chaining (`Json.object().with("name", "Taylor")`). | Found while writing json 0.2.0; that package takes literals through `Json.literal`. |
 | Under `ceesafec test --interp` the web tests end with exit status 70 and no message. | papercut | Running a test without the C build. | Native builds only. |
+| `dyn Any.typeId` isn't declared `@effects()`, so `Downcast.to`, which calls it, counts as blocking, and an async fn can't call it (N0295). | workaround | The event dispatcher, which keeps an event as `Box<dyn Any + Send + Share>` and hands each listener its own type from async code. | `EventPayload` (`src/event.cee`) keeps the `TypeId` beside the box and reads the value through a pointer cast in an `unsafe` block, after comparing the ids. Declaring `typeId` `@effects()` in `Any` would remove it. |
+| A type can implement a generic interface for one type argument only: a second `impl EventListener<B> for T` is refused, as `T` already has the method (N0228). | papercut | A subscriber that listens for several events in one type. | One listener type for each event. |
+| Tasks are structured: a child task ends before the scope that started it, so a handler can't start work that goes on after its response (no `tokio::spawn`). | workaround | `dispatch_background`, `flexible`'s refresh after a stale read, and the `database` cache store's hourly prune in a background task. | Not ported, but the prune: it runs during the write that finds it due, which waits for it. |
+| Only `Async.spawn`, `race`, `all` and `shield` take an async closure, so a library function can't take an async callback (the stored async closures row above is the same gap). | workaround | `cache::remember(key, ttl, async \|\| query().await)` and a lock's `get(async \|\| ...)`, whose callbacks usually query the database. | `remember` and `get` take a callback that isn't async; a value that needs a query is read with `get`, then `put`. |
 
 ## httpserver (CeeSafe/httpserver)
 
@@ -114,6 +118,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | Gap | Kind | Laravel needs it for | Here |
 |---|---|---|---|
 | No literal for a JSON value (`json!`). An object of one key is four lines and two error checks. | workaround | Every `assert_json(json!({...}))` in Laravel's tests, and many handlers. | Built by hand with `JsonValue.object()` and `insert`. The generator could turn a JSON literal into this code. |
+| `ToJson` and `FromJson` have no impls for `StringView`, `Vector<T>` or optionals, and another package can't add them (N0267, and no blanket impls). | papercut | `cache::put("name", "Taylor", ttl)`, `cache::put("users", vec![...], ttl)` and `cache::get::<Option<User>>`, which go through serde. | A text goes in as a `String`, a list as a type with impls of its own, and a null as `JsonValue.Null`. |
 
 ## bcrypt (CeeSafe/CeeSafeLibs)
 

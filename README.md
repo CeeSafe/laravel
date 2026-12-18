@@ -7,7 +7,9 @@ Milestones 1 and 2: an application with web routes, API routes under `/api`, Lar
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
 migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
-sessions, CSRF protection, logging in, validation, redirects, route model binding and error pages. The plan for the rest is in the porting plan doc.
+sessions, CSRF protection, logging in, validation, redirects, route model binding and error pages. Phase 5 so far:
+events and listeners, the cache stores with their locks, and rate limiting. The plan for the rest is in the porting
+plan doc.
 
 ## What's here
 
@@ -143,6 +145,31 @@ sessions, CSRF protection, logging in, validation, redirects, route model bindin
     `migrate:refresh` run one in a transaction; `await Seeders.call(db, AdminsSeeder {})` runs another from it, once a run.
   - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
   - Files under `public/` for any GET no route matches.
+  - Events: an event is any struct, and a listener a struct with `impl EventListener<OrderPlaced>`, registered with
+    `.withEvents((events) => { events.listen<OrderPlaced, SendReceipt>(SendReceipt {}); })`. `await
+    ctx.state().dispatch(OrderPlaced { id: 7 })` runs its listeners in the order they were registered, each reading
+    the one event, and stops at the first that fails, whose error is the dispatch's (`e.httpError()` for a handler).
+    A listener dispatches others through `app`, a command with `Async.run(app.dispatch(...))`. `app.fakeEvents()`
+    records events instead while it lives, with `only<E>()`, `except<E>()`, `dispatched<E, T>(read)` and Laravel for
+    Rust's assertions and messages (`assertDispatched`, `assertDispatchedWhere`, `assertDispatchedTimes`,
+    `assertNotDispatched`, `assertNotDispatchedWhere`, `assertNothingDispatched`); fakes nest. `event:list
+    [--event=] [--json]` lists the listeners.
+  - The cache: the `cache` section of the configuration (`CACHE_STORE`, `CACHE_PREFIX`, else the app's name and
+    `_cache_`, and the `database` store's `DB_CACHE_CONNECTION`, `DB_CACHE_TABLE`, `DB_CACHE_LOCK_CONNECTION` and
+    `DB_CACHE_LOCK_TABLE`), with Laravel for Rust's stores: `memory` (the default), `database`, `discard`, `redis` and
+    `failover`. `ctx.state().cache()` is the default store's `Repository`, `cacheStore(name)` another's; values are
+    kept as JSON (`ToJson`, `FromJson`) with `get`, `has`, `many`, `pull`, `put`, `putMany`, `add`, `increment`,
+    `decrement`, `incrementOrAdd`, `forget`, `touch`, `remember`, `flush` and `prune`, and lifetimes are `Span`s
+    (`Span.minutes(10)`) on the application's clock, so `travelTo` moves them. Locks: `cache.lock(name, ttl)` with
+    `acquire`, `get(callback)`, `block(wait)` (a timeout answers `423`), `blockGet`, `release`, `forceRelease`,
+    `refresh`, `isLocked`, `isOwned` and `restoreLock(name, owner)`. The `database` store uses the skeleton's `cache`
+    and `cache_locks` tables, rounds expirations up to the connection's precision and prunes expired rows once an
+    hour between the servers sharing them. `.withCacheStore(name, store)` adds a store of the application's own (an
+    `impl CacheStore` needs `get`, `put`, `add`, `increment`, `forget` and `flush`; the rest have defaults).
+    `cache:clear [store]` and `cache:prune [store]`.
+  - Rate limiting: `ctx.state().rateLimiter()` with `attempt(key, Limit.perMinute(60))`, `check`, `hit` and `clear`,
+    Laravel for Rust's generic cell rate algorithm on the default cache store: attempts come back one at a time, and
+    a refused one says how long to wait (`TooManyAttempts.retryAfter()`, `httpError()` answers `429`).
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
@@ -156,8 +183,9 @@ sessions, CSRF protection, logging in, validation, redirects, route model bindin
   `src/routes/web.cee`, `src/routes/api.cee`, `src/console/inspire.cee`, `src/console/mod.cee` (the schedule),
   `src/models/user.cee`, `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, `src/config/database.cee`,
   the four migrations in `src/database/migrations/` (users, sessions, cache, jobs), the seeder in
-  `src/database/seeders/mod.cee`, and its tests, `tests/api.cee`, `tests/console.cee`, `tests/database.cee`,
-  `tests/models.cee`, `tests/seeders.cee` and `tests/welcome.cee`. Its default database is SQLite, in
+  `src/database/seeders/mod.cee`, the example event and its listener in `src/events/mod.cee` and
+  `src/listeners/mod.cee`, and its tests, `tests/api.cee`, `tests/console.cee`, `tests/database.cee`,
+  `tests/events.cee`, `tests/models.cee`, `tests/seeders.cee` and `tests/welcome.cee`. Its default database is SQLite, in
   `database/database.sqlite`, which `migrate` creates. Its
   frontend (`resources/`, `public/`, `package.json`, `vite.config.ts`) is laravel/rust's, MIT licensed
   (`LICENSE.laravel-rust.md`), with the `cargo` scripts changed to `ceesafec`.
@@ -237,13 +265,24 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `errorPage()` component, as what no route matches has no session. There are no routes outside the `web` and `api`
   groups (`routing.routes`).
 - The health route always reports the application up.
+- Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits, background dispatch
+  (`dispatch_background`) or broadcasting, and listeners aren't discovered: each is registered with `withEvents`, and
+  a type listens for one event. `event:list` has no `-v` columns. A listener writes to the standard error where Laravel
+  for Rust's would log, as logging isn't ported.
+- The cache has no `redis` store (there is no Redis client) and no `failover` store: both are configured, and fail
+  each operation saying so. There is no `flexible` (stale-while-revalidate), `memo` or `remember_forever`, and
+  `remember` and a lock's `get` take a callback that isn't async (CEESAFE_GAPS.md). The `database` store prunes during
+  a write, not in a background task, and doesn't join a transaction on its connection. Values that are text go in as
+  a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
+- Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
+  per-IP keys: a handler calls the limiter with a key of its own.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key
   props, no `<head>` beyond the title, no server-side rendering. The version check runs in `render`, not as
   middleware, and the manifest is read on each request.
 - The root view's template step has no `{% %}` statements or filters.
 - The scheduler runs its tasks one after another in the program's process, and has no scheduled jobs, `exec` or
-  `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (which need cache locks: a task that asks for
-  them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
+  `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (the scheduler doesn't take cache locks yet: a task
+  that asks for them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
   offset or the system's (`timezone(...)`); there is no time zone database.
 - Models have no relations, hooks, events, casts or `FromJson`; a create that lacks a required column is an error when
   it runs, not when it compiles; their columns are named by text (`col("votes")`), not by typed constants; and
