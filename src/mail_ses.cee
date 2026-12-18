@@ -1,0 +1,408 @@
+// The `ses` mailer: Amazon SES v2's `SendEmail` with the email as raw MIME, so attachments, inline images and custom
+// headers all arrive. Laravel for Rust's `mail::ses`, and the MIME its `Email::to_mime` writes.
+import encoding.Base64;
+import aws.SesClient;
+import aws.SesEmail;
+import aws.AwsError;
+import aws.httpDate;
+
+/// Sends `email` through SES: Laravel for Rust's `SesTransport::send`. It needs an HTML or text body, and the keys in
+/// `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. A 4xx answer other than 408, 409 and 429 is a refusal that sending
+/// again can't change.
+async fn sendWithSes(
+    settings: borrow SesMailerConfig,
+    email: borrow Email,
+    now: UnixTime,
+) -> Result<SentMessage, MailError> {
+    if (email.html().isNull() && email.text().isNull()) {
+        return Err(MailError.create("SES needs an `html` or `text` body"));
+    }
+    let mime = mimeOf(email, now)?;
+    var message = SesEmail.raw(mime.view()).mapErr(mailMemory)?;
+    let to = email.to();
+    for (i in 0..to.length) {
+        message.addTo(to[i].email()).mapErr(mailMemory)?;
+    }
+    let cc = email.cc();
+    for (i in 0..cc.length) {
+        message.addCc(cc[i].email()).mapErr(mailMemory)?;
+    }
+    let bcc = email.bcc();
+    for (i in 0..bcc.length) {
+        message.addBcc(bcc[i].email()).mapErr(mailMemory)?;
+    }
+    let tags = email.tags();
+    for (i in 0..tags.length) {
+        message.addTag(tags[i].key(), tags[i].text()).mapErr(mailMemory)?;
+    }
+    message.configurationSetName = ownedText(labelOf(borrow settings.configurationSet)).mapErr(mailMemory)?;
+
+    let region = labelOf(borrow settings.region);
+    let endpoint = labelOf(borrow settings.endpoint);
+    let credentials = match (borrow settings.credentials) {
+        Some(c) => c,
+        null => { return Err(MailError.owned(noAwsCredentials("the SES mailer"))); },
+    };
+    let config = match (awsConfigFor("sesv2", region, endpoint, credentials)) {
+        Ok(c) => c,
+        Err(e) => { return Err(sesFailure(borrow e)); },
+    };
+    let client = match (await SesClient.connect(borrow config)) {
+        Ok(c) => c,
+        Err(e) => { return Err(sesFailure(borrow e)); },
+    };
+    return match (await client.sendEmail(borrow message)) {
+        Ok(sent) => if (sent.messageId.length > 0) SentMessage.of(sent.messageId.view()).mapErr(mailMemory)
+            else Ok(SentMessage.none()),
+        Err(e) => Err(sesFailure(borrow e)),
+    };
+}
+
+/// `SES didn't send the email: ...`, a refusal when sending again can't help.
+fn sesFailure(error: borrow AwsError) -> MailError {
+    let described = awsText(error);
+    let d = described.view();
+    let text = String.format($"SES didn't send the email: {d}");
+    if (error.isPermanent()) {
+        return MailError.ownedRefusal(text, 500);
+    }
+    return MailError.owned(text);
+}
+
+// ---- MIME
+
+/// `email` as an RFC 5322 message with MIME parts: Laravel for Rust's `Email::to_mime`. The body is the text and the
+/// HTML as `multipart/alternative`, the HTML with its inline images as `multipart/related`, and the attachments
+/// after it in `multipart/mixed`. An attachment by URL can't go in: SES takes the contents, which this port doesn't
+/// download.
+fn mimeOf(email: borrow Email, now: UnixTime) -> Result<Vector<u8>, MailError> {
+    var out = String.create();
+    writeMime(mut out, email, now)?;
+    var bytes = Vector<u8>.create();
+    bytes.extend(out.view().bytes()).mapErr(mailMemory)?;
+    return Ok(bytes);
+}
+
+fn writeMime(out: borrow mut String, email: borrow Email, now: UnixTime) -> Result<void, MailError> {
+    let from = email.from().email();
+    let domain = match (from.lastIndexOf("@")) {
+        Some(at) => from[at + 1..],
+        null => "localhost",
+    };
+    let id = email.id();
+    mimeLine(out, String.format($"Message-ID: <{id}@{domain}>"))?;
+    let date = mimeDate(now.seconds).mapErr(mailMemory)?;
+    let d = date.view();
+    mimeLine(out, String.format($"Date: {d}"))?;
+    writeAddressHeader(out, "From", [email.from().clone().mapErr(mailMemory)?][..])?;
+    if (email.to().length > 0) {
+        writeAddressHeader(out, "To", email.to())?;
+    }
+    if (email.cc().length > 0) {
+        writeAddressHeader(out, "Cc", email.cc())?;
+    }
+    if (email.replyTo().length > 0) {
+        writeAddressHeader(out, "Reply-To", email.replyTo())?;
+    }
+    out.append("Subject: ").mapErr(mailMemory)?;
+    encodedWord(out, email.subject()).mapErr(mailMemory)?;
+    out.append("\r\n").mapErr(mailMemory)?;
+    let headers = email.headers();
+    for (i in 0..headers.length) {
+        out.append(headers[i].key()).mapErr(mailMemory)?;
+        out.append(": ").mapErr(mailMemory)?;
+        encodedWord(out, headers[i].text()).mapErr(mailMemory)?;
+        out.append("\r\n").mapErr(mailMemory)?;
+    }
+    out.append("MIME-Version: 1.0\r\n").mapErr(mailMemory)?;
+
+    let attachments = email.attachments();
+    var attached: usize = 0;
+    var inline: usize = 0;
+    for (i in 0..attachments.length) {
+        match (attachments[i].url()) {
+            Some(_) => {
+                let name = attachments[i].name();
+                return Err(MailError.owned(String.format(
+                    $"SES needs the contents of the attachment `{name}`, which is a URL this port doesn't download",
+                )));
+            }
+            null => {}
+        }
+        if (isInlinePart(borrow attachments[i], email)) {
+            inline += 1;
+        } else {
+            attached += 1;
+        }
+    }
+    if (attached == 0) {
+        return writeBody(out, email, inline, id);
+    }
+    let boundary = String.format($"laravel-mixed-{id}").mapErr(mailMemory)?;
+    let b = boundary.view();
+    mimeLine(out, String.format($"Content-Type: multipart/mixed; boundary=\"{b}\""))?;
+    out.append("\r\n").mapErr(mailMemory)?;
+    mimeLine(out, String.format($"--{b}"))?;
+    writeBody(out, email, inline, id)?;
+    for (i in 0..attachments.length) {
+        if (isInlinePart(borrow attachments[i], email)) {
+            continue;
+        }
+        mimeLine(out, String.format($"--{b}"))?;
+        writeMimeAttachment(out, borrow attachments[i], false)?;
+    }
+    mimeLine(out, String.format($"--{b}--"))?;
+    return Ok();
+}
+
+/// Whether `attachment` is an image the HTML shows inline.
+fn isInlinePart(attachment: borrow Attachment, email: borrow Email) -> bool =>
+    email.html().isSome() && attachment.contentId().isSome();
+
+/// The headers of the body's part and the part: the text, the HTML (with its `inline` images), or both.
+fn writeBody(out: borrow mut String, email: borrow Email, inline: usize, id: StringView) -> Result<void, MailError> {
+    match (email.text(), email.html()) {
+        (Some(text), Some(html)) => {
+            let boundary = String.format($"laravel-alternative-{id}").mapErr(mailMemory)?;
+            let b = boundary.view();
+            mimeLine(out, String.format($"Content-Type: multipart/alternative; boundary=\"{b}\""))?;
+            out.append("\r\n").mapErr(mailMemory)?;
+            mimeLine(out, String.format($"--{b}"))?;
+            writeTextPart(out, "text/plain", text)?;
+            mimeLine(out, String.format($"--{b}"))?;
+            writeHtml(out, email, html, inline, id)?;
+            mimeLine(out, String.format($"--{b}--"))?;
+            return Ok();
+        }
+        (Some(text), null) => { return writeTextPart(out, "text/plain", text); }
+        (null, Some(html)) => { return writeHtml(out, email, html, inline, id); }
+        (null, null) => { return writeTextPart(out, "text/plain", ""); }
+    }
+}
+
+/// The HTML part, in `multipart/related` with the email's inline images when it has any.
+fn writeHtml(
+    out: borrow mut String,
+    email: borrow Email,
+    html: StringView,
+    inline: usize,
+    id: StringView,
+) -> Result<void, MailError> {
+    if (inline == 0) {
+        return writeTextPart(out, "text/html", html);
+    }
+    let boundary = String.format($"laravel-related-{id}").mapErr(mailMemory)?;
+    let b = boundary.view();
+    mimeLine(out, String.format($"Content-Type: multipart/related; boundary=\"{b}\""))?;
+    out.append("\r\n").mapErr(mailMemory)?;
+    mimeLine(out, String.format($"--{b}"))?;
+    writeTextPart(out, "text/html", html)?;
+    let attachments = email.attachments();
+    for (i in 0..attachments.length) {
+        if (!isInlinePart(borrow attachments[i], email)) {
+            continue;
+        }
+        mimeLine(out, String.format($"--{b}"))?;
+        writeMimeAttachment(out, borrow attachments[i], true)?;
+    }
+    mimeLine(out, String.format($"--{b}--"))?;
+    return Ok();
+}
+
+/// A text part, in UTF-8: as it is when it is short ASCII lines, else in base64.
+fn writeTextPart(out: borrow mut String, mediaType: StringView, text: StringView) -> Result<void, MailError> {
+    mimeLine(out, String.format($"Content-Type: {mediaType}; charset=\"utf-8\""))?;
+    if (isPlainSevenBit(text)) {
+        out.append("Content-Transfer-Encoding: 7bit\r\n\r\n").mapErr(mailMemory)?;
+        var start: usize = 0;
+        let bytes = text.bytes();
+        for (i in 0..bytes.length) {
+            if (bytes[i] == '\n') {
+                var end = i;
+                if (end > start && bytes[end - 1] == '\r') {
+                    end -= 1;
+                }
+                out.append(text[start..end]).mapErr(mailMemory)?;
+                out.append("\r\n").mapErr(mailMemory)?;
+                start = i + 1;
+            }
+        }
+        out.append(text[start..text.length]).mapErr(mailMemory)?;
+        out.append("\r\n").mapErr(mailMemory)?;
+        return Ok();
+    }
+    out.append("Content-Transfer-Encoding: base64\r\n\r\n").mapErr(mailMemory)?;
+    return writeBase64(out, text.bytes());
+}
+
+/// Whether `text` can go as it is: ASCII without a lone carriage return or a NUL, in lines of at most 998 bytes.
+fn isPlainSevenBit(text: StringView) -> bool {
+    let bytes = text.bytes();
+    var line: usize = 0;
+    for (i in 0..bytes.length) {
+        let b = bytes[i];
+        if (b >= 0x80 || b == 0) {
+            return false;
+        }
+        if (b == '\r' && (i + 1 >= bytes.length || bytes[i + 1] != '\n')) {
+            return false;
+        }
+        if (b == '\n') {
+            line = 0;
+        } else {
+            line += 1;
+            if (line > 998) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// An attachment's part: an inline image with its content ID, or a file to download.
+fn writeMimeAttachment(out: borrow mut String, attachment: borrow Attachment, inline: bool) -> Result<void, MailError> {
+    let contents = attachment.contents() ?? {
+        let name = attachment.name();
+        return Err(MailError.owned(String.format($"the attachment `{name}` wasn't read before sending")));
+    };
+    let mediaType = attachment.contentType();
+    mimeLine(out, String.format($"Content-Type: {mediaType}"))?;
+    out.append("Content-Transfer-Encoding: base64\r\n").mapErr(mailMemory)?;
+    out.append(if (inline) "Content-Disposition: inline" else "Content-Disposition: attachment").mapErr(mailMemory)?;
+    out.append("; ").mapErr(mailMemory)?;
+    writeFileName(out, attachment.name()).mapErr(mailMemory)?;
+    out.append("\r\n").mapErr(mailMemory)?;
+    match (attachment.contentId()) {
+        Some(cid) => {
+            if (inline) {
+                mimeLine(out, String.format($"Content-ID: <{cid}>"))?;
+            }
+        }
+        null => {}
+    }
+    out.append("\r\n").mapErr(mailMemory)?;
+    return writeBase64(out, contents);
+}
+
+/// `filename="name"`, or RFC 2231's `filename*=utf-8''name` for a name that isn't printable ASCII.
+fn writeFileName(out: borrow mut String, name: StringView) -> Result<void, AllocError> {
+    var plain = true;
+    for (b in name.bytes()) {
+        if (b < 0x20 || b >= 0x7F || b == '"' || b == '\\') {
+            plain = false;
+        }
+    }
+    if (plain) {
+        out.append("filename=\"")?;
+        out.append(name)?;
+        out.append("\"")?;
+        return Ok();
+    }
+    out.append("filename*=utf-8''")?;
+    for (b in name.bytes()) {
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' ||
+            b == '.' || b == '_' || b == '~';
+        if (keep) {
+            pushAscii(out, b)?;
+        } else {
+            let escaped = String.format($"%{b:02X}")?;
+            out.append(escaped.view())?;
+        }
+    }
+    return Ok();
+}
+
+/// `bytes` in base64, in lines of 76 characters.
+fn writeBase64(out: borrow mut String, bytes: Slice<u8>) -> Result<void, MailError> {
+    var encoded = Vector<u8>.create();
+    Base64.encode(bytes, mut encoded).mapErr(mailMemory)?;
+    let text = StringView.fromUtf8(encoded.view()) ?? "";
+    var start: usize = 0;
+    while (start < text.length) {
+        let end = if (text.length - start > 76) start + 76 else text.length;
+        out.append(text[start..end]).mapErr(mailMemory)?;
+        out.append("\r\n").mapErr(mailMemory)?;
+        start = end;
+    }
+    return Ok();
+}
+
+/// A header of addresses, folded after each comma. A name that isn't ASCII is an RFC 2047 encoded word, and an
+/// international domain is in its ASCII form.
+fn writeAddressHeader(out: borrow mut String, name: StringView, addresses: Slice<Address>) -> Result<void, MailError> {
+    out.append(name).mapErr(mailMemory)?;
+    out.append(": ").mapErr(mailMemory)?;
+    for (i in 0..addresses.length) {
+        if (i > 0) {
+            out.append(",\r\n ").mapErr(mailMemory)?;
+        }
+        let ascii = addresses[i].clone().mapErr(mailMemory)?.toAscii().mapErr(mailMemory)?;
+        let display = ascii.name() ?? "";
+        if (display.length > 0 && !isAscii(display)) {
+            encodedWord(out, display).mapErr(mailMemory)?;
+            out.append(" <").mapErr(mailMemory)?;
+            out.append(ascii.email()).mapErr(mailMemory)?;
+            out.append(">").mapErr(mailMemory)?;
+        } else {
+            ascii.writeTo(out).mapErr(mailMemory)?;
+        }
+    }
+    out.append("\r\n").mapErr(mailMemory)?;
+    return Ok();
+}
+
+fn isAscii(text: StringView) -> bool {
+    for (b in text.bytes()) {
+        if (b >= 0x80) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// `text` as it is when it is ASCII, else as RFC 2047 encoded words, `=?utf-8?B?...?=`, each of whole characters.
+fn encodedWord(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    if (isAscii(text)) {
+        out.append(text)?;
+        return Ok();
+    }
+    // 45 bytes encode to 60 characters, which keeps each word within a header line's 78.
+    var start: usize = 0;
+    var first = true;
+    while (start < text.length) {
+        var end = if (text.length - start > 45) start + 45 else text.length;
+        while (end > start && end < text.length && (text.bytes()[end] & 0xC0) == 0x80) {
+            end -= 1;
+        }
+        if (!first) {
+            out.append("\r\n ")?;
+        }
+        first = false;
+        var encoded = Vector<u8>.create();
+        Base64.encode(text[start..end].bytes(), mut encoded)?;
+        out.append("=?utf-8?B?")?;
+        out.append(StringView.fromUtf8(encoded.view()) ?? "")?;
+        out.append("?=")?;
+        start = end;
+    }
+    return Ok();
+}
+
+/// Appends a header line, ended by CRLF.
+fn mimeLine(out: borrow mut String, line: Result<String, AllocError>) -> Result<void, MailError> {
+    let text = line.mapErr(mailMemory)?;
+    out.append(text.view()).mapErr(mailMemory)?;
+    out.append("\r\n").mapErr(mailMemory)?;
+    return Ok();
+}
+
+/// RFC 5322's date: `Fri, 18 Dec 2026 10:00:00 +0000`.
+fn mimeDate(seconds: i64) -> Result<String, AllocError> {
+    let http = httpDate(seconds)?;
+    let text = http.view();
+    if (text.endsWith(" GMT")) {
+        let head = text[0..text.length - 4];
+        return String.format($"{head} +0000");
+    }
+    return String.from(text);
+}

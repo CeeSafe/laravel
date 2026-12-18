@@ -1,0 +1,192 @@
+// The `ses` mailer against the fake AWS of fake_aws.cee: the email goes as raw MIME through SES v2's `SendEmail`,
+// a rejection is a refusal, a failover mailer moves on to its next mailer, and queued email is sent by the worker.
+// Laravel for Rust's tests/mail.rs. The keys are made up and nothing leaves 127.0.0.1.
+import encoding.Base64;
+import json;
+
+fn sesAnswerOk(id: StringView) -> FakeAwsAnswer {
+    var body = String.from("{\"MessageId\":\"")!;
+    body.append(id)!;
+    body.append("\"}")!;
+    return FakeAwsAnswer.of(200, body.view()).with("Content-Type", "application/json").with("x-amzn-RequestId", "ses-1");
+}
+
+fn sesRejection() -> FakeAwsAnswer =>
+    FakeAwsAnswer.of(400, "{\"message\":\"Email address is not verified.\"}")
+        .with("Content-Type", "application/json")
+        .with("x-amzn-RequestId", "ses-2")
+        .with("x-amzn-ErrorType", "MessageRejected:http://internal.amazon.com/coral/com.amazon.coral.service/");
+
+/// Adds the `ses-backup` mailer, the `ses` mailer's endpoint and keys with the configuration set `backup`, and makes
+/// the default a failover over the two.
+fn sesFailover(config: borrow mut Config) {
+    var backup = match (config.mail.mailer("ses")) {
+        Some(m) => match (borrow m.kind) {
+            MailerKind.Ses(s) => s.copy().ok() ?? { return; },
+            _ => { return; },
+        },
+        null => { return; },
+    };
+    backup.configurationSet = String.from("backup").ok();
+    let _ = config.mail.addMailer("ses-backup", MailerKind.Ses(backup));
+    let names = ["ses", "ses-backup"];
+    let failover = MailerKind.failover(names[..]).ok() ?? { return; };
+    let _ = config.mail.addMailer("resilient", failover);
+    config.mail.default = String.from("resilient").ok() ?? { return; };
+}
+
+fn sesQueued(config: borrow mut Config) {
+    config.mail.queueConnection = String.from("sync").ok();
+}
+
+/// An application named Acme, sending from orders@acme.test with the `ses` mailer on `server`, then `adjust`.
+fn sesApp(server: borrow FakeAws, adjust: borrow @effects(alloc) fn(borrow mut Config)) -> Result<Application, TestFailure> {
+    let endpoint = server.url();
+    var env = Env.create();
+    let set = env.set("APP_NAME", "Acme").isOk() && env.set("MAIL_FROM_ADDRESS", "orders@acme.test").isOk() &&
+        env.set("APP_KEY", SEVENS).isOk() && env.set("MAIL_MAILER", "ses").isOk() &&
+        env.set("AWS_ENDPOINT_URL_SESV2", endpoint.view()).isOk() &&
+        env.set("AWS_DEFAULT_REGION", FAKE_AWS_REGION).isOk() && env.set("AWS_ACCESS_KEY_ID", FAKE_AWS_KEY).isOk() &&
+        env.set("AWS_SECRET_ACCESS_KEY", FAKE_AWS_SECRET).isOk() &&
+        env.set("SES_CONFIGURATION_SET", "transactional").isOk();
+    Check.isTrue(set, "the environment")?;
+    return Application.configure()
+        .withEnv(env)
+        .withBasePath("tests/fixtures/mail")
+        .withConfig(adjust)
+        .create()
+        .mapErr((e) => mailFailure("the application could not be created"));
+}
+
+fn sesBodyOf(seen: borrow FakeAwsSeen) -> Result<JsonValue, TestFailure> =>
+    Json.parse(seen.body.view()).mapErr((e) => mailFailure("the request's body isn't JSON"));
+
+fn sesTextAt(value: borrow JsonValue, pointer: StringView) -> String => match (value.pointer(pointer)) {
+    Some(v) => String.from(v.asStr() ?? "<not text>")!,
+    null => String.from("<missing>")!,
+};
+
+/// The raw message a `SendEmail` request carried.
+fn sesMimeOf(seen: borrow FakeAwsSeen) -> Result<String, TestFailure> {
+    let body = sesBodyOf(seen)?;
+    let data = sesTextAt(borrow body, "/Content/Raw/Data");
+    var decoded = Vector<u8>.create();
+    match (Base64.decode(data.view().bytes(), mut decoded)) {
+        Ok() => {}
+        Err(_) => { return Err(mailFailure("the raw message isn't base64")); }
+    }
+    return String.from(StringView.fromUtf8(decoded.view()) ?? "").mapErr(mailMemoryFailure);
+}
+
+fn sesChecksTheRequest(seen: borrow FakeAwsSeen) -> Result<void, TestFailure> {
+    Check.equalText("POST", seen.method.view())?;
+    Check.equalText("/v2/email/outbound-emails", seen.path.view())?;
+    return Check.equalText("", seen.signature.view());
+}
+
+/// An email with a text and an HTML body, a carbon copy and an attachment.
+fn sesMessage() -> Result<Message, TestFailure> {
+    let data = Attachment.fromBytes([0u8, 159, 146, 150][..], "data.bin").mapErr(mailMemoryFailure)?;
+    return Ok(Message.create()
+        .subject("Your order has shipped")
+        .cc("grace@example.com")
+        .text("Order #7 has shipped.")
+        .html("<p>Order #7 is on its way.</p>")
+        .attach(data));
+}
+
+@test
+fn sesSendsTheEmailAsRawMime() -> Result<void, TestFailure> {
+    var answers = Vector<FakeAwsAnswer>.create();
+    answers.push(sesAnswerOk("ses-message-1"))!;
+    let server = FakeAws.start(answers, "ses", false);
+    let outcome = sesSendOn(borrow server, sesMessage()?);
+    let seen = server.finish();
+    Check.equalText("ses-message-1", sentIdOf(borrow outcome)?.view())?;
+    Check.equalU64(1, seen.length as u64)?;
+    sesChecksTheRequest(seen[0])?;
+    let body = sesBodyOf(seen[0])?;
+    Check.equalText("taylor@laravel.com", sesTextAt(borrow body, "/Destination/ToAddresses/0").view())?;
+    Check.equalText("grace@example.com", sesTextAt(borrow body, "/Destination/CcAddresses/0").view())?;
+    Check.equalText("transactional", sesTextAt(borrow body, "/ConfigurationSetName").view())?;
+    let mime = sesMimeOf(seen[0])?;
+    let m = mime.view();
+    Check.isTrue(m.contains("From: Acme <orders@acme.test>\r\n"), m)?;
+    Check.isTrue(m.contains("To: taylor@laravel.com\r\n"), m)?;
+    Check.isTrue(m.contains("Cc: grace@example.com\r\n"), m)?;
+    Check.isTrue(m.contains("Subject: Your order has shipped\r\n"), m)?;
+    Check.isTrue(m.contains("MIME-Version: 1.0\r\n"), m)?;
+    Check.isTrue(m.contains("Content-Type: multipart/mixed; boundary="), m)?;
+    Check.isTrue(m.contains("Content-Type: multipart/alternative; boundary="), m)?;
+    Check.isTrue(m.contains("Order #7 has shipped."), m)?;
+    Check.isTrue(m.contains("<p>Order #7 is on its way.</p>"), m)?;
+    Check.isTrue(m.contains("filename=\"data.bin\""), m)?;
+    let encoded = base64([0u8, 159, 146, 150][..]).mapErr(mailMemoryFailure)?;
+    return Check.isTrue(m.contains(encoded.view()), m);
+}
+
+fn sesSendOn(server: borrow FakeAws, message: Message) -> Result<SentMessage, MailError> {
+    let app = sesApp(server, noChange).mapErr((e) => MailError.create("the application could not be created"))?;
+    return Async.run(sendTo("taylor@laravel.com", message, app.app.state()));
+}
+
+@test
+fn sesRejectionsAreRefusalsWithTheServicesMessage() -> Result<void, TestFailure> {
+    var answers = Vector<FakeAwsAnswer>.create();
+    answers.push(sesRejection())!;
+    let server = FakeAws.start(answers, "ses", false);
+    let outcome = sesSendOn(borrow server, Message.create().text("Hi"));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    match (outcome) {
+        Ok(_) => { return Check.fail("a rejected email was sent"); }
+        Err(e) => {
+            Check.isTrue(e.message().startsWith("SES didn't send the email: "), e.message())?;
+            Check.isTrue(e.message().contains("Email address is not verified."), e.message())?;
+            return Check.isTrue(e.isRefused(), "a rejection is a refusal");
+        }
+    }
+}
+
+@test
+fn sesNeedsATextOrHtmlBody() -> Result<void, TestFailure> {
+    let server = FakeAws.start(Vector<FakeAwsAnswer>.create(), "ses", false);
+    let outcome = sesSendOn(borrow server, Message.create().subject("Empty"));
+    let seen = server.finish();
+    Check.equalU64(0, seen.length as u64)?;
+    return failsContaining(outcome, "SES needs an `html` or `text` body");
+}
+
+@test
+fn failoverMailersMoveOnFromARejectingSesMailer() -> Result<void, TestFailure> {
+    var answers = Vector<FakeAwsAnswer>.create();
+    answers.push(sesRejection())!;
+    answers.push(sesAnswerOk("ses-backup-1"))!;
+    let server = FakeAws.start(answers, "ses", false);
+    let app = sesApp(borrow server, sesFailover)?;
+    let outcome = Async.run(sendTo("taylor@laravel.com", Message.create().text("Hi"), app.app.state()));
+    let seen = server.finish();
+    Check.equalText("ses-backup-1", sentIdOf(borrow outcome)?.view())?;
+    Check.equalU64(2, seen.length as u64)?;
+    sesChecksTheRequest(seen[1])?;
+    let first = sesBodyOf(seen[0])?;
+    Check.equalText("transactional", sesTextAt(borrow first, "/ConfigurationSetName").view())?;
+    let second = sesBodyOf(seen[1])?;
+    Check.equalText("backup", sesTextAt(borrow second, "/ConfigurationSetName").view())?;
+    return Check.equalText(sesMimeOf(seen[0])?.view(), sesMimeOf(seen[1])?.view());
+}
+
+@test
+fn queuedEmailIsSentThroughSesByTheWorker() -> Result<void, TestFailure> {
+    var answers = Vector<FakeAwsAnswer>.create();
+    answers.push(sesAnswerOk("ses-queued-1"))!;
+    let server = FakeAws.start(answers, "ses", false);
+    let app = sesApp(borrow server, sesQueued)?;
+    let queued = Async.run(Mail.to("taylor@laravel.com").queue(sesMessage()?).send(app.app.state()));
+    let seen = server.finish();
+    queued.mapErr(mailErrorFailure)?;
+    Check.equalU64(1, seen.length as u64)?;
+    sesChecksTheRequest(seen[0])?;
+    let mime = sesMimeOf(seen[0])?;
+    return Check.isTrue(mime.view().contains("Subject: Your order has shipped\r\n"), mime.view());
+}
