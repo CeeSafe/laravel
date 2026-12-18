@@ -1,0 +1,1051 @@
+// Sending mail: mailers and their transports, sending now, queueing for a worker, and the mail fake. Laravel for Rust's
+// `MailManager`, `PendingMail`, the `Deliver` job and `mail::fake()`.
+import json;
+
+// ---- Transports
+
+/// A mailer's name, driver and settings, as its transport sees them: Laravel for Rust's `MailerDefinition`.
+public struct MailerDefinition {
+    mailerName: String;
+    driverName: String;
+    driverSettings: JsonValue;
+
+    /// The mailer's name, such as `postmark`.
+    public fn name(borrow this) -> StringView => this.mailerName.view();
+
+    /// The driver's name, such as `postmark`.
+    public fn driver(borrow this) -> StringView => this.driverName.view();
+
+    /// A custom mailer's settings, which `MailerKind.customWith` gave; `null` for any other mailer.
+    public fn settings(borrow this) -> borrow(this) JsonValue => borrow this.driverSettings;
+}
+
+/// How a mailer of a custom driver sends an email: Laravel for Rust's `Transport`. The application registers one
+/// with `ApplicationBuilder.withMailDriver("postmark", PostmarkTransport {})`, and every mailer of that driver sends
+/// through it, with its own definition.
+public interface MailTransport {
+    /// Sends `email` as `mailer`. A refusal for good, `MailError.refused`, fails a queued delivery at once; any other
+    /// error retries it.
+    async fn send(
+        borrow this,
+        email: borrow Email,
+        mailer: borrow MailerDefinition,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError>;
+}
+
+/// A registered custom driver.
+struct MailDriver {
+    name: String;
+    transport: Box<dyn MailTransport + Send + Share>;
+}
+
+/// How a built mailer sends.
+enum MailerRoute {
+    Resend(ResendMailerConfig),
+    /// Refused: this port has no AWS client.
+    Ses,
+    Log,
+    /// The mailers to try in turn, by their place: those a failover mailer names, with any failover among them
+    /// replaced by its own.
+    Failover(Vector<usize>),
+    /// Through the driver at this place.
+    Custom(usize),
+    /// A custom mailer whose driver isn't registered, which keeps the application from starting.
+    Missing,
+}
+
+struct BuiltMailer {
+    definition: MailerDefinition;
+    route: MailerRoute;
+}
+
+// ---- The manager
+
+/// An email that the newest fake recorded.
+struct MailRecord {
+    mailable: EventPayload;
+    mailableName: String;
+    mailerName: String;
+    email: Email;
+    /// Where a queued email went; null for one sent.
+    placement: QueuedPlace?;
+}
+
+struct QueuedPlace {
+    connection: String;
+    queue: String;
+    delay: Span;
+}
+
+struct MailRecording {
+    id: u64;
+    records: Mutex<Vector<MailRecord>>;
+}
+
+/// The application's mailers and mail fakes, which every request, command and worker shares. Laravel for Rust's
+/// `MailManager`.
+struct MailManager {
+    defaultName: String;
+    from: Address;
+    mailers: Vector<BuiltMailer>;
+    drivers: Vector<MailDriver>;
+    /// The active fakes, the newest last: it records.
+    fakes: Mutex<Vector<Arc<MailRecording>>>;
+    nextFake: AtomicU64;
+    /// What keeps the application from starting: an undefined default mailer, a driver that isn't registered, a
+    /// failover that is empty, undefined or circular, or an undefined mail queue connection.
+    problem: String?;
+
+    fn create(config: borrow Config, drivers: Vector<MailDriver>) -> Result<MailManager, AllocError> {
+        let mail = borrow config.mail;
+        var names = Vector<String>.create();
+        for (i in 0..drivers.length) {
+            names.push(drivers[i].name.clone()?)?;
+        }
+        let problem = mail.problem(names.view(), borrow config.queue)?;
+        var mailers = Vector<BuiltMailer>.create();
+        for (i in 0..mail.mailers.length) {
+            let entry = borrow mail.mailers[i];
+            let settings = match (borrow entry.kind) {
+                MailerKind.Custom(c) => c.settings.clone()?,
+                _ => JsonValue.Null,
+            };
+            let route = match (borrow entry.kind) {
+                MailerKind.Resend(r) => MailerRoute.Resend(r.copy()?),
+                MailerKind.Ses(_) => MailerRoute.Ses,
+                MailerKind.Log => MailerRoute.Log,
+                MailerKind.Failover(_) => MailerRoute.Failover(failoverMembers(mail, i)?),
+                MailerKind.Custom(c) => match (driverIndex(drivers.view(), c.driver.view())) {
+                    Some(d) => MailerRoute.Custom(d),
+                    null => MailerRoute.Missing,
+                },
+            };
+            mailers.push(BuiltMailer {
+                definition: MailerDefinition {
+                    mailerName: entry.name.clone()?,
+                    driverName: lowered(entry.kind.driver())?,
+                    driverSettings: settings,
+                },
+                route: route,
+            })?;
+        }
+        return Ok(MailManager {
+            defaultName: mail.default.clone()?,
+            from: Address.named(mail.fromAddress.view(), mail.fromName.view())?,
+            mailers: mailers,
+            drivers: drivers,
+            fakes: Mutex<Vector<Arc<MailRecording>>>.create(Vector<Arc<MailRecording>>.create())?,
+            nextFake: AtomicU64.create(1),
+            problem: problem,
+        });
+    }
+
+    /// The place of the mailer `name`.
+    fn mailerIndex(borrow this, name: StringView) -> Result<usize, MailError> {
+        for (i in 0..this.mailers.length) {
+            if (this.mailers[i].definition.name() == name) {
+                return Ok(i);
+            }
+        }
+        return Err(MailError.owned(String.format($"mailer `{name}` isn't defined")));
+    }
+
+    /// The newest fake, if a test fakes mail.
+    fn activeFake(borrow this) -> Arc<MailRecording>? {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        if (active.length == 0) {
+            return null;
+        }
+        return Some(active[active.length - 1].clone());
+    }
+
+    fn startFake(borrow this) -> Result<Arc<MailRecording>, AllocError> {
+        let recording = Arc<MailRecording>.create(MailRecording {
+            id: this.nextFake.fetchAdd(1),
+            records: Mutex<Vector<MailRecord>>.create(Vector<MailRecord>.create())?,
+        })?;
+        var fakes = locked(borrow this.fakes);
+        fakes.data().push(recording.clone())?;
+        return Ok(recording);
+    }
+
+    fn endFake(borrow this, id: u64) {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        var i: usize = 0;
+        while (i < active.length) {
+            if (active[i].get().id == id) {
+                let _ = active.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// Sends `email` through the mailer at `index` after reading its file attachments into memory: Laravel for Rust's
+    /// `Mailer::deliver`.
+    async fn deliver(
+        borrow this,
+        index: usize,
+        email: Email,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError> {
+        var loaded = email;
+        let base = app.basePath();
+        await Async.blocking(() => loaded.loadAttachments(base))?;
+        return await this.sendThrough(index, borrow loaded, app);
+    }
+
+    /// Sends `email` through the mailer at `index`, as it is.
+    async fn sendThrough(
+        borrow this,
+        index: usize,
+        email: borrow Email,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError> {
+        let mailer = borrow this.mailers[index];
+        match (borrow mailer.route) {
+            MailerRoute.Failover(members) => {
+                var failure: MailError? = null;
+                for (m in 0..members.length) {
+                    let member = members[m];
+                    match (await this.sendLeaf(member, email, app)) {
+                        Ok(sent) => { return Ok(sent); }
+                        Err(e) => {
+                            let failover = mailer.definition.name();
+                            let name = this.mailers[member].definition.name();
+                            let reason = e.message();
+                            await logLine(
+                                "WARN",
+                                String.format(
+                                    $"Mailer failed, trying the next one failover={failover} mailer={name} error={reason}",
+                                ),
+                            );
+                            failure = Some(e);
+                        }
+                    }
+                }
+                return Err(failure ?? MailError.create("a failover mailer has at least one mailer"));
+            }
+            _ => { return await this.sendLeaf(index, email, app); }
+        }
+    }
+
+    /// Sends `email` through the mailer at `index`, which isn't a failover.
+    async fn sendLeaf(
+        borrow this,
+        index: usize,
+        email: borrow Email,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError> {
+        let mailer = borrow this.mailers[index];
+        match (borrow mailer.route) {
+            MailerRoute.Log => {
+                let line = logged(email).mapErr(mailMemory)?;
+                await logLine("INFO", Ok(line));
+                return Ok(SentMessage.none());
+            }
+            MailerRoute.Resend(settings) => { return await sendWithResend(settings, email); }
+            MailerRoute.Ses => {
+                let name = mailer.definition.name();
+                return Err(MailError.ownedRefusal(
+                    String.format(
+                        $"mailer `{name}` uses the `ses` driver, which this port doesn't have yet: there is no AWS client to sign its requests",
+                    ),
+                    500,
+                ));
+            }
+            MailerRoute.Custom(d) => {
+                return await this.drivers[d].transport.send(email, borrow mailer.definition, app);
+            }
+            MailerRoute.Missing => {
+                let name = mailer.definition.name();
+                let driver = mailer.definition.driver();
+                return Err(MailError.owned(
+                    String.format($"mailer `{name}` uses driver `{driver}`, which isn't registered"),
+                ));
+            }
+            MailerRoute.Failover(_) => {
+                let name = mailer.definition.name();
+                return Err(MailError.owned(String.format($"mailer `{name}` fails over to itself")));
+            }
+        }
+    }
+}
+
+/// The place of the driver `name` among `drivers`, ignoring case.
+fn driverIndex(drivers: Slice<MailDriver>, name: StringView) -> usize? {
+    for (i in 0..drivers.length) {
+        if (sameAsciiText(drivers[i].name.view(), name)) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// The mailers the failover mailer at `at` tries, in order, with a failover among them replaced by its own; a
+/// circular or undefined one is left out, as the startup reports it.
+fn failoverMembers(mail: borrow MailConfig, at: usize) -> Result<Vector<usize>, AllocError> {
+    var members = Vector<usize>.create();
+    var path = Vector<usize>.create();
+    addFailoverMembers(mail, at, mut path, mut members)?;
+    return Ok(members);
+}
+
+fn addFailoverMembers(
+    mail: borrow MailConfig,
+    at: usize,
+    path: borrow mut Vector<usize>,
+    members: borrow mut Vector<usize>,
+) -> Result<void, AllocError> {
+    for (step in path.view()) {
+        if (step == at) {
+            return Ok();
+        }
+    }
+    let names = match (borrow mail.mailers[at].kind) {
+        MailerKind.Failover(n) => n,
+        _ => {
+            members.push(at)?;
+            return Ok();
+        },
+    };
+    path.push(at)?;
+    for (i in 0..names.length) {
+        match (mail.indexOf(names[i].view())) {
+            Some(found) => { addFailoverMembers(mail, found, path, members)?; }
+            null => {}
+        }
+    }
+    let _ = path.pop();
+    return Ok();
+}
+
+/// Writes `line` to the standard error, where Laravel for Rust's default log channel writes, at `level`, under the
+/// `laravel::mail` target.
+async fn logLine(level: StringView, line: Result<String, AllocError>) {
+    match (line) {
+        Ok(text) => {
+            match (String.format($"{level} laravel::mail: {text}")) {
+                Ok(l) => { let _ = await AsyncConsole.writeErrorLine(l.view()); }
+                Err(_) => { let _ = await AsyncConsole.writeErrorLine(text.view()); }
+            }
+        }
+        Err(_) => { let _ = await AsyncConsole.writeErrorLine("laravel::mail: out of memory"); }
+    }
+}
+
+/// What the `log` mailer writes for `email`: its ID, sender, recipients, subject, number of attachments and text
+/// body, as Laravel for Rust's `LogTransport` logs them at `info`. The HTML body, which it logs at `debug`, isn't
+/// written.
+fn logged(email: borrow Email) -> Result<String, AllocError> {
+    var line = String.from("Mail logged id=")?;
+    appendQuoted(mut line, email.id())?;
+    line.append(" from=")?;
+    email.from().writeTo(mut line)?;
+    let lists: [StringView; 3] = ["to", "cc", "bcc"];
+    for (i in 0..lists.length) {
+        let addresses = if (i == 0) email.to() else (if (i == 1) email.cc() else email.bcc());
+        line.append(" ")?;
+        line.append(lists[i])?;
+        line.append("=")?;
+        let joined = joinedAddresses(addresses)?;
+        appendQuoted(mut line, joined.view())?;
+    }
+    line.append(" subject=")?;
+    appendQuoted(mut line, email.subject())?;
+    let count = email.attachments().length;
+    line.append(String.format($" attachments={count}")?.view())?;
+    match (email.text()) {
+        Some(t) => {
+            line.append(" text=")?;
+            appendQuoted(mut line, t)?;
+        }
+        null => {}
+    }
+    return Ok(line);
+}
+
+fn appendQuoted(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    out.append("\"")?;
+    out.append(escapedDebug(text)?.view())?;
+    out.append("\"")?;
+    return Ok();
+}
+
+// ---- Rendering and sending
+
+/// An email rendered from a mailable, with the mailer that sends it: Laravel for Rust's `Rendered`.
+struct RenderedMail {
+    mailer: usize;
+    mailable: EventPayload;
+    mailableName: String;
+    email: Email;
+}
+
+/// `mailable`'s message rendered with `envelope`'s recipients added: Laravel for Rust's `pending::render`. Its views
+/// are read here, so an async caller runs it with `Async.blocking`.
+fn renderMailable<M: Mailable>(
+    app: borrow AppState,
+    mailable: borrow M,
+    envelope: borrow Envelope,
+) -> Result<Email, MailError> {
+    return renderMessage(app, mailable.build()?, envelope);
+}
+
+/// `message` rendered with `envelope`'s recipients added, and a new ID.
+fn renderMessage(app: borrow AppState, message: Message, envelope: borrow Envelope) -> Result<Email, MailError> {
+    let id = newJobId(app.now()).mapErr((e) => MailError.create(e.message()))?;
+    let from = borrow app.mail.get().from;
+    return message.render(envelope.clone().mapErr(mailMemory)?, id, from, app.basePath());
+}
+
+/// Appends `addresses` to `list`, or marks the pending mail failed.
+fn addRecipients<R: Recipients>(list: borrow mut Vector<Address>, recipients: R) -> bool =>
+    recipients.addAddresses(list).isOk();
+
+/// An email on its way: who it goes to and which mailer sends it. `await Mail.to(user).send(OrderShipped { orderId:
+/// 42 }, app)`. Laravel for Rust's `PendingMail`; nothing is sent until `send`, `queue(..).send` or `sendBackground`.
+public struct PendingMail {
+    mailerName: String?;
+    envelope: Envelope;
+    failed: bool;
+
+    fn create() -> PendingMail => PendingMail { mailerName: null, envelope: Envelope.create(), failed: false };
+
+    /// Adds recipients to the `To` header, after the message's own.
+    public fn to<R: Recipients>(this, recipients: R) -> PendingMail {
+        var pending = this;
+        if (!addRecipients(mut pending.envelope.to, recipients)) {
+            pending.failed = true;
+        }
+        return pending;
+    }
+
+    /// Adds recipients to the `Cc` header.
+    public fn cc<R: Recipients>(this, recipients: R) -> PendingMail {
+        var pending = this;
+        if (!addRecipients(mut pending.envelope.cc, recipients)) {
+            pending.failed = true;
+        }
+        return pending;
+    }
+
+    /// Adds blind carbon copy recipients.
+    public fn bcc<R: Recipients>(this, recipients: R) -> PendingMail {
+        var pending = this;
+        if (!addRecipients(mut pending.envelope.bcc, recipients)) {
+            pending.failed = true;
+        }
+        return pending;
+    }
+
+    /// Sends through the mailer `name` instead of `MAIL_MAILER`.
+    public fn mailer(this, name: StringView) -> PendingMail {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.mailerName = Some(n); }
+            Err(_) => { pending.failed = true; }
+        }
+        return pending;
+    }
+
+    /// Renders `mailable`, with the mailer that sends it.
+    async fn rendered<M: Mailable + Any + Send + Share>(
+        this,
+        mailable: M,
+        app: borrow AppState,
+    ) -> Result<RenderedMail, MailError> {
+        if (this.failed) {
+            return Err(MailError.outOfMemory());
+        }
+        let manager = app.mail.get();
+        match (borrow manager.problem) {
+            Some(p) => { return Err(MailError.owned(p.clone())); }
+            null => {}
+        }
+        let mailer = manager.mailerIndex(labelOf(borrow this.mailerName) ?? manager.defaultName.view())?;
+        let envelope = borrow this.envelope;
+        let built = borrow mailable;
+        let email = await Async.blocking(() => renderMailable<M>(app, built, envelope))?;
+        if (email.recipientCount() == 0) {
+            return Err(MailError.create("the email has no recipients"));
+        }
+        return Ok(RenderedMail {
+            mailer: mailer,
+            mailable: EventPayload.of(mailable).mapErr(mailMemory)?,
+            mailableName: String.from(typeName<M>()).mapErr(mailMemory)?,
+            email: email,
+        });
+    }
+
+    /// Renders and sends `mailable` now, and says what the provider answered. While a test fakes mail, the email is
+    /// recorded instead, once its file attachments are found. Laravel for Rust's `send(mailable).await`.
+    public async fn send<M: Mailable + Any + Send + Share>(
+        this,
+        mailable: M,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError> {
+        let rendered = await this.rendered(mailable, app)?;
+        return await sendRendered(rendered, app);
+    }
+
+    /// Queues `mailable` for a worker to send: `await Mail.to(user).queue(OrderShipped { orderId: 42 }).send(app)`. The
+    /// email is rendered now, and the worker sends it as rendered. Laravel for Rust's `queue(mailable)`.
+    public fn queue<M: Mailable + Any + Send + Share>(this, mailable: M) -> PendingQueue<M> => PendingQueue<M> {
+        mail: this,
+        mailable: mailable,
+        connectionName: null,
+        queueName: null,
+        delayBy: null,
+        failed: false,
+    };
+
+    /// Renders `mailable` now and sends it without the caller seeing the provider's answer: Laravel for Rust's
+    /// `send_background`. A rendering error is returned. This port has no background tasks, so the email is sent
+    /// before this returns, and a failure to send is reported on the standard error rather than returned. A fake
+    /// records it as sent.
+    public async fn sendBackground<M: Mailable + Any + Send + Share>(
+        this,
+        mailable: M,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let rendered = await this.rendered(mailable, app)?;
+        let manager = app.mail.get();
+        match (manager.activeFake()) {
+            Some(recording) => {
+                recordMail(recording, rendered, manager, null)?;
+                return Ok();
+            }
+            null => {}
+        }
+        match (await manager.deliver(rendered.mailer, rendered.email, app)) {
+            Ok(_) => {}
+            Err(e) => { await report("background mail failed", e.message()); }
+        }
+        return Ok();
+    }
+}
+
+/// Sends `rendered` now, or records it while a test fakes mail.
+async fn sendRendered(rendered: RenderedMail, app: borrow AppState) -> Result<SentMessage, MailError> {
+    let manager = app.mail.get();
+    match (manager.activeFake()) {
+        Some(recording) => {
+            await findAttachments(borrow rendered.email, app)?;
+            recordMail(recording, rendered, manager, null)?;
+            return Ok(SentMessage.none());
+        }
+        null => {}
+    }
+    return await manager.deliver(rendered.mailer, rendered.email, app);
+}
+
+/// Queues the delivery of `rendered` on `connection` and `queue`, else `MAIL_QUEUE_CONNECTION` and `MAIL_QUEUE`, else
+/// the queue configuration's defaults, or records it while a test fakes mail.
+async fn queueRendered(
+    rendered: RenderedMail,
+    connection: StringView?,
+    queue: StringView?,
+    delay: Span?,
+    app: borrow AppState,
+) -> Result<void, MailError> {
+    let config = borrow app.settings;
+    let route = routeOf(
+        borrow config.queue,
+        connection ?? labelOf(borrow config.mail.queueConnection),
+        queue ?? labelOf(borrow config.mail.queue),
+    ).mapErr((e) => MailError.create(e.message()))?;
+    let manager = app.mail.get();
+    match (manager.activeFake()) {
+        Some(recording) => {
+            await findAttachments(borrow rendered.email, app)?;
+            let place = QueuedPlace { connection: route.connection, queue: route.queue, delay: delay ?? Span.zero() };
+            return recordMail(recording, rendered, manager, Some(place));
+        }
+        null => {}
+    }
+    let json = rendered.email.toJsonText()?;
+    let encrypter = app.encrypter().mapErr((e) => MailError.owned(e.message()))?;
+    let sealed = encrypter.encryptString(json.view()).mapErr((e) => MailError.create(e.message()))?;
+    let job = DeliverMail {
+        mailer: manager.mailers[rendered.mailer].definition.mailerName.clone().mapErr(mailMemory)?,
+        email: sealed,
+    };
+    var dispatch = Queue.dispatch(job).onConnection(route.connection.view()).onQueue(route.queue.view());
+    match (delay) {
+        Some(d) => { dispatch = dispatch.delay(d); }
+        null => {}
+    }
+    let _ = (await dispatch.send(app)).mapErr((e) => MailError.create(e.message()))?;
+    return Ok();
+}
+
+/// Fails when a file attachment of `email` can't be read, or they are over 25 MiB together: what the worker's send
+/// would find, which the caller of a faked send learns at once.
+async fn findAttachments(email: borrow Email, app: borrow AppState) -> Result<void, MailError> {
+    var copy = email.clone().mapErr(mailMemory)?;
+    let base = app.basePath();
+    return await Async.blocking(() => copy.loadAttachments(base));
+}
+
+/// Records `rendered` in `recording`, as queued to `placement` or, when null, as sent.
+fn recordMail(
+    recording: Arc<MailRecording>,
+    rendered: RenderedMail,
+    manager: borrow MailManager,
+    placement: QueuedPlace?,
+) -> Result<void, MailError> {
+    let mailer = manager.mailers[rendered.mailer].definition.mailerName.clone().mapErr(mailMemory)?;
+    var records = locked(borrow recording.get().records);
+    records.data().push(MailRecord {
+        mailable: rendered.mailable,
+        mailableName: rendered.mailableName,
+        mailerName: mailer,
+        email: rendered.email,
+        placement: placement,
+    }).mapErr(mailMemory)?;
+    return Ok();
+}
+
+/// A mailable on its way to the queue: `await Mail.queue(OrderShipped { orderId: 42 }).onQueue("mail").send(app)`.
+/// Laravel for Rust's `PendingQueue`.
+public struct PendingQueue<M: Mailable + Any + Send + Share> {
+    mail: PendingMail;
+    mailable: M;
+    connectionName: String?;
+    queueName: String?;
+    delayBy: Span?;
+    failed: bool;
+
+    /// Queues on the connection `name` instead of `MAIL_QUEUE_CONNECTION` or the default one.
+    public fn onConnection(this, name: StringView) -> PendingQueue<M> {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.connectionName = Some(n); }
+            Err(_) => { pending.failed = true; }
+        }
+        return pending;
+    }
+
+    /// Queues on the queue `name` instead of `MAIL_QUEUE` or the connection's.
+    public fn onQueue(this, name: StringView) -> PendingQueue<M> {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.queueName = Some(n); }
+            Err(_) => { pending.failed = true; }
+        }
+        return pending;
+    }
+
+    /// Makes the delivery wait `by` before a worker may send it.
+    public fn delay(this, by: Span) -> PendingQueue<M> {
+        var pending = this;
+        pending.delayBy = Some(by);
+        return pending;
+    }
+
+    /// Renders the email and queues its delivery. While a test fakes mail, the email is recorded with where it would
+    /// go instead, once its file attachments are found.
+    public async fn send(this, app: borrow AppState) -> Result<void, MailError> {
+        if (this.failed) {
+            return Err(MailError.outOfMemory());
+        }
+        // The placement is checked before the email is rendered, as Laravel for Rust does.
+        let config = borrow app.settings;
+        let _ = routeOf(
+            borrow config.queue,
+            labelOf(borrow this.connectionName) ?? labelOf(borrow config.mail.queueConnection),
+            labelOf(borrow this.queueName) ?? labelOf(borrow config.mail.queue),
+        ).mapErr((e) => MailError.create(e.message()))?;
+        let rendered = await this.mail.rendered(this.mailable, app)?;
+        return await queueRendered(
+            rendered,
+            labelOf(borrow this.connectionName),
+            labelOf(borrow this.queueName),
+            this.delayBy,
+            app,
+        );
+    }
+}
+
+/// Sending mail: Laravel for Rust's `laravel::mail` functions. `await Mail.to("taylor@laravel.com").send(message,
+/// app)`, `await Mail.queue(mailable).send(app)`.
+public struct Mail {
+    /// An email to `recipients`, after the message's own.
+    public fn to<R: Recipients>(recipients: R) -> PendingMail => PendingMail.create().to(recipients);
+
+    /// An email through the mailer `name` instead of `MAIL_MAILER`.
+    public fn mailer(name: StringView) -> PendingMail => PendingMail.create().mailer(name);
+
+    /// Sends `mailable` to the recipients it names itself: Laravel for Rust's `mail::send`.
+    public async fn send<M: Mailable + Any + Send + Share>(
+        mailable: M,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError> => await PendingMail.create().send(mailable, app);
+
+    /// Queues `mailable` for the recipients it names itself: Laravel for Rust's `mail::queue`.
+    public fn queue<M: Mailable + Any + Send + Share>(mailable: M) -> PendingQueue<M> =>
+        PendingMail.create().queue(mailable);
+
+    /// Sends `mailable` without waiting on the provider's answer: Laravel for Rust's `mail::send_background`.
+    public async fn sendBackground<M: Mailable + Any + Send + Share>(
+        mailable: M,
+        app: borrow AppState,
+    ) -> Result<void, MailError> => await PendingMail.create().sendBackground(mailable, app);
+
+    /// The email `mailable` renders to, as a preview, without sending it: Laravel for Rust's `mail::render`. It reads
+    /// views, so an async caller runs it with `Async.blocking`.
+    public fn render<M: Mailable>(mailable: borrow M, app: borrow AppState) -> Result<Email, MailError> =>
+        renderMailable<M>(app, mailable, borrow Envelope.create());
+}
+
+// ---- The delivery job
+
+/// The job that sends a queued email: Laravel for Rust's `Deliver`, named `laravel.mail.deliver.v1`. It carries the
+/// mailer's name and the rendered email, encrypted with the application's key, so a worker sends what the caller
+/// rendered. Every application registers it.
+struct DeliverMail {
+    mailer: String;
+    email: String;
+}
+
+impl ToJson for DeliverMail {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("mailer")?;
+        w.string(this.mailer.view())?;
+        w.key("email")?;
+        w.string(this.email.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for DeliverMail {
+    fn fromJson(value: borrow JsonValue) -> Result<DeliverMail, DecodeError> => Ok(DeliverMail {
+        mailer: Decode.field<String>(value, "mailer")?,
+        email: Decode.field<String>(value, "email")?,
+    });
+}
+
+impl Job for DeliverMail {
+    @effects() fn name() -> StringView => "laravel.mail.deliver.v1";
+
+    /// Three tries, 10 seconds and then a minute apart: Laravel for Rust's `delivery::options`.
+    fn options(options: borrow mut JobOptions) {
+        options.tries(3).backoff([Span.seconds(10), Span.minutes(1)][..]);
+    }
+
+    /// Sends the email. A refusal for good fails the job at once; any other error retries it: Laravel for Rust's
+    /// `delivery::settle`.
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let email = openSealedEmail(this.email.view(), app).mapErr((e) => JobError.create(e.message()))?;
+        let manager = app.mail.get();
+        let index = manager.mailerIndex(this.mailer.view()).mapErr((e) => JobError.create(e.message()))?;
+        match (await manager.deliver(index, email, app)) {
+            Ok(_) => { return Ok(); }
+            Err(e) => {
+                if (e.isRefused()) {
+                    attempt.fail(JobError.create(e.message()));
+                    return Ok();
+                }
+                return Err(JobError.create(e.message()));
+            }
+        }
+    }
+}
+
+/// The email a delivery job sealed: Laravel for Rust's `pending::decrypt`.
+fn openSealedEmail(sealed: StringView, app: borrow AppState) -> Result<Email, MailError> {
+    let encrypter = app.encrypter().mapErr((e) => MailError.owned(e.message()))?;
+    let json = encrypter.decryptString(sealed).mapErr((e) => MailError.create(e.message()))?;
+    return Email.fromJsonText(json.view());
+}
+
+// ---- The fake
+
+/// An email that a `MailFake` recorded as queued, with where it would go. Laravel for Rust's `QueuedEmail`.
+public struct QueuedEmail {
+    queuedEmail: Email;
+    connectionName: String;
+    queueName: String;
+    delayBy: Span;
+
+    /// The email.
+    public fn email(borrow this) -> borrow(this) Email => borrow this.queuedEmail;
+
+    /// The queue connection, such as `database`.
+    public fn connection(borrow this) -> StringView => this.connectionName.view();
+
+    /// The queue, such as `default`.
+    public fn queue(borrow this) -> StringView => this.queueName.view();
+
+    /// How long the delivery waits before a worker may send it.
+    public fn delay(borrow this) -> Span => this.delayBy;
+}
+
+/// Records the application's mail instead of sending it, until it is dropped: `let mail = app.fakeMail()?;` then
+/// `mail.assertSentTo<OrderShipped>("taylor@laravel.com")?`. Laravel for Rust's `MailFake`, whose assertions panic;
+/// here they return a `TestFailure`. A newer fake takes over until it is dropped, with a recording of its own.
+public struct MailFake {
+    manager: Arc<MailManager>;
+    recording: Arc<MailRecording>;
+
+    drop {
+        this.manager.get().endFake(this.recording.get().id);
+    }
+
+    /// The emails of mailables of type `M` that were sent, in order: Laravel for Rust's `sent::<M>()`.
+    public fn sent<M: Any>(borrow this) -> Result<Vector<Email>, AllocError> {
+        var found = Vector<Email>.create();
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (list[i].placement.isNull() && list[i].mailable.read<M>().isSome()) {
+                found.push(list[i].email.clone()?)?;
+            }
+        }
+        return Ok(found);
+    }
+
+    /// The emails of mailables of type `M` that were queued, in order, with where each went: Laravel for Rust's
+    /// `queued::<M>()`.
+    public fn queued<M: Any>(borrow this) -> Result<Vector<QueuedEmail>, AllocError> {
+        var found = Vector<QueuedEmail>.create();
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            match (borrow list[i].placement) {
+                Some(place) => {
+                    if (list[i].mailable.read<M>().isSome()) {
+                        found.push(QueuedEmail {
+                            queuedEmail: list[i].email.clone()?,
+                            connectionName: place.connection.clone()?,
+                            queueName: place.queue.clone()?,
+                            delayBy: place.delay,
+                        })?;
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok(found);
+    }
+
+    /// What `read` gives for each mailable of type `M` that was sent, in order: `mail.sentMailables((m: borrow
+    /// OrderShipped) => m.orderId)`. Laravel for Rust's `sent::<M>()[i].mailable()`.
+    public fn sentMailables<M: Any, T: Send>(
+        borrow this,
+        read: borrow fn(borrow M) -> T,
+    ) -> Result<Vector<T>, AllocError> => this.mailables<M, T>(false, read);
+
+    /// What `read` gives for each mailable of type `M` that was queued, in order.
+    public fn queuedMailables<M: Any, T: Send>(
+        borrow this,
+        read: borrow fn(borrow M) -> T,
+    ) -> Result<Vector<T>, AllocError> => this.mailables<M, T>(true, read);
+
+    fn mailables<M: Any, T: Send>(
+        borrow this,
+        queued: bool,
+        read: borrow fn(borrow M) -> T,
+    ) -> Result<Vector<T>, AllocError> {
+        var found = Vector<T>.create();
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (list[i].placement.isSome() == queued) {
+                match (list[i].mailable.read<M>()) {
+                    Some(m) => { found.push(read(m))?; }
+                    null => {}
+                }
+            }
+        }
+        return Ok(found);
+    }
+
+    /// The number of mailables of type `M` sent, or queued when `queued`, for which `matches` holds.
+    fn counted<M: Any>(borrow this, queued: bool, matches: borrow fn(borrow M, borrow Email) -> bool) -> usize {
+        var count: usize = 0;
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (list[i].placement.isSome() == queued) {
+                match (list[i].mailable.read<M>()) {
+                    Some(m) => {
+                        if (matches(m, borrow list[i].email)) {
+                            count += 1;
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        return count;
+    }
+
+    /// The number of mailables of type `M` sent, or queued when `queued`, to `recipient`.
+    fn countedTo<M: Any>(borrow this, queued: bool, recipient: StringView) -> usize {
+        var count: usize = 0;
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (list[i].placement.isSome() == queued && list[i].mailable.read<M>().isSome() &&
+                list[i].email.hasTo(recipient)) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// The recorded email, as `[OrderShipped sent via `resend` to [taylor@laravel.com]: "Order #42 has shipped"]`.
+    fn recorded(borrow this) -> Result<String, AllocError> {
+        var text = String.from("[")?;
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (i > 0) {
+                text.append(", ")?;
+            }
+            text.append("\"")?;
+            text.append(list[i].mailableName.view())?;
+            text.append(if (list[i].placement.isSome()) " queued via `" else " sent via `")?;
+            text.append(list[i].mailerName.view())?;
+            text.append("` to [")?;
+            text.append(joinedAddresses(list[i].email.to())?.view())?;
+            text.append("]: \\\"")?;
+            text.append(escapedDebug(list[i].email.subject())?.view())?;
+            text.append("\\\"\"")?;
+        }
+        text.append("]")?;
+        return Ok(text);
+    }
+
+    /// At least one mailable of type `M` was sent.
+    public fn assertSent<M: Any>(borrow this) -> Result<void, TestFailure> => this.assertSentWhere<M>(anyMail<M>);
+
+    /// A mailable of type `M` was sent with `recipient` in its `To` header, compared as `Email.hasTo` does; a copy
+    /// doesn't count.
+    public fn assertSentTo<M: Any>(borrow this, recipient: StringView) -> Result<void, TestFailure> =>
+        this.assertTo<M>(false, recipient);
+
+    /// A mailable of type `M` was sent for which `matches` holds, given the mailable and its email.
+    public fn assertSentWhere<M: Any>(
+        borrow this,
+        matches: borrow fn(borrow M, borrow Email) -> bool,
+    ) -> Result<void, TestFailure> {
+        if (this.counted<M>(false, matches) > 0) {
+            return Ok();
+        }
+        let name = typeName<M>();
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"no matching `{name}` was sent; recorded email: {recorded}")));
+    }
+
+    /// Mailables of type `M` were sent exactly `expected` times, which may be zero.
+    public fn assertSentTimes<M: Any>(borrow this, expected: usize) -> Result<void, TestFailure> =>
+        this.assertTimes<M>(false, expected);
+
+    /// At least one mailable of type `M` was queued.
+    public fn assertQueued<M: Any>(borrow this) -> Result<void, TestFailure> {
+        if (this.counted<M>(true, anyMail<M>) > 0) {
+            return Ok();
+        }
+        return this.noMatchingQueued<M>();
+    }
+
+    /// A mailable of type `M` was queued with `recipient` in its `To` header.
+    public fn assertQueuedTo<M: Any>(borrow this, recipient: StringView) -> Result<void, TestFailure> =>
+        this.assertTo<M>(true, recipient);
+
+    /// A mailable of type `M` was queued for which `matches` holds, given the mailable and the queued email.
+    public fn assertQueuedWhere<M: Any>(
+        borrow this,
+        matches: borrow fn(borrow M, borrow QueuedEmail) -> bool,
+    ) -> Result<void, TestFailure> {
+        let queued = this.queued<M>().mapErr(fakeMemory)?;
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        var at: usize = 0;
+        for (i in 0..list.length) {
+            if (list[i].placement.isSome()) {
+                match (list[i].mailable.read<M>()) {
+                    Some(m) => {
+                        if (matches(m, borrow queued[at])) {
+                            return Ok();
+                        }
+                        at += 1;
+                    }
+                    null => {}
+                }
+            }
+        }
+        return this.noMatchingQueued<M>();
+    }
+
+    fn noMatchingQueued<M: Any>(borrow this) -> Result<void, TestFailure> {
+        let name = typeName<M>();
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"no matching `{name}` was queued; recorded email: {recorded}")));
+    }
+
+    /// Mailables of type `M` were queued exactly `expected` times, which may be zero.
+    public fn assertQueuedTimes<M: Any>(borrow this, expected: usize) -> Result<void, TestFailure> =>
+        this.assertTimes<M>(true, expected);
+
+    /// No mailable of type `M` was sent or queued.
+    public fn assertNotSent<M: Any>(borrow this) -> Result<void, TestFailure> {
+        this.assertSentTimes<M>(0)?;
+        return this.assertQueuedTimes<M>(0);
+    }
+
+    /// No email was sent or queued.
+    public fn assertNothingSent(borrow this) -> Result<void, TestFailure> {
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        if (recorded.view() == "[]") {
+            return Ok();
+        }
+        return Err(fakeFailure(String.format($"unexpected email was recorded: {recorded}")));
+    }
+
+    fn assertTo<M: Any>(borrow this, queued: bool, recipient: StringView) -> Result<void, TestFailure> {
+        if (this.countedTo<M>(queued, recipient) > 0) {
+            return Ok();
+        }
+        let name = typeName<M>();
+        let delivery = if (queued) "queued" else "sent";
+        let shown = match (Address.of(recipient)) {
+            Ok(a) => a.text().mapErr(fakeMemory)?,
+            Err(_) => { return Err(TestFailure.create("out of memory")); },
+        };
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(
+            String.format($"no `{name}` was {delivery} to {shown}; recorded email: {recorded}"),
+        ));
+    }
+
+    fn assertTimes<M: Any>(borrow this, queued: bool, expected: usize) -> Result<void, TestFailure> {
+        let actual = this.counted<M>(queued, anyMail<M>);
+        if (actual == expected) {
+            return Ok();
+        }
+        let name = typeName<M>();
+        let delivery = if (queued) "queued" else "sent";
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"unexpected number of `{name}` {delivery}: expected {expected}, recorded {actual}; recorded email: {recorded}",
+        )));
+    }
+}
+
+fn anyMail<M>(mailable: borrow M, email: borrow Email) -> bool => true;
+
+/// The jobs every application has: the delivery jobs of mail and of notifications.
+fn frameworkJobs() -> Jobs {
+    var jobs = Jobs.create();
+    jobs.register<DeliverMail>();
+    jobs.register<DeliverNotification>();
+    return jobs;
+}

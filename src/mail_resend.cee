@@ -1,0 +1,345 @@
+// The `resend` mailer: Resend's `POST /emails` over HTTPS, and the options only it reads. Laravel for Rust's
+// `mail::resend`.
+import json;
+import encoding.Base64;
+import httpclient.Method;
+import httpclient.Client;
+import httpclient.ClientOptions;
+import httpclient.Request;
+import httpclient.HttpErrors;
+import ceetls_web.TlsConfig;
+
+/// A published Resend template that supplies the email's body, with its variables: Laravel for Rust's
+/// `resend::Template`. If the message also sets an HTML or text body, the send fails. Resend uses the template's
+/// subject and reply-to address unless the message sets them; the sender is always the message's own.
+///
+/// ```
+/// let welcome = Message.create()
+///     .subject("Welcome to Acme")
+///     .with(borrow ResendTemplate.of("welcome")?.variable("CTA_LINK", "https://acme.test/start")?);
+/// ```
+public struct ResendTemplate {
+    templateId: String;
+    variables: JsonObject;
+
+    /// The template with this ID or alias.
+    public fn of(id: StringView) -> Result<ResendTemplate, AllocError> =>
+        Ok(ResendTemplate { templateId: String.from(id)?, variables: JsonObject.create() });
+
+    /// The template with the variable `key` set to the text `value`.
+    public fn variable(this, key: StringView, value: StringView) -> Result<ResendTemplate, AllocError> {
+        var template = this;
+        let _ = template.variables.insert(key, JsonValue.string(value)?)?;
+        return Ok(template);
+    }
+
+    /// The template with the variable `key` set to the number `value`.
+    public fn number(this, key: StringView, value: i64) -> Result<ResendTemplate, AllocError> {
+        var template = this;
+        let _ = template.variables.insert(key, JsonValue.fromI64(value))?;
+        return Ok(template);
+    }
+
+    /// The template's ID or alias.
+    public fn id(borrow this) -> StringView => this.templateId.view();
+
+    /// The text of the variable `key`, or null when it isn't set or isn't text.
+    public fn text(borrow this, key: StringView) -> StringView? => match (this.variables.get(key)) {
+        Some(v) => v.asStr(),
+        null => null,
+    };
+}
+
+impl TransportOption for ResendTemplate {
+    @effects()
+    fn optionName() -> StringView => "resend.template";
+}
+
+impl ToJson for ResendTemplate {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.string(this.templateId.view())?;
+        if (!this.variables.isEmpty()) {
+            w.key("variables")?;
+            w.beginObject()?;
+            for (i in 0..this.variables.length()) {
+                w.key(this.variables.keyAt(i))?;
+                w.json(this.variables.valueAt(i))?;
+            }
+            w.endObject()?;
+        }
+        return w.endObject();
+    }
+}
+
+impl FromJson for ResendTemplate {
+    fn fromJson(value: borrow JsonValue) -> Result<ResendTemplate, DecodeError> {
+        let id = Decode.field<String>(value, "id")?;
+        let variables = match (value.get("variables")) {
+            Some(v) => match (v.asObject()) {
+                Some(o) => o.clone().mapErr(decodeMemory)?,
+                null => { return Err(DecodeError.invalid("`variables` must be an object")); },
+            },
+            null => JsonObject.create(),
+        };
+        return Ok(ResendTemplate { templateId: id, variables: variables });
+    }
+}
+
+/// The Resend topic the email belongs to: Laravel for Rust's `resend::Topic`. Resend sends the email only to contacts
+/// who haven't opted out of the topic.
+public struct ResendTopic {
+    topicId: String;
+
+    /// The topic with this ID.
+    public fn of(id: StringView) -> Result<ResendTopic, AllocError> => Ok(ResendTopic { topicId: String.from(id)? });
+
+    /// The topic's ID.
+    public fn id(borrow this) -> StringView => this.topicId.view();
+}
+
+impl TransportOption for ResendTopic {
+    @effects()
+    fn optionName() -> StringView => "resend.topic";
+}
+
+impl ToJson for ResendTopic {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.string(this.topicId.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for ResendTopic {
+    fn fromJson(value: borrow JsonValue) -> Result<ResendTopic, DecodeError> =>
+        Ok(ResendTopic { topicId: Decode.field<String>(value, "id")? });
+}
+
+/// Sends `email` with Resend's `POST /emails`: Laravel for Rust's `ResendTransport`. The email's ID is the request's
+/// `Idempotency-Key`, so a queued email sent again after a lost answer is sent once. A 4xx answer other than 408, 409
+/// or 429 refuses the email for good.
+async fn sendWithResend(settings: borrow ResendMailerConfig, email: borrow Email) -> Result<SentMessage, MailError> {
+    if (settings.key.length == 0) {
+        return Err(MailError.create("the Resend mailer has no API key; set `RESEND_API_KEY`"));
+    }
+    let body = resendPayload(email)?;
+
+    var endpoint = settings.endpoint.view();
+    while (endpoint.endsWith("/")) {
+        endpoint = endpoint[0..endpoint.length - 1];
+    }
+    let url = String.format($"{endpoint}/emails").mapErr(mailMemory)?;
+    var request = match (Request.create(Method.Post, url.view())) {
+        Ok(r) => r,
+        Err(e) => { return Err(resendFailure(HttpErrors.describe(borrow e))); },
+    };
+    let key = settings.key.view();
+    let bearer = String.format($"Bearer {key}").mapErr(mailMemory)?;
+    let headers = [
+        request.header("Authorization", bearer.view()),
+        request.header("Idempotency-Key", email.id()),
+        request.header("Content-Type", "application/json"),
+        request.header("Accept", "application/json"),
+    ];
+    for (i in 0..headers.length) {
+        match (borrow headers[i]) {
+            Ok() => {}
+            Err(e) => { return Err(resendFailure(HttpErrors.describe(e))); }
+        }
+    }
+
+    var options = ClientOptions.defaults();
+    let timeout = checkedTruncate<u64>(settings.timeout.inMilliseconds()) ?? 0;
+    if (timeout > 0) {
+        options.responseMs = timeout;
+        options.connectMs = timeout;
+        options.handshakeMs = timeout;
+    }
+    let client = if (url.view().startsWith("https://")) {
+        let tls = await Async.blocking(() => systemTls())?;
+        Client.withTls(options, tls)
+    } else {
+        Client.create(options)
+    };
+    let response = match (await client.send(borrow request, body.view())) {
+        Ok(r) => r,
+        Err(e) => { return Err(resendFailure(HttpErrors.describe(borrow e))); },
+    };
+    let status = response.status();
+    if (status < 200 || status >= 300) {
+        let shown = rejectionMessage(response.body()).mapErr(mailMemory)?;
+        let text = String.format($"Resend rejected the email with HTTP {status}: {shown}");
+        let permanent = status >= 400 && status < 500 && status != 408 && status != 409 && status != 429;
+        if (permanent) {
+            return Err(MailError.ownedRefusal(text, 500));
+        }
+        return Err(MailError.owned(text));
+    }
+    let answer = match (Json.parse(response.body())) {
+        Ok(v) => v,
+        Err(_) => { return Err(MailError.create("Resend's answer isn't JSON")); },
+    };
+    let id = match (answer.get("id")) {
+        Some(v) => v.asStr() ?? { return Err(MailError.create("Resend's answer has no email ID")); },
+        null => { return Err(MailError.create("Resend's answer has no email ID")); },
+    };
+    return Ok(SentMessage.of(id).mapErr(mailMemory)?);
+}
+
+/// TLS settings that trust the system's certificates, which are read from files.
+fn systemTls() -> Result<TlsConfig, MailError> {
+    var tls = TlsConfig.client().mapErr((e) => resendFailure("couldn't set up TLS"))?;
+    tls.trustSystem().mapErr((e) => resendFailure("couldn't read the system's trusted certificates"))?;
+    return Ok(tls);
+}
+
+/// A transport failure, as Laravel for Rust wraps it.
+fn resendFailure(reason: StringView) -> MailError =>
+    MailError.owned(String.format($"couldn't send the email to Resend: {reason}"));
+
+/// Resend's own message from an error answer's JSON, else the answer's text.
+fn rejectionMessage(body: Slice<u8>) -> Result<String, AllocError> {
+    let parsed = Json.parse(body).ok();
+    let message = match (borrow parsed) {
+        Some(v) => match (v.get("message")) {
+            Some(m) => m.asStr(),
+            null => null,
+        },
+        null => null,
+    };
+    return String.from(message ?? StringView.fromUtf8(body) ?? "");
+}
+
+/// The JSON body of `POST /emails` for `email`: Laravel for Rust's `resend::payload`.
+fn resendPayload(email: borrow Email) -> Result<Vector<u8>, MailError> {
+    let template = email.option<ResendTemplate>()?;
+    let topic = email.option<ResendTopic>()?;
+    if (template.isSome() && (email.html().isSome() || email.text().isSome())) {
+        return Err(MailError.create(
+            "a Resend template supplies the email's body, so the message can't set `html` or `text`",
+        ));
+    }
+    var w = JsonWriter.compact();
+    match (writeResendPayload(mut w, email, borrow template, borrow topic)) {
+        Ok() => {}
+        Err(_) => { return Err(MailError.outOfMemory()); }
+    }
+    return w.finish().mapErr((e) => MailError.outOfMemory());
+}
+
+fn writeResendPayload(
+    w: borrow mut JsonWriter,
+    email: borrow Email,
+    template: borrow (ResendTemplate?),
+    topic: borrow (ResendTopic?),
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("from")?;
+    let from = email.from().text().mapErr((e) => JsonWriteError.OutOfMemory)?;
+    w.string(from.view())?;
+    writeShownAddresses(w, "to", email.to())?;
+    if (email.cc().length > 0) {
+        writeShownAddresses(w, "cc", email.cc())?;
+    }
+    if (email.bcc().length > 0) {
+        writeShownAddresses(w, "bcc", email.bcc())?;
+    }
+    if (email.replyTo().length > 0) {
+        writeShownAddresses(w, "reply_to", email.replyTo())?;
+    }
+    if (email.subject().length > 0) {
+        w.key("subject")?;
+        w.string(email.subject())?;
+    }
+    writeOptionalField(w, "html", email.html())?;
+    writeOptionalField(w, "text", email.text())?;
+    let headers = email.headers();
+    if (headers.length > 0) {
+        w.key("headers")?;
+        w.beginObject()?;
+        for (i in 0..headers.length) {
+            w.key(headers[i].key())?;
+            w.string(headers[i].text())?;
+        }
+        w.endObject()?;
+    }
+    let tags = email.tags();
+    if (tags.length > 0) {
+        w.key("tags")?;
+        w.beginArray()?;
+        for (i in 0..tags.length) {
+            w.beginObject()?;
+            w.key("name")?;
+            w.string(tags[i].key())?;
+            w.key("value")?;
+            w.string(tags[i].text())?;
+            w.endObject()?;
+        }
+        w.endArray()?;
+    }
+    let attachments = email.attachments();
+    if (attachments.length > 0) {
+        w.key("attachments")?;
+        w.beginArray()?;
+        for (i in 0..attachments.length) {
+            writeResendAttachment(w, borrow attachments[i])?;
+        }
+        w.endArray()?;
+    }
+    match (template) {
+        Some(t) => {
+            w.key("template")?;
+            t.toJson(w)?;
+        }
+        null => {}
+    }
+    match (topic) {
+        Some(t) => {
+            w.key("topic_id")?;
+            w.string(t.id())?;
+        }
+        null => {}
+    }
+    return w.endObject();
+}
+
+fn writeShownAddresses(
+    w: borrow mut JsonWriter,
+    key: StringView,
+    list: Slice<Address>,
+) -> Result<void, JsonWriteError> {
+    w.key(key)?;
+    w.beginArray()?;
+    for (i in 0..list.length) {
+        let shown = list[i].text().mapErr((e) => JsonWriteError.OutOfMemory)?;
+        w.string(shown.view())?;
+    }
+    return w.endArray();
+}
+
+/// An attachment as Resend takes it: its URL as `path`, else its bytes in Base64 as `content`. The delivery read the
+/// files of path attachments before the send.
+fn writeResendAttachment(w: borrow mut JsonWriter, attachment: borrow Attachment) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("filename")?;
+    w.string(attachment.name())?;
+    w.key("content_type")?;
+    w.string(attachment.contentType())?;
+    match (attachment.url()) {
+        Some(url) => {
+            w.key("path")?;
+            w.string(url)?;
+        }
+        null => {
+            let bytes = attachment.contents() ?? "".bytes();
+            let encoded = base64(bytes).mapErr((e) => JsonWriteError.OutOfMemory)?;
+            w.key("content")?;
+            w.string(encoded.view())?;
+        }
+    }
+    writeOptionalField(w, "content_id", attachment.contentId())?;
+    return w.endObject();
+}

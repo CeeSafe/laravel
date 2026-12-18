@@ -1,0 +1,1662 @@
+// Mail: addresses, messages, attachments and the email a message renders to. Laravel for Rust's `laravel::mail`,
+// without its macros: `#[derive(Mailable)]` becomes `impl Mailable` with a `build` written by hand, and a transport's
+// option, `TransportOption`, is JSON written by hand.
+import json;
+import encoding.Base64;
+
+// ---- Errors
+
+/// Why an email wasn't rendered or sent. Laravel for Rust's `laravel::Error`, as mail returns it.
+public struct MailError {
+    text: String;
+    code: u16;
+    /// The provider or a check refused the email for good, so sending it again can't help: a queued delivery fails at
+    /// once rather than retrying. Laravel for Rust's `queue::delivery::Refused`.
+    refusal: bool;
+
+    /// A failure with `reason`.
+    public fn create(reason: StringView) -> MailError =>
+        MailError { text: String.from(reason).ok() ?? String.create(), code: 500, refusal: false };
+
+    /// A refusal for good with `reason`: Laravel for Rust's `Refused`.
+    public fn refused(reason: StringView) -> MailError {
+        var error = MailError.create(reason);
+        error.refusal = true;
+        return error;
+    }
+
+    fn owned(text: Result<String, AllocError>) -> MailError => match (text) {
+        Ok(t) => MailError { text: t, code: 500, refusal: false },
+        Err(_) => MailError.outOfMemory(),
+    };
+
+    fn ownedRefusal(text: Result<String, AllocError>, code: u16) -> MailError {
+        var error = MailError.owned(text);
+        error.refusal = true;
+        error.code = code;
+        return error;
+    }
+
+    fn outOfMemory() -> MailError => MailError.create("out of memory");
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// The HTTP status an error page would answer with: 413 for attachments over 25 MiB, else 500.
+    public fn status(borrow this) -> u16 => this.code;
+
+    /// Whether the email was refused for good.
+    public fn isRefused(borrow this) -> bool => this.refusal;
+}
+
+fn mailMemory(e: AllocError) -> MailError => MailError.outOfMemory();
+
+// ---- Addresses
+
+/// An email address, with an optional display name: Laravel for Rust's `mail::Address`. Laravel checks addresses
+/// when it renders an email, not when they are made.
+public struct Address {
+    address: String;
+    displayName: String?;
+
+    /// The address `email`, without a display name.
+    public fn of(email: StringView) -> Result<Address, AllocError> =>
+        Ok(Address { address: String.from(email)?, displayName: null });
+
+    /// The address `email` shown as `name`, as in `Taylor Otwell <taylor@laravel.com>`.
+    public fn named(email: StringView, name: StringView) -> Result<Address, AllocError> =>
+        Ok(Address { address: String.from(email)?, displayName: Some(String.from(name)?) });
+
+    /// The email address itself, such as `taylor@laravel.com`.
+    public fn email(borrow this) -> StringView => this.address.view();
+
+    /// The display name, or null when the address has none.
+    public fn name(borrow this) -> StringView? => labelOf(borrow this.displayName);
+
+    /// A copy.
+    public fn clone(borrow this) -> Result<Address, AllocError> =>
+        Ok(Address { address: this.address.clone()?, displayName: ownedText(this.name())? });
+
+    /// Whether `other` has the same address and display name.
+    public fn equals(borrow this, other: borrow Address) -> bool =>
+        this.address.view() == other.address.view() && this.name() == other.name();
+
+    /// The address as a header value, such as `Taylor Otwell <taylor@laravel.com>`: the name is quoted when it has
+    /// punctuation, and an address without a name is the bare address. Laravel for Rust's `Display` for `Address`.
+    public fn text(borrow this) -> Result<String, AllocError> {
+        var out = String.create();
+        this.writeTo(mut out)?;
+        return Ok(out);
+    }
+
+    fn writeTo(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        let name = this.name() ?? "";
+        if (name.length == 0) {
+            out.append(this.address.view())?;
+            return Ok();
+        }
+        var plain = true;
+        for (ch in name.chars()) {
+            let c = ch.value;
+            if (!(Unicode.isAlphanumeric(c) || c == ' ' || isAtextSymbol(truncate<u8>(if (c < 0x80) c else 0)))) {
+                plain = false;
+            }
+        }
+        if (plain) {
+            out.append(name)?;
+        } else {
+            out.append("\"")?;
+            for (b in name.bytes()) {
+                if (b == '\\' || b == '"') {
+                    out.append("\\")?;
+                }
+                pushAscii(mut out, b)?;
+            }
+            out.append("\"")?;
+        }
+        out.append(" <")?;
+        out.append(this.address.view())?;
+        out.append(">")?;
+        return Ok();
+    }
+
+    /// The address with an international domain in its ASCII form, as `user@xn--bcher-kva.de`, which providers
+    /// accept. Laravel for Rust's `address::into_ascii`. Only ASCII letters are folded to lower case: Unicode's
+    /// mapping (UTS 46) isn't ported.
+    fn toAscii(this) -> Result<Address, AllocError> {
+        var address = this;
+        let at = address.address.view().lastIndexOf("@") ?? { return Ok(address); };
+        let domain = address.address.view()[at + 1..];
+        var ascii = true;
+        for (b in domain.bytes()) {
+            if (b >= 0x80) {
+                ascii = false;
+            }
+        }
+        if (ascii) {
+            return Ok(address);
+        }
+        var email = String.from(address.address.view()[..at + 1])?;
+        let encoded = asciiDomain(domain)? ?? { return Ok(address); };
+        email.append(encoded.view())?;
+        address.address = email;
+        return Ok(address);
+    }
+}
+
+/// `domain` with each label beyond ASCII in Punycode (RFC 3492), or null when a label can't be encoded.
+fn asciiDomain(domain: StringView) -> Result<String?, AllocError> {
+    var out = String.create();
+    var first = true;
+    for (label in domain.split(".")) {
+        if (!first) {
+            out.append(".")?;
+        }
+        first = false;
+        var ascii = true;
+        for (b in label.bytes()) {
+            if (b >= 0x80) {
+                ascii = false;
+            }
+        }
+        if (ascii) {
+            for (b in label.bytes()) {
+                pushAscii(mut out, asciiLower(b))?;
+            }
+        } else {
+            out.append("xn--")?;
+            if (!punycode(label, mut out)?) {
+                return Ok(null);
+            }
+        }
+    }
+    return Ok(Some(out));
+}
+
+/// Appends `label`'s Punycode (RFC 3492) to `out`, without the `xn--` prefix: false when it has no characters beyond
+/// ASCII to encode.
+fn punycode(label: StringView, out: borrow mut String) -> Result<bool, AllocError> {
+    let base: u64 = 36;
+    let tMin: u64 = 1;
+    let tMax: u64 = 26;
+    var codes = Vector<u32>.create();
+    for (ch in label.chars()) {
+        let c = ch.value;
+        codes.push(if (c < 0x80) asciiLower(truncate<u8>(c)) as u32 else Unicode.toLowercase(c))?;
+    }
+    var basic: usize = 0;
+    for (c in codes.view()) {
+        if (c < 0x80) {
+            pushAscii(mut out, truncate<u8>(c))?;
+            basic += 1;
+        }
+    }
+    if (basic == codes.length) {
+        return Ok(false);
+    }
+    if (basic > 0) {
+        out.append("-")?;
+    }
+    var n: u64 = 128;
+    var delta: u64 = 0;
+    var bias: u64 = 72;
+    var handled = basic;
+    while (handled < codes.length) {
+        var m: u64 = 0x110000;
+        for (c in codes.view()) {
+            if (c as u64 >= n && (c as u64) < m) {
+                m = c as u64;
+            }
+        }
+        delta += (m - n) * (handled as u64 + 1);
+        n = m;
+        for (c in codes.view()) {
+            if ((c as u64) < n) {
+                delta += 1;
+            }
+            if (c as u64 == n) {
+                var q = delta;
+                var k = base;
+                loop {
+                    let t = if (k <= bias) tMin else (if (k >= bias + tMax) tMax else k - bias);
+                    if (q < t) {
+                        break;
+                    }
+                    pushAscii(mut out, punycodeDigit(t + (q - t) % (base - t)))?;
+                    q = (q - t) / (base - t);
+                    k += base;
+                }
+                pushAscii(mut out, punycodeDigit(q))?;
+                bias = adapt(delta, handled as u64 + 1, handled == basic);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    return Ok(true);
+}
+
+fn punycodeDigit(d: u64) -> u8 => if (d < 26) truncate<u8>(d) + 'a' else truncate<u8>(d - 26) + '0';
+
+/// One or more recipients of an email: an address as text (`"taylor@laravel.com"`), an `Address`, a vector of
+/// either, or a type of the application's own, such as a user: Laravel for Rust's `Recipients`, which anything that
+/// converts into an `Address` is. A recipient is taken by value; keep an `Address` with `.clone()`.
+public interface Recipients {
+    /// Adds the recipients' addresses to `out`.
+    fn addAddresses(this, out: borrow mut Vector<Address>) -> Result<void, AllocError>;
+}
+
+impl Recipients for StringView {
+    fn addAddresses(this, out: borrow mut Vector<Address>) -> Result<void, AllocError> => out.push(Address.of(this)?);
+}
+
+impl Recipients for Address {
+    fn addAddresses(this, out: borrow mut Vector<Address>) -> Result<void, AllocError> => out.push(this);
+}
+
+impl Recipients for String {
+    fn addAddresses(this, out: borrow mut Vector<Address>) -> Result<void, AllocError> =>
+        out.push(Address.of(this.view())?);
+}
+
+impl Recipients for Vector<String> {
+    fn addAddresses(this, out: borrow mut Vector<Address>) -> Result<void, AllocError> {
+        for (i in 0..this.length) {
+            out.push(Address.of(this[i].view())?)?;
+        }
+        return Ok();
+    }
+}
+
+impl Recipients for Vector<Address> {
+    fn addAddresses(this, out: borrow mut Vector<Address>) -> Result<void, AllocError> {
+        var list = this;
+        for (a in list.drain()) {
+            out.push(a)?;
+        }
+        return Ok();
+    }
+}
+
+fn cloneAddresses(addresses: Slice<Address>) -> Result<Vector<Address>, AllocError> {
+    var copy = Vector<Address>.create();
+    for (i in 0..addresses.length) {
+        copy.push(addresses[i].clone()?)?;
+    }
+    return Ok(copy);
+}
+
+/// Whether `email` is one of `addresses`, ignoring case; an international domain matches in either form.
+fn containsAddress(addresses: Slice<Address>, email: StringView) -> bool {
+    let wanted = match (Address.of(email)) {
+        Ok(a) => match (a.toAscii()) {
+            Ok(ascii) => ascii,
+            Err(_) => { return false; },
+        },
+        Err(_) => { return false; },
+    };
+    for (i in 0..addresses.length) {
+        if (addresses[i].email().equalsIgnoreAsciiCase(wanted.email())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The addresses as header values, joined with ", ".
+fn joinedAddresses(addresses: Slice<Address>) -> Result<String, AllocError> {
+    var out = String.create();
+    for (i in 0..addresses.length) {
+        if (i > 0) {
+            out.append(", ")?;
+        }
+        addresses[i].writeTo(mut out)?;
+    }
+    return Ok(out);
+}
+
+// ---- Attachments
+
+/// What emails' attachments may hold together: 25 MiB.
+const ATTACHMENT_LIMIT: u64 = 26214400;
+
+/// Where an attachment's contents come from.
+enum AttachmentSource {
+    Bytes(Vector<u8>),
+    /// A file, relative to the application's directory unless absolute.
+    Path(String),
+    /// An HTTPS address, which the provider downloads.
+    Url(String),
+}
+
+/// A file attached to an email, or an image shown inline: Laravel for Rust's `mail::Attachment`. Its contents are
+/// read when the email is sent; a queued email carries them, so the worker needn't find the file.
+public struct Attachment {
+    source: AttachmentSource;
+    fileName: String?;
+    mediaType: String?;
+    cid: String?;
+
+    /// An attachment of `contents`, named `name`.
+    public fn fromBytes(contents: Slice<u8>, name: StringView) -> Result<Attachment, AllocError> {
+        var data = Vector<u8>.create();
+        data.extend(contents)?;
+        return Ok(Attachment.of(AttachmentSource.Bytes(data)).named(name)?);
+    }
+
+    /// The file at `path`, relative to the application's directory unless absolute, read when the email is sent.
+    public fn fromPath(path: StringView) -> Result<Attachment, AllocError> =>
+        Ok(Attachment.of(AttachmentSource.Path(String.from(path)?)));
+
+    /// The file at the HTTPS address `url`, which the provider downloads. A URL with credentials is refused.
+    public fn fromUrl(url: StringView) -> Result<Attachment, AllocError> =>
+        Ok(Attachment.of(AttachmentSource.Url(String.from(url)?)));
+
+    fn of(source: AttachmentSource) -> Attachment =>
+        Attachment { source: source, fileName: null, mediaType: null, cid: null };
+
+    /// The attachment shown as `name`.
+    public fn named(this, name: StringView) -> Result<Attachment, AllocError> {
+        var attachment = this;
+        attachment.fileName = Some(String.from(name)?);
+        return Ok(attachment);
+    }
+
+    /// The attachment with the content type `mediaType` in place of the one its name suggests.
+    public fn withContentType(this, mediaType: StringView) -> Result<Attachment, AllocError> {
+        var attachment = this;
+        attachment.mediaType = Some(String.from(mediaType)?);
+        return Ok(attachment);
+    }
+
+    fn inline(this, contentId: StringView) -> Result<Attachment, AllocError> {
+        var attachment = this;
+        attachment.cid = Some(String.from(contentId)?);
+        return Ok(attachment);
+    }
+
+    /// The name the recipient sees: the one given, else the last part of the path or URL, else "attachment".
+    public fn name(borrow this) -> StringView {
+        match (borrow this.fileName) {
+            Some(n) => { return n.view(); }
+            null => {}
+        }
+        var path: StringView = match (borrow this.source) {
+            AttachmentSource.Bytes(_) => "",
+            AttachmentSource.Path(p) => p.view(),
+            AttachmentSource.Url(u) => u.view(),
+        };
+        match (borrow this.source) {
+            AttachmentSource.Url(_) => {
+                let bytes = path.bytes();
+                for (i in 0..bytes.length) {
+                    if (bytes[i] == '?' || bytes[i] == '#') {
+                        path = path[..i];
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let slash = path.lastIndexOf("/");
+        let last = match (slash) {
+            Some(s) => path[s + 1..],
+            null => path,
+        };
+        return if (last.length > 0) last else "attachment";
+    }
+
+    /// The content type: the one given, else the one its name's extension suggests, else
+    /// `application/octet-stream`.
+    public fn contentType(borrow this) -> StringView {
+        match (borrow this.mediaType) {
+            Some(t) => { return t.view(); }
+            null => {}
+        }
+        return mediaTypeOf(this.name());
+    }
+
+    /// The content ID of an inline image, which the HTML shows as `cid:...`.
+    public fn contentId(borrow this) -> StringView? => labelOf(borrow this.cid);
+
+    /// The HTTPS address of a URL attachment.
+    public fn url(borrow this) -> StringView? => match (borrow this.source) {
+        AttachmentSource.Url(u) => Some(u.view()),
+        _ => null,
+    };
+
+    /// The contents an attachment of bytes holds; null for a file or a URL, which are read or downloaded when sent.
+    public fn contents(borrow this) -> Slice<u8>? => match (borrow this.source) {
+        AttachmentSource.Bytes(b) => Some(b.view()),
+        _ => null,
+    };
+
+    /// A copy.
+    public fn clone(borrow this) -> Result<Attachment, AllocError> {
+        let source = match (borrow this.source) {
+            AttachmentSource.Bytes(b) => AttachmentSource.Bytes(b.clone()?),
+            AttachmentSource.Path(p) => AttachmentSource.Path(p.clone()?),
+            AttachmentSource.Url(u) => AttachmentSource.Url(u.clone()?),
+        };
+        return Ok(Attachment {
+            source: source,
+            fileName: ownedText(labelOf(borrow this.fileName))?,
+            mediaType: ownedText(labelOf(borrow this.mediaType))?,
+            cid: ownedText(labelOf(borrow this.cid))?,
+        });
+    }
+
+    /// The bytes held in memory, which count toward the 25 MiB as the message renders.
+    fn heldSize(borrow this) -> u64 => match (borrow this.source) {
+        AttachmentSource.Bytes(b) => b.length as u64,
+        _ => 0,
+    };
+
+    /// Fails unless the name and content type fit on a header line, the content ID is a token, and a URL is HTTPS
+    /// without credentials.
+    fn check(borrow this) -> Result<void, MailError> {
+        checkLine(this.name(), "an attachment's file name")?;
+        checkLine(this.contentType(), "an attachment's content type")?;
+        match (this.contentId()) {
+            Some(id) => { checkToken(id, "an inline image's content ID")?; }
+            null => {}
+        }
+        match (this.url()) {
+            Some(url) => {
+                if (!isSecureUrl(url)) {
+                    let name = escapedDebug(this.name()).mapErr(mailMemory)?;
+                    return Err(MailError.owned(String.format(
+                        $"the attachment `{name}` must use HTTPS and can't include credentials in its URL",
+                    )));
+                }
+            }
+            null => {}
+        }
+        return Ok();
+    }
+
+    /// Reads a file attachment into memory, from `base` unless its path is absolute, taking its size from `remaining`.
+    /// A URL attachment stays a URL. Laravel for Rust's `Attachment::load`.
+    fn load(borrow mut this, base: StringView, remaining: borrow mut u64) -> Result<void, MailError> {
+        let path = match (borrow this.source) {
+            AttachmentSource.Path(p) => p.clone().mapErr(mailMemory)?,
+            AttachmentSource.Bytes(b) => {
+                let size = b.length as u64;
+                if (size > remaining) {
+                    return Err(tooLarge(this.name()));
+                }
+                remaining = remaining - size;
+                return Ok();
+            },
+            AttachmentSource.Url(_) => { return Ok(); },
+        };
+        let data = readAttachment(base, path.view(), remaining)?;
+        remaining = remaining - data.length as u64;
+        if (this.fileName.isNull()) {
+            this.fileName = Some(String.from(this.name()).mapErr(mailMemory)?);
+        }
+        this.source = AttachmentSource.Bytes(data);
+        return Ok();
+    }
+}
+
+/// The contents of the file at `path`, relative to `base` unless absolute, when they fit in `limit` bytes.
+fn readAttachment(base: StringView, path: StringView, limit: u64) -> Result<Vector<u8>, MailError> {
+    var full = String.create();
+    if (!path.startsWith("/")) {
+        full.append(base).mapErr(mailMemory)?;
+        full.append("/").mapErr(mailMemory)?;
+    }
+    full.append(path).mapErr(mailMemory)?;
+    let contents = match (readFile(full.view())) {
+        Ok(c) => c,
+        Err(IoError.OutOfMemory) => { return Err(MailError.outOfMemory()); },
+        Err(e) => {
+            let shown = full.view();
+            let reason = ioMessage(e);
+            return Err(MailError.owned(String.format($"couldn't read the attachment `{shown}`: {reason}")));
+        },
+    };
+    if (contents.length as u64 > limit) {
+        return Err(tooLarge(full.view()));
+    }
+    return Ok(contents);
+}
+
+fn ioMessage(e: IoError) -> StringView => match (e) {
+    IoError.NotFound => "No such file or directory",
+    IoError.PermissionDenied => "Permission denied",
+    _ => "the file couldn't be read",
+};
+
+/// An attachment that takes the email's attachments over 25 MiB: refused for good, with status 413.
+fn tooLarge(name: StringView) -> MailError => MailError.ownedRefusal(
+    String.format($"the attachment `{name}` would take the email's attachments over 25 MiB"),
+    413,
+);
+
+/// Whether `url` is an `https` URL with a host and without credentials.
+fn isSecureUrl(url: StringView) -> bool {
+    if (!url.startsWith("https://")) {
+        return false;
+    }
+    let rest = url[8..];
+    var end = rest.length;
+    let bytes = rest.bytes();
+    for (i in 0..bytes.length) {
+        if (bytes[i] == '/' || bytes[i] == '?' || bytes[i] == '#') {
+            end = i;
+            break;
+        }
+    }
+    let authority = rest[..end];
+    return authority.length > 0 && authority.indexOf("@").isNull() && authority != ":";
+}
+
+/// The content type for a file named `name`, by its extension: a short table of the types email carries.
+fn mediaTypeOf(name: StringView) -> StringView {
+    let dot = name.lastIndexOf(".") ?? { return "application/octet-stream"; };
+    let ext = name[dot + 1..];
+    let extensions: [StringView; 22] = [
+        "pdf",
+        "txt",
+        "csv",
+        "html",
+        "htm",
+        "ics",
+        "json",
+        "xml",
+        "zip",
+        "gz",
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "webp",
+        "svg",
+        "doc",
+        "docx",
+        "xls",
+        "xlsx",
+        "mp3",
+        "mp4",
+    ];
+    let types: [StringView; 22] = [
+        "application/pdf",
+        "text/plain",
+        "text/csv",
+        "text/html",
+        "text/html",
+        "text/calendar",
+        "application/json",
+        "application/xml",
+        "application/zip",
+        "application/gzip",
+        "image/png",
+        "image/jpeg",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/svg+xml",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "audio/mpeg",
+        "video/mp4",
+    ];
+    for (i in 0..extensions.length) {
+        if (ext.equalsIgnoreAsciiCase(extensions[i])) {
+            return types[i];
+        }
+    }
+    return "application/octet-stream";
+}
+
+// ---- Checks
+
+/// Fails when `value` has a line break or another control character but a tab: Laravel for Rust's `check_line`.
+fn checkLine(value: StringView, what: StringView) -> Result<void, MailError> {
+    for (ch in value.chars()) {
+        let c = ch.value;
+        if (c != '\t' && (c < 0x20 || (c >= 0x7F && c < 0xA0))) {
+            let shown = escapedDebug(value).mapErr(mailMemory)?;
+            return Err(MailError.owned(
+                String.format($"{what} `{shown}` can't contain line breaks or control characters"),
+            ));
+        }
+    }
+    return Ok();
+}
+
+/// Fails unless `value` is 1 to 256 ASCII letters, digits, `_` or `-`: Laravel for Rust's `check_token`.
+fn checkToken(value: StringView, what: StringView) -> Result<void, MailError> {
+    var valid = value.length > 0 && value.length <= 256;
+    for (b in value.bytes()) {
+        if (!(isAsciiAlphanumeric(b) || b == '_' || b == '-')) {
+            valid = false;
+        }
+    }
+    if (!valid) {
+        let shown = escapedDebug(value).mapErr(mailMemory)?;
+        return Err(MailError.owned(
+            String.format($"{what} `{shown}` must be 1 to 256 ASCII letters, digits, `_`, or `-`"),
+        ));
+    }
+    return Ok();
+}
+
+/// Fails unless `address` is a valid email address with a display name on one line: Laravel for Rust's
+/// `recipients::check`.
+fn checkAddress(address: borrow Address, role: StringView) -> Result<void, MailError> {
+    if (!isEmail(address.email())) {
+        let shown = escapedDebug(address.email()).mapErr(mailMemory)?;
+        return Err(MailError.owned(String.format($"the {role} address `{shown}` isn't a valid email address")));
+    }
+    match (address.name()) {
+        Some(name) => {
+            let what = String.format($"the {role} display name").mapErr(mailMemory)?;
+            checkLine(name, what.view())?;
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+/// `text` as Rust's `escape_debug` writes it: line breaks, tabs, quotes and backslashes escaped, and other control
+/// characters as `\u{..}`.
+fn escapedDebug(text: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    for (ch in text.chars()) {
+        let c = ch.value;
+        if (c == '\n') {
+            out.append("\\n")?;
+        } else if (c == '\r') {
+            out.append("\\r")?;
+        } else if (c == '\t') {
+            out.append("\\t")?;
+        } else if (c == '\\' || c == '"' || c == '\'') {
+            out.append("\\")?;
+            let _ = out.appendChar(c)?;
+        } else if (c < 0x20 || (c >= 0x7F && c < 0xA0)) {
+            let hex = String.format($"{c:x}")?;
+            out.append("\\u{")?;
+            out.append(hex.view())?;
+            out.append("}")?;
+        } else {
+            let _ = out.appendChar(c)?;
+        }
+    }
+    return Ok(out);
+}
+
+/// The headers that come from a message's own fields.
+const RESERVED_HEADERS: [StringView; 12] = [
+    "bcc",
+    "cc",
+    "content-transfer-encoding",
+    "content-type",
+    "date",
+    "from",
+    "message-id",
+    "mime-version",
+    "reply-to",
+    "sender",
+    "subject",
+    "to",
+];
+
+fn checkHeaders(headers: Slice<NamedText>) -> Result<void, MailError> {
+    for (i in 0..headers.length) {
+        let name = headers[i].name.view();
+        var validName = name.length > 0;
+        for (b in name.bytes()) {
+            if (b <= 0x20 || b >= 0x7F || b == ':') {
+                validName = false;
+            }
+        }
+        if (!validName) {
+            let shown = escapedDebug(name).mapErr(mailMemory)?;
+            return Err(MailError.owned(
+                String.format($"the header name `{shown}` must be printable ASCII without spaces or colons"),
+            ));
+        }
+        for (reserved in RESERVED_HEADERS[..]) {
+            if (name.equalsIgnoreAsciiCase(reserved)) {
+                return Err(MailError.owned(String.format(
+                    $"the `{name}` header comes from the message's own fields, so it can't be set as a header",
+                )));
+            }
+        }
+        let what = String.format($"the `{name}` header").mapErr(mailMemory)?;
+        checkLine(headers[i].value.view(), what.view())?;
+    }
+    return Ok();
+}
+
+fn checkTags(tags: Slice<NamedText>) -> Result<void, MailError> {
+    for (i in 0..tags.length) {
+        let name = tags[i].name.view();
+        checkToken(name, "a tag name")?;
+        let what = String.format($"the `{name}` tag's value").mapErr(mailMemory)?;
+        checkToken(tags[i].value.view(), what.view())?;
+    }
+    return Ok();
+}
+
+fn checkAttachments(attachments: Slice<Attachment>) -> Result<void, MailError> {
+    var held: u64 = 0;
+    for (i in 0..attachments.length) {
+        attachments[i].check()?;
+        held += attachments[i].heldSize();
+        if (held > ATTACHMENT_LIMIT) {
+            return Err(tooLarge(attachments[i].name()));
+        }
+        match (attachments[i].contentId()) {
+            Some(id) => {
+                for (j in 0..i) {
+                    if (attachments[j].contentId() == Some(id)) {
+                        return Err(MailError.owned(
+                            String.format($"the content ID `{id}` is used by more than one inline image"),
+                        ));
+                    }
+                }
+            }
+            null => {}
+        }
+    }
+    return Ok();
+}
+
+// ---- Messages
+
+/// A name and a text: a header or a tag.
+public struct NamedText {
+    name: String;
+    value: String;
+
+    /// The name.
+    public fn key(borrow this) -> StringView => this.name.view();
+
+    /// The text.
+    public fn text(borrow this) -> StringView => this.value.view();
+
+    fn of(name: StringView, value: StringView) -> Result<NamedText, AllocError> =>
+        Ok(NamedText { name: String.from(name)?, value: String.from(value)? });
+
+    fn clone(borrow this) -> Result<NamedText, AllocError> =>
+        Ok(NamedText { name: this.name.clone()?, value: this.value.clone()? });
+}
+
+fn cloneNamed(items: Slice<NamedText>) -> Result<Vector<NamedText>, AllocError> {
+    var copy = Vector<NamedText>.create();
+    for (i in 0..items.length) {
+        copy.push(items[i].clone()?)?;
+    }
+    return Ok(copy);
+}
+
+/// A transport's option as JSON, under its name.
+struct NamedJson {
+    name: String;
+    value: JsonValue;
+
+    fn clone(borrow this) -> Result<NamedJson, AllocError> =>
+        Ok(NamedJson { name: this.name.clone()?, value: this.value.clone()? });
+}
+
+fn cloneOptions(items: Slice<NamedJson>) -> Result<Vector<NamedJson>, AllocError> {
+    var copy = Vector<NamedJson>.create();
+    for (i in 0..items.length) {
+        copy.push(items[i].clone()?)?;
+    }
+    return Ok(copy);
+}
+
+/// A view a message renders as a body: `resources/views/mail/shipped.html` for `MailView.of("mail.shipped", data)`.
+/// Laravel for Rust's `view(name, data)` in a message.
+public struct MailView {
+    viewName: String;
+    data: ViewData;
+
+    /// The view `name`, its dots read as directories under `resources/views`, with `data`.
+    public fn of(name: StringView, data: ViewData) -> Result<MailView, AllocError> =>
+        Ok(MailView { viewName: String.from(name)?, data: data });
+
+    /// The view's name.
+    public fn name(borrow this) -> StringView => this.viewName.view();
+
+    fn clone(borrow this) -> Result<MailView, AllocError> =>
+        Ok(MailView { viewName: this.viewName.clone()?, data: this.data.clone()? });
+
+    /// The view rendered from the application's views under `base`, HTML-escaped when `escape`.
+    fn render(borrow this, base: StringView, escape: bool) -> Result<String, MailError> {
+        var path = String.create();
+        path.append(base).mapErr(mailMemory)?;
+        path.append("/resources/views/").mapErr(mailMemory)?;
+        for (b in this.viewName.view().bytes()) {
+            pushAscii(mut path, if (b == '.') '/' else b).mapErr(mailMemory)?;
+        }
+        path.append(".html").mapErr(mailMemory)?;
+        var out = Vector<u8>.create();
+        let rendered = if (escape) {
+            View.renderFile(path.view(), borrow this.data, borrow NoViewFunctions {}, mut out)
+        } else {
+            View.renderFileAsText(path.view(), borrow this.data, borrow NoViewFunctions {}, mut out)
+        };
+        match (rendered) {
+            Ok() => {}
+            Err(e) => {
+                let name = this.viewName.view();
+                let reason = e.message();
+                return Err(MailError.owned(String.format($"couldn't render the view `{name}`: {reason}")));
+            }
+        }
+        return String.from(StringView.fromUtf8(out.view()) ?? "").mapErr(mailMemory);
+    }
+}
+
+/// What a body is made from.
+enum MailBodyKind {
+    /// A view, rendered as HTML for an HTML body and without escaping for a text body.
+    View(MailView),
+    /// Text as it is.
+    Text(String),
+    /// The text version of an HTML view, which `Message.view` makes.
+    TextVersion(MailView),
+}
+
+/// A message's HTML or text body: a view or text. Laravel for Rust's `mail::Body`.
+public struct Body {
+    kind: MailBodyKind;
+
+    /// Text as it is, or HTML for an HTML body.
+    public fn text(text: StringView) -> Result<Body, AllocError> =>
+        Ok(Body { kind: MailBodyKind.Text(String.from(text)?) });
+
+    /// The view `view`.
+    public fn view(view: MailView) -> Body => Body { kind: MailBodyKind.View(view) };
+
+    fn isGenerated(borrow this) -> bool => match (borrow this.kind) {
+        MailBodyKind.TextVersion(_) => true,
+        _ => false,
+    };
+
+    fn clone(borrow this) -> Result<Body, AllocError> {
+        let kind = match (borrow this.kind) {
+            MailBodyKind.View(v) => MailBodyKind.View(v.clone()?),
+            MailBodyKind.Text(t) => MailBodyKind.Text(t.clone()?),
+            MailBodyKind.TextVersion(v) => MailBodyKind.TextVersion(v.clone()?),
+        };
+        return Ok(Body { kind: kind });
+    }
+
+    /// The body as HTML.
+    fn renderHtml(this, base: StringView) -> Result<String, MailError> => match (this.kind) {
+        MailBodyKind.View(v) => v.render(base, true),
+        MailBodyKind.TextVersion(v) => v.render(base, true),
+        MailBodyKind.Text(t) => Ok(t),
+    };
+
+    /// The body as text: a view without escaping, and the text version of an HTML view.
+    fn renderText(this, base: StringView) -> Result<String, MailError> {
+        match (this.kind) {
+            MailBodyKind.View(v) => { return v.render(base, false); }
+            MailBodyKind.Text(t) => { return Ok(t); }
+            MailBodyKind.TextVersion(v) => {
+                let html = v.render(base, true)?;
+                return htmlToText(html.view()).mapErr(mailMemory);
+            }
+        }
+    }
+}
+
+/// A transport's own option, which `Message.with` attaches and `Email.option` reads back: Laravel for Rust's
+/// `TransportOption`. The email keeps it as JSON under its name, so it survives the queue. Transports ignore options
+/// they don't read.
+public interface TransportOption {
+    /// The name the email keeps the option under, prefixed with the transport's name: `resend.template`.
+    @effects() fn optionName() -> StringView;
+}
+
+/// The recipients a send adds to its message's own: Laravel for Rust's `Envelope`.
+struct Envelope {
+    to: Vector<Address>;
+    cc: Vector<Address>;
+    bcc: Vector<Address>;
+
+    fn create() -> Envelope =>
+        Envelope { to: Vector<Address>.create(), cc: Vector<Address>.create(), bcc: Vector<Address>.create() };
+
+    fn clone(borrow this) -> Result<Envelope, AllocError> => Ok(Envelope {
+        to: cloneAddresses(this.to.view())?,
+        cc: cloneAddresses(this.cc.view())?,
+        bcc: cloneAddresses(this.bcc.view())?,
+    });
+}
+
+/// An email to build: its sender, recipients, subject, bodies, attachments, headers, tags and transport options.
+/// Laravel for Rust's `mail::Message`. A message is itself a `Mailable`, so it can be sent as it is:
+/// `await Mail.to("taylor@laravel.com").send(Message.create().subject("Hello").text("Hi!"), app)`.
+public struct Message {
+    fromAddress: Address?;
+    replyToAddresses: Vector<Address>;
+    toAddresses: Vector<Address>;
+    ccAddresses: Vector<Address>;
+    bccAddresses: Vector<Address>;
+    subjectText: String?;
+    htmlPart: Body?;
+    textPart: Body?;
+    attachmentList: Vector<Attachment>;
+    headerList: Vector<NamedText>;
+    tagList: Vector<NamedText>;
+    options: Vector<NamedJson>;
+    /// What a step met that keeps the message from rendering, such as running out of memory.
+    failure: String?;
+
+    /// An empty message: from the configured sender, with no recipients but those the send adds.
+    public fn create() -> Message => Message {
+        fromAddress: null,
+        replyToAddresses: Vector<Address>.create(),
+        toAddresses: Vector<Address>.create(),
+        ccAddresses: Vector<Address>.create(),
+        bccAddresses: Vector<Address>.create(),
+        subjectText: null,
+        htmlPart: null,
+        textPart: null,
+        attachmentList: Vector<Attachment>.create(),
+        headerList: Vector<NamedText>.create(),
+        tagList: Vector<NamedText>.create(),
+        options: Vector<NamedJson>.create(),
+        failure: null,
+    };
+
+    fn failed(this) -> Message {
+        var message = this;
+        if (message.failure.isNull()) {
+            message.failure = String.from("out of memory").ok();
+        }
+        return message;
+    }
+
+    /// Sends from `email` instead of `MAIL_FROM_ADDRESS`.
+    public fn from(this, email: StringView) -> Message => match (Address.of(email)) {
+        Ok(a) => this.fromAddressed(a),
+        Err(_) => this.failed(),
+    };
+
+    /// Sends from `address` instead of `MAIL_FROM_ADDRESS` and `MAIL_FROM_NAME`.
+    public fn fromAddressed(this, address: Address) -> Message {
+        var message = this;
+        message.fromAddress = Some(address);
+        return message;
+    }
+
+    /// Adds the addresses that receive replies.
+    public fn replyTo<R: Recipients>(this, recipients: R) -> Message {
+        var message = this;
+        if (recipients.addAddresses(mut message.replyToAddresses).isErr()) {
+            return message.failed();
+        }
+        return message;
+    }
+
+    /// Adds recipients to the `To` header.
+    public fn to<R: Recipients>(this, recipients: R) -> Message {
+        var message = this;
+        if (recipients.addAddresses(mut message.toAddresses).isErr()) {
+            return message.failed();
+        }
+        return message;
+    }
+
+    /// Adds recipients to the `Cc` header.
+    public fn cc<R: Recipients>(this, recipients: R) -> Message {
+        var message = this;
+        if (recipients.addAddresses(mut message.ccAddresses).isErr()) {
+            return message.failed();
+        }
+        return message;
+    }
+
+    /// Adds blind carbon copy recipients.
+    public fn bcc<R: Recipients>(this, recipients: R) -> Message {
+        var message = this;
+        if (recipients.addAddresses(mut message.bccAddresses).isErr()) {
+            return message.failed();
+        }
+        return message;
+    }
+
+    /// Sets the subject.
+    public fn subject(this, subject: StringView) -> Message {
+        var message = this;
+        match (String.from(subject)) {
+            Ok(s) => { message.subjectText = Some(s); }
+            Err(_) => { return message.failed(); }
+        }
+        return message;
+    }
+
+    /// Sets the HTML body to `html`, as it is.
+    public fn html(this, html: StringView) -> Message => match (Body.text(html)) {
+        Ok(b) => this.htmlBody(b),
+        Err(_) => this.failed(),
+    };
+
+    /// Sets the HTML body: a view, rendered as HTML, or text.
+    public fn htmlBody(this, body: Body) -> Message {
+        var message = this;
+        message.htmlPart = Some(body);
+        return message;
+    }
+
+    /// Sets the text body to `text`.
+    public fn text(this, text: StringView) -> Message => match (Body.text(text)) {
+        Ok(b) => this.textBody(b),
+        Err(_) => this.failed(),
+    };
+
+    /// Sets the text body: a view, rendered without escaping, or text.
+    public fn textBody(this, body: Body) -> Message {
+        var message = this;
+        message.textPart = Some(body);
+        return message;
+    }
+
+    /// Sets the HTML body to `view`, and the text body to its text version unless the message has a text body of its
+    /// own: Laravel for Rust's `Message::view`. The text version keeps headings, links and lists readable.
+    public fn view(this, view: MailView) -> Message {
+        var message = this;
+        let generate = match (borrow message.textPart) {
+            Some(b) => b.isGenerated(),
+            null => true,
+        };
+        if (generate) {
+            match (view.clone()) {
+                Ok(copy) => { message.textPart = Some(Body { kind: MailBodyKind.TextVersion(copy) }); }
+                Err(_) => { return message.failed(); }
+            }
+        }
+        message.htmlPart = Some(Body.view(view));
+        return message;
+    }
+
+    /// Attaches a file.
+    public fn attach(this, attachment: Attachment) -> Message {
+        var message = this;
+        if (message.attachmentList.push(attachment).isErr()) {
+            return message.failed();
+        }
+        return message;
+    }
+
+    /// Embeds `image` for the HTML body to show as `<img src="cid:{contentId}">`.
+    public fn embed(this, contentId: StringView, image: Attachment) -> Message => match (image.inline(contentId)) {
+        Ok(a) => this.attach(a),
+        Err(_) => this.failed(),
+    };
+
+    /// Adds a header of the message's own, such as `X-Campaign`; the headers its fields make can't be set.
+    public fn header(this, name: StringView, value: StringView) -> Message {
+        var message = this;
+        let added = match (NamedText.of(name, value)) {
+            Ok(h) => message.headerList.push(h),
+            Err(e) => Err(e),
+        };
+        if (added.isErr()) {
+            return message.failed();
+        }
+        return message;
+    }
+
+    /// Adds a tag, which providers such as Resend report the email under.
+    public fn tag(this, name: StringView, value: StringView) -> Message {
+        var message = this;
+        let added = match (NamedText.of(name, value)) {
+            Ok(t) => message.tagList.push(t),
+            Err(e) => Err(e),
+        };
+        if (added.isErr()) {
+            return message.failed();
+        }
+        return message;
+    }
+
+    /// Adds a transport's option, such as a Resend template: `.with(ResendTemplate.of("welcome")?)`. Laravel for
+    /// Rust's `Message::with`.
+    public fn with<T: TransportOption + ToJson>(this, option: borrow T) -> Message {
+        var message = this;
+        var writer = JsonWriter.compact();
+        let value = match (option.toJson(mut writer)) {
+            Ok() => match (writer.finish()) {
+                Ok(bytes) => match (Json.parse(bytes.view())) {
+                    Ok(v) => v,
+                    Err(_) => { return message.failedWith(T.optionName()); },
+                },
+                Err(_) => { return message.failedWith(T.optionName()); },
+            },
+            Err(_) => { return message.failedWith(T.optionName()); },
+        };
+        let name = String.from(T.optionName()).ok() ?? { return message.failed(); };
+        if (message.options.push(NamedJson { name: name, value: value }).isErr()) {
+            return message.failed();
+        }
+        return message;
+    }
+
+    fn failedWith(this, option: StringView) -> Message {
+        var message = this;
+        if (message.failure.isNull()) {
+            message.failure = String.format($"couldn't serialize the transport option `{option}`").ok();
+        }
+        return message.failed();
+    }
+
+    /// A copy.
+    public fn clone(borrow this) -> Result<Message, AllocError> {
+        let from = match (borrow this.fromAddress) {
+            Some(a) => Some(a.clone()?),
+            null => null,
+        };
+        let html = match (borrow this.htmlPart) {
+            Some(b) => Some(b.clone()?),
+            null => null,
+        };
+        let text = match (borrow this.textPart) {
+            Some(b) => Some(b.clone()?),
+            null => null,
+        };
+        var attachments = Vector<Attachment>.create();
+        for (i in 0..this.attachmentList.length) {
+            attachments.push(this.attachmentList[i].clone()?)?;
+        }
+        return Ok(Message {
+            fromAddress: from,
+            replyToAddresses: cloneAddresses(this.replyToAddresses.view())?,
+            toAddresses: cloneAddresses(this.toAddresses.view())?,
+            ccAddresses: cloneAddresses(this.ccAddresses.view())?,
+            bccAddresses: cloneAddresses(this.bccAddresses.view())?,
+            subjectText: ownedText(labelOf(borrow this.subjectText))?,
+            htmlPart: html,
+            textPart: text,
+            attachmentList: attachments,
+            headerList: cloneNamed(this.headerList.view())?,
+            tagList: cloneNamed(this.tagList.view())?,
+            options: cloneOptions(this.options.view())?,
+            failure: ownedText(labelOf(borrow this.failure))?,
+        });
+    }
+
+    /// The email the message renders to, with `envelope`'s recipients added, the ID `id`, and `defaultFrom` when it
+    /// names no sender; its views are read from under `base`. Laravel for Rust's `Message::render`.
+    fn render(
+        this,
+        envelope: Envelope,
+        id: String,
+        defaultFrom: borrow Address,
+        base: StringView,
+    ) -> Result<Email, MailError> {
+        var message = this;
+        match (borrow message.failure) {
+            Some(f) => { return Err(MailError.create(f.view())); }
+            null => {}
+        }
+        var to = message.toAddresses;
+        var cc = message.ccAddresses;
+        var bcc = message.bccAddresses;
+        var envelopeTo = envelope.to;
+        var envelopeCc = envelope.cc;
+        var envelopeBcc = envelope.bcc;
+        for (a in envelopeTo.drain()) {
+            to.push(a).mapErr(mailMemory)?;
+        }
+        for (a in envelopeCc.drain()) {
+            cc.push(a).mapErr(mailMemory)?;
+        }
+        for (a in envelopeBcc.drain()) {
+            bcc.push(a).mapErr(mailMemory)?;
+        }
+        let from = match (message.fromAddress) {
+            Some(a) => a,
+            null => defaultFrom.clone().mapErr(mailMemory)?,
+        };
+        let subject = message.subjectText ?? String.create();
+        checkAddress(borrow from, "sender")?;
+        for (i in 0..message.replyToAddresses.length) {
+            checkAddress(borrow message.replyToAddresses[i], "reply-to")?;
+        }
+        for (i in 0..to.length) {
+            checkAddress(borrow to[i], "recipient")?;
+        }
+        for (i in 0..cc.length) {
+            checkAddress(borrow cc[i], "recipient")?;
+        }
+        for (i in 0..bcc.length) {
+            checkAddress(borrow bcc[i], "recipient")?;
+        }
+        checkLine(subject.view(), "the subject")?;
+        checkHeaders(message.headerList.view())?;
+        checkTags(message.tagList.view())?;
+        checkAttachments(message.attachmentList.view())?;
+        let html = match (message.htmlPart) {
+            Some(b) => Some(b.renderHtml(base)?),
+            null => null,
+        };
+        let text = match (message.textPart) {
+            Some(b) => Some(b.renderText(base)?),
+            null => null,
+        };
+        return Ok(Email {
+            emailId: id,
+            fromAddress: from.toAscii().mapErr(mailMemory)?,
+            replyToAddresses: asciiAddresses(message.replyToAddresses).mapErr(mailMemory)?,
+            toAddresses: asciiAddresses(to).mapErr(mailMemory)?,
+            ccAddresses: asciiAddresses(cc).mapErr(mailMemory)?,
+            bccAddresses: asciiAddresses(bcc).mapErr(mailMemory)?,
+            subjectText: subject,
+            htmlPart: html,
+            textPart: text,
+            attachmentList: message.attachmentList,
+            headerList: message.headerList,
+            tagList: message.tagList,
+            options: message.options,
+        });
+    }
+}
+
+fn asciiAddresses(addresses: Vector<Address>) -> Result<Vector<Address>, AllocError> {
+    var list = addresses;
+    var out = Vector<Address>.create();
+    for (a in list.drain()) {
+        out.push(a.toAscii()?)?;
+    }
+    return Ok(out);
+}
+
+/// Something that builds a message to send: an order's confirmation, a password reset. Laravel for Rust's
+/// `Mailable`, without its derive: write `build`, which may name the recipients, the subject and the views itself.
+/// `Message` is a mailable too.
+///
+/// ```ceesafe
+/// struct OrderShipped {
+///     orderId: u64;
+/// }
+///
+/// impl Mailable for OrderShipped {
+///     fn build(borrow this) -> Result<Message, MailError> {
+///         let id = this.orderId;
+///         let subject = String.format($"Order #{id} has shipped").mapErr((e) => MailError.create("out of memory"))?;
+///         return Ok(Message.create().subject(subject.view()).text(subject.view()));
+///     }
+/// }
+/// ```
+public interface Mailable {
+    /// The message, built from the mailable's fields.
+    fn build(borrow this) -> Result<Message, MailError>;
+}
+
+impl Mailable for Message {
+    fn build(borrow this) -> Result<Message, MailError> => this.clone().mapErr(mailMemory);
+}
+
+// ---- Emails
+
+/// A rendered and checked email, which transports send and the mail fake records: Laravel for Rust's `mail::Email`.
+/// Its addresses are valid and in their ASCII form, and its subject, names and headers have no line breaks, so a
+/// transport sends it without repeating those checks.
+public struct Email {
+    emailId: String;
+    fromAddress: Address;
+    replyToAddresses: Vector<Address>;
+    toAddresses: Vector<Address>;
+    ccAddresses: Vector<Address>;
+    bccAddresses: Vector<Address>;
+    subjectText: String;
+    htmlPart: String?;
+    textPart: String?;
+    attachmentList: Vector<Attachment>;
+    headerList: Vector<NamedText>;
+    tagList: Vector<NamedText>;
+    options: Vector<NamedJson>;
+
+    /// The email's ID, a time-ordered UUID that stays the same across a queued email's retries; transports send it
+    /// as an idempotency key.
+    public fn id(borrow this) -> StringView => this.emailId.view();
+
+    /// The sender.
+    public fn from(borrow this) -> borrow(this) Address => borrow this.fromAddress;
+
+    /// The addresses that receive replies.
+    public fn replyTo(borrow this) -> Slice<Address> => this.replyToAddresses.view();
+
+    /// The recipients in the `To` header.
+    public fn to(borrow this) -> Slice<Address> => this.toAddresses.view();
+
+    /// The recipients in the `Cc` header.
+    public fn cc(borrow this) -> Slice<Address> => this.ccAddresses.view();
+
+    /// The blind carbon copy recipients.
+    public fn bcc(borrow this) -> Slice<Address> => this.bccAddresses.view();
+
+    /// The subject, or empty when the message set none.
+    public fn subject(borrow this) -> StringView => this.subjectText.view();
+
+    /// The rendered HTML body, if the message has one.
+    public fn html(borrow this) -> StringView? => labelOf(borrow this.htmlPart);
+
+    /// The text body, if the message has one or generates one from its view.
+    public fn text(borrow this) -> StringView? => labelOf(borrow this.textPart);
+
+    /// The attachments and inline images, in the order the message added them.
+    public fn attachments(borrow this) -> Slice<Attachment> => this.attachmentList.view();
+
+    /// The message's own headers.
+    public fn headers(borrow this) -> Slice<NamedText> => this.headerList.view();
+
+    /// The tags.
+    public fn tags(borrow this) -> Slice<NamedText> => this.tagList.view();
+
+    /// The option of type `T` that the message added with `with`, or null when it added none. Laravel for Rust's
+    /// `Email::option`.
+    public fn option<T: TransportOption + FromJson>(borrow this) -> Result<T?, MailError> {
+        let name = T.optionName();
+        for (i in 0..this.options.length) {
+            if (this.options[i].name.view() == name) {
+                match (T.fromJson(borrow this.options[i].value)) {
+                    Ok(v) => { return Ok(Some(v)); }
+                    Err(e) => {
+                        let reason = e.message().ok() ?? String.create();
+                        return Err(MailError.owned(
+                            String.format($"couldn't read the transport option `{name}`: {reason}"),
+                        ));
+                    }
+                }
+            }
+        }
+        return Ok(null);
+    }
+
+    /// Whether `email` is one of the `To` recipients, ignoring case. An international domain matches in either form,
+    /// so `bücher.de` also matches `xn--bcher-kva.de`.
+    public fn hasTo(borrow this, email: StringView) -> bool => containsAddress(this.toAddresses.view(), email);
+
+    /// Whether `email` is one of the `Cc` recipients, as `hasTo` compares.
+    public fn hasCc(borrow this, email: StringView) -> bool => containsAddress(this.ccAddresses.view(), email);
+
+    /// Whether `email` is one of the blind carbon copy recipients, as `hasTo` compares.
+    public fn hasBcc(borrow this, email: StringView) -> bool => containsAddress(this.bccAddresses.view(), email);
+
+    fn recipientCount(borrow this) -> usize =>
+        this.toAddresses.length + this.ccAddresses.length + this.bccAddresses.length;
+
+    /// A copy.
+    public fn clone(borrow this) -> Result<Email, AllocError> {
+        var attachments = Vector<Attachment>.create();
+        for (i in 0..this.attachmentList.length) {
+            attachments.push(this.attachmentList[i].clone()?)?;
+        }
+        return Ok(Email {
+            emailId: this.emailId.clone()?,
+            fromAddress: this.fromAddress.clone()?,
+            replyToAddresses: cloneAddresses(this.replyToAddresses.view())?,
+            toAddresses: cloneAddresses(this.toAddresses.view())?,
+            ccAddresses: cloneAddresses(this.ccAddresses.view())?,
+            bccAddresses: cloneAddresses(this.bccAddresses.view())?,
+            subjectText: this.subjectText.clone()?,
+            htmlPart: ownedText(labelOf(borrow this.htmlPart))?,
+            textPart: ownedText(labelOf(borrow this.textPart))?,
+            attachmentList: attachments,
+            headerList: cloneNamed(this.headerList.view())?,
+            tagList: cloneNamed(this.tagList.view())?,
+            options: cloneOptions(this.options.view())?,
+        });
+    }
+
+    /// Reads the file attachments into memory, from under `base`, within 25 MiB for all of them.
+    fn loadAttachments(borrow mut this, base: StringView) -> Result<void, MailError> {
+        var remaining = ATTACHMENT_LIMIT;
+        for (i in 0..this.attachmentList.length) {
+            this.attachmentList[i].load(base, mut remaining)?;
+        }
+        return Ok();
+    }
+
+    /// The email as JSON, for a queued delivery job, which encrypts it: Laravel for Rust's `Wire`.
+    fn toJsonText(borrow this) -> Result<String, MailError> {
+        var w = JsonWriter.compact();
+        this.writeJson(mut w).mapErr((e) => MailError.create(e.message()))?;
+        let bytes = w.finish().mapErr((e) => MailError.create(e.message()))?;
+        return String.from(StringView.fromUtf8(bytes.view()) ?? "").mapErr(mailMemory);
+    }
+
+    fn writeJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.string(this.emailId.view())?;
+        w.key("from")?;
+        writeAddress(w, borrow this.fromAddress)?;
+        writeAddressList(w, "reply_to", this.replyToAddresses.view())?;
+        writeAddressList(w, "to", this.toAddresses.view())?;
+        writeAddressList(w, "cc", this.ccAddresses.view())?;
+        writeAddressList(w, "bcc", this.bccAddresses.view())?;
+        w.key("subject")?;
+        w.string(this.subjectText.view())?;
+        w.key("html")?;
+        writeOptionalText(w, labelOf(borrow this.htmlPart))?;
+        w.key("text")?;
+        writeOptionalText(w, labelOf(borrow this.textPart))?;
+        w.key("attachments")?;
+        w.beginArray()?;
+        for (i in 0..this.attachmentList.length) {
+            writeAttachment(w, borrow this.attachmentList[i])?;
+        }
+        w.endArray()?;
+        writePairs(w, "headers", this.headerList.view())?;
+        writePairs(w, "tags", this.tagList.view())?;
+        w.key("options")?;
+        w.beginObject()?;
+        for (i in 0..this.options.length) {
+            w.key(this.options[i].name.view())?;
+            w.json(borrow this.options[i].value)?;
+        }
+        w.endObject()?;
+        return w.endObject();
+    }
+
+    /// The email `toJsonText` wrote.
+    fn fromJsonText(text: StringView) -> Result<Email, MailError> {
+        let value = Json.parse(text.bytes()).mapErr((e) => MailError.create("the queued email isn't valid JSON"))?;
+        return Email.fromJsonValue(borrow value).mapErr((e) => MailError.create("the queued email couldn't be read"));
+    }
+
+    fn fromJsonValue(value: borrow JsonValue) -> Result<Email, DecodeError> {
+        var attachments = Vector<Attachment>.create();
+        let list = value.get("attachments") ?? { return Err(missingField("attachments")); };
+        for (item in (list.asArray() ?? { return Err(missingField("attachments")); }).view()) {
+            attachments.push(readAttachmentJson(item)?).mapErr(decodeMemory)?;
+        }
+        var options = Vector<NamedJson>.create();
+        let stored = value.get("options") ?? { return Err(missingField("options")); };
+        let object = stored.asObject() ?? { return Err(missingField("options")); };
+        for (i in 0..object.length()) {
+            options.push(NamedJson {
+                name: String.from(object.keyAt(i)).mapErr(decodeMemory)?,
+                value: object.valueAt(i).clone().mapErr(decodeMemory)?,
+            }).mapErr(decodeMemory)?;
+        }
+        return Ok(Email {
+            emailId: Decode.field<String>(value, "id")?,
+            fromAddress: readAddressJson(value.get("from") ?? { return Err(missingField("from")); })?,
+            replyToAddresses: readAddressList(value, "reply_to")?,
+            toAddresses: readAddressList(value, "to")?,
+            ccAddresses: readAddressList(value, "cc")?,
+            bccAddresses: readAddressList(value, "bcc")?,
+            subjectText: Decode.field<String>(value, "subject")?,
+            htmlPart: Decode.optionalField<String>(value, "html")?,
+            textPart: Decode.optionalField<String>(value, "text")?,
+            attachmentList: attachments,
+            headerList: readPairs(value, "headers")?,
+            tagList: readPairs(value, "tags")?,
+            options: options,
+        });
+    }
+}
+
+fn decodeMemory(e: AllocError) -> DecodeError => DecodeError.create(DecodeReason.OutOfMemory, "out of memory");
+
+fn missingField(name: StringView) -> DecodeError => DecodeError.create(DecodeReason.MissingField, name);
+
+fn writeOptionalText(w: borrow mut JsonWriter, text: StringView?) -> Result<void, JsonWriteError> => match (text) {
+    Some(t) => w.string(t),
+    null => w.nullValue(),
+};
+
+fn writeAddress(w: borrow mut JsonWriter, address: borrow Address) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("email")?;
+    w.string(address.email())?;
+    match (address.name()) {
+        Some(n) => {
+            w.key("name")?;
+            w.string(n)?;
+        }
+        null => {}
+    }
+    return w.endObject();
+}
+
+fn writeAddressList(w: borrow mut JsonWriter, key: StringView, list: Slice<Address>) -> Result<void, JsonWriteError> {
+    w.key(key)?;
+    w.beginArray()?;
+    for (i in 0..list.length) {
+        writeAddress(w, borrow list[i])?;
+    }
+    return w.endArray();
+}
+
+fn writePairs(w: borrow mut JsonWriter, key: StringView, pairs: Slice<NamedText>) -> Result<void, JsonWriteError> {
+    w.key(key)?;
+    w.beginArray()?;
+    for (i in 0..pairs.length) {
+        w.beginArray()?;
+        w.string(pairs[i].name.view())?;
+        w.string(pairs[i].value.view())?;
+        w.endArray()?;
+    }
+    return w.endArray();
+}
+
+fn writeAttachment(w: borrow mut JsonWriter, attachment: borrow Attachment) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("source")?;
+    w.beginObject()?;
+    match (borrow attachment.source) {
+        AttachmentSource.Bytes(b) => {
+            w.key("from")?;
+            w.string("bytes")?;
+            w.key("data")?;
+            let encoded = base64(b.view()).mapErr((e) => JsonWriteError.OutOfMemory)?;
+            w.string(encoded.view())?;
+        }
+        AttachmentSource.Path(p) => {
+            w.key("from")?;
+            w.string("path")?;
+            w.key("path")?;
+            w.string(p.view())?;
+        }
+        AttachmentSource.Url(u) => {
+            w.key("from")?;
+            w.string("url")?;
+            w.key("url")?;
+            w.string(u.view())?;
+        }
+    }
+    w.endObject()?;
+    writeOptionalField(w, "name", labelOf(borrow attachment.fileName))?;
+    writeOptionalField(w, "content_type", labelOf(borrow attachment.mediaType))?;
+    writeOptionalField(w, "content_id", labelOf(borrow attachment.cid))?;
+    return w.endObject();
+}
+
+fn writeOptionalField(w: borrow mut JsonWriter, key: StringView, text: StringView?) -> Result<void, JsonWriteError> {
+    match (text) {
+        Some(t) => {
+            w.key(key)?;
+            w.string(t)?;
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+fn readAddressJson(value: borrow JsonValue) -> Result<Address, DecodeError> => Ok(Address {
+    address: Decode.field<String>(value, "email")?,
+    displayName: Decode.optionalField<String>(value, "name")?,
+});
+
+fn readAddressList(value: borrow JsonValue, key: StringView) -> Result<Vector<Address>, DecodeError> {
+    var out = Vector<Address>.create();
+    let list = value.get(key) ?? { return Err(missingField(key)); };
+    for (item in (list.asArray() ?? { return Err(missingField(key)); }).view()) {
+        out.push(readAddressJson(item)?).mapErr(decodeMemory)?;
+    }
+    return Ok(out);
+}
+
+fn readPairs(value: borrow JsonValue, key: StringView) -> Result<Vector<NamedText>, DecodeError> {
+    var out = Vector<NamedText>.create();
+    let list = value.get(key) ?? { return Err(missingField(key)); };
+    for (item in (list.asArray() ?? { return Err(missingField(key)); }).view()) {
+        let name = (item.at(0) ?? { return Err(missingField(key)); }).asStr() ?? { return Err(missingField(key)); };
+        let text = (item.at(1) ?? { return Err(missingField(key)); }).asStr() ?? { return Err(missingField(key)); };
+        out.push(NamedText.of(name, text).mapErr(decodeMemory)?).mapErr(decodeMemory)?;
+    }
+    return Ok(out);
+}
+
+fn readAttachmentJson(value: borrow JsonValue) -> Result<Attachment, DecodeError> {
+    let source = value.get("source") ?? { return Err(missingField("source")); };
+    let from = Decode.field<String>(source, "from")?;
+    let kind = if (from.view() == "bytes") {
+        let encoded = Decode.field<String>(source, "data")?;
+        var data = Vector<u8>.create();
+        if (Base64.decode(encoded.view().bytes(), mut data).isErr()) {
+            return Err(DecodeError.create(DecodeReason.Invalid, "an attachment's data isn't base64"));
+        }
+        AttachmentSource.Bytes(data)
+    } else if (from.view() == "path") {
+        AttachmentSource.Path(Decode.field<String>(source, "path")?)
+    } else {
+        AttachmentSource.Url(Decode.field<String>(source, "url")?)
+    };
+    return Ok(Attachment {
+        source: kind,
+        fileName: Decode.optionalField<String>(value, "name")?,
+        mediaType: Decode.optionalField<String>(value, "content_type")?,
+        cid: Decode.optionalField<String>(value, "content_id")?,
+    });
+}
+
+/// What a transport reports once the provider accepts an email: Laravel for Rust's `SentMessage`.
+public struct SentMessage {
+    providerId: String?;
+
+    /// A sent email with the provider's message ID.
+    public fn of(id: StringView) -> Result<SentMessage, AllocError> =>
+        Ok(SentMessage { providerId: Some(String.from(id)?) });
+
+    /// A sent email without a provider's ID: from the `log` mailer, or a send the fake recorded.
+    public fn none() -> SentMessage => SentMessage { providerId: null };
+
+    /// The provider's message ID, such as Resend's email ID; null when the provider returned none.
+    public fn id(borrow this) -> StringView? => labelOf(borrow this.providerId);
+}
+
+/// Appends the ASCII byte `b` to `out`.
+fn pushAscii(out: borrow mut String, b: u8) -> Result<void, AllocError> {
+    let _ = out.appendChar(b as u32)?;
+    return Ok();
+}

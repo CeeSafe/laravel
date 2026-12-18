@@ -1,0 +1,940 @@
+// Mail: messages, the fake, the `log`, `resend`, `failover` and custom mailers, queued email and attachments, against
+// Laravel for Rust's tests/mail.rs. The `resend` mailer is tested against a server of the test's own on 127.0.0.1;
+// no test reaches Resend.
+import web_core;
+import web_transport;
+import json;
+
+fn mailFailure(text: StringView) -> TestFailure => TestFailure.create(text);
+
+fn mailMemoryFailure(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+fn mailErrorFailure(e: MailError) -> TestFailure => TestFailure.create(e.message());
+
+/// Laravel for Rust's `OrderShipped`: an HTML body from a view and a text body.
+struct OrderShipped {
+    orderId: u64;
+}
+
+impl Mailable for OrderShipped {
+    fn build(borrow this) -> Result<Message, MailError> {
+        let id = this.orderId;
+        var data = ViewData.create();
+        data.insert("order_id", JsonValue.fromU64(id)).mapErr(mailMemory)?;
+        let subject = String.format($"Order #{id} has shipped").mapErr(mailMemory)?;
+        let text = String.format($"Order #{id} has shipped.").mapErr(mailMemory)?;
+        return Ok(Message.create()
+            .subject(subject.view())
+            .htmlBody(Body.view(MailView.of("mail.shipped", data).mapErr(mailMemory)?))
+            .text(text.view()));
+    }
+}
+
+/// Laravel for Rust's `Welcome`, which names its own recipient.
+struct WelcomeMail {}
+
+impl Mailable for WelcomeMail {
+    fn build(borrow this) -> Result<Message, MailError> {
+        let admin = "admin@example.com";
+        return Ok(Message.create().to(admin).subject("Welcome").text("Hi"));
+    }
+}
+
+/// An application named Acme, sending from orders@acme.test, with its views in tests/fixtures/mail and the `resend`
+/// mailer, keyed `re_test`, as the default. Its endpoint is `endpoint`, a server of the test's own; a test that doesn't
+/// send through it gives a port that nothing listens on.
+fn mailAppAt(endpoint: StringView, adjust: borrow @effects(alloc) fn(borrow mut Config)) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("APP_NAME", "Acme").isOk() && env.set("MAIL_FROM_ADDRESS", "orders@acme.test").isOk() &&
+        env.set("APP_KEY", SEVENS).isOk() && env.set("RESEND_API_KEY", "re_test").isOk() &&
+        env.set("MAIL_MAILER", "resend").isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withBasePath("tests/fixtures/mail")
+        .withConfig((config) => {
+            let resend = ResendMailerConfig.create("re_test").ok() ?? { return; };
+            let pointed = resend.withEndpoint(endpoint).ok() ?? { return; };
+            let _ = config.mail.addMailer("resend", MailerKind.Resend(pointed));
+            adjust(config);
+        })
+        .create()
+        .mapErr((e) => mailFailure("the application could not be created"))?;
+    return Ok(app);
+}
+
+fn noChange(config: borrow mut Config) {}
+
+fn mailApp() -> Result<Application, TestFailure> => mailAppAt("http://127.0.0.1:9", noChange);
+
+fn sent(result: Result<SentMessage, MailError>) -> Result<SentMessage, TestFailure> => result.mapErr(mailErrorFailure);
+
+/// The error `result` failed with.
+fn mailErrorOf<T>(result: Result<T, MailError>) -> Result<String, TestFailure> {
+    match (result) {
+        Ok(_) => { return Err(mailFailure("the mail should fail")); }
+        Err(e) => { return String.from(e.message()).mapErr(mailMemoryFailure); }
+    }
+}
+
+fn failsContaining<T>(result: Result<T, MailError>, expected: StringView) -> Result<void, TestFailure> {
+    let error = mailErrorOf<T>(result)?;
+    return Check.isTrue(error.view().contains(expected), error.view());
+}
+
+@test
+fn theFakeRecordsRenderedEmailWithMergedRecipientsAndTheConfiguredSender() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    let state = app.app.state();
+    let mail = app.fakeMail().mapErr(mailMemoryFailure)?;
+    let user = Address.named("taylor@laravel.com", "Taylor Otwell").mapErr(mailMemoryFailure)?;
+    var copies = Vector<String>.create();
+    copies.push(String.from("ops@acme.test").mapErr(mailMemoryFailure)?).mapErr(mailMemoryFailure)?;
+    copies.push(String.from("support@acme.test").mapErr(mailMemoryFailure)?).mapErr(mailMemoryFailure)?;
+    let audit = "audit@acme.test";
+    let ops = "ops@acme.test";
+
+    let answer = sent(Async.run(
+        Mail.to(user).cc(copies).bcc(audit).send(OrderShipped { orderId: 42 }, state),
+    ))?;
+    Async.run(Mail.queue(WelcomeMail {}).send(state)).mapErr(mailErrorFailure)?;
+    Async.run(Mail.to(ops).sendBackground(OrderShipped { orderId: 7 }, state)).mapErr(mailErrorFailure)?;
+
+    Check.isTrue(answer.id().isNull(), "a faked send has no provider ID")?;
+    mail.assertSentTimes<OrderShipped>(2)?;
+    mail.assertSentTo<OrderShipped>("taylor@laravel.com")?;
+    mail.assertQueuedTimes<WelcomeMail>(1)?;
+    mail.assertQueuedTo<WelcomeMail>("ADMIN@example.com")?;
+    mail.assertSentWhere<OrderShipped>((m: borrow OrderShipped, email: borrow Email) =>
+        m.orderId == 7 && email.hasTo("ops@acme.test"))?;
+    let shipped = mail.sentMailables<OrderShipped, u64>((m: borrow OrderShipped) => m.orderId).mapErr(mailMemoryFailure)?;
+    Check.equalU64(2, shipped.length as u64)?;
+    Check.equalU64(42, shipped[0])?;
+    Check.equalU64(7, shipped[1])?;
+    mail.assertSentWhere<OrderShipped>((m: borrow OrderShipped, email: borrow Email) =>
+        email.hasTo("TAYLOR@laravel.com") && email.hasCc("support@acme.test") && email.hasBcc("audit@acme.test") &&
+        email.subject() == "Order #42 has shipped" && (email.html() ?? "") == "<p>Order #42 is on its way.</p>" &&
+        (email.text() ?? "") == "Order #42 has shipped.")?;
+    let emails = mail.sent<OrderShipped>().mapErr(mailMemoryFailure)?;
+    let first = borrow emails[0];
+    Check.equalText("orders@acme.test", first.from().email())?;
+    Check.equalText("Acme", first.from().name() ?? "")?;
+    Check.equalText("Taylor Otwell <taylor@laravel.com>", first.to()[0].text().mapErr(mailMemoryFailure)?.view())?;
+    Check.equalU64(36, first.id().length as u64)?;
+    Check.equalU64(0, mail.sent<WelcomeMail>().mapErr(mailMemoryFailure)?.length as u64)?;
+    let queued = mail.queued<WelcomeMail>().mapErr(mailMemoryFailure)?;
+    Check.isTrue(queued[0].email().hasTo("admin@example.com"), "the queued email's recipient")?;
+    return mail.assertNotSent<Message>();
+}
+
+@test
+fn aCopyDoesNotCountAsSendingToTheRecipient() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    let mail = app.fakeMail().mapErr(mailMemoryFailure)?;
+    let customer = "customer@acme.test";
+    let ops = "ops@acme.test";
+    let _ = sent(Async.run(Mail.to(customer).cc(ops).send(WelcomeMail {}, app.app.state())))?;
+    let failure = mail.assertSentTo<WelcomeMail>("ops@acme.test");
+    let message = match (failure) {
+        Ok() => { return Check.fail("a copy counted as sending"); },
+        Err(e) => e.message,
+    };
+    let text = StringView.fromUtf8(message.view()) ?? "";
+    return Check.isTrue(text.contains("was sent to ops@acme.test"), text);
+}
+
+fn mailOnTheMailQueue(config: borrow mut Config) {
+    config.mail.queue = String.from("mail").ok();
+}
+
+@test
+fn theFakeRecordsWhereQueuedEmailGoes() -> Result<void, TestFailure> {
+    let app = mailAppAt("http://127.0.0.1:9", mailOnTheMailQueue)?;
+    let state = app.app.state();
+    let mail = app.fakeMail().mapErr(mailMemoryFailure)?;
+
+    Async.run(Mail.queue(WelcomeMail {}).send(state)).mapErr(mailErrorFailure)?;
+    Async.run(Mail.queue(WelcomeMail {}).onConnection("sync").onQueue("priority").delay(Span.minutes(10)).send(state))
+        .mapErr(mailErrorFailure)?;
+
+    let queued = mail.queued<WelcomeMail>().mapErr(mailMemoryFailure)?;
+    Check.equalText("database", queued[0].connection())?;
+    Check.equalText("mail", queued[0].queue())?;
+    Check.equalI64(0, queued[0].delay().inMilliseconds())?;
+    Check.equalText("sync", queued[1].connection())?;
+    Check.equalText("priority", queued[1].queue())?;
+    Check.equalI64(600000, queued[1].delay().inMilliseconds())?;
+    return mail.assertQueuedWhere<WelcomeMail>((m: borrow WelcomeMail, email: borrow QueuedEmail) =>
+        email.email().hasTo("admin@example.com") && email.queue() == "priority" &&
+        email.delay().inMilliseconds() == 600000);
+}
+
+@test
+fn recipientAssertionsMatchInternationalDomainsInEitherForm() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    let mail = app.fakeMail().mapErr(mailMemoryFailure)?;
+    let user = "user@bücher.de";
+    let _ = sent(Async.run(Mail.to(user).send(Message.create().text("Hi"), app.app.state())))?;
+    mail.assertSentWhere<Message>((m: borrow Message, email: borrow Email) =>
+        email.hasTo("user@bücher.de") && email.hasTo("USER@xn--bcher-kva.de"))?;
+    let emails = mail.sent<Message>().mapErr(mailMemoryFailure)?;
+    // The email holds the ASCII form, which every provider takes.
+    return Check.equalText("user@xn--bcher-kva.de", emails[0].to()[0].email());
+}
+
+fn topicData() -> Result<ViewData, TestFailure> {
+    var data = ViewData.create();
+    data.insert("topic", JsonValue.string("Q&A: <script> isn't \"code\"").mapErr(mailMemoryFailure)?)
+        .mapErr(mailMemoryFailure)?;
+    return Ok(data);
+}
+
+@test
+fn textBodiesRenderTheirViewsWithoutEscapingHtml() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    let html = MailView.of("mail.topic", topicData()?).mapErr(mailMemoryFailure)?;
+    let text = MailView.of("mail.topic-text", topicData()?).mapErr(mailMemoryFailure)?;
+    let message = Message.create().htmlBody(Body.view(html)).textBody(Body.view(text));
+    let email = Mail.render(borrow message, app.app.state()).mapErr(mailErrorFailure)?;
+    Check.equalText("Acme & Co: Q&A: <script> isn't \"code\"", email.text() ?? "")?;
+    return Check.equalText("<p>Q&amp;A: &lt;script&gt; isn&#x27;t &quot;code&quot;</p>", email.html() ?? "");
+}
+
+fn deliveredView() -> Result<MailView, TestFailure> {
+    var data = ViewData.create();
+    data.insert("name", JsonValue.string("Q&A <b>Ann</b>").mapErr(mailMemoryFailure)?).mapErr(mailMemoryFailure)?;
+    data.insert("url", JsonValue.string("https://acme.test/track?a=1&b=2").mapErr(mailMemoryFailure)?)
+        .mapErr(mailMemoryFailure)?;
+    return MailView.of("mail.delivered", data).mapErr(mailMemoryFailure);
+}
+
+@test
+fn viewsRenderTheHtmlBodyAndGenerateTheTextBody() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    let state = app.app.state();
+    let message = Message.create().view(deliveredView()?);
+    let email = Mail.render(borrow message, state).mapErr(mailErrorFailure)?;
+    Check.equalText(
+        "Your order shipped\n==================\n\nHi Q&A <b>Ann</b>, order #42 is on its way.\n\n    Arriving Friday\n\nTrack your order: https://acme.test/track?a=1&b=2\n\nItem | Price\nMug | $12",
+        email.text() ?? "",
+    )?;
+    let html = email.html() ?? "";
+    // The views escape as Laravel for Rust's do, `/` included.
+    Check.isTrue(html.contains("Hi Q&amp;A &lt;b&gt;Ann&lt;&#x2f;b&gt;"), html)?;
+    Check.isTrue(html.contains("href=\"https:&#x2f;&#x2f;acme.test&#x2f;track?a=1&amp;b=2\""), html)?;
+
+    // A text body of the message's own wins, before or after the view.
+    let before = Message.create().text("Mine").view(deliveredView()?);
+    let mine = Mail.render(borrow before, state).mapErr(mailErrorFailure)?;
+    Check.equalText("Mine", mine.text() ?? "")?;
+    let after = Message.create().view(deliveredView()?).text("Mine");
+    let alsoMine = Mail.render(borrow after, state).mapErr(mailErrorFailure)?;
+    return Check.equalText("Mine", alsoMine.text() ?? "");
+}
+
+async fn sendTo(recipient: StringView, message: Message, app: borrow AppState) -> Result<SentMessage, MailError> =>
+    await Mail.to(recipient).send(message, app);
+
+@test
+fn invalidMessagesFailBeforeAnyTransportRuns() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    let state = app.app.state();
+    let taylor = "taylor@laravel.com";
+    failsContaining(
+        Async.run(sendTo("not an address", Message.create().text("Hi"), state)),
+        "the recipient address `not an address` isn't a valid email address",
+    )?;
+    failsContaining(
+        Async.run(sendTo(taylor, Message.create().subject("Hi\r\nBcc: victim@example.com"), state)),
+        "the subject `Hi\\r\\nBcc: victim@example.com` can't contain line breaks",
+    )?;
+    failsContaining(
+        Async.run(sendTo(taylor, Message.create().header("From", "attacker@example.com"), state)),
+        "the `From` header comes from the message's own fields",
+    )?;
+    failsContaining(
+        Async.run(sendTo(taylor, Message.create().header("X-Note", "a\nb"), state)),
+        "the `X-Note` header `a\\nb` can't contain line breaks",
+    )?;
+    failsContaining(
+        Async.run(sendTo(taylor, Message.create().tag("category", "order shipped"), state)),
+        "the `category` tag's value `order shipped` must be 1 to 256 ASCII letters",
+    )?;
+    let a = Attachment.fromBytes("a".bytes(), "a.png").mapErr(mailMemoryFailure)?;
+    let b = Attachment.fromBytes("b".bytes(), "b.png").mapErr(mailMemoryFailure)?;
+    failsContaining(
+        Async.run(sendTo(taylor, Message.create().embed("logo", a).embed("logo", b), state)),
+        "the content ID `logo` is used by more than one inline image",
+    )?;
+    let badName = Attachment.fromBytes("".bytes(), "a\r\nb.pdf").mapErr(mailMemoryFailure)?;
+    failsContaining(
+        Async.run(sendTo(taylor, Message.create().attach(badName), state)),
+        "an attachment's file name `a\\r\\nb.pdf` can't contain line breaks",
+    )?;
+    let badType = Attachment.fromBytes("".bytes(), "a.pdf").mapErr(mailMemoryFailure)?.withContentType("text/plain\r\nX: y")
+        .mapErr(mailMemoryFailure)?;
+    failsContaining(
+        Async.run(sendTo(taylor, Message.create().attach(badType), state)),
+        "an attachment's content type `text/plain\\r\\nX: y` can't contain line breaks",
+    )?;
+    let plain = Attachment.fromUrl("http://cdn.acme.test/a.pdf").mapErr(mailMemoryFailure)?;
+    failsContaining(Async.run(sendTo(taylor, Message.create().attach(plain), state)), "must use HTTPS")?;
+    failsContaining(Async.run(Mail.send(Message.create().text("Hi"), state)), "the email has no recipients")?;
+    failsContaining(
+        Async.run(Mail.mailer("missing").to(taylor).send(Message.create(), state)),
+        "mailer `missing` isn't defined",
+    )?;
+    let preview = Message.create().subject("Preview");
+    let email = Mail.render(borrow preview, state).mapErr(mailErrorFailure)?;
+    Check.equalText("Preview", email.subject())?;
+    return Check.equalU64(0, email.to().length as u64);
+}
+
+// ---- Resend, against a server of the test's own
+
+/// What the test's server saw of one request: its head, lowercased, and its body.
+struct SeenRequest {
+    head: String;
+    body: String;
+}
+
+/// Answers a request on `listener` for each of `statuses` in turn, with that status and the JSON `answer`, keeping
+/// each in `seen`.
+async fn answerRequests(
+    listener: borrow Listener,
+    statuses: Slice<u16>,
+    answer: StringView,
+    seen: borrow mut Vector<SeenRequest>,
+) -> Result<void, TestFailure> {
+    for (n in 0..statuses.length) {
+        let status = statuses[n];
+        // The sender stops the listener when its send ends, so a send that fails before connecting ends the wait.
+        var stream = match (await listener.accept()) {
+            Ok(s) => s,
+            Err(_) => { return Ok(); },
+        };
+        var received = Vector<u8>.create();
+        var piece = [0u8; 4096];
+        var headEnd: usize? = null;
+        var wanted: usize = 0;
+        while (true) {
+            let read = (await stream.read(mut piece[..])).mapErr((e) => mailFailure("the test server couldn't read"))?;
+            if (read == 0) {
+                break;
+            }
+            received.extend(piece[0..read]).mapErr(mailMemoryFailure)?;
+            if (headEnd.isNull()) {
+                let text = StringView.fromUtf8(received.view()) ?? "";
+                match (text.indexOf("\r\n\r\n")) {
+                    Some(at) => {
+                        headEnd = Some(at + 4);
+                        wanted = at + 4 + contentLengthOf(text[0..at]);
+                    }
+                    null => {}
+                }
+            }
+            if (headEnd.isSome() && received.length >= wanted) {
+                break;
+            }
+        }
+        let text = StringView.fromUtf8(received.view()) ?? "";
+        let end = headEnd ?? text.length;
+        var head = String.create();
+        for (c in text[0..end].chars()) {
+            head.appendChar(Unicode.toLowercase(c.value)).mapErr(mailMemoryFailure)?;
+        }
+        seen.push(SeenRequest { head: head, body: String.from(text[end..text.length]).mapErr(mailMemoryFailure)? })
+            .mapErr(mailMemoryFailure)?;
+        let length = answer.length;
+        let reply = String.format(
+            $"HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{answer}",
+        ).mapErr(mailMemoryFailure)?;
+        (await stream.write(reply.view().bytes())).mapErr((e) => mailFailure("the test server couldn't write"))?;
+        let _ = await stream.shutdownWrite();
+    }
+    return Ok();
+}
+
+fn contentLengthOf(head: StringView) -> usize {
+    for (line in head.split("\r\n")) {
+        match (line.splitOnce(":")) {
+            Some(parts) => {
+                if (parts.left.trim().equalsIgnoreAsciiCase("content-length")) {
+                    return checkedTruncate<usize>(parts.right.trim().parseInt<u64>() ?? 0) ?? 0;
+                }
+            }
+            null => {}
+        }
+    }
+    return 0;
+}
+
+fn idempotencyKeyOf(head: StringView) -> StringView {
+    match (head.splitOnce("idempotency-key: ")) {
+        Some(parts) => {
+            match (parts.right.splitOnce("\r\n")) {
+                Some(line) => { return line.left; }
+                null => { return parts.right; }
+            }
+        }
+        null => { return ""; }
+    }
+}
+
+fn listening() -> Result<Listener, TestFailure> =>
+    Listener.bind("127.0.0.1", 0).mapErr((e) => mailFailure("the test server couldn't listen"));
+
+fn endpointOf(listener: borrow Listener) -> Result<String, TestFailure> {
+    let port = listener.port().mapErr((e) => mailFailure("the test server has no port"))?;
+    return String.format($"http://127.0.0.1:{port}").mapErr(mailMemoryFailure);
+}
+
+/// Sends, or queues when `queued`, each of `messages` to `recipient` through the default mailer while the server
+/// answers with `statuses` in turn, and keeps each outcome.
+async fn sendServed(
+    listener: borrow Listener,
+    statuses: Slice<u16>,
+    answer: StringView,
+    messages: borrow Vector<Message>,
+    queued: bool,
+    recipient: borrow Address,
+    app: borrow AppState,
+    seen: borrow mut Vector<SeenRequest>,
+    outcomes: borrow mut Vector<Result<SentMessage, MailError>>,
+) -> Result<void, TestFailure> =>
+    await Async.scope(mailFailure("out of memory"), (s) => {
+        s.spawn(async () => await answerRequests(listener, statuses, answer, seen));
+        s.spawn(async () => {
+            for (i in 0..messages.length) {
+                let copy = messages[i].clone().mapErr(mailMemoryFailure)?;
+                let to = recipient.clone().mapErr(mailMemoryFailure)?;
+                var outcome: Result<SentMessage, MailError> = Ok(SentMessage.none());
+                if (queued) {
+                    match (await Mail.to(to).queue(copy).send(app)) {
+                        Ok() => {}
+                        Err(e) => { outcome = Err(e); }
+                    }
+                } else {
+                    outcome = await Mail.to(to).send(copy, app);
+                }
+                outcomes.push(outcome).mapErr(mailMemoryFailure)?;
+            }
+            let _ = listener.stopAccepting();
+            return Ok();
+        });
+    });
+
+/// What sending each of `messages` to Taylor through `app`, against a server that answers `statuses`, saw and gave.
+struct Served {
+    requests: Vector<SeenRequest>;
+    outcomes: Vector<Result<SentMessage, MailError>>;
+}
+
+fn served(
+    listener: borrow Listener,
+    app: borrow Application,
+    statuses: Slice<u16>,
+    answer: StringView,
+    messages: Vector<Message>,
+    queued: bool,
+) -> Result<Served, TestFailure> {
+    let taylor = Address.named("taylor@laravel.com", "Taylor Otwell").mapErr(mailMemoryFailure)?;
+    var seen = Vector<SeenRequest>.create();
+    var outcomes = Vector<Result<SentMessage, MailError>>.create();
+    Async.run(sendServed(
+        listener,
+        statuses,
+        answer,
+        borrow messages,
+        queued,
+        borrow taylor,
+        app.app.state(),
+        mut seen,
+        mut outcomes,
+    ))?;
+    return Ok(Served { requests: seen, outcomes: outcomes });
+}
+
+/// The provider's ID of a send that succeeded.
+fn sentIdOf(outcome: borrow Result<SentMessage, MailError>) -> Result<String, TestFailure> => match (outcome) {
+    Ok(m) => String.from(m.id() ?? "").mapErr(mailMemoryFailure),
+    Err(e) => Err(mailFailure(e.message())),
+};
+
+/// The error of a send that failed, and whether it was refused for good.
+fn failureOf(outcome: borrow Result<SentMessage, MailError>) -> Result<String, TestFailure> => match (outcome) {
+    Ok(_) => Err(mailFailure("the send should fail")),
+    Err(e) => String.from(e.message()).mapErr(mailMemoryFailure),
+};
+
+fn refusedOf(outcome: borrow Result<SentMessage, MailError>) -> bool => match (outcome) {
+    Ok(_) => false,
+    Err(e) => e.isRefused(),
+};
+
+/// The JSON body of a request the server saw.
+fn servedBodyOf(served: borrow Served, i: usize) -> Result<JsonValue, TestFailure> => mailJsonOf(served.requests[i].body.view());
+
+fn oneMessage(message: Message) -> Result<Vector<Message>, TestFailure> {
+    var list = Vector<Message>.create();
+    list.push(message).mapErr(mailMemoryFailure)?;
+    return Ok(list);
+}
+
+/// The JSON `text`.
+fn mailJsonOf(text: StringView) -> Result<JsonValue, TestFailure> =>
+    Json.parse(text.bytes()).mapErr((e) => mailFailure("not JSON"));
+
+fn equalJson(expected: StringView, actual: StringView) -> Result<void, TestFailure> {
+    let wanted = mailJsonOf(expected)?;
+    let found = mailJsonOf(actual)?;
+    if (wanted.equals(borrow found)) {
+        return Ok();
+    }
+    return Check.equalText(expected, actual);
+}
+
+@test
+fn resendReceivesEveryFieldWithTheEmailIdAsItsIdempotencyKey() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = mailAppAt(endpoint.view(), noChange)?;
+    let billing = Address.named("billing@acme.test", "Acme Billing").mapErr(mailMemoryFailure)?;
+    var replies = Vector<String>.create();
+    replies.push(String.from("help@acme.test").mapErr(mailMemoryFailure)?).mapErr(mailMemoryFailure)?;
+    replies.push(String.from("billing@acme.test").mapErr(mailMemoryFailure)?).mapErr(mailMemoryFailure)?;
+    let audit = "audit@acme.test";
+    let invoice = Attachment.fromBytes("pdf bytes".bytes(), "Invoice.pdf").mapErr(mailMemoryFailure)?;
+    let terms = Attachment.fromUrl("https://cdn.acme.test/terms.pdf").mapErr(mailMemoryFailure)?;
+    let logo = Attachment.fromPath("resources/logo.png").mapErr(mailMemoryFailure)?;
+    let message = Message.create()
+        .fromAddressed(billing)
+        .replyTo(replies)
+        .bcc(audit)
+        .subject("Your invoice")
+        .html("<img src=\"cid:logo\"> Thanks!")
+        .text("Thanks!")
+        .header("List-Unsubscribe", "<https://acme.test/unsubscribe>")
+        .tag("category", "invoice")
+        .attach(invoice)
+        .attach(terms)
+        .embed("logo", logo);
+    let result = served(borrow listener, app, [200u16][..], "{\"id\":\"re_email_1\"}", oneMessage(message)?, false)?;
+    Check.equalU64(1, result.requests.length as u64)?;
+    Check.equalText("re_email_1", sentIdOf(borrow result.outcomes[0])?.view())?;
+    let request = borrow result.requests[0];
+    Check.isTrue(request.head.view().startsWith("post /emails http/1.1"), request.head.view())?;
+    Check.isTrue(request.head.view().contains("authorization: bearer re_test"), request.head.view())?;
+    let key = idempotencyKeyOf(request.head.view());
+    Check.equalU64(36, key.length as u64)?;
+    let pdf = base64("pdf bytes".bytes()).mapErr(mailMemoryFailure)?;
+    let png = base64("logo bytes".bytes()).mapErr(mailMemoryFailure)?;
+    var expected = String.from(
+        """
+        {"from":"Acme Billing <billing@acme.test>","to":["Taylor Otwell <taylor@laravel.com>"],"bcc":["audit@acme.test"],"reply_to":["help@acme.test","billing@acme.test"],"subject":"Your invoice","html":"<img src=\"cid:logo\"> Thanks!","text":"Thanks!","headers":{"List-Unsubscribe":"<https://acme.test/unsubscribe>"},"tags":[{"name":"category","value":"invoice"}],"attachments":[{"filename":"Invoice.pdf","content_type":"application/pdf","content":"
+        """,
+    ).mapErr(mailMemoryFailure)?;
+    let middle = """
+        "},{"filename":"terms.pdf","content_type":"application/pdf","path":"https://cdn.acme.test/terms.pdf"},{"filename":"logo.png","content_type":"image/png","content":"
+        """;
+    let tail = """
+        ","content_id":"logo"}]}
+        """;
+    let added = expected.append(pdf.view()).isOk() && expected.append(middle).isOk() &&
+        expected.append(png.view()).isOk() && expected.append(tail).isOk();
+    Check.isTrue(added, "out of memory")?;
+    return equalJson(expected.view(), request.body.view());
+}
+
+fn templateMessage() -> Result<Message, TestFailure> {
+    let template = ResendTemplate.of("welcome").mapErr(mailMemoryFailure)?
+        .variable("CTA_LINK", "https://acme.test").mapErr(mailMemoryFailure)?
+        .number("SEATS", 3).mapErr(mailMemoryFailure)?;
+    let topic = ResendTopic.of("onboarding").mapErr(mailMemoryFailure)?;
+    return Ok(Message.create().subject("Welcome").with(borrow template).with(borrow topic));
+}
+
+@test
+fn resendTemplatesAndTopicsAreTypedOptionsOtherTransportsIgnore() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = mailAppAt(endpoint.view(), noChange)?;
+    let state = app.app.state();
+    let result = served(borrow listener, app, [200u16][..], "{\"id\":\"re_email_2\"}", oneMessage(templateMessage()?)?, false)?;
+    Check.equalText("re_email_2", sentIdOf(borrow result.outcomes[0])?.view())?;
+    let taylor = "taylor@laravel.com";
+    // The log mailer ignores them.
+    let _ = sent(Async.run(Mail.mailer("log").to(taylor).send(templateMessage()?, state)))?;
+    failsContaining(
+        Async.run(sendTo(taylor, templateMessage()?.html("<p>Hi</p>"), state)),
+        "a Resend template supplies the email's body",
+    )?;
+    let body = servedBodyOf(borrow result, 0)?;
+    let wanted = mailJsonOf("{\"id\":\"welcome\",\"variables\":{\"CTA_LINK\":\"https://acme.test\",\"SEATS\":3}}")?;
+    let template = body.get("template") ?? { return Check.fail("no template"); };
+    Check.isTrue(template.equals(borrow wanted), "the template and its variables")?;
+    let topic = body.get("topic_id") ?? { return Check.fail("no topic"); };
+    Check.equalText("onboarding", topic.asStr() ?? "")?;
+    // The email's Message type reads its options back.
+    let email = Mail.render(borrow templateMessage()?, state).mapErr(mailErrorFailure)?;
+    let read = email.option<ResendTemplate>().mapErr(mailErrorFailure)? ?? { return Check.fail("no option"); };
+    Check.equalText("https://acme.test", read.text("CTA_LINK") ?? "")?;
+    return Check.isTrue(body.get("html").isNull(), "a template's email has no html");
+}
+
+@test
+fn resendRejectionsReportTheProvidersMessage() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = mailAppAt(endpoint.view(), noChange)?;
+    var messages = oneMessage(Message.create().text("Hi"))?;
+    messages.push(Message.create().text("Hi")).mapErr(mailMemoryFailure)?;
+    let answer = "{\"statusCode\":422,\"name\":\"validation_error\",\"message\":\"Invalid `from` field.\"}";
+    let result = served(borrow listener, app, [422u16, 503][..], answer, messages, false)?;
+    let first = failureOf(borrow result.outcomes[0])?;
+    Check.equalText("Resend rejected the email with HTTP 422: Invalid `from` field.", first.view())?;
+    Check.isTrue(refusedOf(borrow result.outcomes[0]), "a 422 is refused for good")?;
+    Check.isTrue(failureOf(borrow result.outcomes[1])?.view().contains("HTTP 503"), "the 503")?;
+    return Check.isFalse(refusedOf(borrow result.outcomes[1]), "a 503 may be sent again");
+}
+
+fn keylessResend(config: borrow mut Config) {
+    let resend = ResendMailerConfig.create("").ok() ?? { return; };
+    let pointed = resend.withEndpoint("http://127.0.0.1:9").ok() ?? { return; };
+    let _ = config.mail.addMailer("resend", MailerKind.Resend(pointed));
+}
+
+@test
+fn aMissingResendKeyFailsTheSendNotTheStartup() -> Result<void, TestFailure> {
+    let app = mailAppAt("http://127.0.0.1:9", keylessResend)?;
+    Check.isTrue(app.invalidMail().isNull(), app.invalidMail() ?? "")?;
+    return failsContaining(
+        Async.run(sendTo("taylor@laravel.com", Message.create().text("Hi"), app.app.state())),
+        "the Resend mailer has no API key; set `RESEND_API_KEY`",
+    );
+}
+
+fn mailOnTheSyncConnection(config: borrow mut Config) {
+    config.mail.queueConnection = String.from("sync").ok();
+}
+
+@test
+fn queuedEmailIsRenderedByTheSenderAndDeliveredByTheWorker() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = mailAppAt(endpoint.view(), mailOnTheSyncConnection)?;
+    var messages = oneMessage(OrderShipped { orderId: 7 }.build().mapErr(mailErrorFailure)?)?;
+    let data = Attachment.fromBytes([0u8, 159, 146, 150][..], "data.bin").mapErr(mailMemoryFailure)?;
+    messages.push(Message.create().text("Attached").attach(data)).mapErr(mailMemoryFailure)?;
+    let result = served(borrow listener, app, [200u16, 200][..], "{\"id\":\"re_queued\"}", messages, true)?;
+    let _ = sentIdOf(borrow result.outcomes[0])?;
+    let _ = sentIdOf(borrow result.outcomes[1])?;
+    let first = servedBodyOf(borrow result, 0)?;
+    checkTextField(borrow first, "subject", "Order #7 has shipped")?;
+    checkTextField(borrow first, "html", "<p>Order #7 is on its way.</p>")?;
+    let second = servedBodyOf(borrow result, 1)?;
+    let attachment = second.pointer("/attachments/0") ?? { return Check.fail("no attachment"); };
+    checkTextField(attachment, "filename", "data.bin")?;
+    let encoded = base64([0u8, 159, 146, 150][..]).mapErr(mailMemoryFailure)?;
+    return checkTextField(attachment, "content", encoded.view());
+}
+
+fn resilientMailers(config: borrow mut Config) {
+    let backup = ResendMailerConfig.create("re_backup").ok() ?? { return; };
+    let current = match (config.mail.mailer("resend")) {
+        Some(m) => resendEndpointOf(m),
+        null => "",
+    };
+    let endpoint = String.from(current).ok() ?? { return; };
+    let pointed = backup.withEndpoint(endpoint.view()).ok() ?? { return; };
+    let _ = config.mail.addMailer("backup", MailerKind.Resend(pointed));
+    let names = ["resend", "backup"];
+    let failover = MailerKind.failover(names[..]).ok() ?? { return; };
+    let _ = config.mail.addMailer("resilient", failover);
+    config.mail.default = String.from("resilient").ok() ?? { return; };
+}
+
+/// The text field `key` of `value` is `expected`.
+fn checkTextField(value: borrow JsonValue, key: StringView, expected: StringView) -> Result<void, TestFailure> {
+    match (value.get(key)) {
+        Some(v) => { return Check.equalText(expected, v.asStr() ?? ""); }
+        null => { return Check.equalText(expected, ""); }
+    }
+}
+
+fn resendEndpointOf(mailer: borrow MailerConfig) -> StringView => match (borrow mailer.kind) {
+    MailerKind.Resend(r) => r.endpoint.view(),
+    _ => "",
+};
+
+@test
+fn failoverMailersTryEachMailerInOrder() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = mailAppAt(endpoint.view(), resilientMailers)?;
+    let result = served(borrow listener, app, [503u16, 200][..], "{\"id\":\"re_backup_1\"}", oneMessage(Message.create().text("Hi"))?, false)?;
+    Check.equalText("re_backup_1", sentIdOf(borrow result.outcomes[0])?.view())?;
+    Check.equalU64(2, result.requests.length as u64)?;
+    let first = idempotencyKeyOf(result.requests[0].head.view());
+    let second = idempotencyKeyOf(result.requests[1].head.view());
+    Check.equalU64(36, first.length as u64)?;
+    Check.equalText(first, second)?;
+    Check.isTrue(result.requests[0].head.view().contains("bearer re_test"), "the first mailer's key")?;
+    return Check.isTrue(result.requests[1].head.view().contains("bearer re_backup"), "the backup's key");
+}
+
+/// A custom transport that notes each email it sends, with its mailer's settings and its first attachment, in the
+/// application's cache.
+struct InboxTransport {}
+
+impl MailTransport for InboxTransport {
+    async fn send(
+        borrow this,
+        email: borrow Email,
+        mailer: borrow MailerDefinition,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError> {
+        let inbox = mailer.settings().asStr() ?? "";
+        let attached = match (email.attachments().length) {
+            0 => "",
+            _ => StringView.fromUtf8(email.attachments()[0].contents() ?? "".bytes()) ?? "",
+        };
+        let line = String.format($"{inbox}:{attached}").mapErr(mailMemory)?;
+        (await note(app, "inboxes", line.view())).mapErr((e) => MailError.create(e.message()))?;
+        let id = String.format($"{inbox}-1").mapErr(mailMemory)?;
+        return SentMessage.of(id.view()).mapErr(mailMemory);
+    }
+}
+
+fn inboxMailers(config: borrow mut Config) {
+    let primary = JsonValue.string("primary").ok() ?? { return; };
+    let secondary = JsonValue.string("secondary").ok() ?? { return; };
+    let _ = config.mail.addMailer("primary", MailerKind.customWith("Inbox", primary).ok() ?? { return; });
+    let _ = config.mail.addMailer("secondary", MailerKind.customWith("inbox", secondary).ok() ?? { return; });
+    config.mail.default = String.from("primary").ok() ?? { return; };
+}
+
+@test
+fn customDriversSendWithEachMailersSettings() -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("APP_KEY", SEVENS).isOk(), "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withBasePath("tests/fixtures/mail")
+        .withConfig(inboxMailers)
+        .withMailDriver("inbox", InboxTransport {})
+        .create()
+        .mapErr((e) => mailFailure("the application could not be created"))?;
+    Check.isTrue(app.invalidMail().isNull(), app.invalidMail() ?? "")?;
+    let state = app.app.state();
+    let taylor = "taylor@laravel.com";
+    for (i in 0..2) {
+        let notes = Attachment.fromPath("resources/logo.png").mapErr(mailMemoryFailure)?;
+        let _ = sent(Async.run(sendTo(taylor, Message.create().attach(notes), state)))?;
+    }
+    let answer = sent(Async.run(Mail.mailer("secondary").to(taylor).send(Message.create().text("Hi"), state)))?;
+    Check.equalText("secondary-1", answer.id() ?? "")?;
+    return Check.equalText("primary:logo bytes | primary:logo bytes | secondary:", noted(app, "inboxes")?.view());
+}
+
+fn startupProblem(adjust: borrow @effects(alloc) fn(borrow mut Config)) -> Result<String, TestFailure> {
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withConfig(adjust)
+        .create()
+        .mapErr((e) => mailFailure("the application could not be created"))?;
+    return String.from(app.invalidMail() ?? "").mapErr(mailMemoryFailure);
+}
+
+fn missingDefault(config: borrow mut Config) {
+    config.mail.default = String.from("missing").ok() ?? { return; };
+}
+
+fn unregisteredDriver(config: borrow mut Config) {
+    let _ = config.mail.addMailer("postmark", MailerKind.custom("postmark").ok() ?? { return; });
+}
+
+fn circularFailover(config: borrow mut Config) {
+    let toB = ["b"];
+    let toA = ["a"];
+    let _ = config.mail.addMailer("a", MailerKind.failover(toB[..]).ok() ?? { return; });
+    let _ = config.mail.addMailer("b", MailerKind.failover(toA[..]).ok() ?? { return; });
+}
+
+fn missingQueueConnection(config: borrow mut Config) {
+    config.mail.queueConnection = String.from("missing").ok();
+}
+
+@test
+fn startupRejectsInvalidMailers() -> Result<void, TestFailure> {
+    Check.equalText("default mailer `missing` isn't defined", startupProblem(missingDefault)?.view())?;
+    Check.equalText(
+        "mailer `postmark` uses driver `postmark`, which isn't registered",
+        startupProblem(unregisteredDriver)?.view(),
+    )?;
+    let circular = startupProblem(circularFailover)?;
+    Check.isTrue(circular.view().contains("fails over to itself"), circular.view())?;
+    Check.equalText("mail queue connection `missing` isn't configured", startupProblem(missingQueueConnection)?.view())?;
+    return Check.equalText("", startupProblem(noChange)?.view());
+}
+
+fn sesThenLog(config: borrow mut Config) {
+    let names = ["ses", "log"];
+    let _ = config.mail.addMailer("backup", MailerKind.failover(names[..]).ok() ?? { return; });
+    config.mail.default = String.from("backup").ok() ?? { return; };
+}
+
+/// This port has no AWS client, so the `ses` mailer refuses each send, and a failover goes on to the next mailer.
+@test
+fn failoverSkipsSesMailersThisPortCantSendWith() -> Result<void, TestFailure> {
+    let app = mailAppAt("http://127.0.0.1:9", sesThenLog)?;
+    let state = app.app.state();
+    let taylor = "taylor@laravel.com";
+    let _ = sent(Async.run(sendTo(taylor, Message.create().text("Hi"), state)))?;
+    let refused = Async.run(Mail.mailer("ses").to(taylor).send(Message.create().text("Hi"), state));
+    let error = mailErrorOf<SentMessage>(refused)?;
+    return Check.equalText(
+        "mailer `ses` uses the `ses` driver, which this port doesn't have yet: there is no AWS client to sign its requests",
+        error.view(),
+    );
+}
+
+@test
+fn attachmentsOver25MibFailTheSend() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    var small = Vector<u8>.create();
+    small.resize(10 * 1024 * 1024, 0).mapErr(mailMemoryFailure)?;
+    var big = Vector<u8>.create();
+    big.resize(20 * 1024 * 1024, 0).mapErr(mailMemoryFailure)?;
+    let a = Attachment.fromBytes(small.view(), "a.bin").mapErr(mailMemoryFailure)?;
+    let b = Attachment.fromBytes(big.view(), "big.bin").mapErr(mailMemoryFailure)?;
+    let result = Async.run(sendTo("taylor@laravel.com", Message.create().attach(a).attach(b), app.app.state()));
+    match (borrow result) {
+        Err(e) => { Check.equalU64(413, e.status() as u64)?; }
+        Ok(_) => {}
+    }
+    return failsContaining(result, "over 25 MiB");
+}
+
+@test
+fn theFakeFailsSendsAndQueuesWhoseAttachmentFilesAreMissing() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    let state = app.app.state();
+    let mail = app.fakeMail().mapErr(mailMemoryFailure)?;
+    let taylor = "taylor@laravel.com";
+    let missing = Attachment.fromPath("resources/does-not-exist.pdf").mapErr(mailMemoryFailure)?;
+    let missingAgain = missing.clone().mapErr(mailMemoryFailure)?;
+    let sentError = mailErrorOf<SentMessage>(
+        Async.run(sendTo(taylor, Message.create().text("Hi").attach(missing), state)),
+    )?;
+    let queuedError = mailErrorOf<void>(
+        Async.run(Mail.to(taylor).queue(Message.create().text("Hi").attach(missingAgain)).send(state)),
+    )?;
+    Check.isTrue(sentError.view().contains("does-not-exist.pdf"), sentError.view())?;
+    Check.equalText(sentError.view(), queuedError.view())?;
+    mail.assertNothingSent()?;
+
+    let logo = Attachment.fromPath("resources/logo.png").mapErr(mailMemoryFailure)?;
+    let alsoLogo = logo.clone().mapErr(mailMemoryFailure)?;
+    let _ = sent(Async.run(sendTo(taylor, Message.create().text("Hi").attach(logo), state)))?;
+    Async.run(Mail.to(taylor).queue(Message.create().text("Hi").attach(alsoLogo)).send(state)).mapErr(mailErrorFailure)?;
+    mail.assertSentTimes<Message>(1)?;
+    return mail.assertQueuedTimes<Message>(1);
+}
+
+/// The `log` mailer's line: Laravel for Rust logs the text body at `info`, and the HTML body only at `debug`, which
+/// this port doesn't write.
+@test
+fn theLogMailerLogsTheTextBody() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    let message = Message.create()
+        .to("taylor@laravel.com")
+        .subject("Reset password")
+        .html("<p>Click https://example.test/reset</p>")
+        .text("Visit https://example.test/reset to reset your password.");
+    let email = Mail.render(borrow message, app.app.state()).mapErr(mailErrorFailure)?;
+    let line = logged(borrow email).mapErr(mailMemoryFailure)?;
+    let id = email.id();
+    let expected = String.format(
+        $"Mail logged id=\"{id}\" from=Acme <orders@acme.test> to=\"taylor@laravel.com\" cc=\"\" bcc=\"\" subject=\"Reset password\" attachments=0 text=\"Visit https://example.test/reset to reset your password.\"",
+    ).mapErr(mailMemoryFailure)?;
+    Check.isTrue(!line.view().contains("Click"), "the HTML body isn't logged")?;
+    let _ = sent(Async.run(Mail.mailer("log").to("taylor@laravel.com").send(Message.create().text("Hi"), app.app.state())))?;
+    return Check.equalText(expected.view(), line.view());
+}
+
+/// A queued email's job carries the email as JSON; it reads back as it was.
+@test
+fn emailsSurviveTheirJsonForm() -> Result<void, TestFailure> {
+    let app = mailApp()?;
+    let data = Attachment.fromBytes("pdf bytes".bytes(), "Invoice.pdf").mapErr(mailMemoryFailure)?;
+    let message = Message.create()
+        .to(Address.named("taylor@laravel.com", "Taylor Otwell").mapErr(mailMemoryFailure)?)
+        .cc("ops@acme.test")
+        .subject("Your invoice")
+        .html("<p>Thanks!</p>")
+        .header("X-Note", "kept")
+        .tag("category", "invoice")
+        .attach(data)
+        .with(borrow ResendTopic.of("billing").mapErr(mailMemoryFailure)?);
+    let email = Mail.render(borrow message, app.app.state()).mapErr(mailErrorFailure)?;
+    let json = email.toJsonText().mapErr(mailErrorFailure)?;
+    let back = Email.fromJsonText(json.view()).mapErr(mailErrorFailure)?;
+    let again = back.toJsonText().mapErr(mailErrorFailure)?;
+    Check.equalText(json.view(), again.view())?;
+    Check.equalText(email.id(), back.id())?;
+    Check.equalText("Taylor Otwell <taylor@laravel.com>", back.to()[0].text().mapErr(mailMemoryFailure)?.view())?;
+    Check.isTrue(back.hasCc("ops@acme.test"), "the copy")?;
+    Check.equalText("Invoice.pdf", back.attachments()[0].name())?;
+    Check.equalText("pdf bytes", StringView.fromUtf8(back.attachments()[0].contents() ?? "".bytes()) ?? "")?;
+    let topic = back.option<ResendTopic>().mapErr(mailErrorFailure)? ?? { return Check.fail("no topic"); };
+    return Check.equalText("billing", topic.id());
+}
+
+fn mailConfigOf(pairs: Slice<StringView>) -> Result<MailConfig, TestFailure> {
+    var env = envOf(pairs)?;
+    return MailConfig.fromEnv(mut env).mapErr(mailMemoryFailure);
+}
+
+@test
+fn theMailConfigurationComesFromTheEnvironment() -> Result<void, TestFailure> {
+    let defaults = mailConfigOf([][..])?;
+    Check.equalText("log", defaults.default.view())?;
+    Check.equalText("hello@example.com", defaults.fromAddress.view())?;
+    Check.equalText("Laravel", defaults.fromName.view())?;
+    Check.isTrue(defaults.mailer("failover").isSome(), "a failover mailer")?;
+    let named = mailConfigOf(["APP_NAME", "Acme", "MAIL_MAILER", "resend", "RESEND_API_KEY", "re_123", "MAIL_QUEUE", "mail"][..])?;
+    Check.equalText("resend", named.default.view())?;
+    Check.equalText("Acme", named.fromName.view())?;
+    Check.equalText("mail", labelOf(borrow named.queue) ?? "")?;
+    let resend = named.mailer("resend") ?? { return Check.fail("no resend mailer"); };
+    Check.equalText("re_123", resendKeyOf(resend))?;
+    let both = mailConfigOf(["APP_NAME", "Acme", "MAIL_FROM_NAME", "Acme Billing"][..])?;
+    return Check.equalText("Acme Billing", both.fromName.view());
+}
+
+fn resendKeyOf(mailer: borrow MailerConfig) -> StringView => match (borrow mailer.kind) {
+    MailerKind.Resend(r) => r.key.view(),
+    _ => "",
+};
+
+@test
+fn htmlBecomesReadableText() -> Result<void, TestFailure> {
+    let cases = [
+        "<p>Hello <a href=\"https://acme.test\">Acme</a></p>",
+        "Q&A with <b>Ann</b> &copy; Acme Inc &amp;amp; &#128512; &bogus;",
+        "<head><style>p \{}</style><script>x()</script></head><!-- hidden --><img alt=\"Logo\"><p>Shown</p>",
+        "<p>Open <b>bold<p>Next 3 < 4 <",
+    ];
+    let expected = [
+        "Hello Acme: https://acme.test",
+        "Q&A with Ann © Acme Inc &amp; 😀 &bogus;",
+        "Logo\n\nShown",
+        "Open bold\n\nNext 3 < 4 <",
+    ];
+    for (i in 0..cases.length) {
+        let text = htmlToText(cases[i]).mapErr(mailMemoryFailure)?;
+        Check.equalText(expected[i], text.view())?;
+    }
+    return Ok();
+}

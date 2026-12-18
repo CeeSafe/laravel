@@ -1,0 +1,526 @@
+// Notifications: the channels each notifiable receives, the notification fake, queued notifications and a package
+// channel, against Laravel for Rust's tests/notifications.rs. Its SMS channel isn't ported, so a `webhook` channel of
+// the test's own takes its place where a second channel is needed; emails go to the mail fake, or to a mail driver of
+// the test's own that notes them beside the webhooks, in the application's cache under `hooks`.
+import json;
+
+fn notifyFailure(e: MailError) -> TestFailure => TestFailure.create(e.message());
+
+fn notifyMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+/// Laravel for Rust's `User`: an email address, a webhook URL, and whether they take alerts.
+struct Teammate {
+    name: String;
+    email: String?;
+    webhook: String?;
+    alerts: bool;
+}
+
+fn teammate(name: StringView, email: StringView?, webhook: StringView?) -> Result<Teammate, TestFailure> {
+    var mate = Teammate { name: String.from(name).mapErr(notifyMemory)?, email: null, webhook: null, alerts: true };
+    match (email) {
+        Some(e) => { mate.email = Some(String.from(e).mapErr(notifyMemory)?); }
+        null => {}
+    }
+    match (webhook) {
+        Some(w) => { mate.webhook = Some(String.from(w).mapErr(notifyMemory)?); }
+        null => {}
+    }
+    return Ok(mate);
+}
+
+impl Notifiable for Teammate {
+    fn mailAddress(borrow this) -> Result<Address?, AllocError> {
+        match (borrow this.email) {
+            Some(e) => { return Ok(Some(Address.named(e.view(), this.name.view())?)); }
+            null => { return Ok(null); }
+        }
+    }
+
+    fn route(borrow this, channel: StringView) -> Result<JsonValue?, AllocError> {
+        if (channel != "webhook") {
+            return Ok(null);
+        }
+        match (borrow this.webhook) {
+            Some(w) => { return Ok(Some(JsonValue.string(w.view())?)); }
+            null => { return Ok(null); }
+        }
+    }
+}
+
+/// `{"text": text}`, a webhook's message.
+fn hookText(text: StringView) -> Result<JsonValue, MailError> {
+    var message = JsonValue.object();
+    message.insert("text", JsonValue.string(text).mapErr(mailMemory)?).mapErr(mailMemory)?;
+    return Ok(message);
+}
+
+/// A channel as a package would write it, which posts the message to the notifiable's URL: Laravel for Rust's
+/// `Webhook`. Here it notes `{url} {text}` instead.
+struct WebhookChannel {}
+
+impl NotificationChannel for WebhookChannel {
+    async fn send(
+        borrow this,
+        route: borrow JsonValue,
+        message: borrow JsonValue,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let url = route.asStr() ?? "";
+        let text = match (message.get("text")) {
+            Some(t) => t.asStr() ?? "",
+            null => "",
+        };
+        let line = String.format($"{url} {text}").mapErr(mailMemory)?;
+        return (await note(app, "hooks", line.view())).mapErr((e) => MailError.create(e.message()));
+    }
+
+    fn check(borrow this, message: borrow JsonValue) -> Result<void, MailError> {
+        let text = match (message.get("text")) {
+            Some(t) => t.asStr() ?? "",
+            null => "",
+        };
+        if (text.length == 0) {
+            return Err(MailError.create("a webhook message needs text"));
+        }
+        return Ok();
+    }
+}
+
+/// A mail driver that notes `mail {to} {subject}` beside the webhooks, where Laravel for Rust's tests fake Resend.
+struct HookMailTransport {}
+
+impl MailTransport for HookMailTransport {
+    async fn send(
+        borrow this,
+        email: borrow Email,
+        mailer: borrow MailerDefinition,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError> {
+        let to = email.to()[0].email();
+        let subject = email.subject();
+        let line = String.format($"mail {to} {subject}").mapErr(mailMemory)?;
+        (await note(app, "hooks", line.view())).mapErr((e) => MailError.create(e.message()))?;
+        return SentMessage.of("noted").mapErr(mailMemory);
+    }
+}
+
+fn hookMailer(config: borrow mut Config) {
+    let _ = config.mail.addMailer("notes", MailerKind.custom("notes").ok() ?? { return; });
+    config.mail.default = String.from("notes").ok() ?? { return; };
+    config.mail.queue = String.from("mail").ok();
+}
+
+/// An application with its views in tests/fixtures/mail, the `webhook` channel, and the noting mail driver as its
+/// default mailer, whose queued email goes on the `mail` queue.
+fn notifyApp() -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("APP_NAME", "Acme").isOk() && env.set("MAIL_FROM_ADDRESS", "orders@acme.test").isOk() &&
+        env.set("APP_KEY", SEVENS).isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withBasePath("tests/fixtures/mail")
+        .withConfig(hookMailer)
+        .withMailDriver("notes", HookMailTransport {})
+        .withNotificationChannel("webhook", WebhookChannel {})
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidMail().isNull(), app.invalidMail() ?? "")?;
+    return Ok(app);
+}
+
+/// Laravel for Rust's `InvoicePaidEmail`.
+struct InvoicePaidEmail {
+    name: String;
+    invoiceId: u64;
+}
+
+impl Mailable for InvoicePaidEmail {
+    fn build(borrow this) -> Result<Message, MailError> {
+        let id = this.invoiceId;
+        var data = ViewData.create();
+        data.insert("name", JsonValue.string(this.name.view()).mapErr(mailMemory)?).mapErr(mailMemory)?;
+        data.insert("invoice_id", JsonValue.fromU64(id)).mapErr(mailMemory)?;
+        let subject = String.format($"Invoice #{id} is paid").mapErr(mailMemory)?;
+        return Ok(Message.create()
+            .subject(subject.view())
+            .htmlBody(Body.view(MailView.of("mail.invoice-paid", data).mapErr(mailMemory)?)));
+    }
+}
+
+/// Email to everyone it reaches, and the webhook too for a large invoice, to those who take alerts.
+struct InvoicePaid {
+    invoiceId: u64;
+    amount: u64;
+}
+
+impl Notification<Teammate> for InvoicePaid {
+    fn channels(borrow this, mate: borrow Teammate, selected: borrow mut Channels) {
+        selected.mail();
+        if (mate.alerts && this.amount >= 10000) {
+            selected.add("webhook");
+        }
+    }
+
+    fn mail(borrow this, mate: borrow Teammate) -> Result<NotificationMail, MailError> =>
+        NotificationMail.of(InvoicePaidEmail { name: mate.name.clone().mapErr(mailMemory)?, invoiceId: this.invoiceId });
+
+    fn message(borrow this, channel: StringView, mate: borrow Teammate) -> Result<JsonValue, MailError> {
+        let name = mate.name.view();
+        let id = this.invoiceId;
+        return hookText(String.format($"{name}, invoice #{id} is paid.").mapErr(mailMemory)?.view());
+    }
+}
+
+/// Both channels for everyone.
+struct Deployed {}
+
+impl Notification<Teammate> for Deployed {
+    fn channels(borrow this, mate: borrow Teammate, selected: borrow mut Channels) {
+        selected.mail();
+        selected.add("webhook");
+    }
+
+    fn mail(borrow this, mate: borrow Teammate) -> Result<NotificationMail, MailError> =>
+        NotificationMail.of(Message.create().subject("Deployed").text("Deployed."));
+
+    fn message(borrow this, channel: StringView, mate: borrow Teammate) -> Result<JsonValue, MailError> =>
+        hookText("Deployed.");
+}
+
+/// Renders a view that doesn't exist for the teammate it names, so only that teammate's email fails; its webhook
+/// message is empty, which the channel's check refuses, for a teammate with no email.
+struct BrokenFor {
+    name: String;
+}
+
+impl Notification<Teammate> for BrokenFor {
+    fn channels(borrow this, mate: borrow Teammate, selected: borrow mut Channels) {
+        selected.mail();
+        selected.add("webhook");
+    }
+
+    fn mail(borrow this, mate: borrow Teammate) -> Result<NotificationMail, MailError> {
+        if (mate.name.view() == this.name.view()) {
+            let missing = MailView.of("mail.missing", ViewData.create()).mapErr(mailMemory)?;
+            return NotificationMail.of(Message.create().htmlBody(Body.view(missing)));
+        }
+        return NotificationMail.of(Message.create().subject("Hi").text("Hi"));
+    }
+
+    fn message(borrow this, channel: StringView, mate: borrow Teammate) -> Result<JsonValue, MailError> =>
+        hookText(if (mate.email.isSome()) "Hi" else "");
+}
+
+/// The webhook for everyone who has one, and email only to Taylor, decided as it is sent.
+struct ServerDown {
+    host: String;
+}
+
+impl Notification<Teammate> for ServerDown {
+    fn channels(borrow this, mate: borrow Teammate, selected: borrow mut Channels) {
+        selected.add("webhook");
+        if (mate.name.view() == "Taylor") {
+            selected.mail();
+        }
+    }
+
+    fn mail(borrow this, mate: borrow Teammate) -> Result<NotificationMail, MailError> {
+        let host = this.host.view();
+        let subject = String.format($"{host} is down").mapErr(mailMemory)?;
+        return NotificationMail.of(Message.create().subject(subject.view()).text("Down."));
+    }
+
+    fn message(borrow this, channel: StringView, mate: borrow Teammate) -> Result<JsonValue, MailError> {
+        let name = mate.name.view();
+        let host = this.host.view();
+        return hookText(String.format($"{name}, {host} is down.").mapErr(mailMemory)?.view());
+    }
+}
+
+/// Only the webhook, with no `mail` method.
+struct Pinged {}
+
+impl Notification<Teammate> for Pinged {
+    fn channels(borrow this, mate: borrow Teammate, selected: borrow mut Channels) {
+        selected.add("webhook");
+    }
+
+    fn message(borrow this, channel: StringView, mate: borrow Teammate) -> Result<JsonValue, MailError> =>
+        hookText("Ping");
+}
+
+fn sentText(sent: borrow SentNotification) -> Result<String, AllocError> {
+    var text = String.create();
+    match (sent.mail()) {
+        Some(email) => {
+            text.append(email.to()[0].text()?.view())?;
+            text.append(" ")?;
+            text.append(email.html() ?? "")?;
+        }
+        null => { text.append("-")?; }
+    }
+    text.append(" / ")?;
+    match (sent.message("webhook")) {
+        Some(m) => {
+            match (m.get("text")) {
+                Some(t) => { text.append(t.asStr() ?? "")?; }
+                null => {}
+            }
+        }
+        null => { text.append("-")?; }
+    }
+    return Ok(text);
+}
+
+fn sentInvoice(n: borrow InvoicePaid, sent: borrow SentNotification) -> u64 => n.invoiceId;
+
+fn emailedInvoice(n: borrow InvoicePaid, sent: borrow SentNotification) -> u64 => match (sent.mailable<InvoicePaidEmail>()) {
+    Some(m) => m.invoiceId,
+    null => 0,
+};
+
+@test
+fn eachNotifiableReceivesTheChannelsItsNotificationPicks() -> Result<void, TestFailure> {
+    let app = notifyApp()?;
+    let state = app.app.state();
+    let notifications = app.fakeNotifications().mapErr(notifyMemory)?;
+    var optedOut = teammate("James", Some("james@laravel.com"), Some("https://hooks.example.com/james"))?;
+    optedOut.alerts = false;
+    var team = Vector<Teammate>.create();
+    team.push(teammate("Taylor", Some("taylor@laravel.com"), Some("https://hooks.example.com/taylor"))?)
+        .mapErr(notifyMemory)?;
+    team.push(optedOut).mapErr(notifyMemory)?;
+    team.push(teammate("Hook Only", null, Some("https://hooks.example.com/hook-only"))?).mapErr(notifyMemory)?;
+    team.push(teammate("Nobody", null, null)?).mapErr(notifyMemory)?;
+
+    Async.run(Notify.sendAll(team.view(), InvoicePaid { invoiceId: 42, amount: 25000 }, state)).mapErr(notifyFailure)?;
+    Async.run(Notify.send(borrow team[0], InvoicePaid { invoiceId: 43, amount: 10 }, state)).mapErr(notifyFailure)?;
+
+    let shown = notifications.sentNotifications<InvoicePaid, Result<String, AllocError>>(
+        (n: borrow InvoicePaid, sent: borrow SentNotification) => sentText(sent),
+    ).mapErr(notifyMemory)?;
+    Check.equalU64(4, shown.length as u64)?;
+    let lines = [
+        "Taylor <taylor@laravel.com> <p>Thanks, Taylor. Invoice #42 is paid.</p> / Taylor, invoice #42 is paid.",
+        "James <james@laravel.com> <p>Thanks, James. Invoice #42 is paid.</p> / -",
+        "- / Hook Only, invoice #42 is paid.",
+        "Taylor <taylor@laravel.com> <p>Thanks, Taylor. Invoice #43 is paid.</p> / -",
+    ];
+    for (i in 0..4) {
+        let line = match (borrow shown[i]) {
+            Ok(text) => text.view(),
+            Err(_) => { return Check.fail("out of memory"); },
+        };
+        Check.equalText(lines[i], line)?;
+    }
+    notifications.assertSentWhere<InvoicePaid>((n: borrow InvoicePaid, sent: borrow SentNotification) => !sent.queued())?;
+    notifications.assertSentToWhere<InvoicePaid, Teammate>(
+        borrow team[1],
+        (n: borrow InvoicePaid, sent: borrow SentNotification) => sent.mail().isSome() && sent.message("webhook").isNull(),
+    )?;
+    notifications.assertSentToWhere<InvoicePaid, Teammate>(
+        borrow team[0],
+        (n: borrow InvoicePaid, sent: borrow SentNotification) => n.invoiceId == 43 && sent.message("webhook").isNull(),
+    )?;
+    notifications.assertNotSentTo<InvoicePaid, Teammate>(borrow team[3])?;
+    notifications.assertNotSent<Deployed>()?;
+
+    let invoices = notifications.sentNotifications<InvoicePaid, u64>(sentInvoice).mapErr(notifyMemory)?;
+    let emailed = notifications.sentNotifications<InvoicePaid, u64>(emailedInvoice).mapErr(notifyMemory)?;
+    let expectedInvoices = [42u64, 42, 42, 43];
+    let expectedEmails = [42u64, 42, 0, 43];
+    for (i in 0..4) {
+        Check.equalU64(expectedInvoices[i], invoices[i])?;
+        Check.equalU64(expectedEmails[i], emailed[i])?;
+    }
+    return notifications.assertSentWhere<InvoicePaid>((n: borrow InvoicePaid, sent: borrow SentNotification) =>
+        sent.mailable<Message>().isNull());
+}
+
+@test
+fn queuedNotificationsQueueOneJobForEachNotifiableAndChannel() -> Result<void, TestFailure> {
+    let app = notifyApp()?;
+    let state = app.app.state();
+    let mail = app.fakeMail().mapErr(notifyMemory)?;
+    let jobs = app.fakeQueue().mapErr(notifyMemory)?;
+    var team = Vector<Teammate>.create();
+    team.push(teammate("Taylor", Some("taylor@laravel.com"), Some("https://hooks.example.com/taylor"))?)
+        .mapErr(notifyMemory)?;
+    team.push(teammate("James", Some("james@laravel.com"), null)?).mapErr(notifyMemory)?;
+
+    Async.run(Notify.queueAll(team.view(), Deployed {}, NotificationQueue.create(), state)).mapErr(notifyFailure)?;
+    let placement = NotificationQueue.create().onConnection("sync").onQueue("notifications").delay(Span.minutes(5));
+    Async.run(Notify.queue(borrow team[0], Deployed {}, placement, state)).mapErr(notifyFailure)?;
+
+    let emails = mail.queued<Message>().mapErr(notifyMemory)?;
+    Check.equalU64(3, emails.length as u64)?;
+    Check.isTrue(emails[0].email().hasTo("taylor@laravel.com") && !emails[0].email().hasTo("james@laravel.com"), "first")?;
+    Check.isTrue(emails[1].email().hasTo("james@laravel.com"), "the second email goes to James")?;
+    Check.equalText("database", emails[0].connection())?;
+    Check.equalText("mail", emails[0].queue())?;
+    Check.equalText("sync", emails[2].connection())?;
+    Check.equalText("notifications", emails[2].queue())?;
+    Check.equalI64(300000, emails[2].delay().inMilliseconds())?;
+    let hooks = jobs.pushed<DeliverNotification>()?;
+    Check.equalU64(2, hooks.length as u64)?;
+    Check.equalText("webhook", hooks[0].job().channel.view())?;
+    Check.equalText("database", hooks[0].connection())?;
+    Check.equalText("default", hooks[0].queue())?;
+    Check.equalText("sync", hooks[1].connection())?;
+    Check.equalText("notifications", hooks[1].queue())?;
+    Check.equalI64(300000, hooks[1].delay().inMilliseconds())?;
+    return mail.assertSentTimes<Message>(0);
+}
+
+@test
+fn aMessageThatFailsToBuildSendsAndQueuesNone() -> Result<void, TestFailure> {
+    let app = notifyApp()?;
+    let state = app.app.state();
+    let mail = app.fakeMail().mapErr(notifyMemory)?;
+    var team = Vector<Teammate>.create();
+    team.push(teammate("Taylor", Some("taylor@laravel.com"), Some("https://hooks.example.com/taylor"))?)
+        .mapErr(notifyMemory)?;
+    team.push(teammate("James", Some("james@laravel.com"), Some("https://hooks.example.com/james"))?)
+        .mapErr(notifyMemory)?;
+    team.push(teammate("No Email", null, Some("https://hooks.example.com/no-email"))?).mapErr(notifyMemory)?;
+    let pair = team.view()[0..2];
+
+    let broken = String.from("James").mapErr(notifyMemory)?;
+    let sentError = mailErrorOf(Async.run(Notify.sendAll(pair, BrokenFor { name: broken }, state)))?;
+    let queuedName = String.from("James").mapErr(notifyMemory)?;
+    let queuedError = mailErrorOf(
+        Async.run(Notify.queueAll(pair, BrokenFor { name: queuedName }, NotificationQueue.create(), state)),
+    )?;
+    let nobody = String.from("nobody").mapErr(notifyMemory)?;
+    let invalid = mailErrorOf(Async.run(Notify.sendAll(team.view(), BrokenFor { name: nobody }, state)))?;
+
+    Check.isTrue(sentError.view().contains("mail.missing"), sentError.view())?;
+    Check.isTrue(queuedError.view().contains("mail.missing"), queuedError.view())?;
+    Check.equalText("a webhook message needs text", invalid.view())?;
+    mail.assertNothingSent()?;
+    return Check.equalText("", noted(app, "hooks")?.view());
+}
+
+fn queuedInvoice(n: borrow InvoicePaid, sent: borrow SentNotification) -> bool => sent.queued() && n.invoiceId == 44;
+
+@test
+fn theNotificationFakeRecordsQueuedNotificationsInsteadOfTheMailFake() -> Result<void, TestFailure> {
+    let app = notifyApp()?;
+    let state = app.app.state();
+    let mail = app.fakeMail().mapErr(notifyMemory)?;
+    let user = teammate("Taylor", Some("taylor@laravel.com"), null)?;
+    {
+        let notifications = app.fakeNotifications().mapErr(notifyMemory)?;
+        Async.run(Notify.queue(borrow user, Deployed {}, NotificationQueue.create(), state)).mapErr(notifyFailure)?;
+        Async.run(Notify.queue(borrow user, InvoicePaid { invoiceId: 44, amount: 10 }, NotificationQueue.create(), state))
+            .mapErr(notifyFailure)?;
+
+        notifications.assertSentToWhere<InvoicePaid, Teammate>(borrow user, queuedInvoice)?;
+        notifications.assertSentTimes<Deployed>(1)?;
+        notifications.assertSentWhere<Deployed>((n: borrow Deployed, sent: borrow SentNotification) =>
+            sent.queued() && sent.mail().isSome() && sent.message("webhook").isNull())?;
+        mail.assertNothingSent()?;
+    }
+
+    Async.run(Notify.queue(borrow user, Deployed {}, NotificationQueue.create(), state)).mapErr(notifyFailure)?;
+    return mail.assertQueuedTimes<Message>(1);
+}
+
+@test
+fn theNotificationFakeRejectsAQueueConnectionThatQueueingRejects() -> Result<void, TestFailure> {
+    let app = notifyApp()?;
+    let state = app.app.state();
+    let user = teammate("Taylor", Some("taylor@laravel.com"), null)?;
+    let unfaked = mailErrorOf(Async.run(
+        Notify.queue(borrow user, Deployed {}, NotificationQueue.create().onConnection("missing"), state),
+    ))?;
+    let notifications = app.fakeNotifications().mapErr(notifyMemory)?;
+
+    let faked = mailErrorOf(Async.run(
+        Notify.queue(borrow user, Deployed {}, NotificationQueue.create().onConnection("missing"), state),
+    ))?;
+
+    Check.equalText(unfaked.view(), faked.view())?;
+    return notifications.assertNothingSent();
+}
+
+@test
+fn packageChannelsSendToEachNotifiableRoute() -> Result<void, TestFailure> {
+    let app = notifyApp()?;
+    let state = app.app.state();
+    var team = Vector<Teammate>.create();
+    team.push(teammate("Taylor", Some("taylor@laravel.com"), Some("https://hooks.example.com/taylor"))?)
+        .mapErr(notifyMemory)?;
+    team.push(teammate("James", Some("james@laravel.com"), Some("https://hooks.example.com/james"))?)
+        .mapErr(notifyMemory)?;
+    team.push(teammate("No Hook", Some("nohook@laravel.com"), null)?).mapErr(notifyMemory)?;
+
+    let host = String.from("forge").mapErr(notifyMemory)?;
+    Async.run(Notify.sendAll(team.view(), ServerDown { host: host }, state)).mapErr(notifyFailure)?;
+    Async.run(Notify.queue(borrow team[1], Pinged {}, NotificationQueue.create().onConnection("sync"), state))
+        .mapErr(notifyFailure)?;
+
+    // Taylor's webhook was chosen before the email, so it goes first, as Laravel for Rust sends them.
+    return Check.equalText(
+        "https://hooks.example.com/taylor Taylor, forge is down. | mail taylor@laravel.com forge is down | https://hooks.example.com/james James, forge is down. | https://hooks.example.com/james Ping",
+        noted(app, "hooks")?.view(),
+    );
+}
+
+fn reachesTaylorsHook(n: borrow ServerDown, sent: borrow SentNotification) -> bool {
+    if (!sent.queued() || sent.mail().isNull()) {
+        return false;
+    }
+    match (sent.message("webhook")) {
+        Some(m) => {
+            match (m.get("text")) {
+                Some(t) => { return (t.asStr() ?? "") == "Taylor, forge is down."; }
+                null => { return false; }
+            }
+        }
+        null => { return false; }
+    }
+}
+
+@test
+fn theNotificationFakeRecordsPackageChannelMessagesByRoute() -> Result<void, TestFailure> {
+    let app = notifyApp()?;
+    let state = app.app.state();
+    let notifications = app.fakeNotifications().mapErr(notifyMemory)?;
+    var team = Vector<Teammate>.create();
+    team.push(teammate("Taylor", Some("taylor@laravel.com"), Some("https://hooks.example.com/taylor"))?)
+        .mapErr(notifyMemory)?;
+    team.push(teammate("James", null, Some("https://hooks.example.com/james"))?).mapErr(notifyMemory)?;
+    let otherHook = teammate("Taylor", Some("taylor@laravel.com"), Some("https://hooks.example.com/other"))?;
+
+    let host = String.from("forge").mapErr(notifyMemory)?;
+    Async.run(Notify.queueAll(team.view(), ServerDown { host: host }, NotificationQueue.create(), state))
+        .mapErr(notifyFailure)?;
+
+    notifications.assertSentToWhere<ServerDown, Teammate>(borrow team[0], reachesTaylorsHook)?;
+    notifications.assertSentToWhere<ServerDown, Teammate>(
+        borrow team[1],
+        (n: borrow ServerDown, sent: borrow SentNotification) => sent.mail().isNull(),
+    )?;
+    return notifications.assertNotSentTo<ServerDown, Teammate>(borrow otherHook);
+}
+
+@test
+fn notificationFakeFailuresListWhatWasRecorded() -> Result<void, TestFailure> {
+    let app = notifyApp()?;
+    let notifications = app.fakeNotifications().mapErr(notifyMemory)?;
+    let user = teammate("Taylor", Some("taylor@laravel.com"), Some("https://hooks.example.com/taylor"))?;
+    Async.run(Notify.send(borrow user, Deployed {}, app.app.state())).mapErr(notifyFailure)?;
+
+    let failure = notifications.assertSentTimes<Deployed>(2);
+    let message = match (failure) {
+        Ok() => { return Check.fail("two were expected"); },
+        Err(e) => e.message,
+    };
+    let text = StringView.fromUtf8(message.view()) ?? "";
+    Check.isTrue(text.contains("expected 2, recorded 1"), text)?;
+    let shown = "sent by mail to [Taylor <taylor@laravel.com>]: \\\"Deployed\\\" and webhook to \\\"https://hooks.example.com/taylor\\\": {\\\"text\\\":\\\"Deployed.\\\"}";
+    return Check.isTrue(text.contains(shown), text);
+}

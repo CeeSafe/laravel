@@ -1,0 +1,701 @@
+// The text version of an HTML email: Laravel for Rust's `mail::text::from_html`. It parses the markup leniently into a
+// small tree, then writes each element as text: paragraphs apart by blank lines, links as `text: url`, headings
+// underlined, quotes indented, list items with markers, and data tables as rows of cells. Layout tables, marked
+// `role="presentation"`, read as plain blocks. Character references decode once, as the text is parsed, so values
+// the view escaped come out as written.
+
+struct HtmlAttribute {
+    name: String;
+    value: String;
+}
+
+struct HtmlElement {
+    name: String;
+    attributes: Vector<HtmlAttribute>;
+    children: Vector<HtmlNode>;
+
+    fn of(name: String, attributes: Vector<HtmlAttribute>) -> HtmlElement =>
+        HtmlElement { name: name, attributes: attributes, children: Vector<HtmlNode>.create() };
+
+    fn attribute(borrow this, name: StringView) -> StringView? {
+        for (i in 0..this.attributes.length) {
+            if (this.attributes[i].name.view() == name) {
+                return Some(this.attributes[i].value.view());
+            }
+        }
+        return null;
+    }
+}
+
+enum HtmlNode {
+    Element(HtmlElement),
+    Text(String),
+}
+
+const VOID_ELEMENTS: [StringView; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+];
+
+const SKIPPED_ELEMENTS: [StringView; 6] = ["head", "script", "style", "template", "title", "noscript"];
+
+/// Tags that close an open tag of the same name, as a second `<li>` closes the first.
+const SIBLING_CLOSED: [StringView; 6] = ["p", "li", "tr", "td", "th", "option"];
+
+const BLOCK_ELEMENTS: [StringView; 26] = [
+    "address",
+    "article",
+    "aside",
+    "body",
+    "center",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "header",
+    "html",
+    "main",
+    "nav",
+    "p",
+    "section",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+];
+
+fn isOneOf(name: StringView, names: Slice<StringView>) -> bool {
+    for (n in names) {
+        if (n == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The plain text version of an email's HTML.
+fn htmlToText(html: StringView) -> Result<String, AllocError> {
+    let nodes = parseHtml(html)?;
+    var writer = PlainTextWriter.create();
+    writer.children(nodes.view())?;
+    return writer.finish();
+}
+
+fn closeOpen(stack: borrow mut Vector<HtmlElement>) -> Result<void, AllocError> {
+    let element = stack.pop() ?? { return Ok(); };
+    let last = stack.length - 1;
+    return stack[last].children.push(HtmlNode.Element(element));
+}
+
+fn parseHtml(html: StringView) -> Result<Vector<HtmlNode>, AllocError> {
+    var stack = Vector<HtmlElement>.create();
+    stack.push(HtmlElement.of(String.create(), Vector<HtmlAttribute>.create()))?;
+    var rest = html;
+    while (rest.length > 0) {
+        let start = rest.indexOf("<") ?? {
+            pushText(mut stack, rest)?;
+            break;
+        };
+        pushText(mut stack, rest[..start])?;
+        rest = rest[start..];
+        if (rest.startsWith("<!--")) {
+            let comment = rest[4..];
+            rest = match (comment.indexOf("-->")) {
+                Some(end) => comment[end + 3..],
+                null => "",
+            };
+        } else if (rest.startsWith("<!") || rest.startsWith("<?")) {
+            rest = match (rest.indexOf(">")) {
+                Some(end) => rest[end + 1..],
+                null => "",
+            };
+        } else if (rest.startsWith("</")) {
+            let tag = rest[2..];
+            let end = tag.indexOf(">") ?? tag.length;
+            let name = lowered(tag[..end].trim())?;
+            rest = if (end < tag.length) tag[end + 1..] else "";
+            var open = stack.length;
+            var i = stack.length;
+            while (i > 0) {
+                i -= 1;
+                if (stack[i].name.view() == name.view()) {
+                    open = i;
+                    break;
+                }
+            }
+            if (open > 0 && open < stack.length) {
+                while (stack.length > open) {
+                    closeOpen(mut stack)?;
+                }
+            }
+        } else if (rest.length > 1 && isAsciiLetter(rest.bytes()[1])) {
+            var tag = StartTag.read(rest[1..])?;
+            rest = rest[1 + tag.consumed..];
+            if (isOneOf(tag.name.view(), SKIPPED_ELEMENTS[..])) {
+                if (!tag.selfClosed) {
+                    rest = skipContents(rest, tag.name.view())?;
+                }
+                continue;
+            }
+            let siblingClosed = isOneOf(tag.name.view(), SIBLING_CLOSED[..]) &&
+                stack[stack.length - 1].name.view() == tag.name.view();
+            if (siblingClosed && stack.length > 1) {
+                closeOpen(mut stack)?;
+            }
+            let void = tag.selfClosed || isOneOf(tag.name.view(), VOID_ELEMENTS[..]);
+            let element = HtmlElement.of(tag.name, tag.attributes);
+            if (void) {
+                let last = stack.length - 1;
+                stack[last].children.push(HtmlNode.Element(element))?;
+            } else {
+                stack.push(element)?;
+            }
+        } else {
+            pushText(mut stack, "<")?;
+            rest = rest[1..];
+        }
+    }
+    while (stack.length > 1) {
+        closeOpen(mut stack)?;
+    }
+    var root = stack.pop() ?? { return Ok(Vector<HtmlNode>.create()); };
+    return Ok(root.children);
+}
+
+fn pushText(stack: borrow mut Vector<HtmlElement>, text: StringView) -> Result<void, AllocError> {
+    if (text.length == 0) {
+        return Ok();
+    }
+    let last = stack.length - 1;
+    return stack[last].children.push(HtmlNode.Text(decodeHtml(text)?));
+}
+
+/// What follows the end tag of `name` in `html`, skipping an element whose contents never show, such as `<style>`.
+fn skipContents<region r>(html: StringView<r>, name: StringView) -> Result<StringView<r>, AllocError> {
+    var closing = String.from("</")?;
+    closing.append(name)?;
+    let lower = lowered(html)?;
+    let start = lower.view().indexOf(closing.view()) ?? { return Ok(""); };
+    let after = html[start..];
+    return match (after.indexOf(">")) {
+        Some(end) => Ok(after[end + 1..]),
+        null => Ok(""),
+    };
+}
+
+/// An element's start tag, after its `<`: the name and the attributes' names in lower case, the attributes' values
+/// decoded. Laravel for Rust's `html::start_tag`.
+struct StartTag {
+    name: String;
+    attributes: Vector<HtmlAttribute>;
+    selfClosed: bool;
+    /// The bytes the tag took, from after its `<`.
+    consumed: usize;
+
+    fn read(tag: StringView) -> Result<StartTag, AllocError> {
+        var nameEnd = tag.length;
+        for (ch in tag.chars()) {
+            if (Unicode.isWhitespace(ch.value) || ch.value == '>' || ch.value == '/') {
+                nameEnd = ch.offset;
+                break;
+            }
+        }
+        var start = StartTag {
+            name: lowered(tag[..nameEnd])?,
+            attributes: Vector<HtmlAttribute>.create(),
+            selfClosed: false,
+            consumed: 0,
+        };
+        var rest = tag[nameEnd..];
+        loop {
+            rest = rest.trimStart();
+            if (rest.startsWith("/>")) {
+                start.selfClosed = true;
+                start.consumed = tag.length - rest.length + 2;
+                return Ok(start);
+            }
+            if (rest.startsWith(">")) {
+                start.consumed = tag.length - rest.length + 1;
+                return Ok(start);
+            }
+            if (rest.length == 0) {
+                start.consumed = tag.length;
+                return Ok(start);
+            }
+            if (rest.startsWith("/")) {
+                rest = rest[1..];
+                continue;
+            }
+            let taken = readAttribute(rest, mut start.attributes)?;
+            rest = rest[taken..];
+        }
+    }
+}
+
+/// Reads an attribute at the start of `markup` into `attributes`, and returns the bytes it took.
+fn readAttribute(markup: StringView, attributes: borrow mut Vector<HtmlAttribute>) -> Result<usize, AllocError> {
+    var nameEnd = markup.length;
+    for (ch in markup.chars()) {
+        let c = ch.value;
+        if (Unicode.isWhitespace(c) || c == '=' || c == '>' || c == '/') {
+            nameEnd = ch.offset;
+            break;
+        }
+    }
+    let name = lowered(markup[..nameEnd])?;
+    var rest = markup[nameEnd..].trimStart();
+    var value = String.create();
+    if (rest.startsWith("=")) {
+        rest = rest[1..].trimStart();
+        if (rest.startsWith("\"") || rest.startsWith("'")) {
+            let quote: StringView = if (rest.startsWith("\"")) "\"" else "'";
+            let inner = rest[1..];
+            let end = inner.indexOf(quote) ?? inner.length;
+            value = decodeHtml(inner[..end])?;
+            rest = if (end < inner.length) inner[end + 1..] else "";
+        } else {
+            var end = rest.length;
+            for (ch in rest.chars()) {
+                if (Unicode.isWhitespace(ch.value) || ch.value == '>') {
+                    end = ch.offset;
+                    break;
+                }
+            }
+            value = decodeHtml(rest[..end])?;
+            rest = rest[end..];
+        }
+    }
+    if (name.length > 0) {
+        attributes.push(HtmlAttribute { name: name, value: value })?;
+    }
+    let taken = markup.length - rest.length;
+    // An attribute that takes nothing, such as a stray `=`, still moves the tag on.
+    return Ok(if (taken == 0) 1 else taken);
+}
+
+/// `text` with its character references decoded: the numeric ones, and the named ones email markup uses. Laravel for
+/// Rust's `html::decode`.
+fn decodeHtml(text: StringView) -> Result<String, AllocError> {
+    var decoded = String.create();
+    var rest = text;
+    loop {
+        let start = rest.indexOf("&") ?? { break; };
+        decoded.append(rest[..start])?;
+        rest = rest[start..];
+        var code: u32? = null;
+        var length: usize = 0;
+        match (rest[1..].indexOf(";")) {
+            Some(end) => {
+                if (end <= 10) {
+                    code = characterReference(rest[1..1 + end]);
+                    length = end + 2;
+                }
+            }
+            null => {}
+        }
+        match (code) {
+            Some(c) => {
+                let _ = decoded.appendChar(c)?;
+                rest = rest[length..];
+            }
+            null => {
+                decoded.append("&")?;
+                rest = rest[1..];
+            }
+        }
+    }
+    decoded.append(rest)?;
+    return Ok(decoded);
+}
+
+fn characterReference(name: StringView) -> u32? {
+    if (name.startsWith("#")) {
+        let number = name[1..];
+        let code = if (number.startsWith("x") || number.startsWith("X")) {
+            if (number.length < 2) {
+                return null;
+            }
+            number[1..].parseIntRadix<u64>(16) ?? { return null; }
+        } else {
+            number.parseInt<u64>() ?? { return null; }
+        };
+        if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
+            return null;
+        }
+        return Some(truncate<u32>(code));
+    }
+    let names: [StringView; 22] = [
+        "amp", "lt", "gt", "quot", "apos", "nbsp", "copy", "reg", "trade", "mdash", "ndash", "hellip", "lsquo", "rsquo",
+        "ldquo", "rdquo", "laquo", "raquo", "bull", "middot", "euro", "pound",
+    ];
+    let codes: [u32; 22] = [
+        0x26, 0x3C, 0x3E, 0x22, 0x27, 0x20, 0xA9, 0xAE, 0x2122, 0x2014, 0x2013, 0x2026, 0x2018, 0x2019, 0x201C,
+        0x201D, 0xAB, 0xBB, 0x2022, 0xB7, 0x20AC, 0xA3,
+    ];
+    for (i in 0..names.length) {
+        if (names[i] == name) {
+            return Some(codes[i]);
+        }
+    }
+    return null;
+}
+
+/// Writes elements as text: finished blocks, and the inline text of the block being written.
+struct PlainTextWriter {
+    blocks: Vector<String>;
+    line: String;
+
+    fn create() -> PlainTextWriter => PlainTextWriter { blocks: Vector<String>.create(), line: String.create() };
+
+    fn children(borrow mut this, nodes: Slice<HtmlNode>) -> Result<void, AllocError> {
+        for (i in 0..nodes.length) {
+            match (borrow nodes[i]) {
+                HtmlNode.Text(t) => { this.text(t.view())?; }
+                HtmlNode.Element(e) => { this.element(e)?; }
+            }
+        }
+        return Ok();
+    }
+
+    /// Adds inline text, collapsing whitespace as HTML does.
+    fn text(borrow mut this, text: StringView) -> Result<void, AllocError> {
+        var first = true;
+        var start: usize = 0;
+        for (ch in text.chars()) {
+            if (Unicode.isWhitespace(ch.value)) {
+                this.word(text[start..ch.offset], first)?;
+                first = false;
+                start = ch.offset + ch.length;
+            }
+        }
+        return this.word(text[start..], first);
+    }
+
+    fn word(borrow mut this, word: StringView, first: bool) -> Result<void, AllocError> {
+        let line = this.line.view();
+        if (!first && line.length > 0 && !line.endsWith(" ") && !line.endsWith("\n")) {
+            this.line.append(" ")?;
+        }
+        return this.line.append(word);
+    }
+
+    fn element(borrow mut this, element: borrow HtmlElement) -> Result<void, AllocError> {
+        let name = element.name.view();
+        if (name == "br") {
+            return this.line.append("\n");
+        }
+        if (name == "hr") {
+            return this.block(String.from("---")?);
+        }
+        if (name == "img") {
+            match (element.attribute("alt")) {
+                Some(alt) => {
+                    if (alt.trim().length > 0) {
+                        this.text(alt)?;
+                    }
+                }
+                null => {}
+            }
+            return Ok();
+        }
+        if (name == "a") {
+            return this.link(element);
+        }
+        if (name == "h1" || name == "h2") {
+            let title = inlineText(element.children.view())?;
+            var heading = title.clone()?;
+            heading.append("\n")?;
+            var count: usize = 0;
+            for (ch in title.view().chars()) {
+                count += 1;
+            }
+            for (i in 0..count) {
+                heading.append(if (name == "h1") "=" else "-")?;
+            }
+            return this.block(heading);
+        }
+        if (name == "h3" || name == "h4" || name == "h5" || name == "h6") {
+            return this.block(inlineText(element.children.view())?);
+        }
+        if (name == "blockquote") {
+            let quoted = blocksOf(element.children.view())?;
+            for (i in 0..quoted.length) {
+                this.block(indented(quoted[i].view(), "    ", "    ")?)?;
+            }
+            return Ok();
+        }
+        if (name == "ul" || name == "ol") {
+            return this.list(element);
+        }
+        if (name == "li") {
+            var item = String.from("- ")?;
+            let joined = joinTexts(blocksOf(element.children.view())?.view(), "\n")?;
+            item.append(joined.view())?;
+            return this.block(item);
+        }
+        if (name == "pre") {
+            this.flush()?;
+            var raw = String.create();
+            rawText(element.children.view(), mut raw)?;
+            let trimmed = trimNewlines(raw.view());
+            if (trimmed.length > 0) {
+                this.blocks.push(String.from(trimmed)?)?;
+            }
+            return Ok();
+        }
+        if (name == "table" && element.attribute("role") != Some("presentation")) {
+            return this.table(element);
+        }
+        if (isOneOf(name, BLOCK_ELEMENTS[..])) {
+            this.flush()?;
+            this.children(element.children.view())?;
+            return this.flush();
+        }
+        return this.children(element.children.view());
+    }
+
+    /// Writes a link as `text: url`, or one of them when that says it all.
+    fn link(borrow mut this, element: borrow HtmlElement) -> Result<void, AllocError> {
+        let text = inlineText(element.children.view())?;
+        let href = (element.attribute("href") ?? "").trim();
+        let shown = if (href.startsWith("mailto:")) href[7..] else href;
+        let linked = href.length > 0 && !href.startsWith("#") && !href.startsWith("javascript:");
+        if (!linked || text.view() == shown) {
+            return this.text(text.view());
+        }
+        if (text.length == 0) {
+            return this.text(shown);
+        }
+        var written = text.clone()?;
+        written.append(": ")?;
+        written.append(shown)?;
+        return this.text(written.view());
+    }
+
+    fn list(borrow mut this, element: borrow HtmlElement) -> Result<void, AllocError> {
+        let ordered = element.name.view() == "ol";
+        var items = Vector<String>.create();
+        var index: usize = 0;
+        for (i in 0..element.children.length) {
+            match (borrow element.children[i]) {
+                HtmlNode.Element(item) => {
+                    if (item.name.view() == "li") {
+                        index += 1;
+                        let marker = if (ordered) String.format($"{index}. ")? else String.from("- ")?;
+                        var continuation = String.create();
+                        for (k in 0..marker.length) {
+                            continuation.append(" ")?;
+                        }
+                        let joined = joinTexts(blocksOf(item.children.view())?.view(), "\n")?;
+                        let written = indented(joined.view(), marker.view(), continuation.view())?;
+                        if (written.view().trim().length > 0) {
+                            items.push(written)?;
+                        }
+                    }
+                }
+                HtmlNode.Text(_) => {}
+            }
+        }
+        if (items.length > 0) {
+            return this.block(joinTexts(items.view(), "\n")?);
+        }
+        return Ok();
+    }
+
+    /// Writes a data table as a line for each row, its cells apart by `|`.
+    fn table(borrow mut this, element: borrow HtmlElement) -> Result<void, AllocError> {
+        var rows = Vector<String>.create();
+        collectRows(element.children.view(), mut rows)?;
+        var lines = Vector<String>.create();
+        for (row in rows.drain()) {
+            if (row.view().trim().length > 0) {
+                lines.push(row)?;
+            }
+        }
+        if (lines.length > 0) {
+            return this.block(joinTexts(lines.view(), "\n")?);
+        }
+        return Ok();
+    }
+
+    fn block(borrow mut this, text: String) -> Result<void, AllocError> {
+        this.flush()?;
+        if (text.view().trim().length > 0) {
+            this.blocks.push(text)?;
+        }
+        return Ok();
+    }
+
+    /// Finishes the inline text being written as a block.
+    fn flush(borrow mut this) -> Result<void, AllocError> {
+        var text = String.create();
+        var first = true;
+        for (line in this.line.view().split("\n")) {
+            if (!first) {
+                text.append("\n")?;
+            }
+            first = false;
+            text.append(line.trim())?;
+        }
+        let trimmed = trimNewlines(text.view());
+        if (trimmed.length > 0) {
+            this.blocks.push(String.from(trimmed)?)?;
+        }
+        this.line.clear();
+        return Ok();
+    }
+
+    fn finish(this) -> Result<String, AllocError> {
+        var writer = this;
+        writer.flush()?;
+        return joinTexts(writer.blocks.view(), "\n\n");
+    }
+}
+
+/// The blocks that `nodes` write on their own, as inside a quote or a list item.
+fn blocksOf(nodes: Slice<HtmlNode>) -> Result<Vector<String>, AllocError> {
+    var writer = PlainTextWriter.create();
+    writer.children(nodes)?;
+    writer.flush()?;
+    return Ok(writer.blocks);
+}
+
+/// The text that `nodes` write, on one line, as inside a link or a heading.
+fn inlineText(nodes: Slice<HtmlNode>) -> Result<String, AllocError> {
+    let joined = joinTexts(blocksOf(nodes)?.view(), " ")?;
+    var out = String.create();
+    var start: usize = 0;
+    var inWord = false;
+    let text = joined.view();
+    for (ch in text.chars()) {
+        if (Unicode.isWhitespace(ch.value)) {
+            if (inWord) {
+                if (out.length > 0) {
+                    out.append(" ")?;
+                }
+                out.append(text[start..ch.offset])?;
+            }
+            inWord = false;
+        } else if (!inWord) {
+            inWord = true;
+            start = ch.offset;
+        }
+    }
+    if (inWord) {
+        if (out.length > 0) {
+            out.append(" ")?;
+        }
+        out.append(text[start..])?;
+    }
+    return Ok(out);
+}
+
+fn rawText(nodes: Slice<HtmlNode>, out: borrow mut String) -> Result<void, AllocError> {
+    for (i in 0..nodes.length) {
+        match (borrow nodes[i]) {
+            HtmlNode.Text(t) => { out.append(t.view())?; }
+            HtmlNode.Element(e) => {
+                if (e.name.view() == "br") {
+                    out.append("\n")?;
+                } else {
+                    rawText(e.children.view(), out)?;
+                }
+            }
+        }
+    }
+    return Ok();
+}
+
+/// Each `tr` under `nodes`, through `thead`, `tbody` and `tfoot`, as its `td` and `th` cells joined by ` | `.
+fn collectRows(nodes: Slice<HtmlNode>, rows: borrow mut Vector<String>) -> Result<void, AllocError> {
+    for (i in 0..nodes.length) {
+        match (borrow nodes[i]) {
+            HtmlNode.Element(e) => {
+                let name = e.name.view();
+                if (name == "tr") {
+                    var row = String.create();
+                    var first = true;
+                    for (c in 0..e.children.length) {
+                        match (borrow e.children[c]) {
+                            HtmlNode.Element(cell) => {
+                                if (cell.name.view() == "td" || cell.name.view() == "th") {
+                                    if (!first) {
+                                        row.append(" | ")?;
+                                    }
+                                    first = false;
+                                    row.append(inlineText(cell.children.view())?.view())?;
+                                }
+                            }
+                            HtmlNode.Text(_) => {}
+                        }
+                    }
+                    rows.push(row)?;
+                } else if (name == "thead" || name == "tbody" || name == "tfoot") {
+                    collectRows(e.children.view(), rows)?;
+                }
+            }
+            HtmlNode.Text(_) => {}
+        }
+    }
+    return Ok();
+}
+
+/// `block` with `first` before its first line and `rest` before the others; an empty line gets the prefix without
+/// its trailing spaces.
+fn indented(block: StringView, first: StringView, rest: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    var index: usize = 0;
+    var text = block;
+    if (text.endsWith("\n")) {
+        text = text[..text.length - 1];
+    }
+    if (block.length == 0) {
+        return Ok(out);
+    }
+    for (raw in text.split("\n")) {
+        let line = if (raw.endsWith("\r")) raw[..raw.length - 1] else raw;
+        if (index > 0) {
+            out.append("\n")?;
+        }
+        let prefix = if (index == 0) first else rest;
+        if (line.length == 0) {
+            out.append(prefix.trimEnd())?;
+        } else {
+            out.append(prefix)?;
+            out.append(line)?;
+        }
+        index += 1;
+    }
+    return Ok(out);
+}
+
+fn joinTexts(parts: Slice<String>, separator: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    for (i in 0..parts.length) {
+        if (i > 0) {
+            out.append(separator)?;
+        }
+        out.append(parts[i].view())?;
+    }
+    return Ok(out);
+}
+
+/// `text` without line feeds at either end.
+fn trimNewlines<region r>(text: StringView<r>) -> StringView<r> {
+    var start: usize = 0;
+    var end = text.length;
+    let bytes = text.bytes();
+    while (start < end && bytes[start] == '\n') {
+        start += 1;
+    }
+    while (end > start && bytes[end - 1] == '\n') {
+        end -= 1;
+    }
+    return text[start..end];
+}

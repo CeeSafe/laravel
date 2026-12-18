@@ -22,6 +22,8 @@ public struct AppState {
     caches: Arc<CacheManager>;
     clock: Arc<AppClock>;
     queues: Arc<QueueManager>;
+    mail: Arc<MailManager>;
+    notifications: Arc<NotificationManager>;
 
     /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
     public fn name(borrow this) -> StringView => this.settings.app.name.view();
@@ -151,7 +153,9 @@ public struct Application {
             sessionStores: Vector<NamedSessionStore>.create(),
             events: Events.create(),
             cacheStores: Vector<NamedCacheStore>.create(),
-            jobs: Jobs.create(),
+            jobs: frameworkJobs(),
+            mailDrivers: Vector<MailDriver>.create(),
+            notificationChannels: Vector<NamedChannel>.create(),
             plainCookies: Vector<String>.create(),
             forgery: PreventRequestForgery.create(),
             outOfMemory: false,
@@ -196,6 +200,30 @@ public struct Application {
     /// `beanstalkd` isn't defined`. Laravel for Rust doesn't start such an application; here `run` reports it and
     /// stops, and the `queue:*` commands refuse to run.
     public fn invalidQueue(borrow this) -> StringView? => labelOf(borrow this.app.state().queues.get().problem);
+
+    /// When the mail configuration can't be used, why: `default mailer `smtp` isn't defined`, a custom driver that
+    /// isn't registered, a failover mailer that is empty, undefined or circular, or an undefined mail queue
+    /// connection. Laravel for Rust doesn't start such an application; here `run` reports it and stops, and each send
+    /// fails with the same message.
+    public fn invalidMail(borrow this) -> StringView? => labelOf(borrow this.app.state().mail.get().problem);
+
+    /// Records the application's email instead of sending or queueing it, until the fake is dropped:
+    /// `let mail = app.fakeMail()?;` then `mail.assertSent<OrderShipped>()?`. Laravel for Rust's `mail::fake()`. A
+    /// newer fake takes over until it is dropped, with a recording of its own.
+    public fn fakeMail(borrow this) -> Result<MailFake, AllocError> {
+        let manager = this.app.state().mail.clone();
+        let recording = manager.get().startFake()?;
+        return Ok(MailFake { manager: manager, recording: recording });
+    }
+
+    /// Records the application's notifications instead of sending or queueing them, until the fake is dropped:
+    /// `let notifications = app.fakeNotifications()?;` then `notifications.assertSentTo<InvoicePaid, User>(borrow
+    /// user)?`. Laravel for Rust's `notification::fake()`.
+    public fn fakeNotifications(borrow this) -> Result<NotificationFake, AllocError> {
+        let manager = this.app.state().notifications.clone();
+        let recording = manager.get().startFake()?;
+        return Ok(NotificationFake { manager: manager, recording: recording });
+    }
 
     /// Dispatches `job` as `AppState.dispatchJob` does: in a test or a command.
     public async fn dispatchJob<J: Job + ToJson + Send + Share>(borrow this, job: J) -> Result<String, JobError> =>
@@ -422,6 +450,13 @@ public struct Application {
             null => {}
         }
         match (this.invalidQueue()) {
+            Some(p) => {
+                Console.writeErrorLine(p);
+                return 1;
+            }
+            null => {}
+        }
+        match (this.invalidMail()) {
             Some(p) => {
                 Console.writeErrorLine(p);
                 return 1;
@@ -670,6 +705,8 @@ public struct ApplicationBuilder {
     events: Events;
     cacheStores: Vector<NamedCacheStore>;
     jobs: Jobs;
+    mailDrivers: Vector<MailDriver>;
+    notificationChannels: Vector<NamedChannel>;
     plainCookies: Vector<String>;
     forgery: PreventRequestForgery;
     outOfMemory: bool;
@@ -758,6 +795,57 @@ public struct ApplicationBuilder {
         declare(mut b.jobs);
         if (b.jobs.failed) {
             b.outOfMemory = true;
+        }
+        return b;
+    }
+
+    /// Registers `transport` as the mail driver `name`, which a custom mailer, `MailerKind.custom("postmark")`, then
+    /// names; every mailer of that driver sends through it. Laravel for Rust's `with_mail_driver`.
+    public fn withMailDriver<T: MailTransport + Send + Share>(
+        this,
+        name: StringView,
+        transport: T,
+    ) -> ApplicationBuilder {
+        var b = this;
+        match (lowered(name)) {
+            Ok(n) => {
+                match (Box.create(transport)) {
+                    Ok(t) => {
+                        let boxed: Box<dyn MailTransport + Send + Share> = t;
+                        if (b.mailDrivers.push(MailDriver { name: n, transport: boxed }).isErr()) {
+                            b.outOfMemory = true;
+                        }
+                    }
+                    Err(_) => { b.outOfMemory = true; }
+                }
+            }
+            Err(_) => { b.outOfMemory = true; }
+        }
+        return b;
+    }
+
+    /// Registers `channel` as the notification channel `name`, which a notification then adds with
+    /// `selected.add(name)`: Laravel for Rust's `notification::Channel`, which a package declares itself. A name
+    /// registered twice keeps the first; `mail` is built in.
+    public fn withNotificationChannel<T: NotificationChannel + Send + Share>(
+        this,
+        name: StringView,
+        channel: T,
+    ) -> ApplicationBuilder {
+        var b = this;
+        match (String.from(name)) {
+            Ok(n) => {
+                match (Box.create(channel)) {
+                    Ok(c) => {
+                        let boxed: Box<dyn NotificationChannel + Send + Share> = c;
+                        if (b.notificationChannels.push(NamedChannel { name: n, channel: boxed }).isErr()) {
+                            b.outOfMemory = true;
+                        }
+                    }
+                    Err(_) => { b.outOfMemory = true; }
+                }
+            }
+            Err(_) => { b.outOfMemory = true; }
         }
         return b;
     }
@@ -988,6 +1076,12 @@ public struct ApplicationBuilder {
         let queues = Arc<QueueManager>.create(
             QueueManager.create(builder.jobs, borrow settings.queue).mapErr(routeMemory)?,
         ).mapErr(routeMemory)?;
+        let mail = Arc<MailManager>.create(
+            MailManager.create(borrow settings, builder.mailDrivers).mapErr(routeMemory)?,
+        ).mapErr(routeMemory)?;
+        let notifications = Arc<NotificationManager>.create(
+            NotificationManager.create(builder.notificationChannels).mapErr(routeMemory)?,
+        ).mapErr(routeMemory)?;
         let inertia = builder.inertia.isSome();
         let state = AppState {
             settings: settings,
@@ -998,6 +1092,8 @@ public struct ApplicationBuilder {
             caches: caches,
             clock: clock.clone(),
             queues: queues,
+            mail: mail,
+            notifications: notifications,
         };
         var app = App<AppState>.create(state, Limits.defaults())?;
         app.use(Box.create(SaveWebRequest { inertia: inertia }).mapErr(routeMemory)?)?;

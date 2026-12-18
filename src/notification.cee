@@ -1,0 +1,949 @@
+// Notifications: one notification sent to each notifiable through the channels it chooses, mail or one the
+// application registers, now or through the queue. Laravel for Rust's `laravel::notification`, without its macros:
+// a notification lists its channels by name in `channels`, and a package channel's route and message are JSON.
+import json;
+
+// ---- What a notification and a notifiable are
+
+/// Something a notification reaches: a user, a team. Laravel for Rust's `ReceivesMail` and `Receives<C>` together;
+/// a notifiable writes the methods for the channels it can receive.
+///
+/// ```
+/// impl Notifiable for User {
+///     fn mailAddress(borrow this) -> Result<Address?, AllocError> => Ok(Some(Address.of(this.email.view())?));
+/// }
+/// ```
+public interface Notifiable {
+    /// The address the `mail` channel sends to, or null when it can't reach this notifiable, which then gets no
+    /// email. Laravel for Rust's `ReceivesMail::mail_address`.
+    fn mailAddress(borrow this) -> Result<Address?, AllocError> {
+        return Ok(null);
+    }
+
+    /// Where the package channel `channel` reaches this notifiable, as JSON, such as a Slack channel; null when it
+    /// can't, and the notifiable then gets no message on it. Laravel for Rust's `Receives<C>::route`.
+    fn route(borrow this, channel: StringView) -> Result<JsonValue?, AllocError> {
+        return Ok(null);
+    }
+}
+
+/// A notification to notifiables of type `N`: Laravel for Rust's `Notification<N>`, with `ToMail<N>` and
+/// `ToChannel<C, N>` as its methods `mail` and `message`.
+///
+/// ```
+/// struct InvoicePaid { invoiceId: u64; }
+///
+/// impl Notification<User> for InvoicePaid {
+///     fn channels(borrow this, user: borrow User, selected: borrow mut Channels) {
+///         selected.mail();
+///     }
+///
+///     fn mail(borrow this, user: borrow User) -> Result<NotificationMail, MailError> {
+///         let id = this.invoiceId;
+///         return NotificationMail.of(Message.create().subject(String.format($"Invoice {id} paid")?.view()));
+///     }
+/// }
+/// ```
+public interface Notification<N> {
+    /// Adds the channels this notification goes through for `notifiable`: `selected.mail()`, `selected.add("slack")`.
+    /// Laravel for Rust's `channels`, whose default, every channel of `type Channels`, has no counterpart here.
+    fn channels(borrow this, notifiable: borrow N, selected: borrow mut Channels);
+
+    /// The email for `notifiable`, when the notification goes through `mail`: Laravel for Rust's `ToMail::mail`.
+    fn mail(borrow this, notifiable: borrow N) -> Result<NotificationMail, MailError> {
+        return Err(MailError.create("the notification goes through `mail` but has no `mail` method"));
+    }
+
+    /// The message for `notifiable` on the package channel `channel`, as JSON, which the channel then checks and
+    /// sends: Laravel for Rust's `ToChannel::message`.
+    fn message(borrow this, channel: StringView, notifiable: borrow N) -> Result<JsonValue, MailError> {
+        return Err(
+            MailError.owned(String.format($"the notification goes through `{channel}` but has no message for it")),
+        );
+    }
+}
+
+/// A package channel, such as Slack, which an application registers with `ApplicationBuilder
+/// .withNotificationChannel("slack", SlackChannel {})`: Laravel for Rust's `notification::Channel`. Its route and message
+/// are JSON, so a queued notification carries them.
+public interface NotificationChannel {
+    /// Sends `message` to `route`. A refusal for good, `MailError.refused`, fails a queued delivery at once; any other
+    /// error retries it.
+    async fn send(
+        borrow this,
+        route: borrow JsonValue,
+        message: borrow JsonValue,
+        app: borrow AppState,
+    ) -> Result<void, MailError>;
+
+    /// Checks `message` before anything is sent or queued, so the caller learns of a bad one: Laravel for Rust's
+    /// `Channel::check`.
+    fn check(borrow this, message: borrow JsonValue) -> Result<void, MailError> {
+        return Ok();
+    }
+}
+
+/// The channels a notification chose for one notifiable: Laravel for Rust's `Selected`. A channel added twice is
+/// used once.
+public struct Channels {
+    names: Vector<String>;
+    failed: bool;
+
+    fn create() -> Channels => Channels { names: Vector<String>.create(), failed: false };
+
+    /// Adds the `mail` channel: Laravel for Rust's `add(Mail)`.
+    public fn mail(borrow mut this) {
+        this.add("mail");
+    }
+
+    /// Adds the channel `name`: `mail`, or a package channel the application registered.
+    public fn add(borrow mut this, name: StringView) {
+        for (i in 0..this.names.length) {
+            if (this.names[i].view() == name) {
+                return;
+            }
+        }
+        match (String.from(name)) {
+            Ok(n) => {
+                if (this.names.push(n).isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    /// The channels, in the order they were added.
+    public fn list(borrow this) -> Slice<String> => this.names.view();
+}
+
+/// The email a notification sends, with the mailable that built it, which a test reads back with
+/// `SentNotification.mailable<M>()`. `NotificationMail.of(Message.create().subject("Deployed"))`, or of any
+/// `Mailable`.
+public struct NotificationMail {
+    built: Message;
+    mailable: EventPayload;
+    mailableName: String;
+
+    /// The email `mailable` builds.
+    public fn of<M: Mailable + Any + Send + Share>(mailable: M) -> Result<NotificationMail, MailError> {
+        let built = mailable.build()?;
+        return Ok(NotificationMail {
+            built: built,
+            mailable: EventPayload.of(mailable).mapErr(mailMemory)?,
+            mailableName: String.from(typeName<M>()).mapErr(mailMemory)?,
+        });
+    }
+}
+
+// ---- The manager
+
+struct NamedChannel {
+    name: String;
+    channel: Box<dyn NotificationChannel + Send + Share>;
+}
+
+/// Where one channel reaches a notifiable, which tells notifiables apart in a fake: the address for `mail`, the
+/// route for a package channel, null where it can't.
+struct NotificationRoute {
+    channel: String;
+    value: JsonValue;
+}
+
+/// A package channel's message for one notifiable.
+struct ChannelDelivery {
+    channel: String;
+    route: JsonValue;
+    message: JsonValue;
+}
+
+/// What one notifiable receives: Laravel for Rust's `Delivery`.
+struct NotifiableDelivery {
+    routes: Vector<NotificationRoute>;
+    mail: RenderedMail?;
+    /// How many package channels were chosen before `mail`, which is sent after them.
+    mailAt: usize;
+    channels: Vector<ChannelDelivery>;
+}
+
+struct NotificationRecord {
+    notification: Arc<EventPayload>;
+    name: String;
+    sent: SentNotification;
+}
+
+struct NotificationRecording {
+    id: u64;
+    records: Mutex<Vector<NotificationRecord>>;
+}
+
+/// The application's package channels and notification fakes.
+struct NotificationManager {
+    channels: Vector<NamedChannel>;
+    fakes: Mutex<Vector<Arc<NotificationRecording>>>;
+    nextFake: AtomicU64;
+
+    fn create(channels: Vector<NamedChannel>) -> Result<NotificationManager, AllocError> => Ok(NotificationManager {
+        channels: channels,
+        fakes: Mutex<Vector<Arc<NotificationRecording>>>.create(Vector<Arc<NotificationRecording>>.create())?,
+        nextFake: AtomicU64.create(1),
+    });
+
+    fn channelIndex(borrow this, name: StringView) -> Result<usize, MailError> {
+        for (i in 0..this.channels.length) {
+            if (this.channels[i].name.view() == name) {
+                return Ok(i);
+            }
+        }
+        return Err(MailError.owned(String.format($"the notification channel `{name}` isn't registered")));
+    }
+
+    fn activeFake(borrow this) -> Arc<NotificationRecording>? {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        if (active.length == 0) {
+            return null;
+        }
+        return Some(active[active.length - 1].clone());
+    }
+
+    fn startFake(borrow this) -> Result<Arc<NotificationRecording>, AllocError> {
+        let recording = Arc<NotificationRecording>.create(NotificationRecording {
+            id: this.nextFake.fetchAdd(1),
+            records: Mutex<Vector<NotificationRecord>>.create(Vector<NotificationRecord>.create())?,
+        })?;
+        var fakes = locked(borrow this.fakes);
+        fakes.data().push(recording.clone())?;
+        return Ok(recording);
+    }
+
+    fn endFake(borrow this, id: u64) {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        var i: usize = 0;
+        while (i < active.length) {
+            if (active[i].get().id == id) {
+                let _ = active.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+// ---- Preparing
+
+/// The messages `notification` sends `notifiable`, rendered and checked, or null when no chosen channel reaches it:
+/// Laravel for Rust's `prepare` for one notifiable. Views are read here, so an async caller runs it with
+/// `Async.blocking`.
+fn prepareDelivery<N: Notifiable, T: Notification<N>>(
+    notification: borrow T,
+    notifiable: borrow N,
+    app: borrow AppState,
+) -> Result<NotifiableDelivery?, MailError> {
+    var selected = Channels.create();
+    notification.channels(notifiable, mut selected);
+    if (selected.failed) {
+        return Err(MailError.outOfMemory());
+    }
+    var delivery = NotifiableDelivery {
+        routes: Vector<NotificationRoute>.create(),
+        mail: null,
+        mailAt: 0,
+        channels: Vector<ChannelDelivery>.create(),
+    };
+    let manager = app.notifications.get();
+    for (i in 0..selected.names.length) {
+        let name = selected.names[i].view();
+        if (name == "mail") {
+            let address = notifiable.mailAddress().mapErr(mailMemory)?;
+            let shown = match (borrow address) {
+                Some(a) => JsonValue.string(a.text().mapErr(mailMemory)?.view()).mapErr(mailMemory)?,
+                null => JsonValue.Null,
+            };
+            delivery.routes.push(NotificationRoute { channel: String.from(name).mapErr(mailMemory)?, value: shown })
+                .mapErr(mailMemory)?;
+            match (address) {
+                Some(a) => {
+                    let content = notification.mail(notifiable)?;
+                    delivery.mail = Some(renderNotificationMail(content, a, app)?);
+                    delivery.mailAt = delivery.channels.length;
+                }
+                null => {}
+            }
+            continue;
+        }
+        let index = manager.channelIndex(name)?;
+        let route = notifiable.route(name).mapErr(mailMemory)?;
+        let shown = match (borrow route) {
+            Some(r) => r.clone().mapErr(mailMemory)?,
+            null => JsonValue.Null,
+        };
+        delivery.routes.push(NotificationRoute { channel: String.from(name).mapErr(mailMemory)?, value: shown })
+            .mapErr(mailMemory)?;
+        match (route) {
+            Some(r) => {
+                let message = notification.message(name, notifiable)?;
+                manager.channels[index].channel.check(borrow message)?;
+                delivery.channels.push(ChannelDelivery {
+                    channel: String.from(name).mapErr(mailMemory)?,
+                    route: r,
+                    message: message,
+                }).mapErr(mailMemory)?;
+            }
+            null => {}
+        }
+    }
+    if (delivery.mail.isNull() && delivery.channels.length == 0) {
+        return Ok(null);
+    }
+    return Ok(Some(delivery));
+}
+
+/// `content` rendered to `address` through the default mailer.
+fn renderNotificationMail(
+    content: NotificationMail,
+    address: Address,
+    app: borrow AppState,
+) -> Result<RenderedMail, MailError> {
+    let manager = app.mail.get();
+    match (borrow manager.problem) {
+        Some(p) => { return Err(MailError.owned(p.clone())); }
+        null => {}
+    }
+    let mailer = manager.mailerIndex(manager.defaultName.view())?;
+    var envelope = Envelope.create();
+    envelope.to.push(address).mapErr(mailMemory)?;
+    let email = renderMessage(app, content.built, borrow envelope)?;
+    return Ok(RenderedMail {
+        mailer: mailer,
+        mailable: content.mailable,
+        mailableName: content.mailableName,
+        email: email,
+    });
+}
+
+// ---- Sending and queueing
+
+/// Sends notifications: Laravel for Rust's `notification::to(..)`. Every message for every notifiable is built and
+/// checked before any is sent, so a bad one sends nothing.
+///
+/// ```
+/// await Notify.send(borrow user, InvoicePaid { invoiceId: 42 }, app)?;
+/// await Notify.queue(borrow user, InvoicePaid { invoiceId: 42 }, NotificationQueue.create(), app)?;
+/// ```
+public struct Notify {
+    /// Sends `notification` to `notifiable` now: Laravel for Rust's `to(&user).send(notification).await`. While a test
+    /// fakes notifications, it is recorded instead.
+    public async fn send<N: Notifiable + Share, T: Notification<N> + Any + Send + Share>(
+        notifiable: borrow N,
+        notification: T,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let shown = borrow notification;
+        let found = await Async.blocking(() => prepareDelivery<N, T>(shown, notifiable, app))?;
+        var deliveries = Vector<NotifiableDelivery>.create();
+        match (found) {
+            Some(d) => { deliveries.push(d).mapErr(mailMemory)?; }
+            null => {}
+        }
+        return await sendDeliveries<T>(notification, deliveries, app);
+    }
+
+    /// Sends `notification` to each of `notifiables` now.
+    public async fn sendAll<N: Notifiable + Share, T: Notification<N> + Any + Send + Share>(
+        notifiables: Slice<N>,
+        notification: T,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let shown = borrow notification;
+        let deliveries = await Async.blocking(() => prepareAll<N, T>(shown, notifiables, app))?;
+        return await sendDeliveries<T>(notification, deliveries, app);
+    }
+
+    /// Queues one delivery job for each channel that reaches `notifiable`: Laravel for Rust's
+    /// `to(&user).queue(notification).await`. Email goes as queued mail does, on `MAIL_QUEUE_CONNECTION` and
+    /// `MAIL_QUEUE` unless `placement` names others; a package channel's message goes on the default connection and
+    /// queue unless it names others.
+    public async fn queue<N: Notifiable + Share, T: Notification<N> + Any + Send + Share>(
+        notifiable: borrow N,
+        notification: T,
+        placement: NotificationQueue,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let shown = borrow notification;
+        let found = await Async.blocking(() => prepareDelivery<N, T>(shown, notifiable, app))?;
+        var deliveries = Vector<NotifiableDelivery>.create();
+        match (found) {
+            Some(d) => { deliveries.push(d).mapErr(mailMemory)?; }
+            null => {}
+        }
+        return await queueDeliveries<T>(notification, deliveries, placement, app);
+    }
+
+    /// Queues `notification` for each of `notifiables`.
+    public async fn queueAll<N: Notifiable + Share, T: Notification<N> + Any + Send + Share>(
+        notifiables: Slice<N>,
+        notification: T,
+        placement: NotificationQueue,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let shown = borrow notification;
+        let deliveries = await Async.blocking(() => prepareAll<N, T>(shown, notifiables, app))?;
+        return await queueDeliveries<T>(notification, deliveries, placement, app);
+    }
+}
+
+/// Where a queued notification's jobs go: Laravel for Rust's `PendingQueue::on_connection`, `on_queue` and `delay`.
+public struct NotificationQueue {
+    connectionName: String?;
+    queueName: String?;
+    delayBy: Span?;
+    failed: bool;
+
+    /// The defaults.
+    public fn create() -> NotificationQueue =>
+        NotificationQueue { connectionName: null, queueName: null, delayBy: null, failed: false };
+
+    /// On the connection `name`.
+    public fn onConnection(this, name: StringView) -> NotificationQueue {
+        var placement = this;
+        match (String.from(name)) {
+            Ok(n) => { placement.connectionName = Some(n); }
+            Err(_) => { placement.failed = true; }
+        }
+        return placement;
+    }
+
+    /// On the queue `name`.
+    public fn onQueue(this, name: StringView) -> NotificationQueue {
+        var placement = this;
+        match (String.from(name)) {
+            Ok(n) => { placement.queueName = Some(n); }
+            Err(_) => { placement.failed = true; }
+        }
+        return placement;
+    }
+
+    /// Waiting `by` before a worker may deliver it.
+    public fn delay(this, by: Span) -> NotificationQueue {
+        var placement = this;
+        placement.delayBy = Some(by);
+        return placement;
+    }
+}
+
+fn prepareAll<N: Notifiable, T: Notification<N>>(
+    notification: borrow T,
+    notifiables: Slice<N>,
+    app: borrow AppState,
+) -> Result<Vector<NotifiableDelivery>, MailError> {
+    var deliveries = Vector<NotifiableDelivery>.create();
+    for (i in 0..notifiables.length) {
+        match (prepareDelivery<N, T>(notification, borrow notifiables[i], app)?) {
+            Some(d) => { deliveries.push(d).mapErr(mailMemory)?; }
+            null => {}
+        }
+    }
+    return Ok(deliveries);
+}
+
+async fn sendDeliveries<T: Any + Send + Share>(
+    notification: T,
+    deliveries: Vector<NotifiableDelivery>,
+    app: borrow AppState,
+) -> Result<void, MailError> {
+    let manager = app.notifications.get();
+    match (manager.activeFake()) {
+        Some(recording) => { return recordNotification<T>(recording, notification, deliveries, false); }
+        null => {}
+    }
+    var pending = deliveries;
+    for (item in pending.drain()) {
+        var delivery = item;
+        // In the order the notification chose its channels, as Laravel for Rust sends them.
+        let mailAt = delivery.mailAt;
+        await sendChannelMessages(delivery.channels.view(), 0, mailAt, app)?;
+        match (delivery.mail) {
+            Some(m) => { let _ = await sendRendered(m, app)?; }
+            null => {}
+        }
+        await sendChannelMessages(delivery.channels.view(), mailAt, delivery.channels.length, app)?;
+    }
+    return Ok();
+}
+
+/// Sends `messages[from..until]` on their package channels.
+async fn sendChannelMessages(
+    messages: Slice<ChannelDelivery>,
+    from: usize,
+    until: usize,
+    app: borrow AppState,
+) -> Result<void, MailError> {
+    let manager = app.notifications.get();
+    var c = from;
+    while (c < until) {
+        let message = borrow messages[c];
+        let index = manager.channelIndex(message.channel.view())?;
+        await manager.channels[index].channel.send(borrow message.route, borrow message.message, app)?;
+        c += 1;
+    }
+    return Ok();
+}
+
+async fn queueDeliveries<T: Any + Send + Share>(
+    notification: T,
+    deliveries: Vector<NotifiableDelivery>,
+    placement: NotificationQueue,
+    app: borrow AppState,
+) -> Result<void, MailError> {
+    if (placement.failed) {
+        return Err(MailError.outOfMemory());
+    }
+    let config = borrow app.settings;
+    let connection = labelOf(borrow placement.connectionName);
+    let queue = labelOf(borrow placement.queueName);
+    // Each message's placement is checked before anything is queued or recorded.
+    for (i in 0..deliveries.length) {
+        if (deliveries[i].mail.isSome()) {
+            let _ = routeOf(
+                borrow config.queue,
+                connection ?? labelOf(borrow config.mail.queueConnection),
+                queue ?? labelOf(borrow config.mail.queue),
+            ).mapErr((e) => MailError.create(e.message()))?;
+        }
+        if (deliveries[i].channels.length > 0) {
+            let _ = routeOf(borrow config.queue, connection, queue).mapErr((e) => MailError.create(e.message()))?;
+        }
+    }
+    let manager = app.notifications.get();
+    match (manager.activeFake()) {
+        Some(recording) => { return recordNotification<T>(recording, notification, deliveries, true); }
+        null => {}
+    }
+    let route = routeOf(borrow config.queue, connection, queue).mapErr((e) => MailError.create(e.message()))?;
+    var pending = deliveries;
+    for (delivery in pending.drain()) {
+        match (delivery.mail) {
+            Some(m) => { await queueRendered(m, connection, queue, placement.delayBy, app)?; }
+            null => {}
+        }
+        for (c in 0..delivery.channels.length) {
+            let message = borrow delivery.channels[c];
+            let payload = sealedChannelMessage(message, app)?;
+            let job = DeliverNotification { channel: message.channel.clone().mapErr(mailMemory)?, payload: payload };
+            var dispatch = Queue.dispatch(job).onConnection(route.connection.view()).onQueue(route.queue.view());
+            match (placement.delayBy) {
+                Some(d) => { dispatch = dispatch.delay(d); }
+                null => {}
+            }
+            let _ = (await dispatch.send(app)).mapErr((e) => MailError.create(e.message()))?;
+        }
+    }
+    return Ok();
+}
+
+/// A package channel's route and message, as JSON encrypted with the application's key.
+fn sealedChannelMessage(message: borrow ChannelDelivery, app: borrow AppState) -> Result<String, MailError> {
+    var w = JsonWriter.compact();
+    let written = writeChannelMessage(mut w, message);
+    if (written.isErr()) {
+        return Err(MailError.outOfMemory());
+    }
+    let bytes = w.finish().mapErr((e) => MailError.outOfMemory())?;
+    let json = StringView.fromUtf8(bytes.view()) ?? { return Err(MailError.create("the message isn't UTF-8")); };
+    let encrypter = app.encrypter().mapErr((e) => MailError.owned(e.message()))?;
+    return encrypter.encryptString(json).mapErr((e) => MailError.create(e.message()));
+}
+
+fn writeChannelMessage(w: borrow mut JsonWriter, message: borrow ChannelDelivery) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("route")?;
+    w.json(borrow message.route)?;
+    w.key("message")?;
+    w.json(borrow message.message)?;
+    return w.endObject();
+}
+
+/// The job that sends a queued notification's message on a package channel: Laravel for Rust's `__Deliver<C>`, named
+/// `laravel.notification.deliver.v1` for every channel rather than after the channel. Every application registers it.
+struct DeliverNotification {
+    channel: String;
+    payload: String;
+}
+
+impl ToJson for DeliverNotification {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("channel")?;
+        w.string(this.channel.view())?;
+        w.key("payload")?;
+        w.string(this.payload.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for DeliverNotification {
+    fn fromJson(value: borrow JsonValue) -> Result<DeliverNotification, DecodeError> => Ok(DeliverNotification {
+        channel: Decode.field<String>(value, "channel")?,
+        payload: Decode.field<String>(value, "payload")?,
+    });
+}
+
+impl Job for DeliverNotification {
+    @effects() fn name() -> StringView => "laravel.notification.deliver.v1";
+
+    /// Three tries, 10 seconds and then a minute apart, as for mail.
+    fn options(options: borrow mut JobOptions) {
+        options.tries(3).backoff([Span.seconds(10), Span.minutes(1)][..]);
+    }
+
+    /// Sends the message. A refusal for good fails the job at once; any other error retries it.
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let opened = openChannelMessage(this.payload.view(), app).mapErr((e) => JobError.create(e.message()))?;
+        let route = opened.get("route") ?? { return Err(JobError.create("the queued notification has no route")); };
+        let message = opened.get("message") ?? {
+            return Err(JobError.create("the queued notification has no message"));
+        };
+        let manager = app.notifications.get();
+        let index = manager.channelIndex(this.channel.view()).mapErr((e) => JobError.create(e.message()))?;
+        match (await manager.channels[index].channel.send(route, message, app)) {
+            Ok() => { return Ok(); }
+            Err(e) => {
+                if (e.isRefused()) {
+                    attempt.fail(JobError.create(e.message()));
+                    return Ok();
+                }
+                return Err(JobError.create(e.message()));
+            }
+        }
+    }
+}
+
+fn openChannelMessage(sealed: StringView, app: borrow AppState) -> Result<JsonValue, MailError> {
+    let encrypter = app.encrypter().mapErr((e) => MailError.owned(e.message()))?;
+    let json = encrypter.decryptString(sealed).mapErr((e) => MailError.create(e.message()))?;
+    return Json.parse(json.view().bytes()).mapErr((e) => MailError.create("the queued notification isn't JSON"));
+}
+
+// ---- The fake
+
+/// What one notifiable received of a notification that a `NotificationFake` recorded: Laravel for Rust's
+/// `SentNotification`, without the notification, which `NotificationFake.sentNotifications` reads.
+public struct SentNotification {
+    email: Email?;
+    mailablePayload: EventPayload?;
+    messages: Vector<RecordedMessage>;
+    wasQueued: bool;
+    routes: Vector<NotificationRoute>;
+
+    /// The email, or null when the notifiable didn't receive the `mail` channel.
+    public fn mail(borrow this) -> borrow(this) Email? => match (borrow this.email) {
+        Some(e) => Some(e),
+        null => null,
+    };
+
+    /// The mailable that built the email, when it is an `M`.
+    public fn mailable<M: Any>(borrow this) -> borrow(this) M? => match (borrow this.mailablePayload) {
+        Some(m) => m.read<M>(),
+        null => null,
+    };
+
+    /// The message on the package channel `channel`, or null when the notifiable didn't receive it.
+    public fn message(borrow this, channel: StringView) -> borrow(this) JsonValue? {
+        for (i in 0..this.messages.length) {
+            if (this.messages[i].channel.view() == channel) {
+                return Some(borrow this.messages[i].message);
+            }
+        }
+        return null;
+    }
+
+    /// Whether the notification was queued rather than sent at once.
+    public fn queued(borrow this) -> bool => this.wasQueued;
+}
+
+struct RecordedMessage {
+    channel: String;
+    message: JsonValue;
+    summary: String;
+}
+
+/// Records each notifiable's messages beside the notification, which they all share.
+fn recordNotification<T: Any + Send + Share>(
+    recording: Arc<NotificationRecording>,
+    notification: T,
+    deliveries: Vector<NotifiableDelivery>,
+    queued: bool,
+) -> Result<void, MailError> {
+    let shared = Arc<EventPayload>.create(EventPayload.of(notification).mapErr(mailMemory)?).mapErr(mailMemory)?;
+    var records = locked(borrow recording.get().records);
+    var pending = deliveries;
+    for (item in pending.drain()) {
+        var delivery = item;
+        var messages = Vector<RecordedMessage>.create();
+        for (c in delivery.channels.drain()) {
+            let summary = channelSummary(borrow c).mapErr(mailMemory)?;
+            messages.push(
+                RecordedMessage { channel: c.channel, message: c.message, summary: summary },
+            ).mapErr(mailMemory)?;
+        }
+        var email: Email? = null;
+        var mailable: EventPayload? = null;
+        match (delivery.mail) {
+            Some(m) => {
+                email = Some(m.email);
+                mailable = Some(m.mailable);
+            }
+            null => {}
+        }
+        records.data().push(NotificationRecord {
+            notification: shared.clone(),
+            name: String.from(typeName<T>()).mapErr(mailMemory)?,
+            sent: SentNotification {
+                email: email,
+                mailablePayload: mailable,
+                messages: messages,
+                wasQueued: queued,
+                routes: delivery.routes,
+            },
+        }).mapErr(mailMemory)?;
+    }
+    return Ok();
+}
+
+/// `slack to {"channel":"#ops"}: {"text":"Deployed"}`, as Laravel for Rust's fake shows a package channel's message.
+fn channelSummary(message: borrow ChannelDelivery) -> Result<String, AllocError> {
+    var text = message.channel.clone()?;
+    text.append(" to ")?;
+    appendJson(mut text, borrow message.route)?;
+    text.append(": ")?;
+    appendJson(mut text, borrow message.message)?;
+    return Ok(text);
+}
+
+fn appendJson(out: borrow mut String, value: borrow JsonValue) -> Result<void, AllocError> {
+    var w = JsonWriter.compact();
+    if (w.json(value).isErr()) {
+        return Ok();
+    }
+    match (w.finish()) {
+        Ok(bytes) => { out.append(StringView.fromUtf8(bytes.view()) ?? "")?; }
+        Err(_) => {}
+    }
+    return Ok();
+}
+
+/// Whether `notifiable` is the one `sent` went to: where each recorded channel reaches it is the same. Laravel for
+/// Rust's comparison of routes.
+fn reaches<N: Notifiable>(sent: borrow SentNotification, notifiable: borrow N) -> Result<bool, AllocError> {
+    for (i in 0..sent.routes.length) {
+        let channel = sent.routes[i].channel.view();
+        let given = if (channel == "mail") {
+            match (notifiable.mailAddress()?) {
+                Some(a) => JsonValue.string(a.text()?.view())?,
+                null => JsonValue.Null,
+            }
+        } else {
+            notifiable.route(channel)? ?? JsonValue.Null
+        };
+        if (!given.equals(borrow sent.routes[i].value)) {
+            return Ok(false);
+        }
+    }
+    return Ok(true);
+}
+
+/// Records the application's notifications instead of sending them, until it is dropped:
+/// `let notifications = app.fakeNotifications()?;` then `notifications.assertSentTo<InvoicePaid, User>(borrow user)?`.
+/// Laravel for Rust's `notification::fake()`, whose assertions panic; here they return a `TestFailure`. It records one
+/// `SentNotification` for each notifiable that receives at least one channel, sent or queued; while it is active,
+/// notifications don't reach the mail fake. A newer fake takes over until it is dropped.
+public struct NotificationFake {
+    manager: Arc<NotificationManager>;
+    recording: Arc<NotificationRecording>;
+
+    drop {
+        this.manager.get().endFake(this.recording.get().id);
+    }
+
+    /// How many notifiables a notification of type `T` reached, sent or queued.
+    public fn sentCount<T: Any>(borrow this) -> usize => this.counted<T>(anyNotification<T>);
+
+    /// What `read` gives for each notifiable a notification of type `T` reached, in order: `notifications
+    /// .sentNotifications((n: borrow InvoicePaid, sent: borrow SentNotification) => sent.queued())`. Laravel for
+    /// Rust's `sent::<T>()`.
+    public fn sentNotifications<T: Any, R: Send>(
+        borrow this,
+        read: borrow fn(borrow T, borrow SentNotification) -> R,
+    ) -> Result<Vector<R>, AllocError> {
+        var found = Vector<R>.create();
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            match (list[i].notification.get().read<T>()) {
+                Some(n) => { found.push(read(n, borrow list[i].sent))?; }
+                null => {}
+            }
+        }
+        return Ok(found);
+    }
+
+    fn counted<T: Any>(borrow this, matches: borrow fn(borrow T, borrow SentNotification) -> bool) -> usize {
+        var count: usize = 0;
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            match (list[i].notification.get().read<T>()) {
+                Some(n) => {
+                    if (matches(n, borrow list[i].sent)) {
+                        count += 1;
+                    }
+                }
+                null => {}
+            }
+        }
+        return count;
+    }
+
+    fn countedTo<T: Any, N: Notifiable>(
+        borrow this,
+        notifiable: borrow N,
+        matches: borrow fn(borrow T, borrow SentNotification) -> bool,
+    ) -> Result<usize, AllocError> {
+        var count: usize = 0;
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            match (list[i].notification.get().read<T>()) {
+                Some(n) => {
+                    if (reaches<N>(borrow list[i].sent, notifiable)? && matches(n, borrow list[i].sent)) {
+                        count += 1;
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok(count);
+    }
+
+    /// What the fake recorded, as `[InvoicePaid sent by mail to [taylor@laravel.com]: "Invoice paid"]`.
+    fn recorded(borrow this) -> Result<String, AllocError> {
+        var text = String.from("[")?;
+        var records = locked(borrow this.recording.get().records);
+        let list = records.data();
+        for (i in 0..list.length) {
+            if (i > 0) {
+                text.append(", ")?;
+            }
+            let sent = borrow list[i].sent;
+            text.append("\"")?;
+            text.append(list[i].name.view())?;
+            text.append(if (sent.wasQueued) " queued by " else " sent by ")?;
+            var first = true;
+            match (borrow sent.email) {
+                Some(email) => {
+                    text.append("mail to [")?;
+                    text.append(joinedAddresses(email.to())?.view())?;
+                    text.append("]: \\\"")?;
+                    text.append(escapedDebug(email.subject())?.view())?;
+                    text.append("\\\"")?;
+                    first = false;
+                }
+                null => {}
+            }
+            for (m in 0..sent.messages.length) {
+                if (!first) {
+                    text.append(" and ")?;
+                }
+                text.append(escapedDebug(sent.messages[m].summary.view())?.view())?;
+                first = false;
+            }
+            text.append("\"")?;
+        }
+        text.append("]")?;
+        return Ok(text);
+    }
+
+    /// A notification of type `T` was sent or queued at least once.
+    public fn assertSent<T: Any>(borrow this) -> Result<void, TestFailure> =>
+        this.assertSentWhere<T>(anyNotification<T>);
+
+    /// A notification of type `T`, for one notifiable, matches `matches`.
+    public fn assertSentWhere<T: Any>(
+        borrow this,
+        matches: borrow fn(borrow T, borrow SentNotification) -> bool,
+    ) -> Result<void, TestFailure> {
+        if (this.counted<T>(matches) > 0) {
+            return Ok();
+        }
+        let name = typeName<T>();
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"no matching `{name}` was sent; recorded notifications: {recorded}")));
+    }
+
+    /// A notification of type `T` was sent or queued to `notifiable`, which the fake recognizes by where each of
+    /// the notification's channels reaches it; two notifiables that give the same addresses and routes count as one.
+    public fn assertSentTo<T: Any, N: Notifiable>(borrow this, notifiable: borrow N) -> Result<void, TestFailure> =>
+        this.assertSentToWhere<T, N>(notifiable, anyNotification<T>);
+
+    /// A notification of type `T`, sent or queued to `notifiable`, matches `matches`.
+    public fn assertSentToWhere<T: Any, N: Notifiable>(
+        borrow this,
+        notifiable: borrow N,
+        matches: borrow fn(borrow T, borrow SentNotification) -> bool,
+    ) -> Result<void, TestFailure> {
+        if (this.countedTo<T, N>(notifiable, matches).mapErr(fakeMemory)? > 0) {
+            return Ok();
+        }
+        let name = typeName<T>();
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"no matching `{name}` was sent to the notifiable; recorded notifications: {recorded}",
+        )));
+    }
+
+    /// No notification of type `T` was sent or queued to `notifiable`.
+    public fn assertNotSentTo<T: Any, N: Notifiable>(borrow this, notifiable: borrow N) -> Result<void, TestFailure> {
+        if (this.countedTo<T, N>(notifiable, anyNotification<T>).mapErr(fakeMemory)? == 0) {
+            return Ok();
+        }
+        let name = typeName<T>();
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(
+            fakeFailure(String.format($"a `{name}` was sent to the notifiable; recorded notifications: {recorded}")),
+        );
+    }
+
+    /// Notifications of type `T` reached exactly `expected` notifiables.
+    public fn assertSentTimes<T: Any>(borrow this, expected: usize) -> Result<void, TestFailure> {
+        let actual = this.sentCount<T>();
+        if (actual == expected) {
+            return Ok();
+        }
+        let name = typeName<T>();
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"unexpected number of `{name}` sent: expected {expected}, recorded {actual}; recorded notifications: {recorded}",
+        )));
+    }
+
+    /// No notification of type `T` was sent or queued.
+    public fn assertNotSent<T: Any>(borrow this) -> Result<void, TestFailure> => this.assertSentTimes<T>(0);
+
+    /// No notification was sent or queued.
+    public fn assertNothingSent(borrow this) -> Result<void, TestFailure> {
+        var empty = false;
+        {
+            var records = locked(borrow this.recording.get().records);
+            empty = records.data().length == 0;
+        }
+        if (empty) {
+            return Ok();
+        }
+        let recorded = this.recorded().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"unexpected notifications were recorded: {recorded}")));
+    }
+}
+
+fn anyNotification<T>(notification: borrow T, sent: borrow SentNotification) -> bool => true;
