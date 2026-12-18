@@ -153,7 +153,95 @@ enum Action {
     /// A registered command, by its name; its arguments are the task's.
     Command(String),
     /// A function of the application.
-    Call(fn(borrow Application, borrow mut Output) -> Result<void, TaskError>),
+    Call(Callback),
+}
+
+/// A function that `schedule.call`, `callAsync` or `callOwning` schedules.
+enum Callback {
+    /// One that runs to the end.
+    Sync(fn(borrow Application, borrow mut Output) -> Result<void, TaskError>),
+    /// A named async fn, or an async literal that captures nothing.
+    Async(async fn(borrow Application, borrow mut TaskOutput) -> Result<void, TaskError>),
+    /// An async closure that owns what it captures.
+    Owning(Box<dyn async fn(borrow Application, borrow mut TaskOutput) -> Result<void, TaskError> + Send + Share>),
+}
+
+/// Runs an async callback to the end: `schedule:run` runs its tasks one after another. `attempt` calls a sync one
+/// itself, outside a task, as it may block.
+async fn runCallback(
+    callback: borrow Callback,
+    app: borrow Application,
+    out: borrow mut TaskOutput,
+) -> Result<void, TaskError> {
+    match (callback) {
+        Callback.Sync(_) => { return Err(TaskError.create("a sync callback runs outside a task")); }
+        Callback.Async(f) => {
+            let run = *f;
+            return await run(app, out);
+        }
+        Callback.Owning(closure) => { return await closure(app, out); }
+    }
+}
+
+/// What an async task writes: `schedule:run` writes it to its own output, in order, when the task ends. A task may
+/// not write to the console itself while it runs, as that would block its thread.
+public struct TaskOutput {
+    lines: Vector<TaskLine>;
+    /// Whether a line was lost for want of memory.
+    lost: bool;
+
+    fn create() -> TaskOutput => TaskOutput { lines: Vector<TaskLine>.create(), lost: false };
+
+    /// A line for stdout, as given.
+    public fn line(borrow mut this, text: StringView) => this.add(LineKind.Plain, text);
+
+    /// An informational message for stderr.
+    public fn info(borrow mut this, text: StringView) => this.add(LineKind.Info, text);
+
+    /// A warning for stderr.
+    public fn warn(borrow mut this, text: StringView) => this.add(LineKind.Warning, text);
+
+    /// An error for stderr. Writing one doesn't fail the task: returning an error does.
+    public fn error(borrow mut this, text: StringView) => this.add(LineKind.Error, text);
+
+    fn add(borrow mut this, kind: LineKind, text: StringView) {
+        match (String.from(text)) {
+            Ok(t) => {
+                if (this.lines.push(TaskLine { kind: kind, text: t }).isErr()) {
+                    this.lost = true;
+                }
+            }
+            Err(_) => { this.lost = true; }
+        }
+    }
+
+    /// Writes the lines to `out`.
+    fn writeTo(borrow this, out: borrow mut Output) {
+        for (i in 0..this.lines.length) {
+            let text = this.lines[i].text.view();
+            match (this.lines[i].kind) {
+                LineKind.Plain => { out.line(text); }
+                LineKind.Info => { out.info(text); }
+                LineKind.Warning => { out.warn(text); }
+                LineKind.Error => { out.error(text); }
+            }
+        }
+        if (this.lost) {
+            out.warn("some of the task's output was lost: out of memory");
+        }
+    }
+}
+
+enum LineKind {
+    Plain,
+    Info,
+    Warning,
+    Error,
+}
+
+struct TaskLine {
+    kind: LineKind;
+    text: String;
 }
 
 /// A time window for `between` and `unlessBetween`: minutes after midnight, both ends included.
@@ -990,15 +1078,15 @@ public struct Schedule {
     /// the task. `schedule:list` shows it by where it was scheduled, `Closure at: src/console.cee:12`, unless it is
     /// named: `schedule.call(prune).name("prune").daily()`.
     ///
-    /// Laravel for Rust's `call` takes an async closure that may take injected services, and shows a named function by
-    /// its path; this takes a function that runs to the end (a named function or a closure that captures nothing),
-    /// and a function value has no name to show.
+    /// This takes a function that runs to the end (a named function or a closure that captures nothing);
+    /// `callAsync` takes an async one, and `callOwning` an async closure that captures. Laravel for Rust's `call`
+    /// also injects services and shows a named function by its path; a function value has no name to show.
     @tracksCaller
     public fn call(
         borrow mut this,
         callback: fn(borrow Application, borrow mut Output) -> Result<void, TaskError>,
     ) -> borrow mut(this) Task {
-        match (this.addingCall(callback, Location.caller())) {
+        match (this.addingCall(Callback.Sync(callback), Location.caller())) {
             Ok(i) => { return borrow mut this.list[i]; }
             Err(_) => {
                 this.failed = true;
@@ -1007,11 +1095,42 @@ public struct Schedule {
         }
     }
 
-    fn addingCall(
+    /// Schedule an async function of the application, a named `async fn` or an `async (app, out) => …` literal that
+    /// captures nothing: `schedule.callAsync(pruneStaleRecords).daily()`. It may await the database; what it writes
+    /// to its `TaskOutput` is shown when it ends. It is shown and fails as `call`'s does.
+    @tracksCaller
+    public fn callAsync(
         borrow mut this,
-        callback: fn(borrow Application, borrow mut Output) -> Result<void, TaskError>,
-        at: Location,
-    ) -> Result<usize, AllocError> {
+        callback: async fn(borrow Application, borrow mut TaskOutput) -> Result<void, TaskError>,
+    ) -> borrow mut(this) Task {
+        match (this.addingCall(Callback.Async(callback), Location.caller())) {
+            Ok(i) => { return borrow mut this.list[i]; }
+            Err(_) => {
+                this.failed = true;
+                return borrow mut this.spare;
+            }
+        }
+    }
+
+    /// Schedule an async closure that owns what it captures, Laravel for Rust's `schedule.call(move || async move
+    /// { … })`: `schedule.callOwning(Box.create(async move (app, out) => { … })!).hourly()`. It runs again at each
+    /// due minute with its captures, which it only reads (one that changes them is a `dyn async mut fn`). It is shown
+    /// and fails as `call`'s does.
+    @tracksCaller
+    public fn callOwning(
+        borrow mut this,
+        callback: Box<dyn async fn(borrow Application, borrow mut TaskOutput) -> Result<void, TaskError> + Send + Share>,
+    ) -> borrow mut(this) Task {
+        match (this.addingCall(Callback.Owning(callback), Location.caller())) {
+            Ok(i) => { return borrow mut this.list[i]; }
+            Err(_) => {
+                this.failed = true;
+                return borrow mut this.spare;
+            }
+        }
+    }
+
+    fn addingCall(borrow mut this, callback: Callback, at: Location) -> Result<usize, AllocError> {
         var name = String.from("Closure at: ")?;
         name.append(at.file())?;
         name.append(":")?;
@@ -1228,8 +1347,19 @@ fn attempt(
     var error: String? = null;
     match (borrow task.action) {
         Action.Call(callback) => {
-            let f = *callback;
-            match (f(app, out)) {
+            let result = match (callback) {
+                Callback.Sync(f) => {
+                    let run = *f;
+                    run(app, out)
+                }
+                _ => {
+                    var written = TaskOutput.create();
+                    let r = Async.run(runCallback(callback, app, mut written));
+                    written.writeTo(out);
+                    r
+                }
+            };
+            match (result) {
                 Ok() => {}
                 Err(e) => { error = Some(String.from(e.message())?); }
             }

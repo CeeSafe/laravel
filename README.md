@@ -13,7 +13,11 @@ sessions, CSRF protection, logging in, validation, redirects, route model bindin
 
 - `src/`: the `laravel` package.
   - `Application.configure().withRouting(...).create()`, as in Laravel for Rust.
-  - `Router` (`get`, `post`, `put`, `patch`, `delete`) and `Routing` (`web`, `api`, `health`).
+  - `Router` (`get`, `post`, `put`, `patch`, `delete`) and `Routing` (`web`, `api`, `health`). A route's handler
+    is a struct with an `impl Handler<AppState>`, or an async function: `Route.of(welcome)` for a named `async fn`
+    or an `async (ctx, request, exchange) => …` literal, and `Route.owning(Box.create(async move (ctx, request,
+    exchange) => …)!)` for a closure that keeps what it captures. Web routes of either kind have the session and
+    encrypted cookies.
   - `Application.run()`: `serve [--port N]`, on 127.0.0.1:8000 by default.
   - `app.get(path)` and `TestResponse`, with `assertOk`, `assertStatus`, `assertNotFound`, `assertSee`,
     `assertHeader`, `assertJson` (Laravel's "contains" match) and `assertExactJson`; `app.getWith(path, headers)`;
@@ -27,7 +31,9 @@ sessions, CSRF protection, logging in, validation, redirects, route model bindin
   - `Schedule`: `.withSchedule((schedule) => { schedule.command("inspire").hourly(); })`, Laravel for Rust's
     frequencies (`everyMinute` to `yearlyOn`, `weekdays`, `mondays`, `cron(...)`, the sub-minute `everySecond` to
     `everyThirtySeconds`), `between`, `unlessBetween`, `environments`, `when`, `skip`, `name`, `args`,
-    `sendOutputTo`, and `schedule.call(f)` for a function; the `schedule:list [--json]`, `schedule:run` and
+    `sendOutputTo`, `schedule.call(f)` for a function, and for an async one `schedule.callAsync(f)` (a named
+    `async fn` or a literal) or `schedule.callOwning(Box.create(async move (app, out) => …)!)` (a closure that keeps
+    what it captures), which write to a `TaskOutput`; the `schedule:list [--json]`, `schedule:run` and
     `schedule:work` commands; `app.travelTo(timestamp("..."))` to test them at a given time.
   - The `database` section of the configuration (`DatabaseConfig`: `DB_CONNECTION`, `DATABASE_URL`,
     `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`), `.withDatabase(f)` for
@@ -186,7 +192,10 @@ A route file:
 
 ```ceesafe
 fn api(route: borrow mut Router) -> Result<void, RouteError> {
-    route.get("/version", Version {})?;
+    route.get("/version", Route.of(async (ctx, request, exchange) => {
+        let body = versionJson().ok() ?? { return Err(HandlerError.Internal); };
+        return await Reply.json(exchange, Status.ok(), body.view());
+    }))?;
     return Ok();
 }
 ```
@@ -230,8 +239,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
 - A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. There is no `redis` session
   driver, and the `database` driver opens a connection for each operation, as connections aren't pooled.
-- Handlers are structs with an `impl Handler<AppState>`, not closures, and take httpserver's `(ctx, request,
-  exchange)`, not extractors. See `CEESAFE_GAPS.md`.
+- Handlers, structs or async functions and closures (`Route`), take httpserver's `(ctx, request, exchange)`, not
+  extractors, so Laravel's `async || Json(…)` is `async (ctx, request, exchange) => …`. A capturing closure is boxed
+  with `!`, not `?`, in a route file (CEESAFE_GAPS.md). Scheduled callbacks get `(app, out)`, not injected services.
 - No `route.fallback`: an unknown path is a file under `public/` or the `404` error page, for GET and HEAD; another
   method gets httpserver's own answer. That page is an error view or the built-in page, never the Inertia
   `errorPage()` component, as what no route matches has no session. There are no routes outside the `web` and `api`
