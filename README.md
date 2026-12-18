@@ -8,9 +8,9 @@ Laravel's HTTP test helpers, and the skeleton's welcome page rendered through In
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
 migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
 sessions, CSRF protection, logging in, validation, redirects, route model binding and error pages. Phase 5 so far:
-events and listeners, the cache stores with their locks, rate limiting, and the queue (jobs, the `sync` and
-`database` drivers, the worker and the failed-job commands). The plan for the rest is in the porting
-plan doc.
+events and listeners, the cache stores with their locks, rate limiting, the queue (jobs, the `sync` and `database`
+drivers, the worker and the failed-job commands), and mail and notifications. The plan for the rest is in
+the porting plan doc.
 
 ## What's here
 
@@ -195,6 +195,39 @@ plan doc.
     messages (`assertPushed`, `assertPushedWhere`, `assertPushedTimes`, `assertNotPushed`, `assertNotPushedWhere`,
     `assertNothingPushed`). `app.runJob(job)` and `TestJob<J>.of(job).attempt(2).run(app)` run one attempt in a test,
     with `assertSucceeded`, `assertReleased`, `assertReleasedAfter`, `assertDeleted` and `assertFailed`.
+  - Mail: the `mail` section of the configuration (`MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME`,
+    `MAIL_QUEUE_CONNECTION`, `MAIL_QUEUE`, `MAIL_LOGO_URL` and `RESEND_API_KEY`, as Laravel for Rust reads them), with
+    its mailers: `resend` (the default), `ses`, `log` and `failover`, and custom drivers registered with
+    `.withMailDriver("postmark", transport)` (an `impl MailTransport`), each mailer with settings of its own
+    (`MailerKind.customWith`). A mailable is a struct with `impl Mailable`, whose `build` returns a `Message`
+    (`to`, `cc`, `bcc`, `replyTo`, `from`, `subject`, `html`, `text`, a view for either body with `MailView.of(name,
+    data)` and a text body made from the HTML when only that is given, `attach` and `embed` with `Attachment.fromPath`,
+    `fromBytes` and `fromUrl`, `header`, `tag`, and options for one provider, such as `ResendTemplate` and
+    `ResendTopic`); a `Message` is a mailable itself. `await Mail.to(user).cc(copies).send(mailable, app)` renders and
+    checks it, then sends it through the default mailer or `Mail.mailer(name)`; `Mail.queue(mailable).onConnection(..)
+    .onQueue(..).delay(..).send(app)` renders it now and has a worker deliver it (the `laravel.mail.deliver.v1` job,
+    which every application registers, with the email encrypted in its data); `Mail.render(mailable, app)` returns the
+    email. Addresses are checked, and domains beyond ASCII sent in their Punycode form; attachments over 25 MiB in all,
+    or whose files are missing, fail the send. `resend` posts to Resend's API over HTTPS with the email's ID as its
+    idempotency key and reports Resend's message when it refuses one (for good for a 4xx but 408, 409 and 429);
+    `failover` tries its mailers in order; `log` writes the text body to the standard error. `app.fakeMail()` records
+    sent and queued email instead, with `sent<M>()`, `queued<M>()` (with each one's connection, queue and delay),
+    `sentMailables` and `queuedMailables`, and Laravel for Rust's assertions and messages (`assertSent`, `assertSentTo`,
+    `assertSentWhere`, `assertSentTimes`, the same four for queued email, `assertNotSent` and `assertNothingSent`).
+  - Notifications: a notifiable implements `Notifiable` (`mailAddress()`, and `route(channel)` for a package
+    channel), and a notification `Notification<N>`, whose `channels(notifiable, selected)` chooses `mail` and package
+    channels for each notifiable, `mail(notifiable)` builds its email (`NotificationMail.of(mailable)`) and
+    `message(channel, notifiable)` its message on a package channel, as JSON. `.withNotificationChannel("webhook",
+    channel)` registers a package channel (an `impl NotificationChannel`, with `send(route, message, app)` and
+    `check(message)`). `await Notify.send(user, notification, app)`, `sendAll(users, ..)`, `queue(user, ..,
+    NotificationQueue.create().onConnection(..).onQueue(..).delay(..), app)` and `queueAll` build and check every
+    message for every notifiable before any goes, send each notifiable's in the order its channels were chosen, and
+    queue one job for each notifiable and channel (email as queued mail, a package channel's message as the
+    `laravel.notification.deliver.v1` job). `app.fakeNotifications()` records them instead, one `SentNotification`
+    for each notifiable reached (its email, the mailable that built it, each channel's message and whether it was
+    queued), with `sentNotifications`, `sentCount` and Laravel for Rust's assertions and messages (`assertSent`,
+    `assertSentWhere`, `assertSentTo`, `assertSentToWhere`, `assertNotSentTo`, `assertSentTimes`, `assertNotSent`,
+    `assertNothingSent`), telling notifiables apart by where each channel reaches them.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
@@ -310,6 +343,20 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   hold lapses. The worker writes its failures to the standard error where Laravel for Rust's would log and report
   them, and failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
   a copy read back from its JSON.
+- Mail has no `ses` driver (there is no AWS client to sign its requests): the mailer is configured, and refuses each
+  send saying so. There is no SMTP driver, as in Laravel for Rust. There is no built-in layout or components
+  (`laravel::mail.message`, the logo from `MAIL_LOGO_URL`), as the template step has no `{% extends %}`, `{% import %}`
+  or `{% if %}`, and a view's text body is rendered by the same step, escaping off. Mailables are written by hand
+  (no `#[derive(Mailable)]` or `#[mail(subject = ..)]`), as is their data's JSON. Attachments come from paths, bytes
+  or URLs, not storage disks or uploads, and a URL is handed to Resend to fetch. `sendBackground` sends at once, as
+  there are no background tasks (CEESAFE_GAPS.md), and queued mail isn't held until a transaction commits. A custom
+  driver is one registered instance, not a factory per mailer, and reads its mailer's settings as JSON. The `resend`
+  mailer opens a client for each send. A domain beyond ASCII is encoded without IDNA's mapping (CEESAFE_GAPS.md).
+- Notifications have no `slack` or `sms` (Telnyx) channels yet, and no database channel (Laravel for Rust has none).
+  A notification names its channels in `channels`, which has no default, as there are no associated types or
+  macros (`#[notification]`, `#[via]`), and a package channel's route and message are JSON rather than types of its
+  own. Every package channel's queued message is the one job `laravel.notification.deliver.v1`, where Laravel for
+  Rust names a job after its channel.
 - Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
   per-IP keys: a handler calls the limiter with a key of its own.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key

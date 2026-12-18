@@ -91,6 +91,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | `Result<T, void>` is refused (N0226), as `void?` was before ADR 0372. | papercut | Helpers that have already written their refusal to the console and only say that they did. | An empty `struct Refusal {}` as the error. |
 | A parameter of a plain function type, `matches: borrow fn(borrow Pushed<J>) -> bool`, counts as blocking when called from async code (N0295), though the function given is pure; the message says so, but the fix (`borrow @effects() fn(...)`) isn't the first thing a library author writes. | papercut | `fake.assertPushedWhere(...)` and `fake.assertDispatchedWhere(...)` in an `async` test. | The queue fake's predicates are `@effects()`. The event fake's aren't yet, so they work only in plain tests. |
 | A `StringView` field needs a region parameter (N0270), so a struct built from static text in one place and owned text in another holds `String`s. | papercut | `#[job(queue = "podcasts", tries = 3, backoff = [...])]`: a job's options, set once. | `JobOptions` holds `String`s, and a job fills them in `fn options(options: borrow mut JobOptions)`, called when it is registered and dispatched. |
+| An interface implemented for `StringView` can't be used through a `borrow R` bound, as a scoped type can't be a generic argument there (N0274), and a `StringView` is already a borrow (N0246). | papercut | `Mail::to(...)`, `cc`, `bcc` and `reply_to`, which take `&str`, `String`, an `Address` or a list of them through one trait. | `Recipients` takes its value by value, so `Mail.to(address)` moves an `Address`; a caller that keeps it passes `.clone()`. |
 
 ## httpserver (CeeSafe/httpserver)
 
@@ -152,6 +153,15 @@ Checked against 20306f9.
 |---|---|---|---|
 | Its `ceesafe.toml` names `sha256` and `encoding` by paths beside its checkout (`../../CeeSafeLibs/...`), which a git dependency can't follow (N0322, ADR 0152). | workaround | Depending on it by git, as the brief asked. | `[patch]` entries take both from CeeSafeLibs at json's commit, in `laravel`'s and the skeleton's manifests. |
 | A failed `PgConnection.connect` keeps only an error kind ("the server reported an error", "socket error"), not the server's message or SQLSTATE; `lastError()` needs a connection. | blocker | `migrate` creating a missing database: Laravel for Rust tells "database does not exist" (3D000) apart from other failures. Also every connection error message. | `migrate` doesn't create a missing database; the error says only the kind, the connection's name and the driver. |
+| It takes ceetls at 9e2f618, and httpclient takes it at 972652b; a build has one ceetls (N0326). | workaround | Mail through Resend (httpclient) in an application that also uses PostgreSQL. | `[patch]` entries take `ceetls` and `ceetls_tls` at 972652b in `laravel`'s and the skeleton's manifests, and the tests pass with it. |
+
+## httpclient (CeeSafe/httpclient)
+
+Checked against a2d76ff.
+
+| Gap | Kind | Laravel needs it for | Here |
+|---|---|---|---|
+| `Client.withTls` takes ceetls_web's `TlsConfig`, which httpclient doesn't hand on with `public import`, so a user names ceetls_web itself, at the revision httpclient uses. | papercut | The `resend` mailer over HTTPS. | `laravel` depends on ceetls_web at 972652b, the revision httpclient already brings in. |
 
 ## Libraries that don't exist yet
 
@@ -164,8 +174,8 @@ Each is a blocker for the Laravel feature named.
 | Redis client | cache, queues, sessions, broadcasting on Redis |
 | S3 client | `storage` on S3 |
 | SQS client | queues on SQS |
-| SES client | mail through SES |
-| Template engine | views and mail templates. This package has a small step for the root view (`{{ }}` holes, `~`, calls, comments); MiniJinja's statements (`{% if %}`, `{% for %}`), filters and inheritance aren't there. |
+| SES client (the AWS SDK, with SigV4 signing) | mail through SES: the `ses` mailer is configured, and refuses each send saying so. |
+| Template engine | views and mail templates, and the built-in mail layout and components (`laravel::mail.message`, `MAIL_LOGO_URL`), which need `{% extends %}`, `{% import %}` and `{% if %}`. This package has a small step for the root view (`{{ }}` holes, `~`, calls, comments); MiniJinja's statements (`{% if %}`, `{% for %}`), filters and inheritance aren't there. |
 | Server-side rendering for Inertia | `INERTIA_SSR` (needs a Node process to render React) |
 | **Done:** `regex` in CeeSafeLibs (ADR 0369). Regex | validation rules (`regex`), routing constraints |
 | Time zone database | `Carbon`-style dates in a zone, the scheduler's zones |
@@ -173,6 +183,7 @@ Each is a blocker for the Laravel feature named.
 | Validation | `validate!` and form requests. This package has its own `Rules` (`src/validation.cee`), with Laravel's common rules and messages; a library would hold the rest (dates, files, IDNA for `email`, a WHATWG URL parser for `url`). |
 | Fake data | model factories. `src/faker.cee` has its own generator and short lists of names, words and places, where Laravel for Rust uses the crate `fake`; a CeeSafeLibs package could hold them. |
 | Pluralizer | `Str::plural`, table names from model names |
+| IDNA (UTS 46) | email addresses with international domains: `Address` encodes a domain beyond ASCII with Punycode itself, folding only ASCII letters to lower case, without UTS 46's mapping and checks. |
 
 ## Environment
 
