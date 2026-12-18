@@ -25,7 +25,44 @@ struct ModelInfo {
     /// Whether the file has an `impl UserFactory` with the definition of the model's factory.
     hasFactory: bool;
     columns: Vector<ModelColumn>;
+    /// The marked columns, for a model with `impl Searchable`, in field order.
+    marks: Vector<SearchMark>?;
 }
+
+/// A column that a searchable model's `searchMarks()` marks, with its roles: Laravel for Rust's `#[search(..)]`.
+struct SearchMark {
+    /// The column's place in the model's columns.
+    at: usize;
+    /// How a search matches it as text.
+    text: MarkText;
+    weight: u32;
+    filter: bool;
+    sort: bool;
+}
+
+/// How a search matches a marked column as text: laravel's `SearchText`, or not at all.
+enum MarkText {
+    Unmatched,
+    Contains,
+    Prefix,
+    FullText,
+}
+
+impl MarkText {
+    /// The `SearchText` it is, as the generated code writes it.
+    fn written(this) -> StringView => match (this) {
+        MarkText.Unmatched => "null",
+        MarkText.Contains => "Some(SearchText.Contains)",
+        MarkText.Prefix => "Some(SearchText.Prefix)",
+        MarkText.FullText => "Some(SearchText.FullText)",
+    };
+}
+
+/// The marks a column takes, as Laravel for Rust's macro lists them.
+const SEARCH_MARKS: StringView = "`text`, `prefix`, `full_text`, `weight = 3`, `filterable` or `sortable`";
+
+/// The names of the functions that the generated code gives a searchable model, which a field can't have.
+const SEARCH_NAMES: StringView = "search, searchFields, searchKey, searchKeyKind, searchValues";
 
 /// What is wrong with a model, as a message for its author.
 enum ModelError {
@@ -95,7 +132,221 @@ fn modelsOf(unit: borrow Node) -> Result<Vector<ModelInfo>, ModelError> {
         model.hasFactory = hasFactory(unit, name)?;
         models.push(model).mapErr(noRoom)?;
     }
+    for (item in unit.parts()) {
+        let parts = item.parts();
+        // (impl Searchable for Post (fn default searchMarks ...))
+        if (!item.isList("impl") || parts.length < 4 || !parts[2].isWord("for")) {
+            continue;
+        }
+        if (unqualified(parts[1].word() ?? "") != "Searchable") {
+            continue;
+        }
+        let name = parts[3].word() ?? "";
+        var found = false;
+        for (i in 0..models.length) {
+            if (models[i].name.view() == name) {
+                models[i].marks = Some(searchMarksOf(borrow models[i], parts[4..])?);
+                found = true;
+            }
+        }
+        if (!found) {
+            return Err(
+                problem(String.format($"`impl Searchable for {name}`: `{name}` has no `impl Model` in this file")),
+            );
+        }
+    }
     return Ok(models);
+}
+
+/// The marks of the searchable model `model`, from its `searchMarks()`, which must be a literal: Laravel for Rust's
+/// `#[search(..)]` on each field, with the same rules.
+fn searchMarksOf(model: borrow ModelInfo, settings: Slice<Node>) -> Result<Vector<SearchMark>, ModelError> {
+    let name = model.name.view();
+    for (c in model.columns) {
+        for (taken in SEARCH_NAMES.split(", ")) {
+            if (c.field.view() == taken) {
+                let field = c.field.view();
+                return Err(
+                    problem(
+                        String.format(
+                            $"`{name}`: `{field}` is the name of a function that laravel-gen writes for a searchable model; rename the field",
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+    let text = settingText(name, "searchMarks", settings)?;
+    var marks = Vector<SearchMark>.create();
+    for (entry in topLevelParts(text.view()).mapErr(noRoom)?.view()) {
+        let written = entry.view().trim();
+        if (written.length == 0) {
+            continue;
+        }
+        let open = written.indexOf("(");
+        let column = (match (open) {
+            Some(o) => written[..o],
+            null => written,
+        }).trim();
+        var options: StringView = "";
+        var bare = true;
+        match (open) {
+            Some(o) => {
+                if (!written.endsWith(")")) {
+                    return Err(problem(String.format($"`{name}`: the mark `{written}` has no closing parenthesis")));
+                }
+                options = written[o + 1..written.length - 1];
+                bare = false;
+            }
+            null => {}
+        }
+        var at: usize? = null;
+        for (i in 0..model.columns.length) {
+            if (model.columns[i].column.view() == column) {
+                at = Some(i);
+            }
+        }
+        let place = at ?? {
+            return Err(
+                problem(String.format($"`{name}`: `searchMarks()` marks `{column}`, which isn't one of its columns")),
+            );
+        };
+        for (m in marks.view()) {
+            if (m.at == place) {
+                return Err(problem(String.format($"`{name}`: `{column}` takes one mark; combine its marks")));
+            }
+        }
+        var mark = SearchMark { at: place, text: MarkText.Unmatched, weight: 1, filter: false, sort: false };
+        var matchesText = bare;
+        var textMark = false;
+        var weighted = false;
+        for (raw in options.split(",")) {
+            let option = raw.trim();
+            if (option.length == 0) {
+                continue;
+            }
+            if (option == "text") {
+                if (textMark) {
+                    return Err(problem(String.format($"`{name}`: `text` is given twice for `{column}`")));
+                }
+                textMark = true;
+                matchesText = true;
+            } else if (option == "prefix" || option == "full_text") {
+                if (mark.text != MarkText.Unmatched) {
+                    return Err(problem(String.format($"`{name}`: `{column}` takes one of `prefix` and `full_text`")));
+                }
+                mark.text = if (option == "prefix") MarkText.Prefix else MarkText.FullText;
+            } else if (option.startsWith("weight")) {
+                let value = (option.splitOnce("=") ?? {
+                    return Err(problem(String.format($"`{name}`: write the weight of `{column}` as `weight = 3`")));
+                }).right.trim();
+                if (weighted) {
+                    return Err(problem(String.format($"`{name}`: `weight` is given twice for `{column}`")));
+                }
+                let weight = value.parseInt<u32>() ?? 0;
+                if (weight == 0) {
+                    return Err(problem(String.format($"`{name}`: `weight` is a whole number of at least 1")));
+                }
+                mark.weight = weight;
+                weighted = true;
+                matchesText = true;
+            } else if (option == "filterable") {
+                if (mark.filter) {
+                    return Err(problem(String.format($"`{name}`: `filterable` is given twice for `{column}`")));
+                }
+                mark.filter = true;
+            } else if (option == "sortable") {
+                if (mark.sort) {
+                    return Err(problem(String.format($"`{name}`: `sortable` is given twice for `{column}`")));
+                }
+                mark.sort = true;
+            } else {
+                return Err(
+                    problem(String.format($"`{name}`: unknown search mark `{option}`: expected {SEARCH_MARKS}")),
+                );
+            }
+        }
+        if (matchesText && mark.text == MarkText.Unmatched) {
+            mark.text = MarkText.Contains;
+        }
+        if (mark.text == MarkText.Unmatched && !mark.filter && !mark.sort) {
+            return Err(
+                problem(
+                    String.format(
+                        $"`{name}`: `{column}()` needs a mark: write `{column}` to match it as text, or {SEARCH_MARKS}",
+                    ),
+                ),
+            );
+        }
+        let c = borrow model.columns[place];
+        let typeName = c.typeName.view();
+        if (isSecret(typeName)) {
+            return Err(problem(String.format($"`{name}`: `{column}` holds a secret, which a search can't index")));
+        }
+        if (mark.text != MarkText.Unmatched && column == "id") {
+            return Err(
+                problem(
+                    String.format(
+                        $"`{name}`: `id` is `{name}`'s key, which a search doesn't match as text: remove its text mark, and look a row up by its key in your handler when a query is an ID",
+                    ),
+                ),
+            );
+        }
+        if (mark.text != MarkText.Unmatched && typeName != "String") {
+            return Err(
+                problem(
+                    String.format(
+                        $"`{name}`: a search matches text, and `{column}` is a `{typeName}`; match a `String` column as text, or mark it `filterable` or `sortable`",
+                    ),
+                ),
+            );
+        }
+        marks.push(mark).mapErr(noRoom)?;
+    }
+    var hasText = false;
+    for (m in marks.view()) {
+        hasText = hasText || m.text != MarkText.Unmatched;
+    }
+    if (!hasText) {
+        return Err(
+            problem(
+                String.format(
+                    $"`{name}`: a searchable model needs a column that a search matches as text: mark one in `searchMarks()`, as `title`, `title(prefix)` or `title(full_text)`",
+                ),
+            ),
+        );
+    }
+    // In field order, as Laravel for Rust lists the marked fields.
+    for (i in 1..marks.length) {
+        var j = i;
+        while (j > 0 && marks[j - 1].at > marks[j].at) {
+            let moved = marks[j];
+            marks[j] = marks[j - 1];
+            marks[j - 1] = moved;
+            j -= 1;
+        }
+    }
+    return Ok(marks);
+}
+
+/// The parts of `text` between its commas that are outside parentheses.
+fn topLevelParts(text: StringView) -> Result<Vector<String>, AllocError> {
+    var parts = Vector<String>.create();
+    var depth: u32 = 0;
+    var start: usize = 0;
+    let bytes = text.bytes();
+    for (i in 0..bytes.length) {
+        if (bytes[i] == '(') {
+            depth += 1;
+        } else if (bytes[i] == ')' && depth > 0) {
+            depth -= 1;
+        } else if (bytes[i] == ',' && depth == 0) {
+            parts.push(String.from(text[start..i])?)?;
+            start = i + 1;
+        }
+    }
+    parts.push(String.from(text[start..])?)?;
+    return Ok(parts);
 }
 
 /// Whether the file has `impl UserFactory`, which must have the factory's `definition`.
@@ -206,7 +457,7 @@ fn modelOf(name: StringView, declared: borrow Node, settings: Slice<Node>) -> Re
     for (i in defaults) {
         columns[i].hasDefault = true;
     }
-    return Ok(ModelInfo { name: String.from(name).mapErr(noRoom)?, hasFactory: false, columns: columns });
+    return Ok(ModelInfo { name: String.from(name).mapErr(noRoom)?, hasFactory: false, columns: columns, marks: null });
 }
 
 /// The column of `(field public emailVerifiedAt (optional UnixTime))`.
