@@ -163,6 +163,10 @@ public struct DbError {
 
     /// Whether a password was too long to hash, which is a 422. Laravel for Rust's `PasswordTooLong`.
     public fn isPasswordTooLong(borrow this) -> bool => this.kind == DbErrorKind.PasswordTooLong;
+
+    /// Whether connecting failed because the connection's database doesn't exist on its server (PostgreSQL's SQLSTATE
+    /// `3D000`), which `migrate` offers to create. Laravel for Rust's `is_missing_database`.
+    public fn isMissingDatabase(borrow this) -> bool => this.kind == DbErrorKind.MissingDatabase;
 }
 
 @derive(Equal)
@@ -171,6 +175,7 @@ enum DbErrorKind {
     UniqueViolation,
     NotFound,
     PasswordTooLong,
+    MissingDatabase,
 }
 
 /// `reason`, with where it happened: ` (Connection: name, Driver: SQLite, SQL: sql)`.
@@ -661,12 +666,63 @@ public struct DatabaseManager {
         return Err(DbError.create(reason.view()));
     }
 
+    /// The database that PostgreSQL connection `name`'s URL names.
+    public fn databaseOf(borrow this, name: StringView) -> Result<String, DbError> {
+        let config = this.configOf(name)?;
+        let settings = match (postgres.PgConfig.parse(config.url.view())) {
+            Ok(s) => s,
+            Err(e) => { return Err(failure(postgres.PgErrors.describe(e), name, Driver.Postgres, "")); },
+        };
+        return String.from(settings.database()).mapErr(allocFailed);
+    }
+
+    /// Creates the database that connection `name` names on its server, which doesn't have it yet: through the server's
+    /// `postgres` database, with the same credentials. Only PostgreSQL connections report a missing database
+    /// (`DbError.isMissingDatabase`). Laravel for Rust's `MissingDatabase::create`.
+    public async fn createDatabase(borrow this, name: StringView) -> Result<void, DbError> {
+        let database = this.databaseOf(name)?;
+        if (database.length == 0) {
+            return Err(DbError.create("the database connection doesn't name a database to create"));
+        }
+        let config = this.configOf(name)?;
+        let url = urlNaming(config.url.view(), "postgres").mapErr(allocFailed)?;
+        var server = await openPostgres(name, url.view(), config.timePrecision)?;
+        var sql = String.create();
+        sql.append("CREATE DATABASE \"").mapErr(allocFailed)?;
+        var first = true;
+        for (part in database.view().split("\"")) {
+            if (!first) {
+                sql.append("\"\"").mapErr(allocFailed)?;
+            }
+            first = false;
+            sql.append(part).mapErr(allocFailed)?;
+        }
+        sql.append("\"").mapErr(allocFailed)?;
+        let created = await server.unprepared(sql.view());
+        let closed = await server.close();
+        created?;
+        return closed;
+    }
+
+    fn configOf(borrow this, name: StringView) -> Result<borrow ConnectionConfig, DbError> {
+        for (i in 0..this.connections.length) {
+            if (this.connections[i].name.view() == name) {
+                return Ok(borrow this.connections[i].config);
+            }
+        }
+        var reason = String.create();
+        let _ = reason.append("database connection `");
+        let _ = reason.append(name);
+        let _ = reason.append("` isn't configured");
+        return Err(DbError.create(reason.view()));
+    }
+
     async fn open(borrow this, name: StringView, config: borrow ConnectionConfig) -> Result<Connection, DbError> {
         let url = config.url.view();
         var connection = if (url.startsWith("sqlite:")) {
             await this.openSqlite(name, config)?
         } else if (url.startsWith("postgres://") || url.startsWith("postgresql://")) {
-            await openPostgres(name, config)?
+            await openPostgres(name, config.url.view(), config.timePrecision)?
         } else {
             var reason = String.create();
             let _ = reason.append("database connection `");
@@ -736,19 +792,29 @@ public struct DatabaseManager {
     }
 }
 
-async fn openPostgres(name: StringView, config: borrow ConnectionConfig) -> Result<Connection, DbError> {
-    let settings = match (postgres.PgConfig.parse(config.url.view())) {
+async fn openPostgres(name: StringView, url: StringView, precision: u8) -> Result<Connection, DbError> {
+    let settings = match (postgres.PgConfig.parse(url)) {
         Ok(s) => s,
         Err(e) => { return Err(failure(postgres.PgErrors.describe(e), name, Driver.Postgres, "")); },
     };
-    let c = match (await postgres.PgConnection.connect(borrow settings)) {
+    var server = postgres.PgServerError.create();
+    let c = match (await postgres.PgConnection.connectReporting(borrow settings, mut server)) {
         Ok(c) => c,
-        Err(e) => { return Err(failure(postgres.PgErrors.describe(e), name, Driver.Postgres, "")); },
+        Err(e) => {
+            // The server's own message when it refused, as Laravel for Rust shows it: `database "x" does not exist`.
+            let reason = if (server.isSet() && server.message().length > 0) server.message()
+                else postgres.PgErrors.describe(e);
+            var error = failure(reason, name, Driver.Postgres, "");
+            if (server.code() == "3D000") {
+                error.kind = DbErrorKind.MissingDatabase;
+            }
+            return Err(error);
+        },
     };
     var connection = Connection {
         connectionName: String.from(name).mapErr(allocFailed)?,
         kind: Driver.Postgres,
-        precision: config.timePrecision,
+        precision: precision,
         link: Link.Postgres(c),
         transactions: 0,
         frozenAt: null,
@@ -759,6 +825,33 @@ async fn openPostgres(name: StringView, config: borrow ConnectionConfig) -> Resu
     // As Laravel for Rust does: a column without a time zone holds UTC, whatever zone the server is in.
     await connection.unprepared("SET TIME ZONE 'UTC'")?;
     return Ok(connection);
+}
+
+/// `url`, a PostgreSQL URL, naming the database `database` in place of its own: the path between the host and the
+/// query.
+fn urlNaming(url: StringView, database: StringView) -> Result<String, AllocError> {
+    let scheme = url.indexOf("://") ?? 0;
+    let start = scheme + 3;
+    var end = url.length;
+    var at = start;
+    while (at < url.length) {
+        let b = url.bytes()[at];
+        if (b == '/' || b == '?') {
+            end = at;
+            break;
+        }
+        at += 1;
+    }
+    let query = match (url[end..].indexOf("?")) {
+        Some(q) => url[end + q..],
+        null => "",
+    };
+    var text = String.create();
+    text.append(url[..end])?;
+    text.append("/")?;
+    text.append(database)?;
+    text.append(query)?;
+    return Ok(text);
 }
 
 /// What a `sqlite:` URL says: the file, or a private in-memory database, and how to open it. Laravel for Rust's
