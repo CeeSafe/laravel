@@ -6,16 +6,16 @@ names and behaviour, and checks itself against what Laravel for Rust's own tests
 Milestones 1 and 2: an application with web routes, API routes under `/api`, Laravel's health route, `serve`,
 Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
 so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
-migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
-sessions, CSRF protection, logging in, validation, redirects, route model binding and error pages. Phase 5 so far:
-events and listeners, the cache stores with their locks, rate limiting, the queue (jobs, the `sync` and `database`
-drivers, the worker and the failed-job commands), mail and notifications, and broadcasting (Reverb's HTTP API, the
-`log` and `discard` connections, the fake, and channel authorization). Phase 6: the Reverb server, `reverb:start`,
-which serves the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` connection publishes to,
-and feature flags (Laravel Pennant's counterpart), and then the drivers: Redis (`laravel::redis`, with the `redis`
-cache store, session driver and queue driver), MySQL and MariaDB for the database layer, and the AWS drivers through
-CeeSafe/AwsClient: file storage (`local` and `s3` disks, with Laravel Cloud's buckets), the `sqs` queue driver and the
-`ses` mailer. The plan for the rest is in the porting plan doc.
+migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies, sessions,
+CSRF protection, logging in, validation, redirects, route model binding and error pages. Phase 5 so far: events and
+listeners, the cache stores with their locks, rate limiting, the queue (jobs, the `sync` and `database` drivers, the
+worker and the failed-job commands), mail and notifications, and broadcasting (Reverb's HTTP API, the `log` and
+`discard` connections, the fake, and channel authorization). Phase 6: the Reverb server, `reverb:start`, which serves
+the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` connection publishes to, feature flags
+(Laravel Pennant's counterpart), and durable workflows (`laravel::workflow`), and then the drivers: Redis
+(`laravel::redis`, with the `redis` cache store, session driver and queue driver), MySQL and MariaDB for the database
+layer, and the AWS drivers through CeeSafe/AwsClient: file storage (`local` and `s3` disks, with Laravel Cloud's
+buckets), the `sqs` queue driver and the `ses` mailer. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -325,6 +325,45 @@ CeeSafe/AwsClient: file storage (`local` and `s3` disks, with Laravel Cloud's bu
     flag is active for the request's scope (a type with `impl RequestScope`; `FeatureScope.user<U>(state)` gives the
     logged-in user), naming the flag in debug mode, and `.otherwise(handler)` answers instead. `feature:purge
     [features...] [--except=] [--except-defined]` deletes stored values.
+  - Workflows (`laravel::workflow`): durable runs that survive restarts and deploys. A workflow is a struct whose
+    fields are the run's input (`ToJson`, `FromJson`), with `impl Workflow` (its stored `name()` and `queue()`) and
+    `impl WorkflowHandler<Output>` (`handle(run, app)`, and an optional `failed(error, app)` that runs once the run
+    has failed for good); `.withWorkflows((workflows) => { workflows.register<OnboardUser, NoOutput>(); })`
+    registers it, and two of one name keep the application from starting. Each advance runs `handle` from the top:
+    `run.step(name).tries(n).backoff(spans).run(async () => ...)` runs its work once and records the result, which
+    later advances return; a failed try is tried again after its backoff (three tries, 10 s then 60 s, unless set),
+    or when `WorkflowError.retryAfter(span, ..)` or `retryAt(at, ..)` says, and `WorkflowError.fatal(..)` fails the
+    step at once. A failed step is a `WorkflowError` with `isStepFailure()`, which the workflow may compensate for
+    (`match`) before passing it on. `run.sleep(span)`, `sleepUntil(at)` and their `Named` forms suspend the run with
+    no worker holding it; `run.waitFor(token).value<T>()` (or `.within<T>(span)`, null on a timeout) suspends it until
+    `workflows.resume(token, value)` gives the token a value, `run.wait()` makes a token of its own (`<run>.1`), and
+    `run.inboxFor(token)` (or `inbox()`) reads a token's values in order with `next()`, up to 1,000 reads. Operations
+    can run at once in an `Async.scope`. The runtime fails a run that names two steps alike, overlaps an unnamed sleep
+    with another operation, or makes a token beside another running operation, as a replay could take another path.
+    `run.setAttribute(name, value)` labels the run, and `WorkflowStep.key()`, `attempt()` and `name()` describe the
+    running step (an idempotency key). `ctx.state().workflows()` (or `app.workflows()`) has `start(workflow)`
+    (`onConnection`, `onQueue`, `delay`, `attribute`, `unique(key)`, `claim(token)` and `purgeWhenFinished`, then
+    `send()`, which says whether it started a run or found the unfinished one with that key), `resume`, `find`
+    (a `RunInfo`, with its steps), `waitingFor(token)`, `runs()` (by `workflow`, `status`, `attribute`, `limit`,
+    newest first), `retry` (from the failed step, reusing completed ones), `cancel(id).reason(..)`, and
+    `resumeUrl(token, value)` and `webhookUrl(token)`: signed URLs (`APP_KEY`, `APP_URL`, `expires`) served at
+    `/_workflow/resume`, which resume the wait on any request, or with a webhook's JSON body; `respondAt(path)` points
+    one at a route of the application whose handler calls `Resume<T>.load(ctx, request, exchange)` and answers. One
+    unfinished run owns a token at a time, and a value given before its run waits is kept only for a run that
+    claimed the token. Runs advance on the queue as the job `laravel.workflow.advance.v1`, which the worker shows as
+    `workflow <name>`; an advance holds a 60-second lease that it renews, so two workers never advance one run, and a
+    run that fails is settled, not retried by the queue or kept as a failed job. `RunCompleted`, `RunCancelled` and
+    `RunFailed` are dispatched. `config.workflow` reads `WORKFLOW_STORE` (`memory`, `database`, the default, or one
+    registered with `.withWorkflowStore(name, store)`) and `DB_WORKFLOW_CONNECTION`; `WorkflowTables` is the
+    migration (`2026_01_01_000000_create_workflow_tables`) of its five tables. `workflow:list [--status=] [--name=]
+    [--attribute=] [--limit=] [--json]`, `workflow:show {id} [--json]`, `workflow:retry {ids*}`, `workflow:cancel
+    [ids*] [filters] [--reason=] [--force]`, `workflow:recover` (wakes overdue runs, as the `sync` queue can't delay
+    a wake-up) and `workflow:prune [--hours=]`. In tests, `app.workflow(job)` (or
+    `TestWorkflow.of(job).withStep(name, output).claim(token).start(app)`) runs a run without a worker:
+    `advance`, `resume`, and `assertCompleted`, `assertCompletedWith`, `assertFailed`, `assertFailedWith`,
+    `assertSleeping`, `assertWaitingFor`, `assertRetrying`, `assertStepRan`, `assertStepNotRan` and
+    `assertStepTries`; `app.fakeWorkflows()` records starts (`started<W>()`, `assertStarted`, `assertStartedTimes`,
+    `assertStartedWhere`, `assertNothingStarted`).
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
@@ -488,6 +527,19 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   type (`activeNamed<User>(..)`) (CEESAFE_GAPS.md). `RequireFeature` wraps a route's handler, as routes have no
   middleware of their own. The `database` store opens a connection for each operation, and a value that no longer
   decodes is reported on the standard error, as logging isn't ported.
+- Workflows are structs registered with `withWorkflows`, not `#[workflow]` impls, and `handle` takes the
+  `AppState` where Laravel for Rust injects services; a step's work is an async closure given to `run(..)`. Steps
+  have no `timeout`, as an async closure that is a parameter can't be run under `Async.timeout` (CEESAFE_GAPS.md). A
+  panic in a step or in `handle` stops the worker, where Laravel for Rust fails the step's try or the run, as CeeSafe
+  has no unwinding. The runtime can't tell when `handle` awaits something outside an operation (Laravel for Rust's
+  "awaited something outside a step"), as a task's suspension can't be observed. A run's operations are told that
+  the run suspended by an error (`isSuspension`) that `handle` passes on with `?`, where Laravel for Rust leaves the
+  future pending; a sleep or wait first waits for the operations beside it to finish. Runs keep no context values
+  (`laravel::context`), as there are none, and a start or resume isn't held until a database transaction commits.
+  Tokens are text, not typed `Token<T>`. One store serves the application (`WORKFLOW_STORE`), and the `database`
+  store opens a connection for each operation. The resume route isn't listed by `route:list`, and `respondAt` takes
+  the handler's path, as there are no named routes. Leases run on the system's clock, so `travelTo` doesn't end
+  them. The test type is `WorkflowTestRun`, as the test harness takes the name `TestRun` (CEESAFE_GAPS.md).
 - Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
   per-IP keys: a handler calls the limiter with a key of its own.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key
