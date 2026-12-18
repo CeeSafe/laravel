@@ -15,7 +15,9 @@ the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` co
 (Laravel Pennant's counterpart), and durable workflows (`laravel::workflow`), and then the drivers: Redis
 (`laravel::redis`, with the `redis` cache store, session driver and queue driver), MySQL and MariaDB for the database
 layer, and the AWS drivers through CeeSafe/AwsClient: file storage (`local` and `s3` disks, with Laravel Cloud's
-buckets), the `sqs` queue driver and the `ses` mailer. The plan for the rest is in the porting plan doc.
+buckets), the `sqs` queue driver and the `ses` mailer, and full-text search (Laravel Scout's counterpart), with
+the `database` engine and the Meilisearch, Typesense and turbopuffer engines. The plan for the rest is in the porting
+plan doc.
 
 ## What's here
 
@@ -364,6 +366,36 @@ buckets), the `sqs` queue driver and the `ses` mailer. The plan for the rest is 
     `assertSleeping`, `assertWaitingFor`, `assertRetrying`, `assertStepRan`, `assertStepNotRan` and
     `assertStepTries`; `app.fakeWorkflows()` records starts (`started<W>()`, `assertStarted`, `assertStartedTimes`,
     `assertStartedWhere`, `assertNothingStarted`).
+  - Search (`laravel::search`, Laravel Scout's counterpart): a model is searchable with `impl Searchable for Post`,
+    whose `searchMarks()` names its indexed columns as `#[searchable(..)]` does: `"title(weight = 3), body(full_text),
+    author(prefix), published(filterable), rank(filterable, sortable)"`. `laravel-gen` reads the marks and writes
+    `impl SearchIndexed` (the index's fields, its key and each row's values) and `Post.search(terms)`; a model written
+    by hand implements `SearchIndexed` itself. `Searchable` may also name the index (`searchIndex()`, the table's name
+    by default), limit the rows that are indexed (`indexed(query)`), say which changes need a reindex
+    (`needsReindex`), and give the text to embed and its dimensions (`embeddingInput`, `searchDimensions`).
+    `.withSearch((search) => { search.model<Post>(); })` registers each searchable model, as there are no macros to
+    find them; `search.extend(name, engine)` adds an engine of the application's own (`impl SearchEngine`), and
+    `search.embedWith(embedder)` the embedder (`impl SearchEmbedder`) that semantic searches and syncs call, at most
+    100 texts at a time, with the count and dimensions checked. `Post.search("rust").filter(col("published").eq(true))
+    .orderBy(col("rank").desc()).limit(10)` (also `latest`, `oldest`, `when`, `options` for the engine's own
+    parameters, `semantic()`, `hybrid()`, `minSimilarity` and `weights`) runs with `get(db)`, `first`, `keys`, `raw`,
+    `paginate(db, page, perPage)` and `simplePaginate`, which give a `SearchPage`; filters are `=`, `!=`, `<`, `<=`,
+    `>`, `>=`, `in`, `not in`, null checks and `not`, on columns marked `filterable`, and orders on `sortable` ones,
+    with Laravel for Rust's messages otherwise. `config.search` reads `SEARCH_ENGINE` (`database`, the default,
+    `meilisearch`, `typesense`, `turbopuffer`, `discard`, or a registered name), `SEARCH_PREFIX`, `SEARCH_QUEUE`, and
+    the engines' `MEILISEARCH_*`, `TYPESENSE_*` and `TURBOPUFFER_*` variables; an engine that isn't registered keeps
+    the application from starting. The `database` engine runs the search as SQL on the model's table: a row matches when
+    one of its text columns holds the terms, anywhere in it, or at its start for a `prefix` column. The HTTP
+    engines talk to their services through `httpclient`: Meilisearch (index settings derived from the marks, tasks
+    waited on, user-provided embeddings and hybrid search), Typesense (collections created on the first write,
+    `multi_search`, pages of 250, vector queries) and turbopuffer (namespaces, weighted BM25 ranking, `count`
+    aggregations). A write of a model (`create`, `update`, `increment`, `delete`, `destroy`; not an update of
+    many rows by a query) on a connection from `app.database()` or `ctx.state().database()` syncs the rows it touched once the
+    outermost transaction commits, and not after a rollback; with `SEARCH_QUEUE=true` it queues the job
+    `laravel.search.sync`, which takes a cache lock per row and tries ten times. A failed sync is written to the
+    standard error and doesn't undo the write. `db.withoutSyncing()` pauses this, and `Search.sync(db, models)` and
+    `Search.syncQuery(db, query)` sync by hand. `search:import {model} [--fresh]`, `search:flush {model}`,
+    `search:index [model]` and `search:delete-index {name}` manage the indexes.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
@@ -540,6 +572,18 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   store opens a connection for each operation. The resume route isn't listed by `route:list`, and `respondAt` takes
   the handler's path, as there are no named routes. Leases run on the system's clock, so `travelTo` doesn't end
   them. The test type is `WorkflowTestRun`, as the test harness takes the name `TestRun` (CEESAFE_GAPS.md).
+- Search models are registered with `withSearch`, and their marks are a text that `laravel-gen` reads, not
+  `#[searchable(..)]`; a model has no `document = ..` (a document built by a function of its own), and the kinds of a
+  field are text, integers, floats, booleans and timestamps, with no dates, UUIDs or decimals. The `database` engine
+  matches the terms as a whole with `like`, ranks nothing (newest first), and can't run a semantic or hybrid search
+  or an engine's `options`, as the query builder has no vector columns, full-text indexes or vector comparisons
+  (see the query builder below): so it has no fusion of the two rankings and stores no embeddings in the table. Results don't
+  load relations (`with`), as models have none, and pages are a `SearchPage` (items, total, page, more) with no links.
+  A queued sync isn't debounced, as the queue has no debounced jobs, and an update of many rows by a query doesn't
+  sync. A custom engine is one registered instance, not a factory with settings of its own. The embedder is the
+  application's `impl SearchEmbedder`, as there is no AI service to call. A connection syncs only when it was opened
+  through the application (it carries a copy of the `AppState`), where Laravel for Rust finds the application from
+  the task's context, which the application doesn't set yet. A failed sync is written to the standard error, as logging isn't ported.
 - Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
   per-IP keys: a handler calls the limiter with a key of its own.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key
