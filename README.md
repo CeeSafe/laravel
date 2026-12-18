@@ -9,8 +9,9 @@ so far: the console, the scheduler, and the first part of the database layer (co
 migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies,
 sessions, CSRF protection, logging in, validation, redirects, route model binding and error pages. Phase 5 so far:
 events and listeners, the cache stores with their locks, rate limiting, the queue (jobs, the `sync` and `database`
-drivers, the worker and the failed-job commands), and mail and notifications. The plan for the rest is in
-the porting plan doc.
+drivers, the worker and the failed-job commands), mail and notifications, and broadcasting (Reverb's HTTP API, the
+`log` and `discard` connections, the fake, and channel authorization). The plan for the rest is in the porting plan
+doc.
 
 ## What's here
 
@@ -228,6 +229,25 @@ the porting plan doc.
     queued), with `sentNotifications`, `sentCount` and Laravel for Rust's assertions and messages (`assertSent`,
     `assertSentWhere`, `assertSentTo`, `assertSentToWhere`, `assertNotSentTo`, `assertSentTimes`, `assertNotSent`,
     `assertNothingSent`), telling notifiables apart by where each channel reaches them.
+  - Broadcasting: an event implements `Broadcast` (`broadcastOn(channels)`, where `channels.publicChannel("updates")`
+    or `channels.add(ChannelKind.Private, String.format($"orders.{id}"))` adds a channel, and `broadcastAs`,
+    `broadcastWith` and `broadcastWhen`, which default to the type's name, its `ToJson` and true) and is registered
+    with `events.broadcast<OrderShipped>()`, or `events.broadcastNow<..>()` to publish without the queue
+    (`ShouldBroadcastNow`). Dispatching it broadcasts it, then runs its listeners; a failed broadcast stops them.
+    `Broadcasting.event(e).toOthers(request).via("secondary").onConnection(..).onQueue(..).dispatch(app)` sets the
+    options, and `Broadcasting.privateChannel("exports.42").send("export.progress", payload)` (or `sendNow`) sends a
+    message that isn't an event. Channel names, event names, socket IDs (`X-Socket-ID`) and payloads are checked as
+    Laravel for Rust checks them. A queued broadcast is the `laravel.broadcast.deliver.v1` job (`BROADCAST_QUEUE_CONNECTION`,
+    `BROADCAST_QUEUE`); the `reverb` connection posts to Reverb's Pusher-compatible API, signed with HMAC-SHA256 and the
+    body's MD5, a hundred channels at a time, and a 4xx but 408, 409 and 429 fails the job for good; `log` writes the
+    broadcast to the standard error; `discard` drops it. `config.broadcasting` reads `BROADCAST_CONNECTION` and
+    `REVERB_*`, and the application won't start with an unusable default connection. `app.fakeBroadcasts()` records
+    broadcasts instead (`broadcasted<E>()`, `broadcastNamed(name)`, `assertBroadcasted`, `assertBroadcastedWhere`,
+    `assertBroadcastedTimes`, `assertNotBroadcasted`, `assertNothingBroadcasted`), while the listeners still run.
+    `routing.channels(channels)` serves `POST /broadcasting/auth` in the `web` group: `ChannelRoutes` matches
+    `private-` and `presence-` channels against patterns such as `orders.{order}`, the first match's callback (an
+    `impl PrivateChannel` or `PresenceChannel`, reading `ChannelParams`) decides, and the grant is signed with the
+    connection's key and secret, with `channel_data` for a `PresenceMember`.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
@@ -243,8 +263,9 @@ the porting plan doc.
   the four migrations in `src/database/migrations/` (users, sessions, cache, jobs), the seeder in
   `src/database/seeders/mod.cee`, the example event and its listener in `src/events/mod.cee` and
   `src/listeners/mod.cee`, an example job in `src/jobs/mod.cee` with `example:dispatch [id] [--fail]` to queue it
-  (`src/console/dispatch_example.cee`), and its tests, `tests/api.cee`, `tests/console.cee`, `tests/database.cee`,
-  `tests/events.cee`, `tests/jobs.cee`, `tests/models.cee`, `tests/seeders.cee` and `tests/welcome.cee`. Its default database is SQLite, in
+  (`src/console/dispatch_example.cee`), the example broadcast channel in `src/routes/channels.cee`, and its tests,
+  `tests/api.cee`, `tests/channels.cee`, `tests/console.cee`, `tests/database.cee`, `tests/events.cee`,
+  `tests/jobs.cee`, `tests/models.cee`, `tests/seeders.cee` and `tests/welcome.cee`. Its default database is SQLite, in
   `database/database.sqlite`, which `migrate` creates. Its
   frontend (`resources/`, `public/`, `package.json`, `vite.config.ts`) is laravel/rust's, MIT licensed
   (`LICENSE.laravel-rust.md`), with the `cargo` scripts changed to `ceesafec`.
@@ -325,8 +346,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `errorPage()` component, as what no route matches has no session. There are no routes outside the `web` and `api`
   groups (`routing.routes`).
 - The health route always reports the application up.
-- Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits, background dispatch
-  (`dispatch_background`) or broadcasting, and listeners aren't discovered: each is registered with `withEvents`, and
+- Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits or background dispatch
+  (`dispatch_background`), and listeners aren't discovered: each is registered with `withEvents`, and
   a type listens for one event. `event:list` has no `-v` columns. A listener writes to the standard error where Laravel
   for Rust's would log, as logging isn't ported.
 - The cache has no `redis` store (there is no Redis client) and no `failover` store: both are configured, and fail
@@ -357,6 +378,16 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   macros (`#[notification]`, `#[via]`), and a package channel's route and message are JSON rather than types of its
   own. Every package channel's queued message is the one job `laravel.notification.deliver.v1`, where Laravel for
   Rust names a job after its channel.
+- Broadcasting has no Reverb server (`crates/reverb`, the WebSocket side: Phase 6) and no `redis` or Pusher
+  connections. Events are registered by hand rather than with `#[event(broadcast(..))]`, so there is no shorthand
+  that broadcasts an event's public fields on interpolated channels, and a `Broadcast` implementation may allocate but
+  not do I/O (CEESAFE_GAPS.md). Broadcasts aren't held until a transaction commits, there are no Inertia broadcast
+  props, and the payload is written when the event is dispatched, not when it is delivered. Channel callbacks are
+  structs that read `ChannelParams` (`get`, `number`), not closures with extractors, so a parameter isn't bound to a
+  model and there is no guest check before a callback runs. Encrypted channels (`private-encrypted-`) are refused, as
+  in Laravel for Rust. `GET /broadcasting/auth` is a `404`, not a `405` (see "No `route.fallback`" above). The log
+  connection writes a line to the standard error, as logging isn't ported. The types are `ChannelRoutes` and
+  `PresenceMember`, as `Channels` and `Member` are taken in the package's one namespace.
 - Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
   per-IP keys: a handler calls the limiter with a key of its own.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key
