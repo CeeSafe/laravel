@@ -1,0 +1,508 @@
+// Storage over HTTP: a disk's files as responses, and the local disks' mounts, which serve their files at
+// `/storage/...` before the files under `public/`. Laravel for Rust's `storage::web` and `FileResponse`. A public
+// disk's files are served to anyone; a private disk's, and any request that names an `operation`, only with a valid
+// signature from `temporaryUrl`.
+import web_http;
+import httpserver.Context;
+import httpserver.percentDecode;
+import aws.S3GetOptions;
+
+/// A file of a disk as a response: shown in the browser, or downloaded. Laravel for Rust's `FileResponse`.
+///
+/// ```
+/// let disk = ctx.state().disk("public")?;
+/// return await disk.download("reports/2026.pdf")?.named("report.pdf").send(request, exchange);
+/// ```
+public struct FileResponse {
+    disk: Disk;
+    path: String;
+    fileName: String;
+    attachment: bool;
+    mediaType: String?;
+    /// Whether the disk is private, so that the response mustn't be kept by a cache.
+    privateDisk: bool;
+    /// The query's `response-content-disposition` and `response-content-type`, for a signed URL.
+    overrides: StorageOverrides;
+
+    /// The name the file is shown or saved as, instead of the last segment of its path.
+    public fn named(this, name: StringView) -> Result<FileResponse, AllocError> {
+        var response = this;
+        response.fileName = String.from(name)?;
+        return Ok(response);
+    }
+
+    /// The `Content-Type` to send, instead of the one the file's name suggests.
+    public fn withContentType(this, mediaType: StringView) -> Result<FileResponse, AllocError> {
+        var response = this;
+        response.mediaType = Some(String.from(mediaType)?);
+        return Ok(response);
+    }
+
+    /// Answers `request` with the file: `404` when it doesn't exist, `206` for one byte range of a `GET`, `416` for a
+    /// range it can't satisfy.
+    public async fn send(this, request: borrow Request, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let method = request.method();
+        let head = method == Method.Head;
+        let key = this.path.view();
+        let metadata = match (await this.disk.metadata(key)) {
+            Ok(m) => m,
+            Err(e) => {
+                if (e.isNotFound()) {
+                    return await exchange.send(
+                        StatusCode.of(404) ?? { return Err(HandlerError.Internal); },
+                        "".bytes(),
+                    );
+                }
+                await storageServeFailed(e.message());
+                return Err(HandlerError.Internal);
+            },
+        };
+        let size = metadata.size;
+        let typed = match (borrow this.mediaType) {
+            Some(t) => t.view(),
+            null => labelOf(borrow metadata.mimeType) ?? "application/octet-stream",
+        };
+        exchange.header("content-type", typed.bytes())?;
+        exchange.header("x-content-type-options", "nosniff".bytes())?;
+        exchange.header("content-security-policy", "sandbox; default-src 'none'".bytes())?;
+        exchange.header("accept-ranges", "bytes".bytes())?;
+        let disposition = storageContentDisposition(
+            if (this.attachment) "attachment" else "inline",
+            this.fileName.view(),
+        )
+            .mapErr((e) => HandlerError.Internal)?;
+        exchange.header("content-disposition", disposition.view().bytes())?;
+        if (this.privateDisk) {
+            exchange.header("cache-control", "private, no-store".bytes())?;
+        }
+        // A range applies to a GET without If-Range only: a stored file has no strong validator to compare.
+        let headers = request.headers();
+        let rangeHeader: Slice<u8>? = if (!head && headers.getNamed(
+            "if-range",
+        ).isNull()) headers.getNamed("range") else null;
+        let range = storageByteRange(rangeHeader, size);
+        var start: u64 = 0;
+        var length = size;
+        match (range) {
+            StorageRange.Unsatisfiable => {
+                let text = String.format($"bytes */{size}").mapErr((e) => HandlerError.Internal)?;
+                exchange.header("content-range", text.view().bytes())?;
+                return await exchange.send(StatusCode.of(416) ?? { return Err(HandlerError.Internal); }, "".bytes());
+            }
+            StorageRange.Part(s, n) => {
+                start = s;
+                length = n;
+                let last = s + n - 1;
+                let text = String.format($"bytes {s}-{last}/{size}").mapErr((e) => HandlerError.Internal)?;
+                exchange.header("content-range", text.view().bytes())?;
+                exchange.setStatus(StatusCode.of(206) ?? { return Err(HandlerError.Internal); });
+            }
+            StorageRange.Whole => {
+                exchange.setStatus(StatusCode.of(200) ?? { return Err(HandlerError.Internal); });
+            }
+        }
+        // The query's overrides apply to a successful answer only.
+        match (borrow this.overrides.disposition) {
+            Some(d) => { exchange.header("content-disposition", d.view().bytes())?; }
+            null => {}
+        }
+        match (borrow this.overrides.mediaType) {
+            Some(t) => { exchange.header("content-type", t.view().bytes())?; }
+            null => {}
+        }
+        exchange.setContentLength(length);
+        match (borrow this.disk.store) {
+            DiskStore.Local(l) => {
+                let full = l.full(key).mapErr((e) => HandlerError.Internal)?;
+                var file = match (await AsyncFiles.openRegular(full.view())) {
+                    Ok(f) => f,
+                    Err(_) => { return Err(HandlerError.Internal); },
+                };
+                return await exchange.sendFileOwned(file, start, length);
+            }
+            DiskStore.S3(s) => {
+                if (head || length == 0) {
+                    return await exchange.write("".bytes());
+                }
+                let bytes = (await s.getRange(key, start, length)).mapErr((e) => HandlerError.Internal)?;
+                if (bytes.length as u64 != length) {
+                    let _ = await AsyncConsole.writeErrorLine(
+                        "can't serve a stored file: the bucket returned an unexpected byte range",
+                    );
+                    return Err(HandlerError.Internal);
+                }
+                return await exchange.write(bytes.view());
+            }
+        }
+    }
+}
+
+/// What a signed URL's query sets on its answer.
+struct StorageOverrides {
+    disposition: String?;
+    mediaType: String?;
+
+    fn none() -> StorageOverrides => StorageOverrides { disposition: null, mediaType: null };
+}
+
+impl Disk {
+    /// A response that downloads `path`, named after its last segment: Laravel for Rust's `download`.
+    public fn download(borrow this, path: StringView) -> Result<FileResponse, StorageError> =>
+        this.fileResponse(path, true);
+
+    /// A response that shows `path` in the browser: Laravel for Rust's `response`.
+    public fn response(borrow this, path: StringView) -> Result<FileResponse, StorageError> =>
+        this.fileResponse(path, false);
+
+    fn fileResponse(borrow this, path: StringView, attachment: bool) -> Result<FileResponse, StorageError> {
+        let key = storagePath(path, false)?;
+        let slash = key.view().lastIndexOf("/");
+        let name = match (slash) {
+            Some(at) => key.view()[at + 1..],
+            null => key.view(),
+        };
+        return Ok(FileResponse {
+            disk: this.duplicate().mapErr(storageMemory)?,
+            path: String.from(key.view()).mapErr(storageMemory)?,
+            fileName: String.from(name).mapErr(storageMemory)?,
+            attachment: attachment,
+            mediaType: null,
+            privateDisk: false,
+            overrides: StorageOverrides.none(),
+        });
+    }
+}
+
+/// What a `Range` header asks of a file of `size` bytes.
+enum StorageRange {
+    /// No range, or one this doesn't take (several, or not in bytes): the whole file.
+    Whole,
+    /// The bytes from the first, as many as the second.
+    Part(u64, u64),
+    /// A range the file can't satisfy: `416`.
+    Unsatisfiable,
+}
+
+/// The single byte range `range` selects: Laravel for Rust's `byte_range`.
+fn storageByteRange(range: Slice<u8>?, size: u64) -> StorageRange {
+    let bytes = range ?? { return StorageRange.Whole; };
+    let text = StringView.fromUtf8(bytes) ?? { return StorageRange.Whole; };
+    if (!text.startsWith("bytes=")) {
+        return StorageRange.Whole;
+    }
+    let value = text[6..];
+    if (value.contains(",")) {
+        return StorageRange.Whole;
+    }
+    let dash = value.indexOf("-") ?? { return StorageRange.Whole; };
+    if (size == 0) {
+        return StorageRange.Unsatisfiable;
+    }
+    let first = value[0..dash];
+    let last = value[dash + 1..];
+    if (first.length == 0) {
+        let wanted = storageDecimal(last) ?? { return StorageRange.Unsatisfiable; };
+        if (wanted == 0) {
+            return StorageRange.Unsatisfiable;
+        }
+        let n = if (wanted < size) wanted else size;
+        return StorageRange.Part(size - n, n);
+    }
+    let start = storageDecimal(first) ?? { return StorageRange.Unsatisfiable; };
+    var end = size - 1;
+    if (last.length > 0) {
+        let asked = storageDecimal(last) ?? { return StorageRange.Unsatisfiable; };
+        if (asked < end) {
+            end = asked;
+        }
+    }
+    if (start >= size || start > end) {
+        return StorageRange.Unsatisfiable;
+    }
+    return StorageRange.Part(start, end - start + 1);
+}
+
+/// `text` as a decimal number: digits only.
+fn storageDecimal(text: StringView) -> u64? {
+    if (text.length == 0) {
+        return null;
+    }
+    for (b in text.bytes()) {
+        if (b < '0' || b > '9') {
+            return null;
+        }
+    }
+    return text.parseInt<u64>();
+}
+
+/// `kind; filename="name"`, with `filename*` when the ASCII name differs from `name`, as RFC 6266 defines. The ASCII
+/// name has `_` for each character that isn't ASCII (Laravel for Rust transliterates it), never a `%`, and `_` for a
+/// control character, a quote or a path separator. Laravel for Rust's `content_disposition`.
+fn storageContentDisposition(kind: StringView, name: StringView) -> Result<String, AllocError> {
+    var fallback = String.create();
+    var i: usize = 0;
+    let bytes = name.bytes();
+    while (i < bytes.length) {
+        let b = bytes[i];
+        if (b >= 0x80) {
+            // One `_` for the character: skip its continuation bytes.
+            fallback.append("_")?;
+            i += 1;
+            while (i < bytes.length && bytes[i] >= 0x80 && bytes[i] < 0xC0) {
+                i += 1;
+            }
+            continue;
+        }
+        if (b == '%') {
+            i += 1;
+            continue;
+        }
+        if (b < 0x20 || b == 0x7F || b == '"' || b == '\\' || b == '/') {
+            fallback.append("_")?;
+        } else {
+            fallback.appendChar(b as u32)?;
+        }
+        i += 1;
+    }
+    let f = fallback.view();
+    var value = String.format($"{kind}; filename=\"{f}\"")?;
+    if (fallback.view() != name) {
+        value.append("; filename*=UTF-8''")?;
+        for (b in name.bytes()) {
+            let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+                "!#$&+-.^_`|~".indexOfByte(b).isSome();
+            if (plain) {
+                value.appendChar(b as u32)?;
+            } else {
+                value.append("%")?;
+                var hex = [0u8; 2];
+                let digits = "0123456789ABCDEF".bytes();
+                hex[0] = digits[(b >> 4) as usize];
+                hex[1] = digits[(b & 15) as usize];
+                value.append(StringView.fromUtf8(hex[..]) ?? "")?;
+            }
+        }
+    }
+    return Ok(value);
+}
+
+/// A local disk's mount, matched to a request's path.
+struct StorageMount {
+    disk: String;
+    mount: String;
+    isPublic: bool;
+}
+
+/// The local disk whose mount is the longest that `path` is at or under.
+fn storageMountOf(settings: borrow FilesystemsConfig, path: StringView) -> Result<StorageMount?, AllocError> {
+    var best: StorageMount? = null;
+    var bestLength: usize = 0;
+    for (i in 0..settings.disks.length) {
+        let disk = borrow settings.disks[i];
+        match (borrow disk.kind) {
+            DiskKind.Local(l) => {
+                let mount = labelOf(borrow l.mount) ?? { continue; };
+                if (!path.startsWith(mount)) {
+                    continue;
+                }
+                let rest = path[mount.length..];
+                if (rest.length > 0 && !rest.startsWith("/")) {
+                    continue;
+                }
+                if (best.isNull() || mount.length > bestLength) {
+                    bestLength = mount.length;
+                    best = Some(StorageMount {
+                        disk: String.from(disk.name.view())?,
+                        mount: String.from(mount)?,
+                        isPublic: l.isPublic,
+                    });
+                }
+            }
+            DiskKind.S3(_) => {}
+        }
+    }
+    return Ok(best);
+}
+
+/// One `name=value` of a query, decoded as a form decodes it.
+struct StorageParameter {
+    name: String;
+    value: String;
+    /// The part as it arrived, for the signature.
+    raw: String;
+}
+
+fn storageParameters(query: StringView) -> Result<Vector<StorageParameter>, AllocError> {
+    var found = Vector<StorageParameter>.create();
+    for (part in query.split("&")) {
+        if (part.length == 0) {
+            continue;
+        }
+        let eq = part.indexOf("=") ?? part.length;
+        var name = Vector<u8>.create();
+        var value = Vector<u8>.create();
+        let rawValue = if (eq < part.length) part[eq + 1..] else part[part.length..];
+        if (!percentDecode(part[0..eq].bytes(), true, mut name) || !percentDecode(rawValue.bytes(), true, mut value)) {
+            name.clear();
+            value.clear();
+        }
+        found.push(StorageParameter {
+            name: String.from(StringView.fromUtf8(name.view()) ?? "")?,
+            value: String.from(StringView.fromUtf8(value.view()) ?? "")?,
+            raw: String.from(part)?,
+        })?;
+    }
+    return Ok(found);
+}
+
+/// Whether `query`, as it arrived, carries one valid signature of `path` under the current or a previous `APP_KEY`,
+/// and an expiry that hasn't passed. Every parameter but the signature is signed. Laravel for Rust's
+/// `routing::signed::verify`, against `APP_URL` as the origin.
+fn storageSignatureValid(
+    app: borrow AppConfig,
+    path: StringView,
+    parameters: borrow Vector<StorageParameter>,
+    now: i64,
+) -> Result<bool, AllocError> {
+    var signed = String.create();
+    var signature: StringView? = null;
+    var signatures: usize = 0;
+    var expires: StringView? = null;
+    for (i in 0..parameters.length) {
+        let p = borrow parameters[i];
+        if (p.name.view() == "signature") {
+            signatures += 1;
+            signature = Some(p.value.view());
+            continue;
+        }
+        if (p.name.view() == "expires") {
+            expires = Some(p.value.view());
+        }
+        if (signed.length > 0) {
+            signed.append("&")?;
+        }
+        signed.append(p.raw.view())?;
+    }
+    if (signatures != 1) {
+        return Ok(false);
+    }
+    let given = signature ?? "";
+    let payload = signedPayload(app.url.view(), path, signed.view())?;
+    var valid = false;
+    match (borrow app.key) {
+        Some(k) => {
+            if (k.length > 0) {
+                let expected = signedWith(k.view().bytes(), payload.view().bytes())?;
+                valid = ConstantTime.equal(expected.view().bytes(), given.bytes());
+            }
+        }
+        null => {}
+    }
+    for (i in 0..app.previousKeys.length) {
+        if (!valid && app.previousKeys[i].length > 0) {
+            let expected = signedWith(app.previousKeys[i].view().bytes(), payload.view().bytes())?;
+            valid = ConstantTime.equal(expected.view().bytes(), given.bytes());
+        }
+    }
+    if (!valid) {
+        return Ok(false);
+    }
+    return match (expires) {
+        Some(e) => match (storageDecimal(e)) {
+            Some(at) => Ok(now >= 0 && truncate<u64>(now) <= at),
+            null => Ok(false),
+        },
+        null => Ok(true),
+    };
+}
+
+/// Answers a GET or HEAD whose path is at or under a local disk's mount, and says whether it did. A path under no
+/// mount is left for the files under `public/`. Laravel for Rust's `storage::serve`.
+async fn serveStorage(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<bool, HandlerError> {
+    let state = ctx.state();
+    var decoded = Vector<u8>.create();
+    if (!percentDecode(request.path().bytes(), false, mut decoded)) {
+        return Ok(false);
+    }
+    let text = StringView.fromUtf8(decoded.view()) ?? { return Ok(false); };
+    // `//` and `/./` name what `/` does.
+    var path = String.create();
+    for (segment in text.split("/")) {
+        if (segment.length == 0 || segment == ".") {
+            continue;
+        }
+        path.append("/").mapErr((e) => HandlerError.Internal)?;
+        path.append(segment).mapErr((e) => HandlerError.Internal)?;
+    }
+    let found = storageMountOf(borrow state.settings.filesystems, path.view()).mapErr((e) => HandlerError.Internal)?;
+    let mount = found ?? { return Ok(false); };
+    let notFound = StatusCode.of(404) ?? { return Err(HandlerError.Internal); };
+    if (path.length == mount.mount.length) {
+        let _ = await ErrorPage.send(ctx, request, exchange, notFound, "Not Found", false)?;
+        return Ok(true);
+    }
+    let tail = path.view()[mount.mount.length + 1..];
+    let parameters = storageParameters(request.query() ?? "").mapErr((e) => HandlerError.Internal)?;
+    var operations: usize = 0;
+    var downloads: usize = 0;
+    var expiries: usize = 0;
+    var overrides = StorageOverrides.none();
+    for (i in 0..parameters.length) {
+        let name = parameters[i].name.view();
+        if (name == "operation") {
+            operations += 1;
+            if (parameters[i].value.view() == "download") {
+                downloads += 1;
+            }
+        } else if (name == "expires") {
+            expiries += 1;
+        } else if (name == "response-content-disposition") {
+            overrides.disposition = Some(parameters[i].value.clone().mapErr((e) => HandlerError.Internal)?);
+        } else if (name == "response-content-type") {
+            overrides.mediaType = Some(parameters[i].value.clone().mapErr((e) => HandlerError.Internal)?);
+        }
+    }
+    if (!mount.isPublic || operations > 0) {
+        // A signed URL downloads, and expires once.
+        let now = state.clock.get().now().seconds;
+        let valid = operations == 1 && downloads == 1 && expiries == 1 &&
+            storageSignatureValid(borrow state.settings.app, request.path(), borrow parameters, now)
+                .mapErr((e) => HandlerError.Internal)?;
+        if (!valid) {
+            let _ = await ErrorPage.send(ctx, request, exchange, notFound, "Not Found", false)?;
+            return Ok(true);
+        }
+    } else {
+        overrides = StorageOverrides.none();
+    }
+    let disk = match (state.disk(mount.disk.view())) {
+        Ok(d) => d,
+        Err(e) => {
+            await storageServeFailed(e.message());
+            return Err(HandlerError.Internal);
+        },
+    };
+    var response = match (disk.response(tail)) {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = await ErrorPage.send(ctx, request, exchange, notFound, "Not Found", false)?;
+            return Ok(true);
+        },
+    };
+    response.privateDisk = !mount.isPublic;
+    response.overrides = overrides;
+    await response.send(request, exchange)?;
+    return Ok(true);
+}
+
+/// Reports on standard error why a stored file couldn't be served.
+async fn storageServeFailed(why: StringView) {
+    match (String.format($"can't serve a stored file: {why}")) {
+        Ok(line) => { let _ = await AsyncConsole.writeErrorLine(line.view()); }
+        Err(_) => {}
+    }
+}

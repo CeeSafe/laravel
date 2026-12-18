@@ -1,0 +1,370 @@
+// The `local` disk: files in a directory on this machine. Laravel for Rust's `storage::local`. Each operation runs off
+// the task's thread. A path that goes through a symbolic link under the root is refused, so a link can't take a
+// read or a write outside the disk.
+
+/// A directory's files.
+struct LocalStore {
+    /// The directory, as a path from the working directory or absolute.
+    root: String;
+    /// Whether written files are readable by every user (`0644`), not only by the application's (`0600`).
+    isPublic: bool;
+
+    fn duplicate(borrow this) -> Result<LocalStore, AllocError> =>
+        Ok(LocalStore { root: String.from(this.root.view())?, isPublic: this.isPublic });
+
+    /// The path of the stored file `key` on this machine.
+    fn full(borrow this, key: StringView) -> Result<String, StorageError> {
+        var path = String.from(this.root.view()).mapErr(storageMemory)?;
+        if (key.length > 0) {
+            path.append("/").mapErr(storageMemory)?;
+            path.append(key).mapErr(storageMemory)?;
+        }
+        return Ok(path);
+    }
+
+    async fn put(borrow this, key: StringView, contents: Slice<u8>) -> Result<void, StorageError> {
+        let root = this.root.view();
+        let isPublic = this.isPublic;
+        return await Async.blocking(() => localWrite(root, key, contents, isPublic));
+    }
+
+    async fn get(borrow this, key: StringView, limit: u64) -> Result<Vector<u8>, StorageError> {
+        let root = this.root.view();
+        return await Async.blocking(() => localRead(root, key, limit));
+    }
+
+    async fn metadata(borrow this, key: StringView) -> Result<StorageMetadata, StorageError> {
+        let root = this.root.view();
+        return await Async.blocking(() => localMetadata(root, key));
+    }
+
+    async fn delete(borrow this, key: StringView) -> Result<void, StorageError> {
+        let root = this.root.view();
+        return await Async.blocking(() => localDelete(root, key));
+    }
+
+    async fn copy(borrow this, from: StringView, to: StringView) -> Result<void, StorageError> {
+        let root = this.root.view();
+        let isPublic = this.isPublic;
+        return await Async.blocking(() => localCopy(root, from, to, isPublic));
+    }
+
+    async fn rename(borrow this, from: StringView, to: StringView) -> Result<void, StorageError> {
+        let root = this.root.view();
+        return await Async.blocking(() => localRename(root, from, to));
+    }
+
+    async fn list(borrow this, key: StringView, directories: bool, deep: bool) -> Result<Vector<String>, StorageError> {
+        let root = this.root.view();
+        return await Async.blocking(() => localList(root, key, directories, deep));
+    }
+
+    async fn makeDirectory(borrow this, key: StringView) -> Result<void, StorageError> {
+        let root = this.root.view();
+        return await Async.blocking(() => localMakeDirectory(root, key));
+    }
+
+    async fn directoryExists(borrow this, key: StringView) -> Result<bool, StorageError> {
+        let root = this.root.view();
+        return await Async.blocking(() => localDirectoryExists(root, key));
+    }
+
+    async fn deleteDirectory(borrow this, key: StringView) -> Result<void, StorageError> {
+        let root = this.root.view();
+        return await Async.blocking(() => localDeleteDirectory(root, key));
+    }
+}
+
+/// `root` and `key` joined.
+fn localJoin(root: StringView, key: StringView) -> Result<String, StorageError> {
+    var path = String.from(root).mapErr(storageMemory)?;
+    if (key.length > 0) {
+        path.append("/").mapErr(storageMemory)?;
+        path.append(key).mapErr(storageMemory)?;
+    }
+    return Ok(path);
+}
+
+/// Refuses `key` when a directory on its way under `root`, or the file itself, is a symbolic link. What doesn't exist
+/// yet is no link.
+fn localConfined(root: StringView, key: StringView) -> Result<void, StorageError> {
+    var path = String.from(root).mapErr(storageMemory)?;
+    for (segment in key.split("/")) {
+        path.append("/").mapErr(storageMemory)?;
+        path.append(segment).mapErr(storageMemory)?;
+        match (File.linkStatus(path.view())) {
+            Ok(status) => {
+                if (status.kind == FileKind.SymbolicLink) {
+                    return Err(StorageError.invalidPath(key, "storage paths don't follow symbolic links"));
+                }
+            }
+            Err(IoError.NotFound) => { return Ok(); }
+            Err(e) => { return Err(storageIo("read", key, e)); }
+        }
+    }
+    return Ok();
+}
+
+/// The directory that holds `path`.
+fn localParent(path: StringView) -> StringView {
+    let slash = path.lastIndexOf("/") ?? { return "."; };
+    return path[0..slash];
+}
+
+/// A new temporary file's path next to `path`.
+fn localTemporary(path: StringView) -> Result<String, StorageError> {
+    let id = newJobId(Clock.now()).mapErr((e) => StorageError.create(e.message()))?;
+    let dir = localParent(path);
+    let i = id.view();
+    return String.format($"{dir}/{STORAGE_TEMPORARY}{i}").mapErr(storageMemory);
+}
+
+/// Publishes the finished temporary file `temporary` as `path`: readable by every user when `isPublic`, then renamed.
+fn localPublish(
+    temporary: StringView,
+    path: StringView,
+    key: StringView,
+    isPublic: bool,
+) -> Result<void, StorageError> {
+    let mode: u32 = if (isPublic) 0o644 else 0o600;
+    match (File.setPermissions(temporary, mode)) {
+        Ok() => {}
+        Err(e) => {
+            let _ = File.remove(temporary);
+            return Err(storageIo("write", key, e));
+        }
+    }
+    match (File.rename(temporary, path)) {
+        Ok() => { return Ok(); }
+        Err(e) => {
+            let _ = File.remove(temporary);
+            return Err(storageIo("write", key, e));
+        }
+    }
+}
+
+fn localWrite(root: StringView, key: StringView, contents: Slice<u8>, isPublic: bool) -> Result<void, StorageError> {
+    localConfined(root, key)?;
+    let path = localJoin(root, key)?;
+    makeDirectories(localParent(path.view())).mapErr((e) => storageIo("make the directory of", key, e))?;
+    let temporary = localTemporary(path.view())?;
+    var file = File.createNew(temporary.view()).mapErr((e) => storageIo("write", key, e))?;
+    // Owner-only from the start: a private file is never readable by others, even before it is published.
+    let _ = File.setPermissions(temporary.view(), 0o600);
+    match (file.write(contents)) {
+        Ok() => {}
+        Err(e) => {
+            let _ = File.remove(temporary.view());
+            return Err(storageIo("write", key, e));
+        }
+    }
+    return localPublish(temporary.view(), path.view(), key, isPublic);
+}
+
+/// The status of the stored file `key`: `NotFound` for nothing, or for a directory or a link.
+fn localFileStatus(root: StringView, key: StringView) -> Result<FileStatus, StorageError> {
+    localConfined(root, key)?;
+    let path = localJoin(root, key)?;
+    let status = match (File.linkStatus(path.view())) {
+        Ok(s) => s,
+        Err(IoError.NotFound) => { return Err(StorageError.notFound(key)); },
+        Err(e) => { return Err(storageIo("read", key, e)); },
+    };
+    if (status.kind != FileKind.File) {
+        return Err(StorageError.notFound(key));
+    }
+    return Ok(status);
+}
+
+fn localRead(root: StringView, key: StringView, limit: u64) -> Result<Vector<u8>, StorageError> {
+    let status = localFileStatus(root, key)?;
+    if (status.size > limit) {
+        return Err(StorageError.tooLarge(limit));
+    }
+    let path = localJoin(root, key)?;
+    var file = match (File.open(path.view())) {
+        Ok(f) => f,
+        Err(IoError.NotFound) => { return Err(StorageError.notFound(key)); },
+        Err(e) => { return Err(storageIo("read", key, e)); },
+    };
+    var bytes = Vector<u8>.create();
+    var buffer = [0u8; 65536];
+    loop {
+        let n = file.read(mut buffer[..]).mapErr((e) => storageIo("read", key, e))?;
+        if (n == 0) {
+            break;
+        }
+        if ((bytes.length + n) as u64 > limit) {
+            return Err(StorageError.tooLarge(limit));
+        }
+        bytes.extend(buffer[0..n]).mapErr(storageMemory)?;
+    }
+    return Ok(bytes);
+}
+
+fn localMetadata(root: StringView, key: StringView) -> Result<StorageMetadata, StorageError> {
+    let status = localFileStatus(root, key)?;
+    let mime = match (storageMimeType(key)) {
+        Some(m) => Some(String.from(m).mapErr(storageMemory)?),
+        null => null,
+    };
+    return Ok(StorageMetadata { size: status.size, lastModified: Some(status.modified), mimeType: mime });
+}
+
+fn localDelete(root: StringView, key: StringView) -> Result<void, StorageError> {
+    localConfined(root, key)?;
+    let path = localJoin(root, key)?;
+    match (File.linkStatus(path.view())) {
+        Ok(status) => {
+            if (status.kind == FileKind.Directory) {
+                return Err(
+                    StorageError.owned(String.format($"`{key}` is a directory; delete it with deleteDirectory")),
+                );
+            }
+        }
+        Err(IoError.NotFound) => { return Ok(); }
+        Err(e) => { return Err(storageIo("delete", key, e)); }
+    }
+    match (File.remove(path.view())) {
+        Ok() => { return Ok(); }
+        Err(IoError.NotFound) => { return Ok(); }
+        Err(e) => { return Err(storageIo("delete", key, e)); }
+    }
+}
+
+fn localCopy(root: StringView, from: StringView, to: StringView, isPublic: bool) -> Result<void, StorageError> {
+    let _ = localFileStatus(root, from)?;
+    localConfined(root, to)?;
+    let source = localJoin(root, from)?;
+    let target = localJoin(root, to)?;
+    makeDirectories(localParent(target.view())).mapErr((e) => storageIo("make the directory of", to, e))?;
+    let temporary = localTemporary(target.view())?;
+    match (File.copy(source.view(), temporary.view())) {
+        Ok(_) => {}
+        Err(IoError.NotFound) => { return Err(StorageError.notFound(from)); }
+        Err(e) => { return Err(storageIo("copy", from, e)); }
+    }
+    return localPublish(temporary.view(), target.view(), to, isPublic);
+}
+
+fn localRename(root: StringView, from: StringView, to: StringView) -> Result<void, StorageError> {
+    let _ = localFileStatus(root, from)?;
+    localConfined(root, to)?;
+    let source = localJoin(root, from)?;
+    let target = localJoin(root, to)?;
+    makeDirectories(localParent(target.view())).mapErr((e) => storageIo("make the directory of", to, e))?;
+    match (File.rename(source.view(), target.view())) {
+        Ok() => { return Ok(); }
+        Err(IoError.NotFound) => { return Err(StorageError.notFound(from)); }
+        Err(e) => { return Err(storageIo("move", from, e)); }
+    }
+}
+
+/// The files, or the directories, in `key`, and with `deep` under it, as paths from the root, sorted. A missing
+/// directory has none; links and unfinished writes are left out.
+fn localList(root: StringView, key: StringView, directories: bool, deep: bool) -> Result<Vector<String>, StorageError> {
+    var found = Vector<String>.create();
+    if (key.length > 0) {
+        localConfined(root, key)?;
+    }
+    localCollect(root, key, directories, deep, mut found)?;
+    found.sortStableBy((a, b) => compareText(a.view(), b.view()));
+    return Ok(found);
+}
+
+fn localCollect(
+    root: StringView,
+    key: StringView,
+    directories: bool,
+    deep: bool,
+    found: borrow mut Vector<String>,
+) -> Result<void, StorageError> {
+    let path = localJoin(root, key)?;
+    match (File.linkStatus(path.view())) {
+        Ok(status) => {
+            if (status.kind != FileKind.Directory) {
+                return Ok();
+            }
+        }
+        Err(IoError.NotFound) => { return Ok(); }
+        Err(e) => { return Err(storageIo("list", key, e)); }
+    }
+    let entries = match (Directory.entries(path.view())) {
+        Ok(e) => e,
+        Err(IoError.NotFound) => { return Ok(); },
+        Err(e) => { return Err(storageIo("list", key, e)); },
+    };
+    for (i in 0..entries.length) {
+        let name = StringView.fromUtf8(entries[i].name.view().bytes()) ?? { continue; };
+        if (name.startsWith(STORAGE_TEMPORARY)) {
+            continue;
+        }
+        let child = if (key.length > 0) String.format($"{key}/{name}").mapErr(storageMemory)?
+            else String.from(name).mapErr(storageMemory)?;
+        let kind = entries[i].kind;
+        if (kind == FileKind.Directory) {
+            if (deep) {
+                localCollect(root, child.view(), directories, deep, found)?;
+            }
+            if (directories) {
+                found.push(child).mapErr(storageMemory)?;
+            }
+        } else if (kind == FileKind.File && !directories) {
+            found.push(child).mapErr(storageMemory)?;
+        }
+    }
+    return Ok();
+}
+
+fn localMakeDirectory(root: StringView, key: StringView) -> Result<void, StorageError> {
+    localConfined(root, key)?;
+    let path = localJoin(root, key)?;
+    return makeDirectories(path.view()).mapErr((e) => storageIo("make the directory", key, e));
+}
+
+fn localDirectoryExists(root: StringView, key: StringView) -> Result<bool, StorageError> {
+    localConfined(root, key)?;
+    let path = localJoin(root, key)?;
+    return match (File.linkStatus(path.view())) {
+        Ok(status) => Ok(status.kind == FileKind.Directory),
+        Err(IoError.NotFound) => Ok(false),
+        Err(e) => Err(storageIo("read", key, e)),
+    };
+}
+
+fn localDeleteDirectory(root: StringView, key: StringView) -> Result<void, StorageError> {
+    localConfined(root, key)?;
+    let path = localJoin(root, key)?;
+    match (File.linkStatus(path.view())) {
+        Ok(status) => {
+            if (status.kind != FileKind.Directory) {
+                return Err(StorageError.owned(String.format($"`{key}` isn't a directory")));
+            }
+        }
+        Err(IoError.NotFound) => { return Ok(); }
+        Err(e) => { return Err(storageIo("delete", key, e)); }
+    }
+    return localRemoveTree(path.view()).mapErr((e) => storageIo("delete", key, e));
+}
+
+/// Removes the directory `path` and everything in it, without following links.
+fn localRemoveTree(path: StringView) -> Result<void, IoError> {
+    let entries = Directory.entries(path)?;
+    for (i in 0..entries.length) {
+        let name = StringView.fromUtf8(entries[i].name.view().bytes()) ?? { return Err(IoError.InvalidInput); };
+        var child = String.from(path).mapErr((e) => IoError.OutOfMemory)?;
+        child.append("/").mapErr((e) => IoError.OutOfMemory)?;
+        child.append(name).mapErr((e) => IoError.OutOfMemory)?;
+        if (entries[i].kind == FileKind.Directory) {
+            localRemoveTree(child.view())?;
+        } else {
+            File.remove(child.view())?;
+        }
+    }
+    return Directory.remove(path);
+}
+
+/// Removes a fake disk's directory, ignoring what fails.
+fn removeStorageTree(path: StringView) {
+    let _ = localRemoveTree(path);
+}

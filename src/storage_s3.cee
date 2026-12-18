@@ -1,0 +1,386 @@
+// The `s3` disk: objects in an S3 bucket, or in a service with S3's API (MinIO, Cloudflare R2, Laravel Cloud's
+// buckets). Laravel for Rust's `storage::s3` and `storage::bucket`. Each operation makes its own client: the AWS
+// clients belong to the thread that made them, and a disk is shared by every request.
+
+import aws.AwsError;
+import aws.S3Client;
+import aws.S3CompletedPart;
+import aws.S3GetOptions;
+import aws.S3ListOptions;
+import aws.S3PresignOptions;
+import aws.S3PutOptions;
+import httpclient.Method;
+
+/// The size of each part of a multipart upload, which also decides when a write uses one.
+const S3_STORAGE_PART: usize = 8388608;
+/// The most parts a multipart upload may have.
+const S3_STORAGE_MAX_PARTS: usize = 10000;
+/// The longest a presigned URL lasts: seven days.
+const S3_STORAGE_MAX_PRESIGN: i64 = 604800;
+
+/// A bucket's objects under a prefix.
+struct S3Store {
+    config: S3DiskConfig;
+
+    fn duplicate(borrow this) -> Result<S3Store, AllocError> => Ok(S3Store { config: this.config.copy()? });
+
+    /// The store of `given`, its prefix made a directory: `uploads` becomes `uploads/`.
+    fn of(given: borrow S3DiskConfig) -> Result<S3Store, StorageError> {
+        if (given.bucket.length == 0 || given.region.length == 0) {
+            return Err(StorageError.create("S3 disks need a bucket and a region"));
+        }
+        s3StorageHttpUrl(labelOf(borrow given.endpoint))?;
+        s3StorageHttpUrl(labelOf(borrow given.url))?;
+        var config = given.copy().mapErr(storageMemory)?;
+        let trimmed = storageTrimmed(config.prefix.view());
+        var prefix = storagePath(trimmed, true)?;
+        if (prefix.length > 0) {
+            prefix.append("/").mapErr(storageMemory)?;
+        }
+        config.prefix = prefix;
+        return Ok(S3Store { config: config });
+    }
+
+    /// The object key of the disk's path `path`.
+    fn key(borrow this, path: StringView) -> Result<String, StorageError> {
+        let prefix = this.config.prefix.view();
+        return String.format($"{prefix}{path}").mapErr(storageMemory);
+    }
+
+    /// A client for this bucket. Without credentials, nothing is sent.
+    async fn client(borrow this) -> Result<S3Client, StorageError> {
+        let credentials = match (borrow this.config.credentials) {
+            Some(c) => c,
+            null => {
+                let bucket = this.config.bucket.view();
+                let what = String.format($"the S3 disk for the bucket `{bucket}`").mapErr(storageMemory)?;
+                return Err(StorageError.owned(noAwsCredentials(what.view())));
+            },
+        };
+        var config = awsConfigFor(
+            "s3",
+            Some(this.config.region.view()),
+            labelOf(borrow this.config.endpoint),
+            credentials,
+        )
+            .mapErr(s3Failure)?;
+        config.s3PathStyle = this.config.usePathStyle;
+        return (await S3Client.connect(config)).mapErr(s3Failure);
+    }
+
+    /// The URL the bucket's files are under, without a trailing `/`: `AWS_URL`, else the bucket's own, then the
+    /// prefix.
+    fn publicUrl(borrow this) -> Result<String, StorageError> {
+        let bucketUrl = this.bucketUrl()?;
+        var url = String.from(storageTrimmedEnd(bucketUrl.view())).mapErr(storageMemory)?;
+        let prefix = this.config.prefix.view();
+        if (prefix.length > 0) {
+            let encoded = storageEncoded(prefix[0..prefix.length - 1])?;
+            url.append("/").mapErr(storageMemory)?;
+            url.append(encoded.view()).mapErr(storageMemory)?;
+        }
+        return Ok(url);
+    }
+
+    fn bucketUrl(borrow this) -> Result<String, StorageError> {
+        match (borrow this.config.url) {
+            Some(u) => { return String.from(u.view()).mapErr(storageMemory); }
+            null => {}
+        }
+        let bucket = this.config.bucket.view();
+        let region = this.config.region.view();
+        let endpoint = match (borrow this.config.endpoint) {
+            Some(e) => e.view(),
+            null => {
+                return if (this.config.usePathStyle) String.format(
+                    $"https://s3.{region}.amazonaws.com/{bucket}",
+                ).mapErr(storageMemory)
+                    else String.format($"https://{bucket}.s3.{region}.amazonaws.com").mapErr(storageMemory);
+            },
+        };
+        let trimmed = storageTrimmedEnd(endpoint);
+        if (this.config.usePathStyle) {
+            return String.format($"{trimmed}/{bucket}").mapErr(storageMemory);
+        }
+        // The bucket goes before the endpoint's host: `https://minio.test` becomes `https://media.minio.test`.
+        let scheme = trimmed.indexOf("://") ?? {
+            return Err(StorageError.owned(String.format($"the S3 endpoint `{endpoint}` isn't a URL")));
+        };
+        let head = trimmed[0..scheme + 3];
+        let rest = trimmed[scheme + 3..];
+        return String.format($"{head}{bucket}.{rest}").mapErr(storageMemory);
+    }
+
+    async fn put(borrow this, path: StringView, contents: Slice<u8>) -> Result<void, StorageError> {
+        let s3 = await this.client()?;
+        let key = this.key(path)?;
+        var options = S3PutOptions.none();
+        match (storageMimeType(path)) {
+            Some(m) => { options.contentType(m).mapErr(storageMemory)?; }
+            null => {}
+        }
+        let bucket = this.config.bucket.view();
+        if (contents.length < S3_STORAGE_PART) {
+            let _ = (await s3.putObject(bucket, key.view(), contents, options)).mapErr(s3Failure)?;
+            return Ok();
+        }
+        if (contents.length > S3_STORAGE_PART * S3_STORAGE_MAX_PARTS) {
+            return Err(StorageError.unsupported("writes to a bucket are limited to 10,000 eight-MiB parts"));
+        }
+        let id = (await s3.createMultipartUpload(bucket, key.view(), options)).mapErr(s3Failure)?;
+        match (await s3StorageParts(s3, bucket, key.view(), id.view(), contents)) {
+            Ok() => { return Ok(); }
+            Err(e) => {
+                // An upload that didn't complete is aborted, so that the bucket doesn't keep its parts.
+                let _ = await s3.abortMultipartUpload(bucket, key.view(), id.view());
+                return Err(e);
+            }
+        }
+    }
+
+    async fn get(borrow this, path: StringView, limit: u64) -> Result<Vector<u8>, StorageError> {
+        let s3 = await this.client()?;
+        let key = this.key(path)?;
+        let bucket = this.config.bucket.view();
+        let head = (await s3.headObject(bucket, key.view())).mapErr((e) => s3Missing(path, e))?;
+        if (head.contentLength > limit) {
+            return Err(StorageError.tooLarge(limit));
+        }
+        let object = (await s3.getObject(bucket, key.view(), S3GetOptions.none())).mapErr((e) => s3Missing(path, e))?;
+        if (object.body.length as u64 > limit) {
+            return Err(StorageError.tooLarge(limit));
+        }
+        return Ok(object.body);
+    }
+
+    /// `length` bytes of `path` from `start`, which the caller knows the object holds.
+    async fn getRange(borrow this, path: StringView, start: u64, length: u64) -> Result<Vector<u8>, StorageError> {
+        let s3 = await this.client()?;
+        let key = this.key(path)?;
+        var options = S3GetOptions.none();
+        options.range(start, Some(start + length - 1)).mapErr(storageMemory)?;
+        let object = (await s3.getObject(
+            this.config.bucket.view(),
+            key.view(),
+            options,
+        )).mapErr((e) => s3Missing(path, e))?;
+        return Ok(object.body);
+    }
+
+    async fn metadata(borrow this, path: StringView) -> Result<StorageMetadata, StorageError> {
+        let s3 = await this.client()?;
+        let key = this.key(path)?;
+        let head = (await s3.headObject(this.config.bucket.view(), key.view())).mapErr((e) => s3Missing(path, e))?;
+        let modified = match (head.lastModified) {
+            Some(s) => Some(UnixTime { seconds: s, nanoseconds: 0 }),
+            null => null,
+        };
+        let mime = if (head.contentType.length > 0) Some(head.contentType) else null;
+        return Ok(StorageMetadata { size: head.contentLength, lastModified: modified, mimeType: mime });
+    }
+
+    async fn delete(borrow this, path: StringView) -> Result<void, StorageError> {
+        let s3 = await this.client()?;
+        let key = this.key(path)?;
+        return (await s3.deleteObject(this.config.bucket.view(), key.view())).mapErr(s3Failure);
+    }
+
+    async fn copy(borrow this, from: StringView, to: StringView) -> Result<void, StorageError> {
+        let s3 = await this.client()?;
+        let source = this.key(from)?;
+        let target = this.key(to)?;
+        let bucket = this.config.bucket.view();
+        let _ = (await s3.copyObject(bucket, source.view(), bucket, target.view())).mapErr((e) => s3Missing(from, e))?;
+        return Ok();
+    }
+
+    /// The files, or the directories, in `path`, and with `deep` under it, as the disk's paths.
+    async fn list(
+        borrow this,
+        path: StringView,
+        directories: bool,
+        deep: bool,
+    ) -> Result<Vector<String>, StorageError> {
+        let s3 = await this.client()?;
+        var found = Vector<String>.create();
+        let prefix = if (path.length > 0) String.format($"{path}/").mapErr(storageMemory)? else String.create();
+        var pending = Vector<String>.create();
+        pending.push(prefix).mapErr(storageMemory)?;
+        while (pending.length > 0) {
+            let next = pending.pop() ?? { break; };
+            let key = this.key(next.view())?;
+            var options = S3ListOptions.under(key.view(), if (!deep || directories) "/" else "").mapErr(storageMemory)?;
+            loop {
+                let page = (await s3.listObjectsV2(this.config.bucket.view(), options)).mapErr(s3Failure)?;
+                if (directories) {
+                    for (p in page.commonPrefixes.view()) {
+                        let relative = s3StorageRelative(this.config.prefix.view(), p.view()) ?? { continue; };
+                        let directory = storageTrimmedEnd(relative);
+                        found.push(String.from(directory).mapErr(storageMemory)?).mapErr(storageMemory)?;
+                        if (deep) {
+                            pending.push(String.from(relative).mapErr(storageMemory)?).mapErr(storageMemory)?;
+                        }
+                    }
+                } else {
+                    for (o in page.objects.view()) {
+                        let relative = s3StorageRelative(this.config.prefix.view(), o.key.view()) ?? { continue; };
+                        if (!relative.endsWith("/")) {
+                            found.push(String.from(relative).mapErr(storageMemory)?).mapErr(storageMemory)?;
+                        }
+                    }
+                }
+                match (page.nextContinuationToken) {
+                    Some(t) => {
+                        if (!page.isTruncated) {
+                            break;
+                        }
+                        options.continuationToken = Some(t);
+                    }
+                    null => { break; }
+                }
+            }
+        }
+        found.sortStableBy((a, b) => compareText(a.view(), b.view()));
+        return Ok(found);
+    }
+
+    /// An empty object named after the directory with a trailing `/`: a bucket has no directories, only shared key
+    /// prefixes.
+    async fn makeDirectory(borrow this, path: StringView) -> Result<void, StorageError> {
+        let s3 = await this.client()?;
+        let key = this.key(path)?;
+        let marker = String.format($"{key}/").mapErr(storageMemory)?;
+        let _ = (await s3.putObject(
+            this.config.bucket.view(),
+            marker.view(),
+            "".bytes(),
+            S3PutOptions.none(),
+        )).mapErr(s3Failure)?;
+        return Ok();
+    }
+
+    async fn directoryExists(borrow this, path: StringView) -> Result<bool, StorageError> {
+        let s3 = await this.client()?;
+        let key = this.key(path)?;
+        let prefix = String.format($"{key}/").mapErr(storageMemory)?;
+        var options = S3ListOptions.under(prefix.view(), "").mapErr(storageMemory)?;
+        options.maxKeys = Some(1);
+        let page = (await s3.listObjectsV2(this.config.bucket.view(), options)).mapErr(s3Failure)?;
+        return Ok(page.objects.length > 0);
+    }
+
+    /// Deletes every object under `path/`, a page at a time.
+    async fn deleteDirectory(borrow this, path: StringView) -> Result<void, StorageError> {
+        let s3 = await this.client()?;
+        let key = this.key(path)?;
+        let prefix = String.format($"{key}/").mapErr(storageMemory)?;
+        let bucket = this.config.bucket.view();
+        loop {
+            let options = S3ListOptions.under(prefix.view(), "").mapErr(storageMemory)?;
+            let page = (await s3.listObjectsV2(bucket, options)).mapErr(s3Failure)?;
+            if (page.objects.length == 0) {
+                return Ok();
+            }
+            var keys = Vector<StringView>.create();
+            for (o in page.objects.view()) {
+                keys.push(o.key.view()).mapErr(storageMemory)?;
+            }
+            let result = (await s3.deleteObjects(bucket, keys.view(), true)).mapErr(s3Failure)?;
+            if (result.errors.length > 0) {
+                let failed = result.errors[0].key.view();
+                let why = result.errors[0].message.view();
+                return Err(
+                    StorageError.owned(String.format($"the storage backend failed: couldn't delete `{failed}`: {why}")),
+                );
+            }
+            if (!page.isTruncated) {
+                return Ok();
+            }
+        }
+    }
+
+    /// A presigned URL that downloads `path` for `seconds` from `now`.
+    fn temporaryUrl(borrow this, path: StringView, seconds: i64, now: i64) -> Result<String, StorageError> {
+        if (seconds > S3_STORAGE_MAX_PRESIGN) {
+            return Err(StorageError.unsupported("S3 presigned URLs last at most seven days"));
+        }
+        let credentials = match (borrow this.config.credentials) {
+            Some(c) => c,
+            null => {
+                let bucket = this.config.bucket.view();
+                let what = String.format($"the S3 disk for the bucket `{bucket}`").mapErr(storageMemory)?;
+                return Err(StorageError.owned(noAwsCredentials(what.view())));
+            },
+        };
+        var config = awsConfigFor(
+            "s3",
+            Some(this.config.region.view()),
+            labelOf(borrow this.config.endpoint),
+            credentials,
+        )
+            .mapErr(s3Failure)?;
+        config.s3PathStyle = this.config.usePathStyle;
+        // Signing reads no certificates, so a client without TLS settings signs as well as a connected one.
+        let s3 = S3Client.withTls(config, null).mapErr(s3Failure)?;
+        let key = this.key(path)?;
+        let signed = s3.presignAt(
+            Method.Get,
+            this.config.bucket.view(),
+            key.view(),
+            truncate<u32>(seconds),
+            S3PresignOptions.none(),
+            now,
+        ).mapErr(s3Failure)?;
+        return Ok(signed.url);
+    }
+}
+
+/// Uploads `contents` as the parts of the multipart upload `id`, then completes it.
+async fn s3StorageParts(
+    s3: borrow S3Client,
+    bucket: StringView,
+    key: StringView,
+    id: StringView,
+    contents: Slice<u8>,
+) -> Result<void, StorageError> {
+    var parts = Vector<S3CompletedPart>.create();
+    var start: usize = 0;
+    while (start < contents.length) {
+        let end = if (contents.length - start > S3_STORAGE_PART) start + S3_STORAGE_PART else contents.length;
+        let number = truncate<u32>(parts.length + 1);
+        let etag = (await s3.uploadPart(bucket, key, id, number, contents[start..end])).mapErr(s3Failure)?;
+        parts.push(S3CompletedPart.of(number, etag.view()).mapErr(storageMemory)?).mapErr(storageMemory)?;
+        start = end;
+    }
+    let _ = (await s3.completeMultipartUpload(bucket, key, id, parts.view())).mapErr(s3Failure)?;
+    return Ok();
+}
+
+/// `the storage backend failed: {the service's error}`.
+fn s3Failure(error: AwsError) -> StorageError {
+    let text = awsText(error);
+    let t = text.view();
+    return StorageError.owned(String.format($"the storage backend failed: {t}"));
+}
+
+/// `NotFound` for a missing object, else the service's error.
+fn s3Missing(path: StringView, error: AwsError) -> StorageError =>
+    if (error.status() == 404) StorageError.notFound(path) else s3Failure(error);
+
+/// `key` as the disk's path: without `prefix`, and null for the prefix itself or a key outside it.
+fn s3StorageRelative<region r>(prefix: StringView, key: StringView<r>) -> StringView<r>? {
+    if (!key.startsWith(prefix) || key.length == prefix.length) {
+        return null;
+    }
+    return Some(key[prefix.length..]);
+}
+
+/// Refuses `url` unless it is an `http://` or `https://` URL with a host.
+fn s3StorageHttpUrl(url: StringView?) -> Result<void, StorageError> {
+    let u = url ?? { return Ok(); };
+    let rest = if (u.startsWith("https://")) u[8..] else if (u.startsWith("http://")) u[7..] else "";
+    if (rest.length == 0 || rest.startsWith("/")) {
+        return Err(StorageError.owned(String.format($"the S3 URL `{u}` isn't an HTTP or HTTPS URL")));
+    }
+    return Ok();
+}

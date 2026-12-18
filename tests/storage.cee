@@ -1,0 +1,523 @@
+// File storage on local disks, in a temporary directory: the disk API, its fakes, its URLs and the mounts that serve
+// files, against what Laravel for Rust's `storage` does.
+const STORAGE_KEY: StringView = "base64:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+const STORAGE_NOW: i64 = 1800000000;
+
+/// A temporary directory, removed with everything in it when dropped.
+struct StorageTemp {
+    root: String;
+
+    drop {
+        removeStorageTree(this.root.view());
+    }
+}
+
+fn storageTemp() -> Result<StorageTemp, TestFailure> {
+    let root = Directory.temporary().mapErr((e) => TestFailure.create("no temporary directory"))?;
+    return Ok(StorageTemp { root: root });
+}
+
+fn storageFailed(e: StorageError) -> TestFailure => TestFailure.create(e.message());
+
+fn storageJoin(root: StringView, name: StringView) -> String => String.format($"{root}/{name}")!;
+
+/// The `local` disk in `root/private` and the `public` disk in `root/public`, mounted as the defaults are, and an `s3`
+/// disk with no credentials.
+fn storageDisks(config: borrow mut Config, root: StringView) {
+    let privateRoot = storageJoin(root, "private");
+    let publicRoot = storageJoin(root, "public");
+    config.filesystems.addDisk(
+        "local",
+        DiskKind.Local(LocalDiskConfig.create(privateRoot.view())!.mountedAt("/storage/private/local")!),
+    )!;
+    config.filesystems.addDisk(
+        "public",
+        DiskKind.Local(LocalDiskConfig.create(publicRoot.view())!.mountedAt("/storage")!.madePublic()),
+    )!;
+    config.filesystems.addDisk("s3", DiskKind.S3(S3DiskConfig.create("avatars", "us-east-1")!))!;
+}
+
+/// An application whose disks are under `root`, with `APP_KEY` set when `keyed`, its time frozen at `STORAGE_NOW`.
+fn storageApp(root: StringView, keyed: bool) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    if (keyed) {
+        Check.isTrue(env.set("APP_KEY", STORAGE_KEY).isOk(), "the key")?;
+    }
+    var app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => { storageDisks(mut config, root); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidStorage().isNull(), app.invalidStorage() ?? "")?;
+    app.travelTo(UnixTime { seconds: STORAGE_NOW, nanoseconds: 0 });
+    return Ok(app);
+}
+
+/// `path` on this machine, made a directory.
+fn storageMakeDirectory(path: StringView) -> Result<void, TestFailure> =>
+    makeDirectories(path).mapErr((e) => TestFailure.create("couldn't make a directory"));
+
+fn storageModeOf(path: StringView) -> Result<u32, TestFailure> =>
+    Ok((File.status(path).mapErr((e) => TestFailure.create("no status"))?).permissions & 0o777);
+
+fn storageTextOf(response: borrow TestResponse) -> StringView => StringView.fromUtf8(response.body()) ?? "";
+
+@test
+fn localDisksWriteReadAndDescribeFiles() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let disk = app.disk("local").mapErr(storageFailed)?;
+    Check.equalText("local", disk.name())?;
+    Async.run(disk.put("notes/today.txt", "hello world".bytes())).mapErr(storageFailed)?;
+    Check.equalText("hello world", Async.run(disk.getText("notes/today.txt")).mapErr(storageFailed)?.view())?;
+    Check.isTrue(Async.run(disk.exists("notes/today.txt")).mapErr(storageFailed)?, "the file exists")?;
+    Check.isTrue(Async.run(disk.missing("notes/other.txt")).mapErr(storageFailed)?, "another is missing")?;
+    Check.isFalse(Async.run(disk.exists("notes")).mapErr(storageFailed)?, "a directory isn't a file")?;
+    Check.equalU64(11, Async.run(disk.size("notes/today.txt")).mapErr(storageFailed)?)?;
+    let mime = Async.run(disk.mimeType("notes/today.txt")).mapErr(storageFailed)?;
+    Check.equalText("text/plain", labelOf(borrow mime) ?? "")?;
+    let modified = Async.run(disk.lastModified("notes/today.txt")).mapErr(storageFailed)?;
+    Check.isTrue(modified.isSome(), "a local file has a modification time")?;
+    let full = disk.path("notes/today.txt").mapErr(storageFailed)? ?? String.create();
+    let expected = storageJoin(temp.root.view(), "private/notes/today.txt");
+    Check.equalText(expected.view(), full.view())?;
+    // A write replaces the file, and leaves no temporary file behind.
+    Async.run(disk.put("notes/today.txt", "again".bytes())).mapErr(storageFailed)?;
+    Check.equalText("again", Async.run(disk.getText("notes/today.txt")).mapErr(storageFailed)?.view())?;
+    let names = Directory.list(storageJoin(temp.root.view(), "private/notes").view()).mapErr((e) => TestFailure.create("no list"))?;
+    Check.equalU64(1, names.length as u64)?;
+    match (Async.run(disk.get("notes/missing.txt"))) {
+        Ok(_) => { return Check.fail("a missing file was read"); }
+        Err(e) => {
+            Check.isTrue(e.isNotFound(), e.message())?;
+            Check.equalText("the file `notes/missing.txt` doesn't exist", e.message())?;
+            Check.equalText("notes/missing.txt", e.path() ?? "")?;
+        }
+    }
+    match (Async.run(disk.getWithLimit("notes/today.txt", 3))) {
+        Ok(_) => { return Check.fail("a file larger than the limit was read"); }
+        Err(e) => {
+            Check.isTrue(e.isTooLarge(), e.message())?;
+            Check.equalU64(3, e.limit() ?? 0)?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn localDisksCopyMoveAndDeleteFiles() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let disk = app.disk("local").mapErr(storageFailed)?;
+    Async.run(disk.put("a.txt", "first".bytes())).mapErr(storageFailed)?;
+    Async.run(disk.copy("a.txt", "copies/b.txt")).mapErr(storageFailed)?;
+    Check.equalText("first", Async.run(disk.getText("copies/b.txt")).mapErr(storageFailed)?.view())?;
+    let before = File.status(storageJoin(temp.root.view(), "private/a.txt").view()).mapErr((e) => TestFailure.create("no status"))?;
+    Async.run(disk.moveTo("a.txt", "moved/c.txt")).mapErr(storageFailed)?;
+    // A move on a local disk is a rename: the same file under another name.
+    let after = File.status(storageJoin(temp.root.view(), "private/moved/c.txt").view()).mapErr((e) => TestFailure.create("no status"))?;
+    Check.equalU64(before.inode, after.inode)?;
+    Check.isFalse(Async.run(disk.exists("a.txt")).mapErr(storageFailed)?, "the moved file left")?;
+    Async.run(disk.delete("moved/c.txt")).mapErr(storageFailed)?;
+    Check.isFalse(Async.run(disk.exists("moved/c.txt")).mapErr(storageFailed)?, "the file was deleted")?;
+    // Deleting what isn't there succeeds.
+    Async.run(disk.delete("moved/c.txt")).mapErr(storageFailed)?;
+    match (Async.run(disk.copy("nothing.txt", "else.txt"))) {
+        Ok() => { return Check.fail("a missing file was copied"); }
+        Err(e) => { return Check.isTrue(e.isNotFound(), e.message()); }
+    }
+}
+
+@test
+fn filesMovedAndCopiedBetweenDisksArrive() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let local = app.disk("local").mapErr(storageFailed)?;
+    let public = app.disk("public").mapErr(storageFailed)?;
+    Async.run(local.put("avatar.png", "png".bytes())).mapErr(storageFailed)?;
+    Async.run(local.copyToDiskAs(public, "avatar.png", "people/avatar.png")).mapErr(storageFailed)?;
+    Check.equalText("png", Async.run(public.getText("people/avatar.png")).mapErr(storageFailed)?.view())?;
+    Async.run(local.moveToDisk(public, "avatar.png")).mapErr(storageFailed)?;
+    Check.isTrue(Async.run(public.exists("avatar.png")).mapErr(storageFailed)?, "the file arrived")?;
+    return Check.isFalse(Async.run(local.exists("avatar.png")).mapErr(storageFailed)?, "the file left");
+}
+
+@test
+fn publicFilesAreReadableByEveryoneAndPrivateOnesByTheApplication() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let public = app.disk("public").mapErr(storageFailed)?;
+    let local = app.disk("local").mapErr(storageFailed)?;
+    Async.run(public.put("shared.txt", "x".bytes())).mapErr(storageFailed)?;
+    Async.run(local.put("secret.txt", "x".bytes())).mapErr(storageFailed)?;
+    Check.equalU64(0o644, storageModeOf(storageJoin(temp.root.view(), "public/shared.txt").view())? as u64)?;
+    return Check.equalU64(0o600, storageModeOf(storageJoin(temp.root.view(), "private/secret.txt").view())? as u64);
+}
+
+@test
+fn listingsAreSortedAndSkipLinksAndUnfinishedWrites() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let disk = app.disk("local").mapErr(storageFailed)?;
+    Async.run(disk.put("b.txt", "b".bytes())).mapErr(storageFailed)?;
+    Async.run(disk.put("a.txt", "a".bytes())).mapErr(storageFailed)?;
+    Async.run(disk.put("photos/2026/one.jpg", "1".bytes())).mapErr(storageFailed)?;
+    Async.run(disk.put("photos/two.jpg", "2".bytes())).mapErr(storageFailed)?;
+    Async.run(disk.makeDirectory("empty")).mapErr(storageFailed)?;
+    let root = storageJoin(temp.root.view(), "private");
+    let unfinished = storageJoin(root.view(), ".laravel-storage-half");
+    var file = File.create(unfinished.view()).mapErr((e) => TestFailure.create("no file"))?;
+    file.write("half".bytes()).mapErr((e) => TestFailure.create("no write"))?;
+    let link = storageJoin(root.view(), "link.txt");
+    File.createSymbolicLink(storageJoin(root.view(), "a.txt").view(), link.view()).mapErr((e) => TestFailure.create("no link"))?;
+    let files = Async.run(disk.files("")).mapErr(storageFailed)?;
+    Check.equalU64(2, files.length as u64)?;
+    Check.equalText("a.txt", files[0].view())?;
+    Check.equalText("b.txt", files[1].view())?;
+    let all = Async.run(disk.allFiles("photos")).mapErr(storageFailed)?;
+    Check.equalU64(2, all.length as u64)?;
+    Check.equalText("photos/2026/one.jpg", all[0].view())?;
+    Check.equalText("photos/two.jpg", all[1].view())?;
+    let directories = Async.run(disk.directories("")).mapErr(storageFailed)?;
+    Check.equalU64(2, directories.length as u64)?;
+    Check.equalText("empty", directories[0].view())?;
+    Check.equalText("photos", directories[1].view())?;
+    let deep = Async.run(disk.allDirectories("")).mapErr(storageFailed)?;
+    Check.equalU64(3, deep.length as u64)?;
+    Check.equalText("photos/2026", deep[2].view())?;
+    Check.equalU64(0, Async.run(disk.files("nowhere")).mapErr(storageFailed)?.length as u64)?;
+    return Ok();
+}
+
+@test
+fn directoriesAreMadeFoundAndDeletedWithTheirFiles() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let disk = app.disk("local").mapErr(storageFailed)?;
+    Async.run(disk.makeDirectory("reports/2026")).mapErr(storageFailed)?;
+    Check.isTrue(Async.run(disk.directoryExists("reports/2026")).mapErr(storageFailed)?, "the directory was made")?;
+    Async.run(disk.put("reports/2026/q1.csv", "1".bytes())).mapErr(storageFailed)?;
+    Check.isFalse(Async.run(disk.directoryExists("reports/2026/q1.csv")).mapErr(storageFailed)?, "a file isn't a directory")?;
+    Async.run(disk.deleteDirectory("reports")).mapErr(storageFailed)?;
+    Check.isFalse(Async.run(disk.directoryExists("reports")).mapErr(storageFailed)?, "the directory was deleted")?;
+    // Deleting what isn't there succeeds.
+    return Async.run(disk.deleteDirectory("reports")).mapErr(storageFailed);
+}
+
+@test
+fn invalidPathsAreRefused() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let disk = app.disk("local").mapErr(storageFailed)?;
+    let refused = ["../escape.txt", "/etc/passwd", "a\\b.txt", "a/../b.txt", "", ".laravel-storage-x", "a\nb"];
+    for (path in refused[..]) {
+        match (Async.run(disk.put(path, "x".bytes()))) {
+            Ok() => { return Check.fail("an invalid path was written"); }
+            Err(e) => { Check.isTrue(e.isInvalidPath(), e.message())?; }
+        }
+    }
+    // `.` segments and doubled slashes name the same file.
+    Async.run(disk.put("./a//b.txt", "x".bytes())).mapErr(storageFailed)?;
+    return Check.isTrue(Async.run(disk.exists("a/b.txt")).mapErr(storageFailed)?, "the normalized path");
+}
+
+@test
+fn symbolicLinksDontLeadOutOfTheDisk() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let disk = app.disk("local").mapErr(storageFailed)?;
+    Async.run(disk.put("inside.txt", "x".bytes())).mapErr(storageFailed)?;
+    let outside = storageJoin(temp.root.view(), "outside");
+    storageMakeDirectory(outside.view())?;
+    let link = storageJoin(temp.root.view(), "private/elsewhere");
+    File.createSymbolicLink(outside.view(), link.view()).mapErr((e) => TestFailure.create("no link"))?;
+    match (Async.run(disk.put("elsewhere/x.txt", "x".bytes()))) {
+        Ok() => { return Check.fail("a write followed a link out of the disk"); }
+        Err(e) => { Check.isTrue(e.isInvalidPath(), e.message())?; }
+    }
+    match (Async.run(disk.get("elsewhere/x.txt"))) {
+        Ok(_) => { return Check.fail("a read followed a link out of the disk"); }
+        Err(e) => { Check.isTrue(e.isInvalidPath(), e.message())?; }
+    }
+    let names = Directory.list(outside.view()).mapErr((e) => TestFailure.create("no list"))?;
+    return Check.equalU64(0, names.length as u64);
+}
+
+@test
+fn publicDisksHaveUrlsUnderTheirMount() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let public = app.disk("public").mapErr(storageFailed)?;
+    Check.equalText("http://localhost/storage/people/a%20photo.png", Async.run(public.url("people/a photo.png")).mapErr(storageFailed)?.view())?;
+    let local = app.disk("local").mapErr(storageFailed)?;
+    match (Async.run(local.url("a.txt"))) {
+        Ok(_) => { return Check.fail("a private disk gave a public URL"); }
+        Err(e) => { return Check.equalText("unsupported storage operation: this disk has no public URL", e.message()); }
+    }
+}
+
+@test
+fn mountedPublicFilesAreServedWithRanges() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let public = app.disk("public").mapErr(storageFailed)?;
+    Async.run(public.put("docs/read me.txt", "0123456789".bytes())).mapErr(storageFailed)?;
+    let whole = Async.run(app.get("/storage/docs/read%20me.txt"))?;
+    whole.assertOk()?;
+    Check.equalText("0123456789", storageTextOf(whole))?;
+    whole.assertHeader("content-type", "text/plain")?;
+    whole.assertHeader("x-content-type-options", "nosniff")?;
+    whole.assertHeader("content-security-policy", "sandbox; default-src 'none'")?;
+    whole.assertHeader("accept-ranges", "bytes")?;
+    whole.assertHeader("content-disposition", "inline; filename=\"read me.txt\"")?;
+    Check.isTrue(whole.header("cache-control").isNull(), "a public file may be cached")?;
+    let part = Async.run(app.getWith("/storage/docs/read%20me.txt", "range: bytes=2-4"))?;
+    part.assertStatus(206)?;
+    part.assertHeader("content-range", "bytes 2-4/10")?;
+    Check.equalText("234", storageTextOf(part))?;
+    let suffix = Async.run(app.getWith("/storage//docs/./read%20me.txt", "range: bytes=-3"))?;
+    suffix.assertStatus(206)?;
+    Check.equalText("789", storageTextOf(suffix))?;
+    let beyond = Async.run(app.getWith("/storage/docs/read%20me.txt", "range: bytes=10-"))?;
+    beyond.assertStatus(416)?;
+    beyond.assertHeader("content-range", "bytes */10")?;
+    Async.run(app.get("/storage/docs/missing.txt"))?.assertNotFound()?;
+    Async.run(app.get("/storage"))?.assertNotFound()?;
+    return Ok();
+}
+
+@test
+fn privateFilesAreServedOnlyWithAValidSignature() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    var app = storageApp(temp.root.view(), true)?;
+    let disk = app.disk("local").mapErr(storageFailed)?;
+    Async.run(disk.put("reports/q1 2026.pdf", "%PDF".bytes())).mapErr(storageFailed)?;
+    Async.run(app.get("/storage/private/local/reports/q1%202026.pdf"))?.assertNotFound()?;
+    let url = Async.run(disk.temporaryUrl("reports/q1 2026.pdf", Span.minutes(5))).mapErr(storageFailed)?;
+    let prefix = "http://localhost/storage/private/local/reports/q1%202026.pdf?expires=1800000300&operation=download&signature=";
+    Check.isTrue(url.view().startsWith(prefix), url.view())?;
+    let local = url.view()["http://localhost".length..];
+    let served = Async.run(app.get(local))?;
+    served.assertOk()?;
+    Check.equalText("%PDF", storageTextOf(served))?;
+    served.assertHeader("content-type", "application/pdf")?;
+    served.assertHeader("cache-control", "private, no-store")?;
+    served.assertHeader("content-disposition", "inline; filename=\"q1 2026.pdf\"")?;
+    // Another file, an extra parameter, a changed expiry or a second signature: none is signed.
+    let other = String.format($"{local}x")!;
+    Async.run(app.get(other.view()))?.assertNotFound()?;
+    let extra = String.format($"{local}&download=1")!;
+    Async.run(app.get(extra.view()))?.assertNotFound()?;
+    let at = local.indexOf("expires=1800000300") ?? { return Check.fail("no expiry"); };
+    let before = local[0..at];
+    let after = local[at + "expires=1800000300".length..];
+    let changed = String.format($"{before}expires=1900000000{after}")!;
+    Async.run(app.get(changed.view()))?.assertNotFound()?;
+    let twice = String.format($"{local}&signature=00")!;
+    Async.run(app.get(twice.view()))?.assertNotFound()?;
+    // An expired URL isn't served.
+    app.travelTo(UnixTime { seconds: STORAGE_NOW + 301, nanoseconds: 0 });
+    return Async.run(app.get(local))?.assertNotFound();
+}
+
+@test
+fn temporaryUrlsNeedAKeyAndAMount() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let local = app.disk("local").mapErr(storageFailed)?;
+    match (Async.run(local.temporaryUrl("a.txt", Span.minutes(5)))) {
+        Ok(_) => { return Check.fail("a URL was signed without a key"); }
+        Err(e) => {
+            return Check.equalText("URLs can't be signed without an `APP_KEY`: run `key:generate`", e.message());
+        }
+    }
+}
+
+@test
+fn signedUrlsSignedWithAPreviousKeyStillWork() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let old = storageApp(temp.root.view(), true)?;
+    let oldDisk = old.disk("local").mapErr(storageFailed)?;
+    let url = Async.run(oldDisk.temporaryUrl("a.txt", Span.minutes(5))).mapErr(storageFailed)?;
+    var env = Env.create();
+    let set = env.set("APP_KEY", "base64:CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=").isOk() &&
+        env.set("APP_PREVIOUS_KEYS", STORAGE_KEY).isOk();
+    Check.isTrue(set, "the keys")?;
+    let root = temp.root.view();
+    var app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => { storageDisks(mut config, root); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    app.travelTo(UnixTime { seconds: STORAGE_NOW, nanoseconds: 0 });
+    let disk = app.disk("local").mapErr(storageFailed)?;
+    Async.run(disk.put("a.txt", "rotated".bytes())).mapErr(storageFailed)?;
+    let served = Async.run(app.get(url.view()["http://localhost".length..]))?;
+    served.assertOk()?;
+    return Check.equalText("rotated", storageTextOf(served));
+}
+
+@test
+fn fakeDisksKeepFilesInATemporaryDirectory() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    var fakeRoot = String.create();
+    {
+        let fake = app.fakeStorage("public").mapErr(storageFailed)?;
+        let disk = app.disk("public").mapErr(storageFailed)?;
+        Async.run(disk.put("avatars/1.png", "png".bytes())).mapErr(storageFailed)?;
+        Async.run(fake.assertExists("avatars/1.png"))?;
+        Async.run(fake.assertMissing("avatars/2.png"))?;
+        Async.run(fake.assertContents("avatars/1.png", "png".bytes()))?;
+        fakeRoot = (fake.disk().path("")).mapErr(storageFailed)? ?? String.create();
+        Check.isFalse(fakeRoot.view().startsWith(temp.root.view()), "the fake is elsewhere")?;
+        // The fake keeps the disk's mount.
+        Check.equalText("http://localhost/storage/avatars/1.png", Async.run(disk.url("avatars/1.png")).mapErr(storageFailed)?.view())?;
+        Async.run(app.get("/storage/avatars/1.png"))?.assertOk()?;
+        match (Async.run(fake.assertExists("avatars/2.png"))) {
+            Ok() => { return Check.fail("a missing file was found"); }
+            Err(e) => { Check.equalText("Unable to find a file at path [avatars/2.png].", StringView.fromUtf8(e.message.view()) ?? "")?; }
+        }
+    }
+    // The real disk never saw the file, and the fake's directory is gone.
+    Check.isFalse(fileExists(storageJoin(temp.root.view(), "public/avatars/1.png").view()), "the real disk is untouched")?;
+    return Check.isTrue(File.linkStatus(fakeRoot.view()).isErr(), "the fake's directory was removed");
+}
+
+@test
+fn fakesOfUnmountedDisksHaveUrlsUnderTheApplication() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    let fake = app.fakeStorage("s3").mapErr(storageFailed)?;
+    let disk = fake.disk();
+    Check.equalText("http://localhost/s3/avatars/a%20photo.png", Async.run(disk.url("avatars/a photo.png")).mapErr(storageFailed)?.view())?;
+    let url = Async.run(disk.temporaryUrl("avatars/a photo.png", Span.minutes(1))).mapErr(storageFailed)?;
+    return Check.equalText("http://localhost/s3/avatars/a%20photo.png?expires=1800000060&operation=download", url.view());
+}
+
+@test
+fn fakesMustBeInstalledBeforeDisksAreUsed() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = storageApp(temp.root.view(), false)?;
+    match (app.fakeStorage("unknown")) {
+        Ok(_) => { return Check.fail("an unknown disk was faked"); }
+        Err(e) => { Check.equalText("disk `unknown` isn't defined", e.message())?; }
+    }
+    let _ = app.disk("local").mapErr(storageFailed)?;
+    match (app.fakeStorage("public")) {
+        Ok(_) => { return Check.fail("a fake was installed after a disk was used"); }
+        Err(e) => { return Check.equalText("install storage fakes before resolving disks", e.message()); }
+    }
+}
+
+@test
+fn theDefaultsAreTheLocalAndPublicDisks() -> Result<void, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("FILESYSTEM_DISK", "public").isOk(), "the disk")?;
+    let app = Application.configure().withEnv(env).create().mapErr((e) => TestFailure.create("not created"))?;
+    let filesystems = borrow app.config().filesystems;
+    Check.equalText("public", filesystems.default.view())?;
+    let local = filesystems.disk("local") ?? { return Check.fail("no local disk"); };
+    match (borrow local.kind) {
+        DiskKind.Local(l) => {
+            Check.equalText("storage/app/private", l.root.view())?;
+            Check.equalText("/storage/private/local", labelOf(borrow l.mount) ?? "")?;
+            Check.isFalse(l.isPublic, "the local disk is private")?;
+        }
+        DiskKind.S3(_) => { return Check.fail("the local disk is on S3"); }
+    }
+    match (app.disk("s3")) {
+        Ok(_) => { return Check.fail("an s3 disk without a bucket was made"); }
+        Err(e) => { Check.equalText("S3 disks need a bucket and a region", e.message())?; }
+    }
+    let disk = app.defaultDisk().mapErr(storageFailed)?;
+    return Check.equalText("public", disk.name());
+}
+
+@test
+fn s3DisksComeFromTheEnvironment() -> Result<void, TestFailure> {
+    var env = Env.create();
+    let set = env.set("AWS_BUCKET", "media").isOk() && env.set("AWS_DEFAULT_REGION", "eu-west-1").isOk() &&
+        env.set("AWS_PREFIX", "uploads").isOk() && env.set("AWS_URL", "https://cdn.example.com").isOk() &&
+        env.set("AWS_ACCESS_KEY_ID", FAKE_AWS_KEY).isOk() && env.set("AWS_SECRET_ACCESS_KEY", FAKE_AWS_SECRET).isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure().withEnv(env).create().mapErr((e) => TestFailure.create("not created"))?;
+    let s3 = app.config().filesystems.disk("s3") ?? { return Check.fail("no s3 disk"); };
+    match (borrow s3.kind) {
+        DiskKind.S3(s) => {
+            Check.equalText("media", s.bucket.view())?;
+            Check.equalText("eu-west-1", s.region.view())?;
+            Check.equalText("uploads", s.prefix.view())?;
+            Check.equalText("https://cdn.example.com", labelOf(borrow s.url) ?? "")?;
+            return Check.isTrue(s.credentials.isSome(), "the keys");
+        }
+        DiskKind.Local(_) => { return Check.fail("the s3 disk is local"); }
+    }
+}
+
+@test
+fn laravelCloudBucketsBecomeS3Disks() -> Result<void, TestFailure> {
+    var env = Env.create();
+    let buckets = """
+        [{"disk": "media", "bucket": "b1", "endpoint": "https://r2.example.com", "access_key_id": "AKIDFAKE",
+          "access_key_secret": "fake", "url": "https://media.example.com", "is_default": true},
+         {"disk": "backups", "bucket": "b2", "endpoint": "https://r2.example.com", "access_key_id": "AKIDFAKE",
+          "access_key_secret": "fake", "region": "eu", "is_default": false}]
+        """;
+    Check.isTrue(env.set("LARAVEL_CLOUD_DISK_CONFIG", buckets).isOk(), "the buckets")?;
+    let app = Application.configure().withEnv(env).create().mapErr((e) => TestFailure.create("not created"))?;
+    let filesystems = borrow app.config().filesystems;
+    Check.equalText("media", filesystems.default.view())?;
+    let backups = filesystems.disk("backups") ?? { return Check.fail("no backups disk"); };
+    match (borrow backups.kind) {
+        DiskKind.S3(s) => {
+            Check.equalText("b2", s.bucket.view())?;
+            Check.equalText("eu", s.region.view())?;
+            Check.isTrue(s.usePathStyle, "path style")?;
+        }
+        DiskKind.Local(_) => { return Check.fail("the backups disk is local"); }
+    }
+    let media = filesystems.disk("media") ?? { return Check.fail("no media disk"); };
+    match (borrow media.kind) {
+        DiskKind.S3(s) => { return Check.equalText("auto", s.region.view()); }
+        DiskKind.Local(_) => { return Check.fail("the media disk is local"); }
+    }
+}
+
+@test
+fn badLaravelCloudBucketListsAddNoDisks() -> Result<void, TestFailure> {
+    var env = Env.create();
+    let buckets = """
+        [{"disk": "media", "bucket": "b1", "endpoint": "https://r2.example.com", "access_key_id": "AKIDFAKE",
+          "access_key_secret": "fake", "is_default": true}, {"disk": "s3"}]
+        """;
+    Check.isTrue(env.set("LARAVEL_CLOUD_DISK_CONFIG", buckets).isOk(), "the buckets")?;
+    let app = Application.configure().withEnv(env).create().mapErr((e) => TestFailure.create("not created"))?;
+    Check.isTrue(app.invalidEnv().isSome(), "the list is reported")?;
+    let filesystems = borrow app.config().filesystems;
+    Check.equalText("local", filesystems.default.view())?;
+    return Check.isTrue(filesystems.disk("media").isNull(), "no bucket was added");
+}
+
+@test
+fn clashingOrInvalidMountsStopTheApplication() -> Result<void, TestFailure> {
+    let clash = Application.configure()
+        .withEnv(Env.create())
+        .withConfig((config) => {
+            config.filesystems.addDisk("other", DiskKind.Local(LocalDiskConfig.create("/tmp/x")!.mountedAt("/storage")!))!;
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("not created"))?;
+    Check.equalText("the disks `public` and `other` are both mounted at `/storage`", clash.invalidStorage() ?? "")?;
+    let invalid = Application.configure()
+        .withEnv(Env.create())
+        .withConfig((config) => {
+            config.filesystems.addDisk("other", DiskKind.Local(LocalDiskConfig.create("/tmp/x")!.mountedAt("files/")!))!;
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("not created"))?;
+    return Check.equalText(
+        "the disk `other` has the invalid mount `files/`: it must start with `/` and name a path",
+        invalid.invalidStorage() ?? "",
+    );
+}

@@ -1,0 +1,773 @@
+// File storage: Laravel for Rust's `laravel::storage`. A disk keeps files by path, in a directory on this machine
+// (`local`) or in an S3 bucket (`s3`), and gives their URLs: a public disk's under its mount or bucket URL, and a
+// temporary one the application signs, or S3 presigns. `Application.fakeStorage` replaces a disk with a temporary
+// directory for a test.
+import aws.uriEncoded;
+import json;
+
+/// The largest file `get` reads: 8 MiB. `getWithLimit` reads larger ones.
+const STORAGE_READ_LIMIT: u64 = 8388608;
+
+/// What the name of a write's temporary file starts with, which no stored path may have.
+const STORAGE_TEMPORARY: StringView = ".laravel-storage-";
+
+/// What a storage operation failed with.
+public enum StorageErrorKind {
+    /// The file doesn't exist.
+    NotFound,
+    /// The path can't name a stored file: Laravel for Rust's `InvalidPath`.
+    InvalidPath,
+    /// The file is larger than the read's limit: Laravel for Rust's `TooLarge`.
+    TooLarge,
+    /// The disk, its configuration or its service failed.
+    Failed,
+}
+
+/// A storage operation's error: Laravel for Rust's `NotFound`, `InvalidPath` and `TooLarge`, and the disk's other
+/// errors. Each answers 500 in a handler that passes it on.
+public struct StorageError {
+    kind: StorageErrorKind;
+    text: String;
+    /// The path, for `NotFound` and `InvalidPath`.
+    subject: String;
+    /// The read's limit, for `TooLarge`.
+    limitBytes: u64;
+
+    fn create(text: StringView) -> StorageError => StorageError.owned(String.from(text));
+
+    fn owned(text: Result<String, AllocError>) -> StorageError => match (text) {
+        Ok(t) => StorageError { kind: StorageErrorKind.Failed, text: t, subject: String.create(), limitBytes: 0 },
+        Err(_) => StorageError.outOfMemory(),
+    };
+
+    fn outOfMemory() -> StorageError =>
+        StorageError { kind: StorageErrorKind.Failed, text: String.create(), subject: String.create(), limitBytes: 0 };
+
+    /// `the file `path` doesn't exist`.
+    fn notFound(path: StringView) -> StorageError {
+        var error = StorageError.owned(String.format($"the file `{path}` doesn't exist"));
+        error.kind = StorageErrorKind.NotFound;
+        error.subject = String.from(path).ok() ?? String.create();
+        return error;
+    }
+
+    /// `the storage path `path` is invalid: reason`.
+    fn invalidPath(path: StringView, reason: StringView) -> StorageError {
+        var error = StorageError.owned(String.format($"the storage path `{path}` is invalid: {reason}"));
+        error.kind = StorageErrorKind.InvalidPath;
+        error.subject = String.from(path).ok() ?? String.create();
+        return error;
+    }
+
+    /// `the stored file is larger than the N-byte read limit`.
+    fn tooLarge(limit: u64) -> StorageError {
+        var error = StorageError.owned(String.format($"the stored file is larger than the {limit}-byte read limit"));
+        error.kind = StorageErrorKind.TooLarge;
+        error.limitBytes = limit;
+        return error;
+    }
+
+    /// `unsupported storage operation: what`.
+    fn unsupported(what: StringView) -> StorageError =>
+        StorageError.owned(String.format($"unsupported storage operation: {what}"));
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => if (this.text.length == 0) "out of memory" else this.text.view();
+
+    /// Whether the file doesn't exist.
+    public fn isNotFound(borrow this) -> bool => this.kind == StorageErrorKind.NotFound;
+
+    /// Whether the path can't name a stored file.
+    public fn isInvalidPath(borrow this) -> bool => this.kind == StorageErrorKind.InvalidPath;
+
+    /// Whether the file is larger than the read's limit.
+    public fn isTooLarge(borrow this) -> bool => this.kind == StorageErrorKind.TooLarge;
+
+    /// The missing file's path, or the invalid path, as given.
+    public fn path(borrow this) -> StringView? =>
+        if (this.kind == StorageErrorKind.NotFound || this.kind == StorageErrorKind.InvalidPath) Some(
+            this.subject.view(),
+        ) else null;
+
+    /// The read's limit, for a file larger than it.
+    public fn limit(borrow this) -> u64? => if (this.kind == StorageErrorKind.TooLarge) Some(this.limitBytes) else null;
+}
+
+/// `text` without the `/`s at its end.
+fn storageTrimmedEnd(text: StringView) -> StringView {
+    var end = text.length;
+    while (end > 0 && text.bytes()[end - 1] == '/') {
+        end -= 1;
+    }
+    return text[0..end];
+}
+
+/// `text` without the `/`s at its start and end.
+fn storageTrimmed(text: StringView) -> StringView {
+    let trimmed = storageTrimmedEnd(text);
+    var start: usize = 0;
+    while (start < trimmed.length && trimmed.bytes()[start] == '/') {
+        start += 1;
+    }
+    return trimmed[start..];
+}
+
+fn storageMemory(e: AllocError) -> StorageError => StorageError.outOfMemory();
+
+/// `couldn't {what} `{path}`: {why}`.
+fn storageIo(what: StringView, path: StringView, e: IoError) -> StorageError {
+    let why = e.message();
+    return StorageError.owned(String.format($"couldn't {what} `{path}`: {why}"));
+}
+
+/// `path` as a stored file's path: Laravel for Rust's `normalize`. It is relative, with no `..` segment, backslash
+/// or control character, and no segment that starts as a write's temporary file does; empty and `.` segments go.
+/// An empty path names the disk's root, which only `allowEmpty` takes.
+fn storagePath(path: StringView, allowEmpty: bool) -> Result<String, StorageError> {
+    if (path.startsWith("/")) {
+        return Err(
+            StorageError.invalidPath(
+                path,
+                "storage paths must be relative and contain no control characters or backslashes",
+            ),
+        );
+    }
+    for (b in path.bytes()) {
+        if (b < 32 || b == 127 || b == 92) {
+            return Err(
+                StorageError.invalidPath(
+                    path,
+                    "storage paths must be relative and contain no control characters or backslashes",
+                ),
+            );
+        }
+    }
+    var out = String.create();
+    for (segment in path.split("/")) {
+        if (segment.length == 0 || segment == ".") {
+            continue;
+        }
+        if (segment == "..") {
+            return Err(StorageError.invalidPath(path, "parent traversal is forbidden"));
+        }
+        if (segment.startsWith(STORAGE_TEMPORARY)) {
+            return Err(
+                StorageError.invalidPath(path, "the `.laravel-storage-` prefix is reserved for unpublished writes"),
+            );
+        }
+        if (out.length > 0) {
+            out.append("/").mapErr(storageMemory)?;
+        }
+        out.append(segment).mapErr(storageMemory)?;
+    }
+    if (out.length == 0 && !allowEmpty) {
+        return Err(StorageError.invalidPath(path, "an object path is required"));
+    }
+    return Ok(out);
+}
+
+/// `path` with each segment percent-encoded: Laravel for Rust's `encode`.
+fn storageEncoded(path: StringView) -> Result<String, StorageError> {
+    var out = String.create();
+    var first = true;
+    for (segment in path.split("/")) {
+        if (!first) {
+            out.append("/").mapErr(storageMemory)?;
+        }
+        first = false;
+        let encoded = uriEncoded(segment, false).mapErr(storageMemory)?;
+        out.append(encoded.view()).mapErr(storageMemory)?;
+    }
+    return Ok(out);
+}
+
+/// A stored file's size, when it last changed, and its media type, when the disk knows them: Laravel for Rust's
+/// `Metadata`.
+public struct StorageMetadata {
+    public size: u64;
+    public lastModified: UnixTime?;
+    public mimeType: String?;
+}
+
+/// The media type of a file named `path`, from its extension: `text/plain` for `notes.txt`, null for an extension
+/// this table doesn't have.
+fn storageMimeType(path: StringView) -> StringView? {
+    let slash = path.lastIndexOf("/") ?? 0;
+    let dot = path.lastIndexOf(".") ?? { return null; };
+    if (dot < slash || dot + 1 >= path.length) {
+        return null;
+    }
+    var ext = String.create();
+    for (c in path[dot + 1..].chars()) {
+        if (ext.appendChar(Unicode.toLowercase(c.value)).isErr()) {
+            return null;
+        }
+    }
+    return match (ext.view()) {
+        "txt" => Some("text/plain"),
+        "html" => Some("text/html"),
+        "htm" => Some("text/html"),
+        "css" => Some("text/css"),
+        "csv" => Some("text/csv"),
+        "md" => Some("text/markdown"),
+        "xml" => Some("text/xml"),
+        "js" => Some("text/javascript"),
+        "mjs" => Some("text/javascript"),
+        "json" => Some("application/json"),
+        "pdf" => Some("application/pdf"),
+        "zip" => Some("application/zip"),
+        "gz" => Some("application/gzip"),
+        "png" => Some("image/png"),
+        "jpg" => Some("image/jpeg"),
+        "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "avif" => Some("image/avif"),
+        "svg" => Some("image/svg+xml"),
+        "ico" => Some("image/vnd.microsoft.icon"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "woff" => Some("font/woff"),
+        "woff2" => Some("font/woff2"),
+        _ => null,
+    };
+}
+
+/// Where a disk keeps its files.
+enum DiskStore {
+    Local(LocalStore),
+    S3(S3Store),
+}
+
+/// A disk: Laravel for Rust's `storage::Disk`. `ctx.state().disk("public")?` gives one; each call reads or writes the
+/// disk's files then.
+public struct Disk {
+    diskName: String;
+    store: DiskStore;
+    /// A local disk's mount.
+    mount: String?;
+    isPublic: bool;
+    /// A fake of a disk with no mount, whose URLs are under the application's URL and the disk's name.
+    unmountedFake: bool;
+    /// `APP_URL`, which URLs start with and signatures sign.
+    appUrl: String;
+    /// `APP_KEY`, which signs temporary URLs.
+    key: String?;
+    clock: Arc<AppClock>;
+
+    /// The disk's name.
+    public fn name(borrow this) -> StringView => this.diskName.view();
+
+    /// Another handle on the same disk.
+    public fn duplicate(borrow this) -> Result<Disk, AllocError> => Ok(Disk {
+        diskName: String.from(this.diskName.view())?,
+        store: match (borrow this.store) {
+            DiskStore.Local(l) => DiskStore.Local(l.duplicate()?),
+            DiskStore.S3(s) => DiskStore.S3(s.duplicate()?),
+        },
+        mount: copiedText(borrow this.mount)?,
+        isPublic: this.isPublic,
+        unmountedFake: this.unmountedFake,
+        appUrl: String.from(this.appUrl.view())?,
+        key: copiedText(borrow this.key)?,
+        clock: this.clock.clone(),
+    });
+
+    /// Writes `contents` to `path`, replacing any file there: Laravel for Rust's `put`. A local disk writes a
+    /// temporary file and renames it, so a reader never sees half a file; a public disk's file is readable by every
+    /// user, another's by the application's only. An S3 disk sends 8 MiB or more in parts.
+    public async fn put(borrow this, path: StringView, contents: Slice<u8>) -> Result<void, StorageError> {
+        let key = storagePath(path, false)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.put(key.view(), contents),
+            DiskStore.S3(s) => await s.put(key.view(), contents),
+        };
+    }
+
+    /// The contents of `path`, up to 8 MiB: Laravel for Rust's `get`. A larger file fails with `isTooLarge()`.
+    public async fn get(borrow this, path: StringView) -> Result<Vector<u8>, StorageError> =>
+        await this.getWithLimit(path, STORAGE_READ_LIMIT);
+
+    /// The contents of `path`, up to `limit` bytes: Laravel for Rust's `get_with_limit`.
+    public async fn getWithLimit(borrow this, path: StringView, limit: u64) -> Result<Vector<u8>, StorageError> {
+        let key = storagePath(path, false)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.get(key.view(), limit),
+            DiskStore.S3(s) => await s.get(key.view(), limit),
+        };
+    }
+
+    /// The contents of `path` as text, which must be UTF-8.
+    public async fn getText(borrow this, path: StringView) -> Result<String, StorageError> {
+        let bytes = await this.get(path)?;
+        let text = StringView.fromUtf8(bytes.view()) ?? {
+            return Err(StorageError.owned(String.format($"the file `{path}` isn't UTF-8 text")));
+        };
+        return String.from(text).mapErr(storageMemory);
+    }
+
+    /// The JSON in `path`, read as a `T`: Laravel for Rust's `json`.
+    public async fn json<T: FromJson>(borrow this, path: StringView) -> Result<T, StorageError> {
+        let bytes = await this.get(path)?;
+        match (Json.decode<T>(bytes.view())) {
+            Ok(value) => { return Ok(value); }
+            Err(e) => {
+                let why = e.message().mapErr(storageMemory)?;
+                return Err(StorageError.owned(String.format($"the file `{path}` isn't the JSON expected: {why}")));
+            }
+        }
+    }
+
+    /// `path`'s size, when it last changed and its media type: Laravel for Rust's `metadata`.
+    public async fn metadata(borrow this, path: StringView) -> Result<StorageMetadata, StorageError> {
+        let key = storagePath(path, false)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.metadata(key.view()),
+            DiskStore.S3(s) => await s.metadata(key.view()),
+        };
+    }
+
+    /// Whether `path` is a file: Laravel for Rust's `exists`.
+    public async fn exists(borrow this, path: StringView) -> Result<bool, StorageError> {
+        match (await this.metadata(path)) {
+            Ok(_) => { return Ok(true); }
+            Err(e) => {
+                if (e.isNotFound()) {
+                    return Ok(false);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    /// Whether `path` isn't a file: Laravel for Rust's `missing`.
+    public async fn missing(borrow this, path: StringView) -> Result<bool, StorageError> =>
+        Ok(!await this.exists(path)?);
+
+    /// The file's path on this machine, for a local disk; null for an S3 disk. Laravel for Rust's `path`.
+    public fn path(borrow this, path: StringView) -> Result<String?, StorageError> {
+        let key = storagePath(path, true)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => Ok(Some(l.full(key.view())?)),
+            DiskStore.S3(_) => Ok(null),
+        };
+    }
+
+    /// `path`'s size in bytes: Laravel for Rust's `size`.
+    public async fn size(borrow this, path: StringView) -> Result<u64, StorageError> =>
+        Ok((await this.metadata(path)?).size);
+
+    /// When `path` last changed, if the disk knows: Laravel for Rust's `last_modified`.
+    public async fn lastModified(borrow this, path: StringView) -> Result<UnixTime?, StorageError> =>
+        Ok((await this.metadata(path)?).lastModified);
+
+    /// `path`'s media type, if the disk knows it: Laravel for Rust's `mime_type`.
+    public async fn mimeType(borrow this, path: StringView) -> Result<String?, StorageError> =>
+        Ok((await this.metadata(path)?).mimeType);
+
+    /// Deletes `path`; a missing file is no error. Laravel for Rust's `delete`.
+    public async fn delete(borrow this, path: StringView) -> Result<void, StorageError> {
+        let key = storagePath(path, false)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.delete(key.view()),
+            DiskStore.S3(s) => await s.delete(key.view()),
+        };
+    }
+
+    /// Copies `path` to `destination` on this disk: Laravel for Rust's `copy`.
+    public async fn copy(borrow this, path: StringView, destination: StringView) -> Result<void, StorageError> {
+        let from = storagePath(path, false)?;
+        let to = storagePath(destination, false)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.copy(from.view(), to.view()),
+            DiskStore.S3(s) => await s.copy(from.view(), to.view()),
+        };
+    }
+
+    /// Moves `path` to `destination` on this disk: a rename on a local disk, a copy and a delete on S3. Laravel for
+    /// Rust's `move_to`.
+    public async fn moveTo(borrow this, path: StringView, destination: StringView) -> Result<void, StorageError> {
+        let from = storagePath(path, false)?;
+        let to = storagePath(destination, false)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.rename(from.view(), to.view()),
+            DiskStore.S3(s) => {
+                await s.copy(from.view(), to.view())?;
+                await s.delete(from.view())
+            },
+        };
+    }
+
+    /// Copies `path` to the same path on `destination`: Laravel for Rust's `copy_to_disk`.
+    public async fn copyToDisk(borrow this, destination: borrow Disk, path: StringView) -> Result<void, StorageError> =>
+        await this.copyToDiskAs(destination, path, path);
+
+    /// Copies `path` to `target` on `destination`, through memory: Laravel for Rust's `copy_to_disk_as`.
+    public async fn copyToDiskAs(
+        borrow this,
+        destination: borrow Disk,
+        path: StringView,
+        target: StringView,
+    ) -> Result<void, StorageError> {
+        let contents = await this.getWithLimit(path, 0xFFFF_FFFF_FFFF_FFFF)?;
+        return await destination.put(target, contents.view());
+    }
+
+    /// Moves `path` to the same path on `destination`: Laravel for Rust's `move_to_disk`.
+    public async fn moveToDisk(borrow this, destination: borrow Disk, path: StringView) -> Result<void, StorageError> =>
+        await this.moveToDiskAs(destination, path, path);
+
+    /// Moves `path` to `target` on `destination`: a copy, then a delete here. Laravel for Rust's `move_to_disk_as`.
+    public async fn moveToDiskAs(
+        borrow this,
+        destination: borrow Disk,
+        path: StringView,
+        target: StringView,
+    ) -> Result<void, StorageError> {
+        await this.copyToDiskAs(destination, path, target)?;
+        return await this.delete(path);
+    }
+
+    /// The files in the directory `path` (empty for the disk's root), as paths from the root: Laravel for Rust's
+    /// `files`. A local disk lists no symbolic link.
+    public async fn files(borrow this, path: StringView) -> Result<Vector<String>, StorageError> =>
+        await this.list(path, false, false);
+
+    /// The files under the directory `path`, at any depth: Laravel for Rust's `all_files`.
+    public async fn allFiles(borrow this, path: StringView) -> Result<Vector<String>, StorageError> =>
+        await this.list(path, false, true);
+
+    /// The directories in the directory `path`: Laravel for Rust's `directories`.
+    public async fn directories(borrow this, path: StringView) -> Result<Vector<String>, StorageError> =>
+        await this.list(path, true, false);
+
+    /// The directories under the directory `path`, at any depth: Laravel for Rust's `all_directories`.
+    public async fn allDirectories(borrow this, path: StringView) -> Result<Vector<String>, StorageError> =>
+        await this.list(path, true, true);
+
+    async fn list(
+        borrow this,
+        path: StringView,
+        directories: bool,
+        deep: bool,
+    ) -> Result<Vector<String>, StorageError> {
+        let key = storagePath(path, true)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.list(key.view(), directories, deep),
+            DiskStore.S3(s) => await s.list(key.view(), directories, deep),
+        };
+    }
+
+    /// Makes the directory `path`, and those above it; one that exists is no error. On S3, an empty object named
+    /// `path/` marks it. Laravel for Rust's `make_directory`.
+    public async fn makeDirectory(borrow this, path: StringView) -> Result<void, StorageError> {
+        let key = storagePath(path, false)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.makeDirectory(key.view()),
+            DiskStore.S3(s) => await s.makeDirectory(key.view()),
+        };
+    }
+
+    /// Whether the directory `path` exists: on S3, whether any key is under it. Laravel for Rust's
+    /// `directory_exists`.
+    public async fn directoryExists(borrow this, path: StringView) -> Result<bool, StorageError> {
+        let key = storagePath(path, false)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.directoryExists(key.view()),
+            DiskStore.S3(s) => await s.directoryExists(key.view()),
+        };
+    }
+
+    /// Deletes the directory `path` and everything under it; a missing one is no error, and the root can't be
+    /// deleted. Laravel for Rust's `delete_directory`.
+    public async fn deleteDirectory(borrow this, path: StringView) -> Result<void, StorageError> {
+        let key = storagePath(path, false)?;
+        return match (borrow this.store) {
+            DiskStore.Local(l) => await l.deleteDirectory(key.view()),
+            DiskStore.S3(s) => await s.deleteDirectory(key.view()),
+        };
+    }
+
+    /// The public URL of `path`: under a public local disk's mount, after `APP_URL`; under an S3 disk's `AWS_URL`, else
+    /// its bucket's URL. A local disk that isn't public, or has no mount, has none. Laravel for Rust's `url`.
+    public async fn url(borrow this, path: StringView) -> Result<String, StorageError> {
+        let key = storagePath(path, false)?;
+        let encoded = storageEncoded(key.view())?;
+        let e = encoded.view();
+        let base = this.appUrl.view();
+        if (this.unmountedFake) {
+            let name = uriEncoded(this.diskName.view(), false).mapErr(storageMemory)?;
+            let n = name.view();
+            return String.format($"{base}/{n}/{e}").mapErr(storageMemory);
+        }
+        match (borrow this.store) {
+            DiskStore.S3(s) => {
+                let root = s.publicUrl()?;
+                let r = root.view();
+                return String.format($"{r}/{e}").mapErr(storageMemory);
+            }
+            DiskStore.Local(_) => {}
+        }
+        let mount = labelOf(borrow this.mount) ?? {
+            return Err(StorageError.unsupported("this disk has no public URL"));
+        };
+        if (!this.isPublic) {
+            return Err(StorageError.unsupported("this disk has no public URL"));
+        }
+        return String.format($"{base}{mount}/{e}").mapErr(storageMemory);
+    }
+
+    /// A URL that downloads `path` until `expiresIn` from now: under a local disk's mount, signed with `APP_KEY`; a
+    /// presigned URL to an S3 disk's bucket, for at most seven days. Laravel for Rust's `temporary_url`.
+    public async fn temporaryUrl(borrow this, path: StringView, expiresIn: Span) -> Result<String, StorageError> {
+        let key = storagePath(path, false)?;
+        let now = this.clock.get().now();
+        let seconds = wholeSeconds(expiresIn);
+        if (seconds <= 0) {
+            return Err(StorageError.unsupported("a temporary URL must expire in the future"));
+        }
+        match (borrow this.store) {
+            DiskStore.S3(s) => { return s.temporaryUrl(key.view(), seconds, now.seconds); }
+            DiskStore.Local(_) => {}
+        }
+        let expires = now.seconds + seconds;
+        let encoded = storageEncoded(key.view())?;
+        let e = encoded.view();
+        let base = this.appUrl.view();
+        if (this.unmountedFake) {
+            let name = uriEncoded(this.diskName.view(), false).mapErr(storageMemory)?;
+            let n = name.view();
+            return String.format($"{base}/{n}/{e}?expires={expires}&operation=download").mapErr(storageMemory);
+        }
+        let mount = labelOf(borrow this.mount) ?? {
+            return Err(
+                StorageError.unsupported(
+                    "local URLs require a configured, named disk mount that serves the requested path",
+                ),
+            );
+        };
+        let appKey = labelOf(borrow this.key) ?? "";
+        if (appKey.length == 0) {
+            return Err(StorageError.create("URLs can't be signed without an `APP_KEY`: run `key:generate`"));
+        }
+        let place = String.format($"{mount}/{e}").mapErr(storageMemory)?;
+        let query = String.format($"expires={expires}&operation=download").mapErr(storageMemory)?;
+        let payload = signedPayload(base, place.view(), query.view()).mapErr(storageMemory)?;
+        let signature = signedWith(appKey.bytes(), payload.view().bytes()).mapErr(storageMemory)?;
+        let p = place.view();
+        let q = query.view();
+        let s = signature.view();
+        return String.format($"{base}{p}?{q}&signature={s}").mapErr(storageMemory);
+    }
+}
+
+/// What a signature signs: the origin in lower case without its default port, the path, without a trailing `/`, and
+/// the query after `?` when it isn't empty. Laravel for Rust's `routing::signed::payload`.
+fn signedPayload(origin: StringView, path: StringView, query: StringView) -> Result<String, AllocError> {
+    var lower = String.create();
+    for (b in origin.bytes()) {
+        lower.appendChar(if (b >= 65 && b <= 90) (b + 32) as u32 else b as u32)?;
+    }
+    var o = lower.view();
+    if (o.startsWith("http://") && o.endsWith(":80")) {
+        o = o[0..o.length - 3];
+    } else if (o.startsWith("https://") && o.endsWith(":443")) {
+        o = o[0..o.length - 4];
+    }
+    var payload = String.from(storageTrimmedEnd(o))?;
+    payload.append(storageTrimmedEnd(path))?;
+    if (query.length > 0) {
+        payload.append("?")?;
+        payload.append(query)?;
+    }
+    return Ok(payload);
+}
+
+/// A disk a test replaced.
+struct StorageFake {
+    name: String;
+    root: String;
+}
+
+/// The application's disks: the fakes tests installed, and whether any disk was looked up, after which no fake may
+/// be. Laravel for Rust's `StorageManager`.
+struct StorageManager {
+    fakes: Mutex<Vector<StorageFake>>;
+    resolved: AtomicBool;
+    /// What is wrong with the disks' mounts.
+    problem: String?;
+
+    fn create(settings: borrow FilesystemsConfig) -> Result<StorageManager, AllocError> => Ok(StorageManager {
+        fakes: Mutex<Vector<StorageFake>>.create(Vector<StorageFake>.create())?,
+        resolved: AtomicBool.create(false),
+        problem: settings.problem()?,
+    });
+
+    /// The directory of the fake of `name`, if a test installed one.
+    fn fakeRoot(borrow this, name: StringView) -> Result<String?, AllocError> {
+        var guard = locked(borrow this.fakes);
+        let fakes = guard.data();
+        for (i in 0..fakes.length) {
+            if (fakes[i].name.view() == name) {
+                return Ok(Some(String.from(fakes[i].root.view())?));
+            }
+        }
+        return Ok(null);
+    }
+
+    fn endFake(borrow this, root: StringView) {
+        var guard = locked(borrow this.fakes);
+        let fakes = guard.data();
+        var i: usize = 0;
+        while (i < fakes.length) {
+            if (fakes[i].root.view() == root) {
+                let _ = fakes.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+impl AppState {
+    /// The disk `name`: Laravel for Rust's `storage::disk(name)`. `disk `x` isn't defined` when the configuration has
+    /// none of that name.
+    public fn disk(borrow this, name: StringView) -> Result<Disk, StorageError> {
+        this.storage.get().resolved.store(true);
+        return this.diskNamed(name);
+    }
+
+    /// The default disk: `FILESYSTEM_DISK`, else `local`. Laravel for Rust's `storage::default_disk()`.
+    public fn defaultDisk(borrow this) -> Result<Disk, StorageError> =>
+        this.disk(this.settings.filesystems.default.view());
+
+    fn diskNamed(borrow this, name: StringView) -> Result<Disk, StorageError> {
+        let config = this.settings.filesystems.disk(name) ?? {
+            return Err(StorageError.owned(String.format($"disk `{name}` isn't defined")));
+        };
+        let fake = this.storage.get().fakeRoot(name).mapErr(storageMemory)?;
+        var mount: String? = null;
+        var isPublic = false;
+        match (borrow config.kind) {
+            DiskKind.Local(l) => {
+                mount = copiedText(borrow l.mount).mapErr(storageMemory)?;
+                isPublic = l.isPublic;
+            }
+            DiskKind.S3(_) => {}
+        }
+        let unmountedFake = fake.isSome() && mount.isNull();
+        let store = match (fake) {
+            Some(root) => DiskStore.Local(LocalStore { root: root, isPublic: isPublic }),
+            null => match (borrow config.kind) {
+                DiskKind.Local(l) => {
+                    let root = if (l.root.view().startsWith("/")) String.from(l.root.view()).mapErr(storageMemory)?
+                        else this.path(l.root.view()).mapErr(storageMemory)?;
+                    DiskStore.Local(LocalStore { root: root, isPublic: l.isPublic })
+                },
+                DiskKind.S3(s) => DiskStore.S3(S3Store.of(s)?),
+            },
+        };
+        return Ok(Disk {
+            diskName: String.from(name).mapErr(storageMemory)?,
+            store: store,
+            mount: mount,
+            isPublic: isPublic,
+            unmountedFake: unmountedFake,
+            appUrl: String.from(this.settings.app.url.view()).mapErr(storageMemory)?,
+            key: copiedText(borrow this.settings.app.key).mapErr(storageMemory)?,
+            clock: this.clock.clone(),
+        });
+    }
+}
+
+impl Application {
+    /// The disk `name`, for a test or a command: Laravel for Rust's `storage::disk(name)`.
+    public fn disk(borrow this, name: StringView) -> Result<Disk, StorageError> => this.app.state().disk(name);
+
+    /// The default disk: Laravel for Rust's `storage::default_disk()`.
+    public fn defaultDisk(borrow this) -> Result<Disk, StorageError> => this.app.state().defaultDisk();
+
+    /// When the disks' mounts can't be served, why: `the disks `local` and `public` are both mounted at `/storage``.
+    /// Laravel for Rust doesn't start such an application; here `run` reports it and stops.
+    public fn invalidStorage(borrow this) -> StringView? => labelOf(borrow this.app.state().storage.get().problem);
+
+    /// Replaces the disk `name` with an empty temporary directory until the fake is dropped, which removes it:
+    /// Laravel for Rust's `storage::fake(name)`. A local disk's fake keeps its mount and whether it is public; another
+    /// disk's fake has its URLs under `APP_URL` and the disk's name. Fakes must be installed before any disk is looked
+    /// up.
+    public fn fakeStorage(borrow this, name: StringView) -> Result<FakeDisk, StorageError> {
+        let state = this.app.state();
+        if (state.settings.filesystems.disk(name).isNull()) {
+            return Err(StorageError.owned(String.format($"disk `{name}` isn't defined")));
+        }
+        if (state.storage.get().resolved.load()) {
+            return Err(StorageError.create("install storage fakes before resolving disks"));
+        }
+        let root = Directory.temporary().mapErr((e) => storageIo("make a temporary directory for", name, e))?;
+        {
+            var guard = locked(borrow state.storage.get().fakes);
+            guard.data().push(StorageFake {
+                name: String.from(name).mapErr(storageMemory)?,
+                root: String.from(root.view()).mapErr(storageMemory)?,
+            }).mapErr(storageMemory)?;
+        }
+        let disk = state.diskNamed(name)?;
+        return Ok(FakeDisk { manager: state.storage.clone(), faked: disk, root: root });
+    }
+}
+
+/// A disk a test replaced with a temporary directory, with assertions: Laravel for Rust's `FakeDisk`. Dropping it
+/// removes the directory and the fake.
+public struct FakeDisk {
+    manager: Arc<StorageManager>;
+    faked: Disk;
+    root: String;
+
+    drop {
+        this.manager.get().endFake(this.root.view());
+        removeStorageTree(this.root.view());
+    }
+
+    /// The fake disk itself.
+    public fn disk(borrow this) -> borrow(this) Disk => borrow this.faked;
+
+    /// `path` is a file on the fake: Laravel for Rust's `assert_exists`.
+    public async fn assertExists(borrow this, path: StringView) -> Result<void, TestFailure> {
+        let found = (await this.faked.exists(path)).mapErr((e) => TestFailure.create(e.message()))?;
+        if (!found) {
+            let text = String.format($"Unable to find a file at path [{path}].").mapErr(
+                (e) => TestFailure.create("out of memory"),
+            )?;
+            return Err(TestFailure.create(text.view()));
+        }
+        return Ok();
+    }
+
+    /// `path` isn't a file on the fake: Laravel for Rust's `assert_missing`.
+    public async fn assertMissing(borrow this, path: StringView) -> Result<void, TestFailure> {
+        let found = (await this.faked.exists(path)).mapErr((e) => TestFailure.create(e.message()))?;
+        if (found) {
+            let text = String.format($"Found unexpected file at path [{path}].").mapErr(
+                (e) => TestFailure.create("out of memory"),
+            )?;
+            return Err(TestFailure.create(text.view()));
+        }
+        return Ok();
+    }
+
+    /// `path` holds `expected`: Laravel for Rust's `assert_contents`.
+    public async fn assertContents(borrow this, path: StringView, expected: Slice<u8>) -> Result<void, TestFailure> {
+        await this.assertExists(path)?;
+        let contents = (await this.faked.getWithLimit(path, 0xFFFF_FFFF_FFFF_FFFF)).mapErr(
+            (e) => TestFailure.create(e.message()),
+        )?;
+        if (contents.view() != expected) {
+            let text = String.format($"The file at path [{path}] doesn't have the expected contents.")
+                .mapErr((e) => TestFailure.create("out of memory"))?;
+            return Err(TestFailure.create(text.view()));
+        }
+        return Ok();
+    }
+}

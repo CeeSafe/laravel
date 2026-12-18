@@ -1,0 +1,318 @@
+// The s3 disk against a fake S3 on 127.0.0.1 (path-style addressing, made-up keys), and its URLs, which are made
+// without a request: against what Laravel for Rust's `storage::s3` sends.
+
+/// An application whose `s3` disk is the bucket `media` under `uploads/`, at `endpoint` with path-style addressing,
+/// its time frozen at `STORAGE_NOW`. `keys` gives it the made-up keys.
+fn s3StorageApp(endpoint: StringView, keys: bool, url: StringView?) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    var set = env.set("AWS_BUCKET", "media").isOk() && env.set("AWS_PREFIX", "/uploads/").isOk() &&
+        env.set("AWS_DEFAULT_REGION", FAKE_AWS_REGION).isOk();
+    if (endpoint.length > 0) {
+        set = set && env.set("AWS_ENDPOINT", endpoint).isOk() && env.set("AWS_USE_PATH_STYLE_ENDPOINT", "true").isOk();
+    }
+    if (keys) {
+        set = set && env.set("AWS_ACCESS_KEY_ID", FAKE_AWS_KEY).isOk() &&
+            env.set("AWS_SECRET_ACCESS_KEY", FAKE_AWS_SECRET).isOk();
+    }
+    match (url) {
+        Some(u) => { set = set && env.set("AWS_URL", u).isOk(); }
+        null => {}
+    }
+    Check.isTrue(set, "the environment")?;
+    var app = Application.configure()
+        .withEnv(env)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    app.travelTo(UnixTime { seconds: STORAGE_NOW, nanoseconds: 0 });
+    return Ok(app);
+}
+
+fn s3StorageDisk(server: borrow FakeAws) -> Result<Disk, TestFailure> {
+    let endpoint = server.url();
+    let app = s3StorageApp(endpoint.view(), true, null)?;
+    return app.disk("s3").mapErr(storageFailed);
+}
+
+/// A `ListObjectsV2` page with `keys` and `prefixes`, followed by the page `next` when it isn't empty.
+fn s3StorageListing(keys: Slice<StringView>, prefixes: Slice<StringView>, next: StringView) -> FakeAwsAnswer {
+    var body = String.from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>media</Name>")!;
+    body.append(if (next.length > 0) "<IsTruncated>true</IsTruncated><NextContinuationToken>" else "<IsTruncated>false</IsTruncated>")!;
+    if (next.length > 0) {
+        body.append(next)!;
+        body.append("</NextContinuationToken>")!;
+    }
+    for (k in keys) {
+        body.append("<Contents><Key>")!;
+        body.append(k)!;
+        body.append("</Key><Size>1</Size></Contents>")!;
+    }
+    for (p in prefixes) {
+        body.append("<CommonPrefixes><Prefix>")!;
+        body.append(p)!;
+        body.append("</Prefix></CommonPrefixes>")!;
+    }
+    body.append("</ListBucketResult>")!;
+    return FakeAwsAnswer.xml(200, body.view());
+}
+
+fn s3StorageOperations(seen: borrow Vector<FakeAwsSeen>) -> String {
+    var out = String.create();
+    for (i in 0..seen.length) {
+        if (i > 0) {
+            out.append(" ")!;
+        }
+        out.append(seen[i].method.view())!;
+        out.append(" ")!;
+        out.append(seen[i].path.view())!;
+    }
+    return out;
+}
+
+fn s3StorageObject(length: StringView) -> FakeAwsAnswer =>
+    FakeAwsAnswer.of(200, "").with("Content-Length", length).with("Content-Type", "text/plain")
+        .with("Last-Modified", "Fri, 15 Jan 2027 08:00:00 GMT").with("ETag", "\"e1\"");
+
+@test
+fn s3DisksWriteReadAndDescribeObjects() -> Result<void, TestFailure> {
+    var answers = Vector<FakeAwsAnswer>.create();
+    answers.push(FakeAwsAnswer.of(200, "").with("ETag", "\"e1\""))!;
+    answers.push(s3StorageObject("5"))!;
+    answers.push(FakeAwsAnswer.of(200, "hello").with("Content-Type", "text/plain"))!;
+    answers.push(s3StorageObject("5"))!;
+    answers.push(FakeAwsAnswer.of(404, ""))!;
+    answers.push(FakeAwsAnswer.of(204, ""))!;
+    let server = FakeAws.start(answers, "s3", true);
+    let disk = s3StorageDisk(borrow server)?;
+    let wrote = Async.run(disk.put("notes/a b.txt", "hello".bytes()));
+    let read = Async.run(disk.getText("notes/a b.txt"));
+    let metadata = Async.run(disk.metadata("notes/a b.txt"));
+    let missing = Async.run(disk.exists("notes/gone.txt"));
+    let deleted = Async.run(disk.delete("notes/a b.txt"));
+    let seen = server.finish();
+    wrote.mapErr(storageFailed)?;
+    Check.equalText("hello", read.mapErr(storageFailed)?.view())?;
+    let described = metadata.mapErr(storageFailed)?;
+    Check.equalU64(5, described.size)?;
+    Check.equalText("text/plain", labelOf(borrow described.mimeType) ?? "")?;
+    Check.equalI64(STORAGE_NOW, (described.lastModified ?? UnixTime { seconds: 0, nanoseconds: 0 }).seconds)?;
+    Check.isFalse(missing.mapErr(storageFailed)?, "a missing object doesn't exist")?;
+    deleted.mapErr(storageFailed)?;
+    fakeAwsSignaturesOk(borrow seen)?;
+    Check.equalText(
+        "PUT /media/uploads/notes/a%20b.txt HEAD /media/uploads/notes/a%20b.txt GET /media/uploads/notes/a%20b.txt HEAD /media/uploads/notes/a%20b.txt HEAD /media/uploads/notes/gone.txt DELETE /media/uploads/notes/a%20b.txt",
+        s3StorageOperations(borrow seen).view(),
+    )?;
+    Check.equalText("text/plain", seen[0].header("Content-Type"))?;
+    return Check.equalText("hello", seen[0].bodyText());
+}
+
+@test
+fn s3ReadsOfMissingOrLargeObjectsFail() -> Result<void, TestFailure> {
+    var answers = Vector<FakeAwsAnswer>.create();
+    answers.push(FakeAwsAnswer.of(404, ""))!;
+    answers.push(s3StorageObject("50"))!;
+    let server = FakeAws.start(answers, "s3", true);
+    let disk = s3StorageDisk(borrow server)?;
+    let missing = Async.run(disk.get("gone.txt"));
+    let large = Async.run(disk.getWithLimit("big.txt", 10));
+    let seen = server.finish();
+    Check.equalU64(2, seen.length as u64)?;
+    match (missing) {
+        Ok(_) => { return Check.fail("a missing object was read"); }
+        Err(e) => { Check.isTrue(e.isNotFound(), e.message())?; }
+    }
+    match (large) {
+        Ok(_) => { return Check.fail("an object larger than the limit was read"); }
+        Err(e) => { return Check.isTrue(e.isTooLarge(), e.message()); }
+    }
+}
+
+@test
+fn s3ListingsFollowContinuationTokensAndSkipDirectoryMarkers() -> Result<void, TestFailure> {
+    var answers = Vector<FakeAwsAnswer>.create();
+    let first = ["uploads/photos/b.jpg", "uploads/photos/"];
+    let second = ["uploads/photos/a.jpg"];
+    let prefixes = ["uploads/photos/2026/"];
+    let noKeys: [StringView; 1] = [""];
+    answers.push(s3StorageListing(first[..], prefixes[..], "t2"))!;
+    answers.push(s3StorageListing(second[..], noKeys[0..0], ""))!;
+    let photos = ["uploads/photos/"];
+    answers.push(s3StorageListing(noKeys[0..0], photos[..], ""))!;
+    answers.push(s3StorageListing(noKeys[0..0], prefixes[..], ""))!;
+    answers.push(s3StorageListing(noKeys[0..0], noKeys[0..0], ""))!;
+    let server = FakeAws.start(answers, "s3", true);
+    let disk = s3StorageDisk(borrow server)?;
+    let files = Async.run(disk.files("photos"));
+    let directories = Async.run(disk.allDirectories(""));
+    let seen = server.finish();
+    let found = files.mapErr(storageFailed)?;
+    Check.equalU64(2, found.length as u64)?;
+    Check.equalText("photos/a.jpg", found[0].view())?;
+    Check.equalText("photos/b.jpg", found[1].view())?;
+    let all = directories.mapErr(storageFailed)?;
+    Check.equalU64(2, all.length as u64)?;
+    Check.equalText("photos", all[0].view())?;
+    Check.equalText("photos/2026", all[1].view())?;
+    fakeAwsSignaturesOk(borrow seen)?;
+    Check.equalU64(5, seen.length as u64)?;
+    Check.equalText("uploads/photos/", seen[0].param("prefix").view())?;
+    Check.equalText("/", seen[0].param("delimiter").view())?;
+    Check.equalText("t2", seen[1].param("continuation-token").view())?;
+    Check.equalText("uploads/", seen[2].param("prefix").view())?;
+    return Check.equalText("uploads/photos/2026/", seen[4].param("prefix").view());
+}
+
+@test
+fn s3DirectoriesAreMarkersAndPrefixes() -> Result<void, TestFailure> {
+    var answers = Vector<FakeAwsAnswer>.create();
+    let keys = ["uploads/reports/a.csv", "uploads/reports/b.csv"];
+    let none: [StringView; 1] = [""];
+    answers.push(FakeAwsAnswer.of(200, "").with("ETag", "\"d\""))!;
+    answers.push(s3StorageListing(keys[0..1], none[0..0], ""))!;
+    answers.push(s3StorageListing(keys[..], none[0..0], ""))!;
+    answers.push(FakeAwsAnswer.xml(200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult></DeleteResult>"))!;
+    let server = FakeAws.start(answers, "s3", true);
+    let disk = s3StorageDisk(borrow server)?;
+    let made = Async.run(disk.makeDirectory("reports"));
+    let exists = Async.run(disk.directoryExists("reports"));
+    let deleted = Async.run(disk.deleteDirectory("reports"));
+    let seen = server.finish();
+    made.mapErr(storageFailed)?;
+    Check.isTrue(exists.mapErr(storageFailed)?, "the directory exists")?;
+    deleted.mapErr(storageFailed)?;
+    fakeAwsSignaturesOk(borrow seen)?;
+    Check.equalText("PUT", seen[0].method.view())?;
+    Check.equalText("/media/uploads/reports/", seen[0].path.view())?;
+    Check.equalText("1", seen[1].param("max-keys").view())?;
+    Check.equalText("POST", seen[3].method.view())?;
+    let body = seen[3].bodyText();
+    Check.isTrue(body.contains("<Key>uploads/reports/a.csv</Key>") && body.contains("<Key>uploads/reports/b.csv</Key>"), body)?;
+    return Check.isTrue(body.contains("<Quiet>true</Quiet>"), body);
+}
+
+@test
+fn s3CopiesAndMovesStayInTheBucket() -> Result<void, TestFailure> {
+    var answers = Vector<FakeAwsAnswer>.create();
+    let copied = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>";
+    answers.push(FakeAwsAnswer.xml(200, copied))!;
+    answers.push(FakeAwsAnswer.xml(200, copied))!;
+    answers.push(FakeAwsAnswer.of(204, ""))!;
+    let server = FakeAws.start(answers, "s3", true);
+    let disk = s3StorageDisk(borrow server)?;
+    let copy = Async.run(disk.copy("a.txt", "b.txt"));
+    let moved = Async.run(disk.moveTo("b.txt", "c.txt"));
+    let seen = server.finish();
+    copy.mapErr(storageFailed)?;
+    moved.mapErr(storageFailed)?;
+    fakeAwsSignaturesOk(borrow seen)?;
+    Check.equalText(
+        "PUT /media/uploads/b.txt PUT /media/uploads/c.txt DELETE /media/uploads/b.txt",
+        s3StorageOperations(borrow seen).view(),
+    )?;
+    return Check.equalText("/media/uploads/a.txt", seen[0].header("x-amz-copy-source"));
+}
+
+@test
+fn largeS3WritesGoInPartsAndAFailedOneIsAborted() -> Result<void, TestFailure> {
+    var big = Vector<u8>.create();
+    for (i in 0..8388609) {
+        big.push(120)!;
+    }
+    var answers = Vector<FakeAwsAnswer>.create();
+    let started = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>";
+    answers.push(FakeAwsAnswer.xml(200, started))!;
+    answers.push(FakeAwsAnswer.of(200, "").with("ETag", "\"p1\""))!;
+    answers.push(FakeAwsAnswer.of(200, "").with("ETag", "\"p2\""))!;
+    answers.push(FakeAwsAnswer.xml(200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult><ETag>\"all\"</ETag></CompleteMultipartUploadResult>"))!;
+    answers.push(FakeAwsAnswer.xml(200, started))!;
+    answers.push(FakeAwsAnswer.xml(400, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidPart</Code><Message>That part is wrong.</Message></Error>"))!;
+    answers.push(FakeAwsAnswer.of(204, ""))!;
+    let server = FakeAws.start(answers, "s3", true);
+    let disk = s3StorageDisk(borrow server)?;
+    let whole = Async.run(disk.put("video.mp4", big.view()));
+    let failed = Async.run(disk.put("video.mp4", big.view()));
+    let seen = server.finish();
+    whole.mapErr(storageFailed)?;
+    Check.equalU64(7, seen.length as u64)?;
+    Check.equalText("", seen[0].param("uploads").view())?;
+    Check.equalText("video/mp4", seen[0].header("Content-Type"))?;
+    Check.equalText("1", seen[1].param("partNumber").view())?;
+    Check.equalText("up-1", seen[1].param("uploadId").view())?;
+    Check.equalU64(8388608, seen[1].body.length as u64)?;
+    Check.equalText("2", seen[2].param("partNumber").view())?;
+    Check.equalU64(1, seen[2].body.length as u64)?;
+    let completed = seen[3].bodyText();
+    Check.isTrue(completed.contains("<PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag>"), completed)?;
+    Check.isTrue(completed.contains("<PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag>"), completed)?;
+    match (failed) {
+        Ok() => { return Check.fail("a failed upload succeeded"); }
+        Err(e) => {
+            Check.isTrue(e.message().startsWith("the storage backend failed: "), e.message())?;
+            Check.isTrue(e.message().contains("That part is wrong."), e.message())?;
+        }
+    }
+    Check.equalText("DELETE", seen[6].method.view())?;
+    Check.equalText("up-1", seen[6].param("uploadId").view())?;
+    return fakeAwsSignaturesOk(borrow seen);
+}
+
+@test
+fn s3DisksWithoutKeysSendNothing() -> Result<void, TestFailure> {
+    let server = FakeAws.start(Vector<FakeAwsAnswer>.create(), "s3", true);
+    let endpoint = server.url();
+    let app = s3StorageApp(endpoint.view(), false, null)?;
+    let disk = app.disk("s3").mapErr(storageFailed)?;
+    let wrote = Async.run(disk.put("a.txt", "x".bytes()));
+    let signed = Async.run(disk.temporaryUrl("a.txt", Span.minutes(5)));
+    let seen = server.finish();
+    Check.equalU64(0, seen.length as u64)?;
+    let expected = "the S3 disk for the bucket `media` has no AWS credentials; set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`";
+    match (wrote) {
+        Ok() => { return Check.fail("a disk without keys wrote"); }
+        Err(e) => { Check.equalText(expected, e.message())?; }
+    }
+    match (signed) {
+        Ok(_) => { return Check.fail("a disk without keys signed a URL"); }
+        Err(e) => { return Check.equalText(expected, e.message()); }
+    }
+}
+
+@test
+fn s3UrlsAreTheBucketsOrTheConfiguredOnes() -> Result<void, TestFailure> {
+    let pathStyle = s3StorageApp("http://127.0.0.1:9000", true, null)?;
+    let atEndpoint = pathStyle.disk("s3").mapErr(storageFailed)?;
+    Check.equalText(
+        "http://127.0.0.1:9000/media/uploads/people/a%20b.png",
+        Async.run(atEndpoint.url("people/a b.png")).mapErr(storageFailed)?.view(),
+    )?;
+    let aws = s3StorageApp("", true, null)?;
+    let atAws = aws.disk("s3").mapErr(storageFailed)?;
+    Check.equalText(
+        "https://media.s3.us-east-1.amazonaws.com/uploads/people/a%20b.png",
+        Async.run(atAws.url("people/a b.png")).mapErr(storageFailed)?.view(),
+    )?;
+    let cdn = s3StorageApp("", true, Some("https://cdn.example.com/"))?;
+    let atCdn = cdn.disk("s3").mapErr(storageFailed)?;
+    return Check.equalText(
+        "https://cdn.example.com/uploads/people/a%20b.png",
+        Async.run(atCdn.url("people/a b.png")).mapErr(storageFailed)?.view(),
+    );
+}
+
+@test
+fn s3TemporaryUrlsArePresignedForAtMostSevenDays() -> Result<void, TestFailure> {
+    let app = s3StorageApp("http://127.0.0.1:9000", true, null)?;
+    let disk = app.disk("s3").mapErr(storageFailed)?;
+    let url = Async.run(disk.temporaryUrl("reports/q1.pdf", Span.minutes(5))).mapErr(storageFailed)?;
+    let u = url.view();
+    Check.isTrue(u.startsWith("http://127.0.0.1:9000/media/uploads/reports/q1.pdf?"), u)?;
+    Check.isTrue(u.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"), u)?;
+    Check.isTrue(u.contains("X-Amz-Credential=AKIDFAKEEXAMPLEKEY01%2F20270115%2Fus-east-1%2Fs3%2Faws4_request"), u)?;
+    Check.isTrue(u.contains("X-Amz-Date=20270115T080000Z"), u)?;
+    Check.isTrue(u.contains("X-Amz-Expires=300"), u)?;
+    Check.isTrue(u.contains("X-Amz-Signature="), u)?;
+    match (Async.run(disk.temporaryUrl("reports/q1.pdf", Span.days(8)))) {
+        Ok(_) => { return Check.fail("a URL lasting eight days was signed"); }
+        Err(e) => { return Check.equalText("unsupported storage operation: S3 presigned URLs last at most seven days", e.message()); }
+    }
+}
