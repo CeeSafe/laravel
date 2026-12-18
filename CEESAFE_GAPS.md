@@ -27,8 +27,10 @@ those fixes is used here yet, and this package still builds with 0.95.102. To be
 | CeeSafe/CeeSafeLibs `claude/laravel-new-libs` | new packages: pool, inflect, jinja, mime, smtp, args, fake, sigv4, idna, url, validate, time, tzdata |
 
 Not settled anywhere yet: macros (by design), blanket impls and variadic generics, operator overloading (by design),
-type aliases (ADR 0386), Inertia's server-side rendering, and the MySQL, Redis and AWS clients, whose repositories don't exist
-yet.
+type aliases (ADR 0386), Inertia's server-side rendering, and the AWS clients, whose repositories don't exist yet.
+
+Status 2026-12-18: the Redis and MySQL clients exist now, CeeSafe/RedisClient (864eace) and CeeSafe/MySqlClient
+(e1f5e8d), and this package uses both. What they lack is in their sections below.
 
 Kinds: **blocker** (a Laravel feature can't be ported until it's fixed), **workaround** (ported another way, worse
 than it should be), **papercut** (small friction), **docs** (the repo says something that isn't so).
@@ -58,6 +60,7 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | A scheduled function is a plain `fn(borrow Application, borrow mut Output) -> Result<void, TaskError>`: no stored async closures and no blanket impls (rows above), so it can't be async, take injected services, or capture state without a `Box<dyn fn>` and `move`. | workaround | `schedule.call(\|records: Inject<Records>\| async move { ... })`. | Named functions and closures that capture nothing; they reach the application through `app`. |
 | **Fixed in 0.95.102.** The generated C gets `-Wmissing-braces` warnings from gcc (12 in this package's test build, more in httpserver's hello), though the README calls the C warning-clean. | docs | | None needed: the build succeeds. |
 | `drop`, `using`, `own` and `where` are reserved words, so they can't name a method or a variable. | papercut | `Schema::drop("users")`, a changed column's `->using(...)`, and `where` clauses. | `Schema.dropTable`, `ColumnDefinition.convertUsing`; locals named otherwise. |
+| `if (c) mut a else mut b` isn't an expression (N0102), so a condition can't choose which variable a `borrow mut` argument lends. | papercut | MySQL's `migrate:fresh` sorts each object into views or tables as it reads them. | An `if` with a call in each branch. |
 | `Async.blocking` lends its closure's captures, so an owned value can't be moved into the blocking call; a `move` closure is refused there (N0209), and an optional has no `take()`. | workaround | Closing a SQLite connection (its `close` takes the connection) without blocking the task. | The connection is pushed into a one-element `Vector` that the closure `pop()`s. |
 | A block closure given to `Async.blocking` can't infer its result type (N0236). | papercut | Each blocking SQLite call, which returns a result or an error. | Expression closures: `() => if (...) a else b`, `() => match (...) { ... }`. |
 | An async fn may not write to the console (N0295), and `Command.handle` is sync, so a command that does async work writes from async code through `Async.blocking`. | workaround | `migrate` prints `Migrating `x`...` before each migration runs, as the migrator calls back. | The migrator's messages go through `await Async.blocking(() => out.message(...))`; the command runs the migrator with `Async.run`. |
@@ -168,6 +171,23 @@ Checked against 20306f9.
 | A failed `PgConnection.connect` keeps only an error kind ("the server reported an error", "socket error"), not the server's message or SQLSTATE; `lastError()` needs a connection. | blocker | `migrate` creating a missing database: Laravel for Rust tells "database does not exist" (3D000) apart from other failures. Also every connection error message. | `migrate` doesn't create a missing database; the error says only the kind, the connection's name and the driver. |
 | It takes ceetls at 9e2f618, and httpclient takes it at 972652b; a build has one ceetls (N0326). | workaround | Mail through Resend (httpclient) in an application that also uses PostgreSQL. | `[patch]` entries take `ceetls` and `ceetls_tls` at 972652b in `laravel`'s and the skeleton's manifests, and the tests pass with it. |
 
+## RedisClient (CeeSafe/RedisClient)
+
+Checked against 864eace.
+
+| Gap | Kind | Laravel needs it for | Here |
+|---|---|---|---|
+| No Redis Cluster: `MOVED` and `ASK` come back as `Server(Redirect)` errors, not followed. No Sentinel. | blocker | `ConnectionConfig::cluster([...])`, a Redis connection to a cluster's nodes, which the cache, sessions and queue can use. | Each connection is one server's URL. The queue's keys keep Laravel for Rust's hash tags (`queues:{name}`), so they would sit on one node. |
+
+## MySqlClient (CeeSafe/MySqlClient)
+
+Checked against e1f5e8d.
+
+| Gap | Kind | Laravel needs it for | Here |
+|---|---|---|---|
+| MariaDB's `client_ed25519` and `parsec` authentication plugins aren't supported (ceetls signs Ed25519 only from a 32-byte seed). | blocker | Connecting as a MariaDB account that uses them. | Not worked around: such a connection fails. Accounts need `mysql_native_password` or `caching_sha2_password`. |
+| A column's binary flag is set for numbers, dates and aggregates as well as for binary strings (the server sends the `binary` character set for all of them), and the client hands it on as `isBinary`. | papercut | Reading `sum(...)` (a DECIMAL) as text and a `varbinary` as bytes. | `db.cee` reads a column as bytes only when its type is a string, BLOB or geometry type and the flag is set. |
+
 ## httpclient (CeeSafe/httpclient)
 
 Checked against a2d76ff.
@@ -182,9 +202,9 @@ Each is a blocker for the Laravel feature named.
 
 | Missing | Laravel feature |
 |---|---|
-| MySQL client | `db` with MySQL (PostgreSQL and SQLite clients exist) |
-| Database connection pool | `DB_MAX_CONNECTIONS`, read hosts and sticky writes: each `DatabaseManager.connection` opens a connection of its own, and the settings are kept but unused. |
-| Redis client | cache, queues, sessions, broadcasting on Redis |
+| **Done:** CeeSafe/MySqlClient (e1f5e8d). MySQL client | `db` with MySQL and MariaDB |
+| Database connection pool | `DB_MAX_CONNECTIONS`, read hosts and sticky writes: each `DatabaseManager.connection` opens a connection of its own, and the settings are kept but unused. MySqlClient has a pool of its own (`MySqlPool`), unused here so that the three drivers keep one model until a pool serves them all. |
+| **Done:** CeeSafe/RedisClient (864eace). Redis client | cache, queues and sessions on Redis (each Redis connection here is a `RedisPool`); broadcasting on Redis isn't ported. |
 | S3 client | `storage` on S3 |
 | SQS client | queues on SQS |
 | SES client (the AWS SDK, with SigV4 signing) | mail through SES: the `ses` mailer is configured, and refuses each send saying so. |
@@ -202,5 +222,6 @@ Each is a blocker for the Laravel feature named.
 
 | Gap | Kind | Here |
 |---|---|---|
+| There is no MySQL server here, only MariaDB 10.11.14. | papercut | The live tests ran on MariaDB, started as the `mysql` user under `/tmp` on 127.0.0.1, with LARAVEL_TEST_MYSQL_URL (a `mysql://` URL is read as `mariadb://` when the server says it is MariaDB). MySQL's own statements (`as excluded` upserts, `drop check`, `for share`, `char(36)` UUIDs) are checked as compiled SQL against Laravel for Rust's tests, not run. |
 | PostgreSQL won't run as root, and the environment runs as root. | papercut | The throwaway PostgreSQL 16 for the tests ran as the existing `postgres` user (`runuser -u postgres`), in a temporary directory on port 54329. |
 | The installer at ceesafe.github.io couldn't be reached from the cloud environment this was built in. | papercut | ceesafec was taken from the GitHub release assets instead, and its SHA-256 checked against `SHA256SUMS`. |

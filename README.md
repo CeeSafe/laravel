@@ -12,7 +12,9 @@ events and listeners, the cache stores with their locks, rate limiting, the queu
 drivers, the worker and the failed-job commands), mail and notifications, and broadcasting (Reverb's HTTP API, the
 `log` and `discard` connections, the fake, and channel authorization). Phase 6: the Reverb server, `reverb:start`,
 which serves the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` connection publishes to,
-and feature flags (Laravel Pennant's counterpart). The plan for the rest is in the porting plan doc.
+and feature flags (Laravel Pennant's counterpart), and then the drivers: Redis (`laravel::redis`, with the `redis`
+cache store, session driver and queue driver) and MySQL and MariaDB for the database layer. The plan for the rest is in
+the porting plan doc.
 
 ## What's here
 
@@ -37,13 +39,15 @@ and feature flags (Laravel Pennant's counterpart). The plan for the rest is in t
   - The `database` section of the configuration (`DatabaseConfig`: `DB_CONNECTION`, `DATABASE_URL`,
     `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`), `.withDatabase(f)` for
     an application's own connections, and `app.database()`, a `DatabaseManager` that opens a `Connection` by name:
-    SQLite through the `sqlite` package (`sqlite://database/database.sqlite?mode=rwc`, `sqlite::memory:`) and
-    PostgreSQL through `PostgresClient` (`postgres://...`). A connection runs `statement`, `select`, `scalar` and
-    `unprepared` with `?` parameters, and transactions.
+    SQLite through the `sqlite` package (`sqlite://database/database.sqlite?mode=rwc`, `sqlite::memory:`),
+    PostgreSQL through `PostgresClient` (`postgres://...`), and MySQL and MariaDB through `MySqlClient` (`mysql://...`
+    and `mariadb://...`, set to UTC). A connection runs `statement`, `select`, `scalar` and `unprepared` with `?`
+    parameters, and transactions.
   - `Schema` (`create`, `alter`, `dropTable`, `dropIfExists`, `rename`, `hasTable`, `hasColumn`, `hasColumns`,
     `columnNames`) and `Blueprint`, with Laravel's column types, modifiers, indexes, foreign keys and checks,
-    compiled to the SQL Laravel for Rust's SQLite and PostgreSQL grammars write. `SchemaChange.toSql(driver)` shows
-    it without a database.
+    compiled to the SQL Laravel for Rust's SQLite, PostgreSQL and MySQL grammars write. On MySQL and MariaDB a column
+    also takes `charset`, `after`, `first` and `invisible`, and a table `engine`, `charset` and `collation`; MariaDB
+    has vector columns and indexes (11.7 or later). `SchemaChange.toSql(driver)` shows it without a database.
   - Migrations: the `Migration` interface (`name`, `up`, `down`), `.withMigrations((migrations) => { ... })`, the
     `migrations` table and its batches, and the `migrate`, `migrate:status`, `migrate:fresh`, `migrate:rollback
     [--step=N]`, `migrate:reset` and `migrate:refresh` commands (`--database=`, and `--force` in production). Each
@@ -54,7 +58,8 @@ and feature flags (Laravel Pennant's counterpart). The plan for the rest is in t
     `insertAll`, `insertGetId`, `insertOrIgnore`, `insertUsing`, `upsert`, `update`, `updateOrInsert`, `increment`,
     `decrement` and `delete`, each taking the connection. Joins, subqueries, unions, locks, JSON paths
     (`col("options->theme")`) and `raw("total * ").value(2)` compile to the SQL Laravel for Rust writes;
-    `query.toSql(driver)` shows it. CeeSafe has no operator overloading, so conditions combine with `and`, `or` and
+    `query.toSql(driver)` shows it. On MySQL and MariaDB, `upsert` is `on duplicate key update`, `insertOrIgnore` is
+    `insert ignore`, `sharedLock` is `lock in share mode` (or `for share`), and `insertGetId` reads the insert's ID. CeeSafe has no operator overloading, so conditions combine with `and`, `or` and
     `negate`, and arithmetic is `plus`, `minus`, `times`, `dividedBy` and `remainder`.
   - Models' columns: a struct with `impl Model for User { @effects() fn table() -> StringView => "users"; }`, for
     which `laravel-gen` writes `User.columns()`, `User.fromRow(rows, row)`, `user.values()` and its JSON. A field is an
@@ -79,7 +84,7 @@ and feature flags (Laravel Pennant's counterpart). The plan for the rest is in t
     (`jar.set(Cookie.create("theme", "dark").forever())`, `jar.forget("theme")`). They are encrypted, except those
     named in `withPlainCookies`. API routes send and read theirs as they are.
   - Sessions: every web route has `Session.current()`, with `get`, `put`, `pull`, `forget`, `flash`, `old`, `regenerate`,
-    `invalidate` and the rest of Laravel's. `SESSION_DRIVER` is `cookie`, `file`, `database` or `memory`, or a store of the
+    `invalidate` and the rest of Laravel's. `SESSION_DRIVER` is `cookie`, `file`, `database`, `redis` or `memory`, or a store of the
     application's own (`withSessionStore`). Laravel for Rust reads the same cookies and `sessions` rows, and the other way
     round. Web routes need `APP_KEY`; without it they answer 500.
   - CSRF protection on the web routes, Laravel for Rust's `PreventRequestForgery`: a `POST`, `PUT`, `PATCH` or `DELETE`
@@ -157,6 +162,12 @@ and feature flags (Laravel Pennant's counterpart). The plan for the rest is in t
     Rust's assertions and messages (`assertDispatched`, `assertDispatchedWhere`, `assertDispatchedTimes`,
     `assertNotDispatched`, `assertNotDispatchedWhere`, `assertNothingDispatched`); fakes nest. `event:list
     [--event=] [--json]` lists the listeners.
+  - Redis: the `redis` section of the configuration (`REDIS_URL`, else PHP Laravel's `REDIS_HOST`, `REDIS_PORT`,
+    `REDIS_USERNAME` and `REDIS_PASSWORD`; `REDIS_DB` for the `default` connection and `REDIS_CACHE_DB` for `cache`),
+    and `ctx.state().redis()`, Laravel for Rust's `RedisManager`: each named connection is a pool of the `redis`
+    package's (CeeSafe/RedisClient) connections to one server, opened when a command first needs one
+    (`var lease = await app.redis().acquire("default")?;`). Failures read as Laravel for Rust's ("Redis connection
+    `cache` failed: ...").
   - The cache: the `cache` section of the configuration (`CACHE_STORE`, `CACHE_PREFIX`, else the app's name and
     `_cache_`, and the `database` store's `DB_CACHE_CONNECTION`, `DB_CACHE_TABLE`, `DB_CACHE_LOCK_CONNECTION` and
     `DB_CACHE_LOCK_TABLE`), with Laravel for Rust's stores: `memory` (the default), `database`, `discard`, `redis` and
@@ -167,7 +178,9 @@ and feature flags (Laravel Pennant's counterpart). The plan for the rest is in t
     `acquire`, `get(callback)`, `block(wait)` (a timeout answers `423`), `blockGet`, `release`, `forceRelease`,
     `refresh`, `isLocked`, `isOwned` and `restoreLock(name, owner)`. The `database` store uses the skeleton's `cache`
     and `cache_locks` tables, rounds expirations up to the connection's precision and prunes expired rows once an
-    hour between the servers sharing them. `.withCacheStore(name, store)` adds a store of the application's own (an
+    hour between the servers sharing them. The `redis` store keeps values on the `cache` connection
+    (`REDIS_CACHE_CONNECTION`) and locks on `default` (`REDIS_CACHE_LOCK_CONNECTION`), each expiring by Redis's clock,
+    with Laravel for Rust's Lua scripts for counters, compare-and-swap and lock releases. `.withCacheStore(name, store)` adds a store of the application's own (an
     `impl CacheStore` needs `get`, `put`, `add`, `increment`, `forget` and `flush`; the rest have defaults).
     `cache:clear [store]` and `cache:prune [store]`.
   - Rate limiting: `ctx.state().rateLimiter()` with `attempt(key, Limit.perMinute(60))`, `check`, `hit` and `clear`,
@@ -175,14 +188,16 @@ and feature flags (Laravel Pennant's counterpart). The plan for the rest is in t
     a refused one says how long to wait (`TooManyAttempts.retryAfter()`, `httpError()` answers `429`).
   - The queue: the `queue` section of the configuration (`QUEUE_CONNECTION`, the `database` connection's
     `DB_QUEUE_CONNECTION`, `DB_QUEUE_TABLE` and `DB_QUEUE`, `DB_QUEUE_FAILED_CONNECTION` and `DB_QUEUE_FAILED_TABLE`),
-    with Laravel for Rust's connections: `database` (the default), `sync`, `discard`, `redis` and `sqs`. A job is a
+    with Laravel for Rust's connections: `database` (the default), `sync`, `discard`, `redis` (`REDIS_QUEUE_CONNECTION`,
+    `REDIS_QUEUE`) and `sqs`. A job is a
     struct with `impl Job` (its `name()`, `handle(attempt, app)`, and optionally `options(options)` for
     `onQueue`, `tries`, `backoff`, `timeout` and `retryFor`, and `failed(error, attempt, app)`), and `ToJson` and
     `FromJson` for its data; `.withJobs((jobs) => { jobs.register<ProcessPodcast>(); })` registers it, as `#[job]`
     does. `await Queue.dispatch(job).onConnection("database").onQueue("podcasts").delay(Span.minutes(5)).send(app)`
     sends one and returns its ID (a UUIDv7), `app.dispatchJob(job)` with the defaults, and `Queue.dispatchSync` runs
     one now. `sync` runs a job at once and returns its failure after running its `failed` hook; `database` keeps it
-    in the skeleton's `jobs` table; in the `testing` environment every job goes to the default connection. An
+    in the skeleton's `jobs` table; `redis` keeps each queue in a list, two sorted sets and two hashes under the
+    queue's hash tag, changed only by Laravel for Rust's Lua scripts; in the `testing` environment every job goes to the default connection. An
     attempt can `release(delay)`, `delete()` or `fail(error)`, and a job refused by the rate limiter
     (`JobError.tooManyAttempts`) is released until the limit allows it. `queue:work [connection] [--queue=high,low]
     [--sleep=3] [--max-jobs=] [--max-time=] [--stop-when-empty]` takes jobs in queue order, runs each under its
@@ -373,8 +388,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   Unicode's Alphabetic characters as letters, and `url` is a hand-written check of what the WHATWG parser takes,
   not the parser. Old input keeps every field but the three password fields: there is no `dont_flash`.
   `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
-- A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. There is no `redis` session
-  driver, and the `database` driver opens a connection for each operation, as connections aren't pooled.
+- A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. The `database` session
+  driver opens a connection for each operation, as database connections aren't pooled. The `redis` driver expires a
+  session by Redis's clock, so `travelTo` doesn't move it.
 - Handlers are structs with an `impl Handler<AppState>`, not closures, and take httpserver's `(ctx, request,
   exchange)`, not extractors. See `CEESAFE_GAPS.md`.
 - No `route.fallback`: an unknown path is a file under `public/` or the `404` error page, for GET and HEAD; another
@@ -386,13 +402,12 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   (`dispatch_background`), and listeners aren't discovered: each is registered with `withEvents`, and
   a type listens for one event. `event:list` has no `-v` columns. A listener writes to the standard error where Laravel
   for Rust's would log, as logging isn't ported.
-- The cache has no `redis` store (there is no Redis client) and no `failover` store: both are configured, and fail
-  each operation saying so. There is no `flexible` (stale-while-revalidate), `memo` or `remember_forever`, and
+- The cache has no `failover` store: it is configured, and fails each operation saying so. There is no `flexible` (stale-while-revalidate), `memo` or `remember_forever`, and
   `remember` and a lock's `get` take a callback that isn't async (CEESAFE_GAPS.md). The `database` store prunes during
   a write, not in a background task, and doesn't join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
-- The queue has no `redis` or `sqs` driver (there are no Redis or SQS clients): both connections are configured, and
-  refuse to dispatch saying so. There are no batches, chains, unique or debounced jobs, job middleware, `max_errors`,
+- The queue has no `sqs` driver (there is no SQS client): the connection is configured, and refuses to dispatch saying
+  so. There are no batches, chains, unique or debounced jobs, job middleware, `max_errors`,
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
   A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
@@ -457,10 +472,17 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   async closure; their closures capture nothing, so a value from outside goes in with `with`. `Faker` has lists of its
   own, so a seed gives other values than Laravel for Rust's, and no decimals, dates or ULIDs. Seeders' lines are
   written when the run ends, not as each finishes. Tests have no `seed`, `seed_once` or `refresh_database`.
-- The database layer has no schema dumps (`--schema-path`, `--schema-only`), `make:migration`, MySQL or MariaDB, and no transactions API beyond what migrations
+- Redis has no clusters, Sentinel, subscriptions (`laravel::redis`'s pub/sub) or typed command helpers: a lease is
+  the `redis` package's connection, which runs any command. Connections can't be added or removed while the
+  application runs (`add_connection`, `remove_connection`, `purge`).
+- The database layer has no schema dumps (`--schema-path`, `--schema-only`), `make:migration`, and no transactions API beyond what migrations
   use. Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, and
   `sqlite::memory:` lasts one connection. SQLite changes that rebuild a table (changing a column, dropping a primary
-  key or foreign key) aren't ported. `migrate` doesn't create a missing PostgreSQL database. Laravel for Rust's
+  key or foreign key) aren't ported. `migrate` doesn't create a missing PostgreSQL, MySQL or MariaDB database. On MySQL
+  and MariaDB, a change to a table's definition commits as it runs, so a failed migration keeps the tables it made
+  (not its record); there is no `algorithm=instant` or `lock=` option on a change (`instant`, `lock`), and the
+  tests ran on MariaDB 10.11 only, so MySQL's own statements (`as excluded`, `drop check`, `for share`) are checked
+  as SQL, not run. Laravel for Rust's
   migrations only go forward; `down` and `migrate:rollback`, `reset` and `refresh` follow PHP Laravel.
 - The query builder has no `truncate`, `chunk`, `chunk_by_id`, cursors, pagination, full-text search, vectors,
   `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`). A query can't be cloned.
