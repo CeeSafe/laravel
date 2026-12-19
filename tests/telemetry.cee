@@ -1,0 +1,869 @@
+// OpenTelemetry: the `opentelemetry` section, W3C Trace Context, sampling, the spans of requests, jobs, commands,
+// scheduled tasks and outgoing requests, and the OTLP/HTTP protobuf export, against Laravel for Rust's
+// tests/opentelemetry.rs, tests/opentelemetry_exporter.rs and the tests of crates/core/src/config/opentelemetry.rs.
+// Exports reach only a fake collector on 127.0.0.1, which decodes the protobuf it receives.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+const OTEL_TRACE: StringView = "4bf92f3577b34da6a3ce929d0e0e4736";
+const OTEL_CALLER: StringView = "00f067aa0ba902b7";
+
+fn otelOf(pairs: Slice<StringView>) -> Result<(OpenTelemetryConfig, Env), TestFailure> {
+    var env = envOf(pairs)?;
+    let otel = OpenTelemetryConfig.fromEnv(mut env).ok() ?? { return Err(TestFailure.create("out of memory")); };
+    return Ok((otel, env));
+}
+
+fn endpointText(pairs: Slice<StringView>) -> Result<String, TestFailure> {
+    let (otel, _) = otelOf(pairs)?;
+    match (otel.endpoint) {
+        Some(e) => { return Ok(e); }
+        null => { return Ok(String.from("none")!); }
+    }
+}
+
+@test
+fn otelTracesAreExportedToTheConfiguredEndpointUnlessDisabled() -> Result<void, TestFailure> {
+    let traces = "https://o1.ingest.sentry.io/api/2/integration/otlp/v1/traces";
+    Check.equalText("none", endpointText([][..])?.view())?;
+    Check.equalText(
+        "http://localhost:4318/v1/traces",
+        endpointText(["OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/"][..])?.view(),
+    )?;
+    Check.equalText(
+        traces,
+        endpointText(
+            ["OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", traces][..],
+        )?.view(),
+    )?;
+    Check.equalText(
+        "none",
+        endpointText(["OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318", "OTEL_SDK_DISABLED", "true"][..])?.view(),
+    )?;
+    Check.equalText(
+        "none",
+        endpointText(["OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318", "OTEL_TRACES_EXPORTER", "NONE"][..])?.view(),
+    )?;
+    return Check.equalText(
+        "http://localhost:4318/v1/traces",
+        endpointText(["OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318", "OTEL_TRACES_EXPORTER", "otlp"][..])?.view(),
+    );
+}
+
+@test
+fn otelHeadersResourceAttributesAndSamplerAreReadFromTheEnvironment() -> Result<void, TestFailure> {
+    let (otel, env) = otelOf(
+        [
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "x-api-key=base,x-team=core%20infra",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "x-api-key=override",
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "service.name=billing,deployment.environment.name=production",
+            "OTEL_TRACES_SAMPLER",
+            "parentbased_traceidratio",
+            "OTEL_TRACES_SAMPLER_ARG",
+            "0.25",
+        ][..],
+    )?;
+    Check.equalText("override", otel.header("x-api-key") ?? "")?;
+    Check.equalText("core infra", otel.header("x-team") ?? "")?;
+    Check.equalText("billing", otel.resourceAttribute("service.name") ?? "")?;
+    Check.equalText("production", otel.resourceAttribute("deployment.environment.name") ?? "")?;
+    match (otel.sampler) {
+        Sampler.ParentBasedTraceIdRatio(r) => { Check.isTrue(r == 0.25, "a quarter")?; }
+        _ => { return Check.fail("parentbased_traceidratio"); }
+    }
+    return Check.isTrue(env.validate().isOk(), "valid");
+}
+
+@test
+fn otelTheSamplerIsCheckedWhereTheConfigIsRead() -> Result<void, TestFailure> {
+    let (defaults, _) = otelOf([][..])?;
+    Check.isTrue(defaults.sampler == Sampler.ParentBasedAlwaysOn, "parentbased_always_on by default")?;
+    let (off, _) = otelOf(["OTEL_TRACES_SAMPLER", "ALWAYS_OFF"][..])?;
+    Check.isTrue(off.sampler == Sampler.AlwaysOff, "always_off")?;
+    let (ratio, _) = otelOf(["OTEL_TRACES_SAMPLER", "traceidratio"][..])?;
+    Check.isTrue(ratio.sampler == Sampler.TraceIdRatio(1.0), "a ratio keeps every trace by default")?;
+    let (unknown, env) = otelOf(["OTEL_TRACES_SAMPLER", "sometimes"][..])?;
+    Check.isTrue(unknown.sampler == Sampler.ParentBasedAlwaysOn, "an unknown sampler keeps the default")?;
+    let problems = problemsOf(borrow env);
+    Check.isTrue(problems.view().contains("`OTEL_TRACES_SAMPLER` is set to `sometimes`, which is invalid"), problems.view())?;
+    let (_, above) = otelOf(["OTEL_TRACES_SAMPLER", "parentbased_traceidratio", "OTEL_TRACES_SAMPLER_ARG", "1.5"][..])?;
+    let message = problemsOf(borrow above);
+    return Check.isTrue(message.view().contains("the ratio must be from 0.0 to 1.0"), message.view());
+}
+
+@test
+fn otelTraceparentHeadersFollowW3cTraceContext() -> Result<void, TestFailure> {
+    let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let context = TraceContext.parse(header, Some("vendor=value")) ?? { return Check.fail("a valid traceparent"); };
+    Check.equalText(OTEL_TRACE, context.traceIdHex()!.view())?;
+    Check.equalText(OTEL_CALLER, context.spanIdHex()!.view())?;
+    Check.isTrue(context.sampled && context.remote, "sampled, from another process")?;
+    Check.equalText("vendor=value", context.traceState.view())?;
+    Check.equalText(header, context.traceparent()!.view())?;
+    let unsampled = TraceContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", null) ?? {
+        return Check.fail("an unsampled traceparent");
+    };
+    Check.isTrue(!unsampled.sampled, "not sampled")?;
+    let future = TraceContext.parse("cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-later", null);
+    Check.isTrue(future.isSome(), "a later version may add fields")?;
+    let invalid = [
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+        "garbage",
+    ];
+    for (text in invalid) {
+        Check.isTrue(TraceContext.parse(text, null).isNull(), text)?;
+    }
+    let dropped = TraceContext.parse(header, Some("no equals sign")) ?? { return Check.fail("valid"); };
+    return Check.equalText("", dropped.traceState.view());
+}
+
+@test
+fn otelTraceIdRatioSamplingComparesTheTraceIdsLastBytes() -> Result<void, TestFailure> {
+    var low = [0u8; 16];
+    low[15] = 2;
+    var high = [255u8; 16];
+    Check.isTrue(keepsRatio(low[..], 0.5), "a low trace ID is kept at half")?;
+    Check.isTrue(!keepsRatio(high[..], 0.5), "a high one isn't")?;
+    Check.isTrue(keepsRatio(high[..], 1.0), "every trace at 1")?;
+    high[8] = 63;
+    return Check.isTrue(keepsRatio(high[..], 0.5) && !keepsRatio(low[..], 0.0), "the ratio's bound");
+}
+
+@test
+fn otelQueryValuesAndCredentialsAreRedactedFromUrls() -> Result<void, TestFailure> {
+    Check.equalText(
+        "https://payments.test/charges?token=REDACTED&mode=REDACTED",
+        redactedUrl("https://user:secret@payments.test/charges?token=secret&mode=live#top")!.view(),
+    )?;
+    let (host, port) = outgoingServerOf("https://payments.test/charges")!;
+    Check.equalText("payments.test", host.view())?;
+    Check.equalI64(443, port)?;
+    let (local, explicit) = outgoingServerOf("http://127.0.0.1:4318/v1/traces")!;
+    Check.equalText("127.0.0.1", local.view())?;
+    return Check.equalI64(4318, explicit);
+}
+
+// ---- A fake collector
+
+/// A request the fake server received: its head, as text, and its body.
+struct CollectedRequest {
+    head: String;
+    body: Vector<u8>;
+
+    /// The value of the header `name`, or "".
+    fn header(borrow this, name: StringView) -> StringView {
+        for (line in this.head.view().split("\r\n")) {
+            let pair = line.splitOnce(":") ?? { continue; };
+            if (pair.left.trim().equalsIgnoreAsciiCase(name)) {
+                return pair.right.trim();
+            }
+        }
+        return "";
+    }
+}
+
+/// An HTTP/1.1 server on 127.0.0.1, in a thread of its own, that answers every request `200` with `answer` and keeps
+/// it: an OTLP collector, or a downstream service.
+struct FakeCollector {
+    port: u16;
+    listener: Arc<TcpListener>;
+    thread: Thread<Vector<CollectedRequest>>;
+
+    fn start(answer: StringView) -> FakeCollector {
+        let listener = Arc<TcpListener>.create(TcpListener.bind("127.0.0.1", 0)!)!;
+        let port = listener.get().port()!;
+        let accepting = listener.clone();
+        let body = String.from(answer)!;
+        let thread = Thread.spawn(move () => collectorServe(accepting, body))!;
+        return FakeCollector { port: port, listener: listener, thread: thread };
+    }
+
+    fn url(borrow this) -> String {
+        var u = String.from("http://127.0.0.1:")!;
+        u.appendNumber(this.port)!;
+        return u;
+    }
+
+    /// Stops the server and gives what it received.
+    fn finish(this) -> Vector<CollectedRequest> {
+        this.listener.get().shutdown()!;
+        return this.thread.join();
+    }
+}
+
+fn collectorServe(listener: Arc<TcpListener>, answer: String) -> Vector<CollectedRequest> {
+    var seen = Vector<CollectedRequest>.create();
+    loop {
+        var stream = match (listener.get().accept()) {
+            Ok(s) => s,
+            Err(_) => { break; }
+        };
+        let request = collectedRead(mut stream) ?? { continue; };
+        var out = String.from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")!;
+        out.appendNumber(answer.length)!;
+        out.append("\r\n\r\n")!;
+        out.append(answer.view())!;
+        let _ = stream.write(out.view().bytes());
+        seen.push(request)!;
+    }
+    return seen;
+}
+
+fn collectedRead(stream: borrow mut TcpStream) -> CollectedRequest? {
+    var data = Vector<u8>.create();
+    var buffer = [0u8; 8192];
+    var headEnd: usize = 0;
+    loop {
+        match (fakeAwsIndexOf(data.view(), "\r\n\r\n".bytes())) {
+            Some(i) => {
+                headEnd = i;
+                break;
+            }
+            null => {}
+        }
+        let n = stream.read(mut buffer[..]).ok() ?? 0;
+        if (n == 0) {
+            return null;
+        }
+        data.extend(buffer[0..n])!;
+    }
+    let head = String.from(StringView.fromUtf8(data.view()[0..headEnd]) ?? "")!;
+    var request = CollectedRequest { head: head, body: Vector<u8>.create() };
+    let length = request.header("content-length").parseInt<usize>() ?? 0;
+    request.body.extend(data.view()[headEnd + 4..data.length])!;
+    while (request.body.length < length) {
+        let n = stream.read(mut buffer[..]).ok() ?? 0;
+        if (n == 0) {
+            break;
+        }
+        request.body.extend(buffer[0..n])!;
+    }
+    return Some(request);
+}
+
+// ---- Reading protobuf
+
+/// A field of a protobuf message: its number, and its value as a varint, a fixed number, or bytes.
+struct ProtoField {
+    number: u64;
+    varint: u64;
+    bytes: Vector<u8>;
+}
+
+fn protoVarint(data: Slice<u8>, at: borrow mut usize) -> u64? {
+    var value: u64 = 0;
+    var shift: u64 = 0;
+    while (*at < data.length && shift < 64) {
+        let b = data[*at];
+        *at += 1;
+        value = value | (((b & 127) as u64) << shift);
+        if (b < 128) {
+            return Some(value);
+        }
+        shift += 7;
+    }
+    return null;
+}
+
+/// The fields of the message `data`, in order.
+fn protoFields(data: Slice<u8>) -> Vector<ProtoField> {
+    var fields = Vector<ProtoField>.create();
+    var at: usize = 0;
+    while (at < data.length) {
+        let tag = protoVarint(data, mut at) ?? { break; };
+        var field = ProtoField { number: tag >> 3, varint: 0, bytes: Vector<u8>.create() };
+        match (tag & 7) {
+            0 => { field.varint = protoVarint(data, mut at) ?? 0; }
+            1 => {
+                for (i in 0..8) {
+                    field.varint = field.varint | ((data[at + i] as u64) << (8 * i as u64));
+                }
+                at += 8;
+            }
+            5 => {
+                for (i in 0..4) {
+                    field.varint = field.varint | ((data[at + i] as u64) << (8 * i as u64));
+                }
+                at += 4;
+            }
+            2 => {
+                let length = protoVarint(data, mut at) ?? 0;
+                let end = at + length as usize;
+                field.bytes.extend(data[at..end])!;
+                at = end;
+            }
+            _ => { break; }
+        }
+        fields.push(field)!;
+    }
+    return fields;
+}
+
+/// The first field `number` of `fields`.
+fn protoField<region r>(fields: Slice<r, ProtoField>, number: u64) -> borrow(r) ProtoField? {
+    for (i in 0..fields.length) {
+        if (fields[i].number == number) {
+            return Some(borrow fields[i]);
+        }
+    }
+    return null;
+}
+
+fn protoText(field: borrow ProtoField?) -> String {
+    match (field) {
+        Some(f) => { return String.from(StringView.fromUtf8(f.bytes.view()) ?? "")!; }
+        null => { return String.create(); }
+    }
+}
+
+/// The text value of the attribute `key` among the `KeyValue` fields `number` of `fields`.
+fn protoAttribute(fields: Slice<ProtoField>, number: u64, key: StringView) -> String? {
+    for (f in fields) {
+        if (f.number != number) {
+            continue;
+        }
+        let pair = protoFields(f.bytes.view());
+        if (protoText(protoField(pair.view(), 1)).view() != key) {
+            continue;
+        }
+        let value = protoFields((protoField(pair.view(), 2) ?? { return null; }).bytes.view());
+        match (protoField(value.view(), 1)) {
+            Some(text) => { return Some(String.from(StringView.fromUtf8(text.bytes.view()) ?? "")!); }
+            null => {}
+        }
+        match (protoField(value.view(), 3)) {
+            Some(n) => {
+                var shown = String.create();
+                shown.appendNumber(n.varint)!;
+                return Some(shown);
+            }
+            null => { return Some(String.create()); }
+        }
+    }
+    return null;
+}
+
+fn hexOf(bytes: Slice<u8>) -> String {
+    var text = String.create();
+    appendHex(mut text, bytes)!;
+    return text;
+}
+
+// ---- Exporting over OTLP
+
+async fn exportedCheckout() {
+    let span = Log.span("checkout").number("cart", 3).start()!;
+    let _ = await LOG_SPAN.scope<bool>(span.clone(), async () => {
+        await Log.warn("inside checkout").number("order_id", 7).write();
+        return true;
+    });
+    span.get().end();
+}
+
+@test
+fn otelTheLoggerExportsToTheConfiguredOtlpEndpoint() -> Result<void, TestFailure> {
+    withoutProcessTrace();
+    let collector = FakeCollector.start("");
+    let url = collector.url();
+    var env = envOf(
+        [
+            "LOG_LEVEL",
+            "warn",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            url.view(),
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "x-api-key=secret,x-discount=50%2541",
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "service.name=billing,deployment.environment.name=production",
+            "OTEL_TRACES_SAMPLER",
+            "always_on",
+        ][..],
+    )?;
+    let app = Application.configure().withEnv(env).withConfig((config) => { config.logging.channels.clear(); }).create()
+        .mapErr((e) => TestFailure.create("the application"))?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    Async.run(exportedCheckout());
+    guard.finish();
+    let received = collector.finish();
+    Check.equalU64(1, received.length as u64)?;
+    let export = borrow received[0];
+    Check.isTrue(export.head.view().startsWith("POST /v1/traces HTTP/1.1"), export.head.view())?;
+    Check.equalText("application/x-protobuf", export.header("content-type"))?;
+    Check.equalText("secret", export.header("x-api-key"))?;
+    Check.equalText("50%41", export.header("x-discount"))?;
+
+    let request = protoFields(export.body.view());
+    let resourceSpans = protoFields((protoField(request.view(), 1) ?? { return Check.fail("resource spans"); }).bytes.view());
+    let resource = protoFields((protoField(resourceSpans.view(), 1) ?? { return Check.fail("a resource"); }).bytes.view());
+    Check.equalText("billing", (protoAttribute(resource.view(), 1, "service.name") ?? String.create()).view())?;
+    Check.equalText(
+        "production",
+        (protoAttribute(resource.view(), 1, "deployment.environment.name") ?? String.create()).view(),
+    )?;
+    Check.isTrue(protoAttribute(resource.view(), 1, "telemetry.sdk.name").isSome(), "the SDK's name")?;
+    let scopeSpans = protoFields((protoField(resourceSpans.view(), 2) ?? { return Check.fail("scope spans"); }).bytes.view());
+    let scope = protoFields((protoField(scopeSpans.view(), 1) ?? { return Check.fail("a scope"); }).bytes.view());
+    Check.equalText("laravel", protoText(protoField(scope.view(), 1)).view())?;
+    let span = protoFields((protoField(scopeSpans.view(), 2) ?? { return Check.fail("a span"); }).bytes.view());
+    Check.equalText("checkout", protoText(protoField(span.view(), 5)).view())?;
+    Check.equalU64(16, (protoField(span.view(), 1) ?? { return Check.fail("a trace ID"); }).bytes.length as u64)?;
+    Check.equalU64(8, (protoField(span.view(), 2) ?? { return Check.fail("a span ID"); }).bytes.length as u64)?;
+    Check.isTrue(protoField(span.view(), 4).isNull(), "a root span has no parent")?;
+    Check.equalU64(1, (protoField(span.view(), 6) ?? { return Check.fail("a kind"); }).varint)?;
+    let start = (protoField(span.view(), 7) ?? { return Check.fail("a start"); }).varint;
+    let end = (protoField(span.view(), 8) ?? { return Check.fail("an end"); }).varint;
+    Check.isTrue(end >= start && start > 1700000000000000000, "times in nanoseconds")?;
+    Check.equalU64(257, (protoField(span.view(), 16) ?? { return Check.fail("flags"); }).varint)?;
+    let event = protoFields((protoField(span.view(), 11) ?? { return Check.fail("an event"); }).bytes.view());
+    Check.equalText("inside checkout", protoText(protoField(event.view(), 2)).view())?;
+    Check.equalText("7", (protoAttribute(event.view(), 3, "order_id") ?? String.create()).view())?;
+    return Check.equalText("WARN", (protoAttribute(event.view(), 3, "level") ?? String.create()).view());
+}
+
+// ---- Spans of the framework's work
+
+/// A job the worker runs, which fails.
+struct SendTracedReceipt {}
+
+impl ToJson for SendTracedReceipt {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for SendTracedReceipt {
+    fn fromJson(value: borrow JsonValue) -> Result<SendTracedReceipt, DecodeError> => Ok(SendTracedReceipt {});
+}
+
+impl Job for SendTracedReceipt {
+    @effects() fn name() -> StringView => "orders.receipt";
+
+    fn options(options: borrow mut JobOptions) {
+        options.tries(1);
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        await Log.info("sending the receipt").write();
+        return Err(JobError.create("The mail server is down"));
+    }
+}
+
+/// A job that runs inline, on the `sync` connection.
+struct RecordTracedCharge {}
+
+impl ToJson for RecordTracedCharge {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for RecordTracedCharge {
+    fn fromJson(value: borrow JsonValue) -> Result<RecordTracedCharge, DecodeError> => Ok(RecordTracedCharge {});
+}
+
+impl Job for RecordTracedCharge {
+    @effects() fn name() -> StringView => "orders.record";
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        await Log.info("recording the charge").write();
+        return Ok();
+    }
+}
+
+/// Logs, queues a job, runs one inline and sends an email through Resend (the fake collector), then answers.
+struct ChargeOrder {}
+
+impl Handler<AppState> for ChargeOrder {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let state = ctx.state();
+        await Log.info("charging").number("order_id", 7).write();
+        let _ = (await Queue.dispatch(SendTracedReceipt {}).onConnection("database").send(state)).mapErr(
+            (e) => HandlerError.Internal,
+        )?;
+        let _ = (await Queue.dispatch(RecordTracedCharge {}).onConnection("sync").send(state)).mapErr(
+            (e) => HandlerError.Internal,
+        )?;
+        let _ = (await Mail.to("taylor@laravel.com").send(Message.create().subject("Receipt").text("Paid"), state)).mapErr(
+            (e) => HandlerError.Internal,
+        )?;
+        return await Reply.text(exchange, Status.ok(), "charged");
+    }
+}
+
+/// Fails, so that the request is answered `500`.
+struct RefundOrder {}
+
+impl Handler<AppState> for RefundOrder {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> => Err(HandlerError.Internal);
+}
+
+fn tracedRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/orders/{order}/charge", ChargeOrder {})?;
+    route.post("/orders/{order}/refund", RefundOrder {})?;
+    return Ok();
+}
+
+fn cleanupFails(app: borrow Application, out: borrow mut Output) -> Result<void, TaskError> =>
+    Err(TaskError.create("cleanup failed"));
+
+fn exportedSpan<region r>(spans: Slice<r, SpanData>, name: StringView) -> Result<borrow(r) SpanData, TestFailure> {
+    for (i in 0..spans.length) {
+        if (spans[i].name.view() == name) {
+            return Ok(borrow spans[i]);
+        }
+    }
+    var names = String.from("no span named ")!;
+    names.append(name)!;
+    names.append(" among:")!;
+    for (s in spans) {
+        names.append(" ")!;
+        names.append(s.name.view())!;
+    }
+    return Err(TestFailure.create(names.view()));
+}
+
+fn attributeText(span: borrow SpanData, key: StringView) -> String {
+    match (span.attribute(key)) {
+        Some(v) => {
+            match (v.asText()) {
+                Some(t) => { return String.from(t)!; }
+                null => {
+                    var shown = String.create();
+                    shown.appendNumber(v.asInt() ?? -1)!;
+                    return shown;
+                }
+            }
+        }
+        null => { return String.from("<none>")!; }
+    }
+}
+
+fn tracedApp(url: StringView, mailUrl: StringView, exporter: borrow MemorySpanExporter) -> Result<Application, TestFailure> {
+    var env = envOf(
+        [
+            "DB_CONNECTION",
+            "primary",
+            "DATABASE_URL",
+            url,
+            "QUEUE_CONNECTION",
+            "database",
+            "APP_ENV",
+            "local",
+            "LOG_LEVEL",
+            "debug",
+            "MAIL_MAILER",
+            "resend",
+            "MAIL_FROM_ADDRESS",
+            "orders@acme.test",
+            "RESEND_API_KEY",
+            "re_test",
+        ][..],
+    )?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => {
+            config.logging.channels.clear();
+            config.queue.failed = FailedJobsConfig.Discard;
+            let resend = ResendMailerConfig.create("re_test").ok() ?? { return; };
+            let pointed = resend.withEndpoint(mailUrl).ok() ?? { return; };
+            let _ = config.mail.addMailer("resend", MailerKind.Resend(pointed));
+        })
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withJobs((jobs) => {
+            jobs.register<SendTracedReceipt>();
+            jobs.register<RecordTracedCharge>();
+        })
+        .withSchedule((schedule) => { schedule.call(cleanupFails).name("cleanup"); })
+        .withRouting((routing) => {
+            routing.api(tracedRoutes);
+            routing.health("/up");
+        })
+        .withLogging((logging) => { logging.exportSpansTo(exporter.share()); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    return Ok(app);
+}
+
+async fn tracedRequests(app: borrow Application) -> Result<void, TestFailure> {
+    let headers = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\ntracestate: vendor=value";
+    (await app.callWith("POST", "/api/orders/7/charge", headers, "".bytes())?).assertOk()?;
+    (await app.get("/up")?).assertOk()?;
+    (await app.call("POST", "/api/orders/7/refund", "".bytes())?).assertStatus(500)?;
+    return Ok();
+}
+
+async fn flushedSpans(guard: borrow LogGuard) {
+    await guard.flush();
+}
+
+fn tracedOn(url: StringView) -> Result<void, TestFailure> {
+    withoutProcessTrace();
+    let mail = FakeCollector.start("{\"id\":\"re_1\"}");
+    let mailUrl = mail.url();
+    let exporter = MemorySpanExporter.create()!;
+    let lines = Log.capture()!;
+    let app = tracedApp(url, mailUrl.view(), borrow exporter)?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    Async.run(tracedRequests(borrow app))?;
+    let worked = app.command("queue:work --stop-when-empty");
+    Check.equalI64(0, worked.exitCode as i64)?;
+    Check.equalI64(0, app.command("route:list").exitCode as i64)?;
+    Check.equalI64(1, app.command("schedule:run").exitCode as i64)?;
+    Check.equalU64(0, exporter.spans()!.length as u64)?;
+    Async.run(flushedSpans(borrow guard));
+    let spans = exporter.spans()!;
+    let received = mail.finish();
+
+    let request = exportedSpan(spans.view(), "POST /api/orders/{order}/charge")?;
+    Check.isTrue(request.kind == SpanKind.Server, "a server span")?;
+    Check.equalText(OTEL_TRACE, request.context.traceIdHex()!.view())?;
+    let parent = request.parentSpanId ?? { return Check.fail("the caller's span"); };
+    Check.equalText(OTEL_CALLER, hexOf(parent[..]).view())?;
+    Check.isTrue(request.parentRemote, "the caller is remote")?;
+    Check.equalText("POST", attributeText(request, "http.request.method").view())?;
+    Check.equalText("/api/orders/{order}/charge", attributeText(request, "http.route").view())?;
+    Check.equalText("/api/orders/7/charge", attributeText(request, "url.path").view())?;
+    Check.equalText("http", attributeText(request, "url.scheme").view())?;
+    Check.equalText("200", attributeText(request, "http.response.status_code").view())?;
+    Check.isTrue(!request.status.isError(), "the request succeeded")?;
+    var charging = false;
+    for (e in request.events.view()) {
+        if (e.name.view() == "charging" && otelAttribute(e.attributes.view(), "order_id").isSome()) {
+            charging = true;
+        }
+    }
+    Check.isTrue(charging, "the handler's line is an event of its span")?;
+    let requestId = request.context.spanIdHex()!;
+
+    let inline = exportedSpan(spans.view(), "orders.record")?;
+    Check.equalText(requestId.view(), hexOf((inline.parentSpanId ?? [0u8; 8])[..]).view())?;
+    Check.isTrue(!inline.parentRemote, "a sync job runs inside the request")?;
+    Check.equalText("sync", attributeText(inline, "messaging.system").view())?;
+
+    let outgoing = exportedSpan(spans.view(), "POST")?;
+    Check.isTrue(outgoing.kind == SpanKind.Client, "a client span")?;
+    Check.equalText(requestId.view(), hexOf((outgoing.parentSpanId ?? [0u8; 8])[..]).view())?;
+    var full = mailUrl.clone()!;
+    full.append("/emails")!;
+    Check.equalText(full.view(), attributeText(outgoing, "url.full").view())?;
+    Check.equalText("127.0.0.1", attributeText(outgoing, "server.address").view())?;
+    Check.equalText("200", attributeText(outgoing, "http.response.status_code").view())?;
+    Check.equalU64(1, received.length as u64)?;
+    let sent = received[0].header("traceparent");
+    let trace = OTEL_TRACE;
+    let outgoingId = outgoing.context.spanIdHex()!;
+    let shownId = outgoingId.view();
+    let expected = String.format($"00-{trace}-{shownId}-01")!;
+    Check.equalText(expected.view(), sent)?;
+    Check.equalText("vendor=value", received[0].header("tracestate"))?;
+
+    let job = exportedSpan(spans.view(), "orders.receipt")?;
+    Check.isTrue(job.kind == SpanKind.Consumer, "a consumer span")?;
+    Check.equalText(OTEL_TRACE, job.context.traceIdHex()!.view())?;
+    Check.equalText(requestId.view(), hexOf((job.parentSpanId ?? [0u8; 8])[..]).view())?;
+    Check.isTrue(job.parentRemote, "the job continues the trace from its payload")?;
+    Check.equalText("The mail server is down", job.status.description())?;
+    Check.equalText("database", attributeText(job, "messaging.system").view())?;
+    Check.equalText("process", attributeText(job, "messaging.operation.type").view())?;
+    Check.equalText("default", attributeText(job, "messaging.destination.name").view())?;
+
+    let refund = exportedSpan(spans.view(), "POST /api/orders/{order}/refund")?;
+    Check.equalText("500", attributeText(refund, "http.response.status_code").view())?;
+    Check.equalText("Server Error", refund.status.description())?;
+
+    let command = exportedSpan(spans.view(), "route:list")?;
+    Check.isTrue(command.parentSpanId.isNull(), "a command starts its own trace")?;
+    Check.equalText("0", attributeText(command, "process.exit.code").view())?;
+    let schedule = exportedSpan(spans.view(), "schedule:run")?;
+    Check.equalText("exited with code 1", schedule.status.description())?;
+    let cleanup = exportedSpan(spans.view(), "cleanup")?;
+    Check.equalText("cleanup failed", cleanup.status.description())?;
+    Check.equalText(schedule.context.spanIdHex()!.view(), hexOf((cleanup.parentSpanId ?? [0u8; 8])[..]).view())?;
+    for (s in spans.view()) {
+        Check.isTrue(s.name.view() != "queue:work", "a long-running command isn't traced")?;
+        Check.isTrue(attributeText(s, "url.path").view() != "/up", "health checks aren't traced")?;
+    }
+
+    let line = lines.find("charging")!;
+    Check.equalText(OTEL_TRACE, logTextAt(borrow line, "/trace_id").view())?;
+    Check.equalText(requestId.view(), logTextAt(borrow line, "/span_id").view())?;
+    let receipt = lines.find("sending the receipt")!;
+    return Check.equalText("orders.receipt", logTextAt(borrow receipt, "/job/name").view());
+}
+
+@test
+fn otelTracesContinueAcrossServicesAndAreExportedWhenFlushed() -> Result<void, TestFailure> =>
+    withSqliteQueue(tracedOn);
+
+/// Answers the `traceparent` and `tracestate` that an outgoing request carried, as `traceparent|tracestate`.
+async fn isolatedRequest(app: borrow Application) -> Result<TestResponse, TestFailure> {
+    let headers = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\ntracestate: vendor=value";
+    return await app.getWith("/up", headers);
+}
+
+@test
+fn otelIgnoringIncomingTracesStartsAFreshTrace() -> Result<void, TestFailure> {
+    withoutProcessTrace();
+    let exporter = MemorySpanExporter.create()!;
+    var env = envOf([][..])?;
+    let app = Application.configure().withEnv(env).withConfig((config) => { config.logging.channels.clear(); }).withRouting((routing) => { routing.api(loggedRoutes); }).withLogging(
+        (logging) => {
+            logging.exportSpansTo(exporter.share());
+            logging.continueIncomingTraces(false);
+        },
+    ).create().mapErr((e) => TestFailure.create("the application"))?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    let headers = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let response = Async.run(app.getWith("/api/users/1", headers))?;
+    response.assertOk()?;
+    guard.finish();
+    let spans = exporter.spans()!;
+    let request = exportedSpan(spans.view(), "GET /api/users/{user}")?;
+    Check.isTrue(request.context.traceIdHex()!.view() != OTEL_TRACE, "a fresh trace")?;
+    return Check.isTrue(request.parentSpanId.isNull() && !request.parentRemote, "no parent");
+}
+
+@test
+fn otelAJobPayloadCarriesTheDispatchingSpansTrace() -> Result<void, TestFailure> {
+    let context = TraceContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Some("vendor=value")) ?? {
+        return Check.fail("a context");
+    };
+    var payload = JobPayload.of<RecordTracedCharge>(borrow RecordTracedCharge {}, "id-1", Clock.now()).mapErr(
+        (e) => TestFailure.create(e.message()),
+    )?;
+    Check.isTrue(payload.trace.isNull(), "outside a span, a payload carries no trace")?;
+    payload.trace = Some(context);
+    let text = payload.encode().mapErr((e) => TestFailure.create(e.message()))?;
+    Check.isTrue(
+        text.view().contains(
+            "\"trace\":{\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\",\"tracestate\":\"vendor=value\"}",
+        ),
+        text.view(),
+    )?;
+    let read = JobPayload.decode(text.view()).mapErr((e) => TestFailure.create(e.message()))?;
+    let trace = borrow read.trace ?? { return Check.fail("the trace reads back"); };
+    Check.equalText(OTEL_CALLER, trace.spanIdHex()!.view())?;
+    return Check.isTrue(trace.remote, "remote, as it comes from another process");
+}
+
+/// Removes the trace that the test runner may have given this process, which commands would continue.
+fn withoutProcessTrace() {
+    let _ = Environment.removeVariable(OsStringView.fromText("TRACEPARENT"));
+    let _ = Environment.removeVariable(OsStringView.fromText("TRACESTATE"));
+}
+
+@test
+fn otelACommandContinuesTheTraceItsProcessWasGiven() -> Result<void, TestFailure> {
+    let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    Environment.setVariable(OsStringView.fromText("TRACEPARENT"), OsStringView.fromText(parent)).mapErr(
+        (e) => TestFailure.create("the variable"),
+    )?;
+    let _ = Environment.removeVariable(OsStringView.fromText("TRACESTATE"));
+    let exporter = MemorySpanExporter.create()!;
+    var env = envOf([][..])?;
+    let app = Application.configure().withEnv(env).withConfig((config) => { config.logging.channels.clear(); }).withLogging(
+        (logging) => { logging.exportSpansTo(exporter.share()); },
+    ).create().mapErr((e) => TestFailure.create("the application"))?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    Check.equalI64(0, app.command("route:list").exitCode as i64)?;
+    guard.finish();
+    let spans = exporter.spans()!;
+    let command = exportedSpan(spans.view(), "route:list")?;
+    Check.equalText(OTEL_TRACE, command.context.traceIdHex()!.view())?;
+    Check.equalText(OTEL_CALLER, hexOf((command.parentSpanId ?? [0u8; 8])[..]).view())?;
+    return Check.isTrue(command.parentRemote, "the trace came from the process that started this one");
+}
+
+/// A run whose second step fails for good.
+struct FulfilTracedOrder {}
+
+impl ToJson for FulfilTracedOrder {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for FulfilTracedOrder {
+    fn fromJson(value: borrow JsonValue) -> Result<FulfilTracedOrder, DecodeError> => Ok(FulfilTracedOrder {});
+}
+
+impl Workflow for FulfilTracedOrder {
+    @effects() fn name() -> StringView => "orders.fulfil";
+}
+
+async fn reserveStock() -> Result<i64, WorkflowError> {
+    await Log.info("reserving stock").write();
+    return Ok(1);
+}
+
+async fn notifyWarehouse() -> Result<i64, WorkflowError> => Err(WorkflowError.fatal("The warehouse is down"));
+
+impl WorkflowHandler<NoOutput> for FulfilTracedOrder {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<NoOutput, WorkflowError> {
+        let _ = await run.step("reserve stock").run(async () => await reserveStock())?;
+        let _ = await run.step("notify warehouse").run(async () => await notifyWarehouse())?;
+        return Ok(NoOutput {});
+    }
+}
+
+@test
+fn otelWorkflowRunsAndStepsAreSpansOfTheirOwn() -> Result<void, TestFailure> {
+    withoutProcessTrace();
+    let exporter = MemorySpanExporter.create()!;
+    let lines = Log.capture()!;
+    var env = envOf(["QUEUE_CONNECTION", "sync", "WORKFLOW_STORE", "memory"][..])?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => { config.logging.channels.clear(); })
+        .withWorkflows((workflows) => { workflows.register<FulfilTracedOrder, NoOutput>(); })
+        .withLogging((logging) => { logging.exportSpansTo(exporter.share()); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application"))?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    let _ = Async.run(app.workflows().start(FulfilTracedOrder {}).send());
+    guard.finish();
+    let spans = exporter.spans()!;
+    let advance = exportedSpan(spans.view(), "laravel.workflow.advance.v1")?;
+    let workflow = exportedSpan(spans.view(), "workflow orders.fulfil")?;
+    Check.equalText(advance.context.spanIdHex()!.view(), hexOf((workflow.parentSpanId ?? [0u8; 8])[..]).view())?;
+    Check.equalText("orders.fulfil", attributeText(workflow, "workflow.name").view())?;
+    Check.equalText("the step `notify warehouse` failed: The warehouse is down", workflow.status.description())?;
+    let reserved = exportedSpan(spans.view(), "step reserve stock")?;
+    Check.equalText(workflow.context.spanIdHex()!.view(), hexOf((reserved.parentSpanId ?? [0u8; 8])[..]).view())?;
+    Check.isTrue(!reserved.status.isError(), "the first step succeeded")?;
+    Check.equalText("reserve stock", attributeText(reserved, "workflow.step").view())?;
+    Check.equalText("1", attributeText(reserved, "workflow.attempt").view())?;
+    Check.equalText(attributeText(workflow, "workflow.run").view(), attributeText(reserved, "workflow.run").view())?;
+    Check.equalText("The warehouse is down", exportedSpan(spans.view(), "step notify warehouse")?.status.description())?;
+    let line = lines.find("reserving stock")!;
+    Check.equalText("orders.fulfil", logTextAt(borrow line, "/workflow/name").view())?;
+    Check.equalText("reserve stock", logTextAt(borrow line, "/workflow/step").view())?;
+    return Check.equalU64(1, logNumberAt(borrow line, "/workflow/attempt"));
+}

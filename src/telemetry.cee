@@ -1,0 +1,871 @@
+// Tracing: the spans of the framework's work, their W3C Trace Context, sampling, and the batch of ended spans that the
+// exporter sends. Laravel for Rust's `foundation::telemetry` and `foundation::opentelemetry`, with the parts of
+// `opentelemetry_sdk` they use (its tracer, samplers and batch span processor), which CeeSafe doesn't have.
+import json;
+
+/// What a span is to the trace: OpenTelemetry's `SpanKind`.
+public enum SpanKind {
+    Internal,
+    /// A request the application served.
+    Server,
+    /// A request the application made, a query or a cache call.
+    Client,
+    Producer,
+    /// A queued job the worker ran.
+    Consumer,
+}
+
+impl SpanKind {
+    /// The kind's number in OTLP's `Span.SpanKind`.
+    fn otlp(this) -> u64 => match (this) {
+        SpanKind.Internal => 1,
+        SpanKind.Server => 2,
+        SpanKind.Client => 3,
+        SpanKind.Producer => 4,
+        SpanKind.Consumer => 5,
+    };
+}
+
+/// An attribute's value: OTLP's `AnyValue`.
+public enum OtelValue {
+    Text(String),
+    Bool(bool),
+    Int(i64),
+    Double(f64),
+    Bytes(Vector<u8>),
+    Array(Vector<OtelValue>),
+    Map(Vector<OtelAttribute>),
+}
+
+impl OtelValue {
+    public fn text(text: StringView) -> Result<OtelValue, AllocError> => Ok(OtelValue.Text(String.from(text)?));
+
+    /// The value as text, if it is text.
+    public fn asText(borrow this) -> StringView? => match (this) {
+        OtelValue.Text(t) => Some(t.view()),
+        _ => null,
+    };
+
+    /// The value as an integer, if it is one.
+    public fn asInt(borrow this) -> i64? => match (this) {
+        OtelValue.Int(n) => Some(*n),
+        _ => null,
+    };
+
+    public fn copied(borrow this) -> Result<OtelValue, AllocError> {
+        match (this) {
+            OtelValue.Text(t) => { return Ok(OtelValue.Text(t.clone()?)); }
+            OtelValue.Bool(b) => { return Ok(OtelValue.Bool(*b)); }
+            OtelValue.Int(n) => { return Ok(OtelValue.Int(*n)); }
+            OtelValue.Double(d) => { return Ok(OtelValue.Double(*d)); }
+            OtelValue.Bytes(b) => {
+                var copy = Vector<u8>.create();
+                copy.extend(b.view())?;
+                return Ok(OtelValue.Bytes(copy));
+            }
+            OtelValue.Array(items) => {
+                var copy = Vector<OtelValue>.create();
+                for (item in items.view()) {
+                    copy.push(item.copied()?)?;
+                }
+                return Ok(OtelValue.Array(copy));
+            }
+            OtelValue.Map(members) => { return Ok(OtelValue.Map(copiedOtelAttributes(members.view())?)); }
+        }
+    }
+}
+
+/// A span's, an event's or the resource's attribute: OTLP's `KeyValue`.
+public struct OtelAttribute {
+    public key: String;
+    public value: OtelValue;
+
+    public fn of(key: StringView, value: OtelValue) -> Result<OtelAttribute, AllocError> =>
+        Ok(OtelAttribute { key: String.from(key)?, value: value });
+
+    public fn text(key: StringView, value: StringView) -> Result<OtelAttribute, AllocError> =>
+        OtelAttribute.of(key, OtelValue.text(value)?);
+
+    public fn copied(borrow this) -> Result<OtelAttribute, AllocError> =>
+        Ok(OtelAttribute { key: this.key.clone()?, value: this.value.copied()? });
+}
+
+fn copiedOtelAttributes(attributes: Slice<OtelAttribute>) -> Result<Vector<OtelAttribute>, AllocError> {
+    var copy = Vector<OtelAttribute>.create();
+    for (a in attributes) {
+        copy.push(a.copied()?)?;
+    }
+    return Ok(copy);
+}
+
+/// The attribute `key` among `attributes`, if any.
+public fn otelAttribute<region r>(attributes: Slice<r, OtelAttribute>, key: StringView) -> borrow(r) OtelValue? {
+    for (i in 0..attributes.length) {
+        if (attributes[i].key.view() == key) {
+            return Some(borrow attributes[i].value);
+        }
+    }
+    return null;
+}
+
+/// Something that happened during a span, such as a log line written inside it: OTLP's `Span.Event`.
+public struct SpanEvent {
+    public timeNanos: u64;
+    public name: String;
+    public attributes: Vector<OtelAttribute>;
+
+    fn copied(borrow this) -> Result<SpanEvent, AllocError> => Ok(SpanEvent {
+        timeNanos: this.timeNanos,
+        name: this.name.clone()?,
+        attributes: copiedOtelAttributes(this.attributes.view())?,
+    });
+}
+
+/// A span in another trace that this one is related to: OTLP's `Span.Link`.
+public struct SpanLink {
+    public context: TraceContext;
+    public attributes: Vector<OtelAttribute>;
+
+    fn copied(borrow this) -> Result<SpanLink, AllocError> =>
+        Ok(SpanLink { context: this.context.copied()?, attributes: copiedOtelAttributes(this.attributes.view())? });
+}
+
+/// How a span ended: OTLP's `Status`.
+public enum SpanStatus {
+    Unset,
+    Ok,
+    /// Failed, with a description that holds no application data, such as `database error 22P02`.
+    Error(String),
+}
+
+impl SpanStatus {
+    fn copied(borrow this) -> Result<SpanStatus, AllocError> => match (this) {
+        SpanStatus.Unset => Ok(SpanStatus.Unset),
+        SpanStatus.Ok => Ok(SpanStatus.Ok),
+        SpanStatus.Error(d) => Ok(SpanStatus.Error(d.clone()?)),
+    };
+
+    /// Whether the span failed.
+    public fn isError(borrow this) -> bool => match (this) {
+        SpanStatus.Error(_) => true,
+        _ => false,
+    };
+
+    /// The failure's description, or "" when the span didn't fail.
+    public fn description(borrow this) -> StringView => match (this) {
+        SpanStatus.Error(d) => d.view(),
+        _ => "",
+    };
+}
+
+/// A trace's and span's identity, as W3C Trace Context carries it between services in `traceparent` and `tracestate`:
+/// the 16-byte trace ID, the 8-byte span ID, whether the trace is sampled, its vendors' state, and whether it came from
+/// another process.
+public struct TraceContext {
+    public traceId: [u8; 16];
+    public spanId: [u8; 8];
+    public sampled: bool;
+    public traceState: String;
+    public remote: bool;
+
+    /// The context that the `traceparent` header (`00-<trace>-<span>-<flags>`) and `tracestate` name, or null when
+    /// `traceparent` isn't valid W3C Trace Context: a version other than `ff`, IDs of lowercase hexadecimal digits that
+    /// aren't all zeros, and for version `00`, nothing after the flags.
+    public fn parse(traceparent: StringView, tracestate: StringView?) -> TraceContext? {
+        let text = traceparent.trim();
+        let b = text.bytes();
+        if (b.length < 55) {
+            return null;
+        }
+        let version = hexByte(b[0], b[1]) ?? { return null; };
+        if (version == 255 || b[2] != 45 || b[35] != 45 || b[52] != 45) {
+            return null;
+        }
+        if (version == 0 && b.length != 55) {
+            return null;
+        }
+        if (b.length > 55 && b[55] != 45) {
+            return null;
+        }
+        var traceId = [0u8; 16];
+        var spanId = [0u8; 8];
+        for (i in 0..16) {
+            traceId[i] = hexByte(b[3 + 2 * i], b[4 + 2 * i]) ?? { return null; };
+        }
+        for (i in 0..8) {
+            spanId[i] = hexByte(b[36 + 2 * i], b[37 + 2 * i]) ?? { return null; };
+        }
+        let flags = hexByte(b[53], b[54]) ?? { return null; };
+        if (allZero(traceId[..]) || allZero(spanId[..])) {
+            return null;
+        }
+        let state = String.from(validTraceState(tracestate ?? "") ?? "").ok() ?? String.create();
+        return Some(
+            TraceContext {
+                traceId: traceId,
+                spanId: spanId,
+                sampled: (flags & 1) == 1,
+                traceState: state,
+                remote: true,
+            },
+        );
+    }
+
+    /// The `traceparent` header for this context: `00-<trace>-<span>-01` when sampled, else `-00`.
+    public fn traceparent(borrow this) -> Result<String, AllocError> {
+        var text = String.from("00-")?;
+        appendHex(mut text, this.traceId[..])?;
+        text.append("-")?;
+        appendHex(mut text, this.spanId[..])?;
+        text.append(if (this.sampled) "-01" else "-00")?;
+        return Ok(text);
+    }
+
+    /// The trace ID as 32 hexadecimal digits.
+    public fn traceIdHex(borrow this) -> Result<String, AllocError> {
+        var text = String.create();
+        appendHex(mut text, this.traceId[..])?;
+        return Ok(text);
+    }
+
+    /// The span ID as 16 hexadecimal digits.
+    public fn spanIdHex(borrow this) -> Result<String, AllocError> {
+        var text = String.create();
+        appendHex(mut text, this.spanId[..])?;
+        return Ok(text);
+    }
+
+    public fn copied(borrow this) -> Result<TraceContext, AllocError> => Ok(TraceContext {
+        traceId: this.traceId,
+        spanId: this.spanId,
+        sampled: this.sampled,
+        traceState: this.traceState.clone()?,
+        remote: this.remote,
+    });
+}
+
+/// A copy of an optional trace context; null when out of memory.
+fn copiedTraceOf(trace: borrow TraceContext?) -> TraceContext? {
+    match (trace) {
+        Some(t) => { return t.copied().ok(); }
+        null => { return null; }
+    }
+}
+
+/// `state` when it is a `tracestate` W3C allows: at most 32 comma-separated `key=value` members, of printable ASCII
+/// without `,` or `=` in the value; else null, and the state is dropped.
+fn validTraceState(state: StringView) -> StringView? {
+    let text = state.trim();
+    var members: usize = 0;
+    for (part in text.split(",")) {
+        let member = part.trim();
+        if (member.length == 0) {
+            continue;
+        }
+        let pair = member.splitOnce("=") ?? { return null; };
+        if (pair.left.length == 0 || pair.left.length > 256 || pair.right.length == 0 || pair.right.length > 256) {
+            return null;
+        }
+        for (c in member.bytes()) {
+            if (c < 32 || c > 126) {
+                return null;
+            }
+        }
+        members += 1;
+    }
+    if (members > 32) {
+        return null;
+    }
+    return Some(text);
+}
+
+fn hexByte(high: u8, low: u8) -> u8? {
+    let h = lowerHex(high) ?? { return null; };
+    let l = lowerHex(low) ?? { return null; };
+    return Some(h * 16 + l);
+}
+
+/// A lowercase hexadecimal digit's value; W3C Trace Context takes no capitals.
+fn lowerHex(b: u8) -> u8? {
+    if (b >= 48 && b <= 57) {
+        return Some(b - 48);
+    }
+    if (b >= 97 && b <= 102) {
+        return Some(b - 87);
+    }
+    return null;
+}
+
+fn allZero(bytes: Slice<u8>) -> bool {
+    for (b in bytes) {
+        if (b != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn appendHex(text: borrow mut String, bytes: Slice<u8>) -> Result<void, AllocError> {
+    let digits = "0123456789abcdef".bytes();
+    var out = Vector<u8>.create();
+    for (b in bytes) {
+        out.push(digits[(b >> 4) as usize])?;
+        out.push(digits[(b & 15) as usize])?;
+    }
+    text.append(StringView.fromUtf8(out.view()) ?? "")?;
+    return Ok();
+}
+
+/// An ended span, as it is exported: OTLP's `Span`.
+public struct SpanData {
+    public name: String;
+    public kind: SpanKind;
+    public context: TraceContext;
+    /// The parent's span ID, or null for the root of a trace.
+    public parentSpanId: [u8; 8]?;
+    /// Whether the parent came from another process: a request's caller, or the span that dispatched a job.
+    public parentRemote: bool;
+    public startNanos: u64;
+    public endNanos: u64;
+    public attributes: Vector<OtelAttribute>;
+    public events: Vector<SpanEvent>;
+    public links: Vector<SpanLink>;
+    public status: SpanStatus;
+
+    /// The attribute `key`, if the span has it.
+    public fn attribute(borrow this, key: StringView) -> borrow(this) OtelValue? =>
+        otelAttribute(this.attributes.view(), key);
+
+    public fn copied(borrow this) -> Result<SpanData, AllocError> {
+        var events = Vector<SpanEvent>.create();
+        for (e in this.events.view()) {
+            events.push(e.copied()?)?;
+        }
+        var links = Vector<SpanLink>.create();
+        for (l in this.links.view()) {
+            links.push(l.copied()?)?;
+        }
+        return Ok(SpanData {
+            name: this.name.clone()?,
+            kind: this.kind,
+            context: this.context.copied()?,
+            parentSpanId: this.parentSpanId,
+            parentRemote: this.parentRemote,
+            startNanos: this.startNanos,
+            endNanos: this.endNanos,
+            attributes: copiedOtelAttributes(this.attributes.view())?,
+            events: events,
+            links: links,
+            status: this.status.copied()?,
+        });
+    }
+}
+
+/// What an exporter sends: the service's resource, the instrumentation scope, and a batch of ended spans.
+public struct TraceExport {
+    public resource: Vector<OtelAttribute>;
+    public scopeName: String;
+    public scopeVersion: String;
+    public spans: Vector<SpanData>;
+}
+
+/// Sends batches of ended spans somewhere: Laravel for Rust's `SpanExporter`, which the OTLP exporter and a test's
+/// exporter implement. Its failure is written to the log, at `warn`, and the batch is dropped.
+public interface SpanExporter {
+    async fn export(borrow this, batch: borrow TraceExport) -> Result<void, String>;
+}
+
+/// Keeps every exported span in memory, for tests: Laravel for Rust's tests use `opentelemetry_sdk`'s
+/// `InMemorySpanExporter`. Copies share the spans.
+public struct MemorySpanExporter {
+    kept: Arc<Mutex<Vector<SpanData>>>;
+
+    public fn create() -> Result<MemorySpanExporter, AllocError> => Ok(MemorySpanExporter {
+        kept: Arc<Mutex<Vector<SpanData>>>.create(Mutex<Vector<SpanData>>.create(Vector<SpanData>.create())?)?,
+    });
+
+    /// Another handle to the same spans.
+    public fn share(borrow this) -> MemorySpanExporter => MemorySpanExporter { kept: this.kept.clone() };
+
+    /// The spans exported so far, in the order they ended.
+    public fn spans(borrow this) -> Result<Vector<SpanData>, AllocError> {
+        var guard = locked(this.kept.get());
+        var copy = Vector<SpanData>.create();
+        for (s in guard.data().view()) {
+            copy.push(s.copied()?)?;
+        }
+        return Ok(copy);
+    }
+}
+
+impl SpanExporter for MemorySpanExporter {
+    async fn export(borrow this, batch: borrow TraceExport) -> Result<void, String> {
+        var guard = locked(this.kept.get());
+        for (s in batch.spans.view()) {
+            match (s.copied()) {
+                Ok(copy) => {
+                    if (guard.data().push(copy).isErr()) {
+                        return Err(String.from("out of memory").ok() ?? String.create());
+                    }
+                }
+                Err(_) => { return Err(String.from("out of memory").ok() ?? String.create()); }
+            }
+        }
+        return Ok();
+    }
+}
+
+/// The most spans the batch keeps before it drops the newest, and the most one export sends: the SDK's defaults for
+/// `OTEL_BSP_MAX_QUEUE_SIZE` and `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`.
+const MAX_QUEUED_SPANS: usize = 2048;
+const MAX_EXPORT_BATCH: usize = 512;
+/// How long ended spans wait before they are due for export: the SDK's default `OTEL_BSP_SCHEDULE_DELAY`.
+const EXPORT_DELAY_NANOS: u64 = 5000000000;
+
+/// The spans that ended and wait for an export.
+struct SpanBatch {
+    spans: Vector<SpanData>;
+    /// When the last export started, on the monotonic clock.
+    lastExport: u64;
+    dropped: u64;
+}
+
+/// Starts spans, decides which traces are kept, and batches ended spans for its exporter: the SDK's tracer provider
+/// with a batch span processor. There is no background thread or task to export on a schedule, so the batch is
+/// exported when work that ends a request's, a job's or a command's span finds it due (full, or five seconds old), and
+/// when the logger is flushed or shut down (`LogGuard.flush`, `LogGuard.shutdown`, and `Application.run` once the
+/// command ends).
+struct Tracer {
+    sampler: Sampler;
+    resource: Vector<OtelAttribute>;
+    exporter: Box<dyn SpanExporter + Send + Share>;
+    batch: Mutex<SpanBatch>;
+    /// Whether requests continue the trace their `traceparent` names: `LogLayers.continueIncomingTraces`.
+    continueIncoming: bool;
+    /// One export at a time: a second caller finds it set and leaves the batch for the next.
+    exporting: AtomicBool;
+}
+
+impl Tracer {
+    fn create(
+        sampler: Sampler,
+        resource: Vector<OtelAttribute>,
+        exporter: Box<dyn SpanExporter + Send + Share>,
+        continueIncoming: bool,
+    ) -> Result<Tracer, AllocError> => Ok(Tracer {
+        sampler: sampler,
+        resource: resource,
+        exporter: exporter,
+        batch: Mutex<SpanBatch>.create(
+            SpanBatch { spans: Vector<SpanData>.create(), lastExport: Clock.monotonicNanos(), dropped: 0 },
+        )?,
+        continueIncoming: continueIncoming,
+        exporting: AtomicBool.constant(false),
+    });
+
+    /// Whether a new span with `parent` is sampled.
+    fn samples(borrow this, traceId: Slice<u8>, parent: borrow TraceContext?) -> bool {
+        match (this.sampler) {
+            Sampler.AlwaysOn => { return true; }
+            Sampler.AlwaysOff => { return false; }
+            Sampler.TraceIdRatio(ratio) => { return keepsRatio(traceId, ratio); }
+            _ => {}
+        }
+        match (parent) {
+            Some(p) => { return p.sampled; }
+            null => {}
+        }
+        return match (this.sampler) {
+            Sampler.ParentBasedAlwaysOff => false,
+            Sampler.ParentBasedTraceIdRatio(ratio) => keepsRatio(traceId, ratio),
+            _ => true,
+        };
+    }
+
+    /// Adds an ended span to the batch, or drops it when the batch is full.
+    fn ended(borrow this, span: SpanData) {
+        var guard = locked(borrow this.batch);
+        let batch = guard.data();
+        if (batch.spans.length >= MAX_QUEUED_SPANS || batch.spans.push(span).isErr()) {
+            batch.dropped += 1;
+        }
+    }
+
+    /// Whether the batch is due: full enough for one export, or its oldest span has waited the export delay.
+    fn isDue(borrow this) -> bool {
+        var guard = locked(borrow this.batch);
+        let batch = guard.data();
+        if (batch.spans.length == 0) {
+            return false;
+        }
+        return batch.spans.length >= MAX_EXPORT_BATCH ||
+            Clock.monotonicNanos() - batch.lastExport >= EXPORT_DELAY_NANOS;
+    }
+
+    /// Takes up to one export's spans out of the batch.
+    fn take(borrow this) -> Vector<SpanData> {
+        var guard = locked(borrow this.batch);
+        let batch = guard.data();
+        batch.lastExport = Clock.monotonicNanos();
+        var taken = Vector<SpanData>.create();
+        var rest = Vector<SpanData>.create();
+        for (span in batch.spans.drain()) {
+            let kept = if (taken.length < MAX_EXPORT_BATCH) taken.push(span) else rest.push(span);
+            if (kept.isErr()) {
+                batch.dropped += 1;
+            }
+        }
+        batch.spans = rest;
+        return taken;
+    }
+
+    fn isEmpty(borrow this) -> bool {
+        var guard = locked(borrow this.batch);
+        return guard.data().spans.length == 0;
+    }
+
+    /// Exports every waiting span, a batch at a time, and returns the first failure.
+    async fn exportAll(borrow this) -> Result<void, String> {
+        if (this.exporting.swap(true)) {
+            return Ok();
+        }
+        var failure: String? = null;
+        while (!this.isEmpty()) {
+            let spans = this.take();
+            let export = match (this.exportOf(spans)) {
+                Ok(e) => e,
+                Err(_) => {
+                    failure = String.from("out of memory").ok();
+                    break;
+                },
+            };
+            match (await this.exporter.export(borrow export)) {
+                Ok() => {}
+                Err(why) => {
+                    if (failure.isNull()) {
+                        failure = Some(why);
+                    }
+                }
+            }
+        }
+        this.exporting.store(false);
+        return match (failure) {
+            Some(f) => Err(f),
+            null => Ok(),
+        };
+    }
+
+    fn exportOf(borrow this, spans: Vector<SpanData>) -> Result<TraceExport, AllocError> => Ok(TraceExport {
+        resource: copiedOtelAttributes(this.resource.view())?,
+        scopeName: String.from("laravel")?,
+        scopeVersion: String.from(VERSION)?,
+        spans: spans,
+    });
+}
+
+/// Whether the trace `traceId` is among the `ratio` of traces kept: the SDK's `TraceIdRatioBased`, which compares the
+/// trace ID's last 8 bytes, shifted right once, with the ratio of 2^63.
+fn keepsRatio(traceId: Slice<u8>, ratio: f64) -> bool {
+    if (ratio >= 1.0) {
+        return true;
+    }
+    if (ratio <= 0.0) {
+        return false;
+    }
+    var random: u64 = 0;
+    for (i in 8..16) {
+        random = (random << 8) | (traceId[i] as u64);
+    }
+    random = random >> 1;
+    let bound = saturatingTruncate<u64>(ratio * 9223372036854775808.0);
+    return random < bound;
+}
+
+/// A span that is open: its data, which ends when the span does, and the tracer that exports it. A span that isn't
+/// sampled keeps its context, for its children and for propagation, but records nothing.
+public struct TraceSpan {
+    tracer: Arc<Tracer>;
+    spanContext: TraceContext;
+    recording: bool;
+    data: Mutex<SpanData>;
+    ended: AtomicBool;
+
+    /// This span's trace context.
+    public fn context(borrow this) -> borrow(this) TraceContext => borrow this.spanContext;
+
+    /// Whether the span records what happens and is exported.
+    public fn isRecording(borrow this) -> bool => this.recording && !this.ended.load();
+
+    /// Sets the attribute `key`, replacing its value if it has one.
+    public fn setAttribute(borrow this, key: StringView, value: OtelValue) {
+        if (!this.isRecording()) {
+            return;
+        }
+        var guard = locked(borrow this.data);
+        let data = guard.data();
+        for (i in 0..data.attributes.length) {
+            if (data.attributes[i].key.view() == key) {
+                data.attributes[i].value = value;
+                return;
+            }
+        }
+        match (OtelAttribute.of(key, value)) {
+            Ok(a) => { let _ = data.attributes.push(a); }
+            Err(_) => {}
+        }
+    }
+
+    /// Sets the text attribute `key`.
+    public fn setText(borrow this, key: StringView, value: StringView) {
+        match (OtelValue.text(value)) {
+            Ok(v) => { this.setAttribute(key, v); }
+            Err(_) => {}
+        }
+    }
+
+    /// Renames the span once its final name is known, such as a request's route.
+    public fn rename(borrow this, name: StringView) {
+        if (!this.isRecording()) {
+            return;
+        }
+        var guard = locked(borrow this.data);
+        match (String.from(name)) {
+            Ok(n) => {
+                let data = guard.data();
+                data.name = n;
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Marks the span as failed, with `error.type` and a status description: Laravel for Rust's `telemetry::fail`.
+    public fn fail(borrow this, errorType: StringView, description: StringView) {
+        this.setText("error.type", errorType);
+        if (!this.isRecording()) {
+            return;
+        }
+        var guard = locked(borrow this.data);
+        match (String.from(description)) {
+            Ok(d) => {
+                let data = guard.data();
+                data.status = SpanStatus.Error(d);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Adds an event, such as a log line written inside the span.
+    public fn addEvent(borrow this, name: StringView, attributes: Vector<OtelAttribute>) {
+        if (!this.isRecording()) {
+            return;
+        }
+        var guard = locked(borrow this.data);
+        match (String.from(name)) {
+            Ok(n) => {
+                let _ = guard.data().events.push(
+                    SpanEvent { timeNanos: unixNanos(Clock.now()), name: n, attributes: attributes },
+                );
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Adds a link to a span in another trace.
+    public fn addLink(borrow this, context: TraceContext) {
+        if (!this.isRecording()) {
+            return;
+        }
+        var guard = locked(borrow this.data);
+        let _ = guard.data().links.push(SpanLink { context: context, attributes: Vector<OtelAttribute>.create() });
+    }
+
+    fn endedData(borrow this) -> Result<SpanData, AllocError> {
+        var guard = locked(borrow this.data);
+        let data = guard.data();
+        data.endNanos = unixNanos(Clock.now());
+        return data.copied();
+    }
+
+    /// Ends the span now, once: a recording span joins its tracer's batch.
+    public fn end(borrow this) {
+        if (this.ended.swap(true) || !this.recording) {
+            return;
+        }
+        match (this.endedData()) {
+            Ok(d) => { this.tracer.get().ended(d); }
+            Err(_) => {}
+        }
+    }
+}
+
+/// `at` in nanoseconds since 1970.
+fn unixNanos(at: UnixTime) -> u64 {
+    let seconds = checkedTruncate<u64>(at.seconds) ?? 0;
+    return seconds * 1000000000 + at.nanoseconds as u64;
+}
+
+/// Random bytes for an ID that isn't all zeros.
+fn randomId(bytes: SliceMut<u8>) {
+    loop {
+        if (Random.fill(bytes).isErr()) {
+            // The system's randomness failed: the clock still tells IDs apart.
+            var n = unixNanos(Clock.now()) ^ Clock.monotonicNanos();
+            for (i in 0..bytes.length) {
+                bytes[i] = truncate<u8>(n);
+                n = (n >> 8) | (n << 56);
+                n = n * 6364136223846793005 + 1442695040888963407;
+            }
+        }
+        for (b in bytes) {
+            if (b != 0) {
+                return;
+            }
+        }
+    }
+}
+
+/// Starts a span named `name` of `kind` on `tracer`: a child of `parent`, the local span the work runs in or a remote
+/// one from a request's headers or a job's payload, or the root of a new trace. Its attributes are `attributes`.
+fn startTraceSpan(
+    tracer: Arc<Tracer>,
+    name: StringView,
+    kind: SpanKind,
+    parent: TraceContext?,
+    attributes: Vector<OtelAttribute>,
+) -> Result<TraceSpan, AllocError> {
+    var traceId = [0u8; 16];
+    var spanId = [0u8; 8];
+    var traceState = String.create();
+    var parentId: [u8; 8]? = null;
+    var remote = false;
+    match (borrow parent) {
+        Some(p) => {
+            traceId = p.traceId;
+            parentId = Some(p.spanId);
+            remote = p.remote;
+            traceState = p.traceState.clone()?;
+        }
+        null => { randomId(mut traceId[..]); }
+    }
+    randomId(mut spanId[..]);
+    let sampled = tracer.get().samples(traceId[..], borrow parent);
+    let context = TraceContext {
+        traceId: traceId,
+        spanId: spanId,
+        sampled: sampled,
+        traceState: traceState,
+        remote: false,
+    };
+    let data = SpanData {
+        name: String.from(name)?,
+        kind: kind,
+        context: context.copied()?,
+        parentSpanId: parentId,
+        parentRemote: remote,
+        startNanos: unixNanos(Clock.now()),
+        endNanos: 0,
+        attributes: if (sampled) attributes else Vector<OtelAttribute>.create(),
+        events: Vector<SpanEvent>.create(),
+        links: Vector<SpanLink>.create(),
+        status: SpanStatus.Unset,
+    };
+    return Ok(TraceSpan {
+        tracer: tracer,
+        spanContext: context,
+        recording: sampled,
+        data: Mutex<SpanData>.create(data)?,
+        ended: AtomicBool.constant(false),
+    });
+}
+
+/// An HTTP method as OpenTelemetry's semantic conventions record it: `http.request.method` (the method, or `_OTHER`
+/// for one that isn't standard), and the method in a span's name (`HTTP` for one that isn't standard). Laravel for
+/// Rust's `telemetry::http_method`.
+fn otelMethod(raw: StringView) -> StringView {
+    let standard = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"];
+    for (m in standard) {
+        if (raw == m) {
+            return m;
+        }
+    }
+    return "_OTHER";
+}
+
+/// The method as a span's name shows it.
+fn otelMethodName(raw: StringView) -> StringView {
+    let method = otelMethod(raw);
+    return if (method == "_OTHER") "HTTP" else method;
+}
+
+/// How long `nanos` was, in milliseconds with three decimals, as the logs' `duration_ms`.
+fn durationMs(nanos: u64) -> f64 => round<f64>(nanos) / 1000000.0;
+
+/// The OTLP exporter that the `opentelemetry` section configures: it posts each batch to the endpoint as an
+/// `ExportTraceServiceRequest` in protobuf (`Content-Type: application/x-protobuf`), with the section's headers.
+/// Laravel for Rust's `opentelemetry_otlp` exporter, over HTTP with `http-proto`.
+struct OtlpHttpExporter {
+    endpoint: String;
+    headers: Vector<OtelPair>;
+    timeoutMs: u64;
+}
+
+impl SpanExporter for OtlpHttpExporter {
+    async fn export(borrow this, batch: borrow TraceExport) -> Result<void, String> {
+        let body = match (encodeTraceExport(batch)) {
+            Ok(b) => b,
+            Err(_) => { return Err(String.from("out of memory").ok() ?? String.create()); },
+        };
+        return await postOtlp(this.endpoint.view(), this.headers.view(), this.timeoutMs, body.view());
+    }
+}
+
+/// The trace that the process's `TRACEPARENT` and `TRACESTATE` variables name, as OpenTelemetry's environment carriers
+/// pass a span's trace to a child process: Laravel for Rust's `continue_from_env`.
+fn traceFromProcess() -> TraceContext? {
+    let parent = processVariable("TRACEPARENT") ?? { return null; };
+    return TraceContext.parse(parent, processVariable("TRACESTATE"));
+}
+
+/// The exporter's timeout, in milliseconds: `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, else `OTEL_EXPORTER_OTLP_TIMEOUT`,
+/// from the process's environment, else 10 seconds.
+fn otlpTimeoutMs() -> u64 {
+    let names = ["OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT"];
+    for (name in names) {
+        match (processVariable(name)) {
+            Some(text) => {
+                match (text.trim().parseInt<u64>()) {
+                    Some(ms) => { return ms; }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+    }
+    return 10000;
+}
+
+/// The service's resource, from the configuration alone, so the process's own `OTEL_*` variables can't disagree with
+/// the application's environment: the SDK's own attributes, then `OTEL_RESOURCE_ATTRIBUTES`, then `service.name`.
+fn serviceResource(config: borrow Config) -> Result<Vector<OtelAttribute>, AllocError> {
+    let otel = borrow config.opentelemetry;
+    var resource = Vector<OtelAttribute>.create();
+    resource.push(OtelAttribute.text("telemetry.sdk.language", "ceesafe")?)?;
+    resource.push(OtelAttribute.text("telemetry.sdk.name", "laravel-ceesafe")?)?;
+    resource.push(OtelAttribute.text("telemetry.sdk.version", VERSION)?)?;
+    for (pair in otel.resourceAttributes.view()) {
+        if (pair.key.view() == "service.name") {
+            continue;
+        }
+        resource.push(OtelAttribute.text(pair.key.view(), pair.value.view())?)?;
+    }
+    let fromAttributes = match (otel.resourceAttribute("service.name")) {
+        Some(n) => if (n.length > 0) Some(n) else null,
+        null => null,
+    };
+    let serviceName = match (borrow otel.serviceName) {
+        Some(n) => n.view(),
+        null => fromAttributes ?? config.app.name.view(),
+    };
+    resource.push(OtelAttribute.text("service.name", serviceName)?)?;
+    return Ok(resource);
+}

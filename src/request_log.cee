@@ -1,0 +1,258 @@
+// Requests in the logs and traces: each request's ID, its `request` span, its line once it is answered, and its
+// OpenTelemetry server span, which continues the caller's W3C trace. Laravel for Rust's kernel (`request_span`,
+// `RequestLine`) and `RequestId`.
+import web_core;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.AccessLog;
+import httpserver.Scope;
+
+/// The header that carries a request's ID, on the request and the response.
+const REQUEST_ID_HEADER: StringView = "x-request-id";
+
+/// What a traced handler leaves in the request's scope, so that the access log doesn't log the request again.
+const LOGGED_MARK: StringView = "laravel.logged";
+
+/// Whether a client's request ID is safe to keep: 1 to 128 ASCII letters, digits, `-`, `_`, `.` or `:`, so that it
+/// can't forge a log line. Laravel for Rust's `is_reasonable`.
+fn isReasonableRequestId(id: Slice<u8>) -> bool {
+    if (id.length == 0 || id.length > 128) {
+        return false;
+    }
+    for (b in id) {
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 ||
+            b == 46 || b == 58;
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The request's ID: its `X-Request-Id` when that is reasonable, as a load balancer sets it, else 32 new hexadecimal
+/// digits. Laravel for Rust's `RequestId::of`.
+fn requestIdOf(request: borrow Request) -> Result<String, AllocError> {
+    match (request.headers().getNamed(REQUEST_ID_HEADER)) {
+        Some(given) => {
+            if (isReasonableRequestId(given)) {
+                return String.from(StringView.fromUtf8(given) ?? "");
+            }
+        }
+        null => {}
+    }
+    var bytes = [0u8; 16];
+    randomId(mut bytes[..]);
+    var id = String.create();
+    appendHex(mut id, bytes[..])?;
+    return Ok(id);
+}
+
+/// The ID of the request the running task serves, as its response's `X-Request-Id` header carries it: Laravel for
+/// Rust's `request.id()` and `RequestId`. Null outside a request.
+public fn currentRequestId() -> Result<String?, AllocError> {
+    var at = currentSpan();
+    loop {
+        let span = at ?? { return Ok(null); };
+        if (span.get().spanName.view() == "request" && span.get().spanTarget.view() == "laravel::request") {
+            return span.get().textField("id");
+        }
+        at = match (borrow span.get().parentSpan) {
+            Some(p) => Some(p.clone()),
+            null => null,
+        };
+    }
+}
+
+/// The W3C trace context that `request`'s `traceparent` and `tracestate` headers name, if they are valid.
+fn incomingTrace(request: borrow Request) -> TraceContext? {
+    let parent = request.headers().getNamed("traceparent") ?? { return null; };
+    let text = StringView.fromUtf8(parent) ?? { return null; };
+    let state = match (request.headers().getNamed("tracestate")) {
+        Some(s) => StringView.fromUtf8(s),
+        null => null,
+    };
+    return TraceContext.parse(text, state);
+}
+
+/// The `request` span of `request` with the ID `id`: its log fields (`id`, `method`, `path`, `route`), and its
+/// server span, named by its method and route (`POST /orders/{order}`), or its method alone, with OpenTelemetry's
+/// HTTP attributes. Health checks aren't traced.
+fn requestSpan(
+    request: borrow Request,
+    id: StringView,
+    route: StringView?,
+    traced: bool,
+) -> Result<Arc<LogSpan>, AllocError> {
+    let method = Methods.text(request.method());
+    let path = request.path();
+    let attribute = otelMethod(method);
+    var name = String.from(otelMethodName(method))?;
+    match (route) {
+        Some(r) => {
+            name.append(" ")?;
+            name.append(r)?;
+        }
+        null => {}
+    }
+    var builder = Log.span("request").target("laravel::request").text("id", id).text("method", method).text(
+        "path",
+        path,
+    );
+    match (route) {
+        Some(r) => { builder = builder.text("route", r); }
+        null => {}
+    }
+    builder = builder.otelName(name.view()).kind(SpanKind.Server).textAttribute("http.request.method", attribute);
+    if (attribute == "_OTHER") {
+        builder = builder.textAttribute("http.request.method_original", method);
+    }
+    match (route) {
+        Some(r) => { builder = builder.textAttribute("http.route", r); }
+        null => {}
+    }
+    builder = builder.textAttribute("url.path", path).textAttribute("url.scheme", "http");
+    if (!traced) {
+        builder = builder.untraced();
+    } else if (continuesIncomingTraces()) {
+        builder = builder.continuing(incomingTrace(request));
+    }
+    return builder.start();
+}
+
+/// The status of the answer to a request whose handler returned `r`: the response's, or what the server answers for a
+/// handler that failed before it sent one. httpserver's `statusOf`.
+fn answeredStatus(exchange: borrow Exchange, r: borrow Result<void, HandlerError>) -> u16 {
+    if (exchange.headSent()) {
+        return exchange.status().code();
+    }
+    return match (r) {
+        Ok() => exchange.status().code(),
+        Err(HandlerError.Status(code)) => code.code(),
+        Err(HandlerError.Internal) => 500,
+        Err(HandlerError.Io(_)) => 0,
+    };
+}
+
+/// Writes the request's line, `GET /users/1 200 0.4ms` with its `status` and `duration_ms`, on the `laravel::request`
+/// target: at `info` with `APP_ENV=local`, else at `debug`, as hosting platforms keep access logs of their own, and a
+/// health check always at `debug`. Then ends its span, which a `5xx` marks as failed.
+async fn finishRequest(span: borrow Arc<LogSpan>, request: borrow Request, status: u16, local: bool, quiet: bool) {
+    let elapsed = span.get().elapsedNanos();
+    let method = Methods.text(request.method());
+    let path = request.path();
+    var shown = String.create();
+    let _ = elapsedText(mut shown, elapsed);
+    let shownText = shown.view();
+    let message = String.format($"{method} {path} {status} {shownText}").ok() ?? String.create();
+    let level = if (local && !quiet) LogLevel.Info else LogLevel.Debug;
+    await Log.at(level, message.view()).target("laravel::request").unsigned("status", status as u64).decimal(
+        "duration_ms",
+        durationMs(elapsed),
+    ).write();
+    match (span.get().trace()) {
+        Some(t) => {
+            t.setAttribute("http.response.status_code", OtelValue.Int(status as i64));
+            if (status >= 500) {
+                let reason = match (StatusCode.of(status)) {
+                    Some(code) => reasonOf(code),
+                    null => "Server Error",
+                };
+                let code = String.format($"{status}").ok() ?? String.create();
+                t.fail(code.view(), reason);
+            }
+        }
+        null => {}
+    }
+    span.get().end();
+    await exportDueSpans();
+}
+
+/// A route's handler in its request's span: Laravel for Rust's kernel, around every route. It gives the response the
+/// request's `X-Request-Id`, runs the handler with the `request` span bound, then writes the request's line and ends
+/// its span.
+struct TracedRoute<H: Handler<AppState> + Send + Share> {
+    inner: H;
+    /// The route as declared, `/api/users/{user}`, or null for what no route of the application's own serves.
+    route: String?;
+    /// A health check: logged at `debug` and not traced.
+    quiet: bool;
+}
+
+impl<H: Handler<AppState> + Send + Share> Handler<AppState> for TracedRoute<H> {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let _ = ctx.scope().put(LOGGED_MARK, "1".bytes());
+        let id = requestIdOf(request).ok() ?? String.create();
+        if (id.length > 0) {
+            let _ = exchange.header(REQUEST_ID_HEADER, id.view().bytes());
+        }
+        let route = match (borrow this.route) {
+            Some(r) => Some(r.view()),
+            null => null,
+        };
+        let span = match (requestSpan(request, id.view(), route, !this.quiet)) {
+            Ok(s) => s,
+            Err(_) => { return await this.inner.handle(ctx, request, exchange); },
+        };
+        let local = ctx.state().config().app.isLocal();
+        let quiet = this.quiet;
+        return await LOG_SPAN.scope(span.clone(), async () => {
+            let answered = await this.inner.handle(ctx, request, exchange);
+            let status = answeredStatus(exchange, borrow answered);
+            await finishRequest(borrow span, request, status, local, quiet);
+            return answered;
+        });
+    }
+}
+
+/// Wraps `handler` in its request's span.
+fn traced<H: Handler<AppState> + Send + Share>(
+    handler: H,
+    route: StringView?,
+    quiet: bool,
+) -> Result<TracedRoute<H>, AllocError> {
+    let shown = match (route) {
+        Some(r) => Some(String.from(r)?),
+        null => null,
+    };
+    return Ok(TracedRoute { inner: handler, route: shown, quiet: quiet });
+}
+
+/// Logs the requests that no route's handler served, such as a method that a path has no route for, which httpserver
+/// answers itself, with their status.
+struct RequestLog {
+    /// Whether `APP_ENV` is `local`, where requests are logged at `info`.
+    local: bool;
+}
+
+impl AccessLog for RequestLog {
+    async fn record(borrow this, request: borrow Request, scope: borrow Scope, status: u16, micros: u64) {
+        let level = if (this.local) LogLevel.Info else LogLevel.Debug;
+        if (scope.value(LOGGED_MARK).isSome() || !Log.enabled("laravel::request", level)) {
+            return;
+        }
+        let id = requestIdOf(request).ok() ?? String.create();
+        let span = match (requestSpan(request, id.view(), null, false)) {
+            Ok(s) => s,
+            Err(_) => { return; },
+        };
+        let method = Methods.text(request.method());
+        let path = request.path();
+        var shown = String.create();
+        let _ = elapsedText(mut shown, micros * 1000);
+        let shownText = shown.view();
+        let message = String.format($"{method} {path} {status} {shownText}").ok() ?? String.create();
+        let _ = await LOG_SPAN.scope<bool>(span, async () => {
+            await Log.at(level, message.view()).target("laravel::request").unsigned("status", status as u64).decimal(
+                "duration_ms",
+                round<f64>(micros) / 1000.0,
+            ).write();
+            return true;
+        });
+    }
+}

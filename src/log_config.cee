@@ -1,0 +1,418 @@
+// The `logging` section of the configuration: what is logged, how each line is written and where. Laravel for Rust's
+// `config::logging`.
+
+/// How severe a log line is, from `Trace` to `Error`: `tracing`'s levels, which Laravel for Rust logs at.
+public enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    /// 0 for `Trace` to 4 for `Error`.
+    public fn severity(this) -> u8 => match (this) {
+        LogLevel.Trace => 0,
+        LogLevel.Debug => 1,
+        LogLevel.Info => 2,
+        LogLevel.Warn => 3,
+        LogLevel.Error => 4,
+    };
+
+    /// The level as a text line shows it: `TRACE`, `DEBUG`, `INFO`, `WARN` or `ERROR`.
+    public fn upperName(this) -> StringView => match (this) {
+        LogLevel.Trace => "TRACE",
+        LogLevel.Debug => "DEBUG",
+        LogLevel.Info => "INFO",
+        LogLevel.Warn => "WARN",
+        LogLevel.Error => "ERROR",
+    };
+
+    /// The level as a JSON line shows it: `trace`, `debug`, `info`, `warning` or `error`.
+    public fn jsonName(this) -> StringView => match (this) {
+        LogLevel.Trace => "trace",
+        LogLevel.Debug => "debug",
+        LogLevel.Info => "info",
+        LogLevel.Warn => "warning",
+        LogLevel.Error => "error",
+    };
+
+    /// The level `tracing` calls it, as an exported span event's `level`.
+    fn tracingName(this) -> StringView => this.upperName();
+}
+
+/// `name` as a severity from 0 (`trace`) to 5 (`off`), with syslog's names: `notice` is `info`, `warning` is `warn`,
+/// and `critical`, `alert` and `emergency` are `error`. Case doesn't matter.
+fn severityNamed(name: StringView) -> u8? {
+    let names: [StringView; 6] = ["trace", "debug", "info", "warn", "error", "off"];
+    for (i in 0..names.length) {
+        if (name.equalsIgnoreAsciiCase(names[i])) {
+            return Some(truncate<u8>(i));
+        }
+    }
+    if (name.equalsIgnoreAsciiCase("notice")) {
+        return Some(2);
+    }
+    if (name.equalsIgnoreAsciiCase("warning")) {
+        return Some(3);
+    }
+    if (name.equalsIgnoreAsciiCase("critical") || name.equalsIgnoreAsciiCase("alert") ||
+        name.equalsIgnoreAsciiCase("emergency")) {
+        return Some(4);
+    }
+    return null;
+}
+
+fn severityName(severity: u8) -> StringView => match (severity) {
+    0 => "trace",
+    1 => "debug",
+    2 => "info",
+    3 => "warn",
+    4 => "error",
+    _ => "off",
+};
+
+/// One directive of a filter: a level for the targets under `target`, or for every target.
+struct LogDirective {
+    target: String?;
+    /// 0 (`trace`) to 5 (`off`): lines at this severity and above pass.
+    severity: u8;
+
+    fn copied(borrow this) -> Result<LogDirective, AllocError> =>
+        Ok(LogDirective { target: copiedText(borrow this.target)?, severity: this.severity });
+}
+
+/// What is logged: a level, such as `debug`, or a filter of levels by target, such as `info,my_app=debug`, in
+/// `tracing`'s syntax. Laravel for Rust's `LogLevel`.
+///
+/// Parsing checks the value, so a typo stops the application instead of silencing the logs. Syslog's names are
+/// levels too: `notice` means `info`, `warning` means `warn`, and `critical`, `alert` and `emergency` mean `error`.
+/// A target directive applies to its target and the targets under it (`my_app` covers `my_app::orders`); the most
+/// specific one decides. A target that no directive covers is logged at the filter's level, or not at all when the
+/// filter has none, as `tracing`'s `EnvFilter` does.
+public struct LogFilter {
+    written: String;
+    directives: Vector<LogDirective>;
+
+    /// `info`, the default.
+    public fn info() -> LogFilter {
+        var directives = Vector<LogDirective>.create();
+        let _ = directives.push(LogDirective { target: null, severity: 2 });
+        return LogFilter { written: String.from("info").ok() ?? String.create(), directives: directives };
+    }
+
+    /// Parses a level or filter. Spaces around the commas are left out. `Err` holds why it isn't one.
+    public fn parse(filter: StringView) -> Result<Result<LogFilter, String>, AllocError> {
+        var text = String.create();
+        var directives = Vector<LogDirective>.create();
+        for (part in filter.split(",")) {
+            let directive = part.trim();
+            if (directive.length == 0) {
+                continue;
+            }
+            match (directive.lastIndexOf("=")) {
+                Some(equals) => {
+                    let target = directive[0..equals].trim();
+                    let level = directive[equals + 1..].trim();
+                    let severity = severityNamed(level) ?? {
+                        return Ok(Err(String.format(
+                            $"`{level}` isn't one of: trace, debug, info, warn, error, off, in `{directive}`",
+                        )?));
+                    };
+                    if (target.length == 0) {
+                        return Ok(Err(String.format($"`{directive}` names no target")?));
+                    }
+                    if (text.length > 0) {
+                        text.append(",")?;
+                    }
+                    text.append(target)?;
+                    text.append("=")?;
+                    text.append(severityName(severity))?;
+                    directives.push(LogDirective { target: Some(String.from(target)?), severity: severity })?;
+                }
+                null => {
+                    let severity = severityNamed(directive) ?? {
+                        return Ok(Err(String.format(
+                            $"`{directive}` isn't one of: trace, debug, info, warn, error, off, or a filter such as `info,my_app=debug`",
+                        )?));
+                    };
+                    if (text.length > 0) {
+                        text.append(",")?;
+                    }
+                    text.append(severityName(severity))?;
+                    directives.push(LogDirective { target: null, severity: severity })?;
+                }
+            }
+        }
+        return Ok(Ok(LogFilter { written: text, directives: directives }));
+    }
+
+    /// The level or filter, with its syslog names mapped: `warn,my_app=info`.
+    public fn text(borrow this) -> StringView => this.written.view();
+
+    /// Whether a line at `level` from `target` passes.
+    public fn enables(borrow this, target: StringView, level: LogLevel) -> bool {
+        var best: usize? = null;
+        var bestLength: usize = 0;
+        var fallback: u8 = 5;
+        for (i in 0..this.directives.length) {
+            match (borrow this.directives[i].target) {
+                Some(t) => {
+                    if (coversTarget(t.view(), target) && (best.isNull() || t.length >= bestLength)) {
+                        best = Some(i);
+                        bestLength = t.length;
+                    }
+                }
+                null => { fallback = this.directives[i].severity; }
+            }
+        }
+        let severity = match (best) {
+            Some(i) => this.directives[i].severity,
+            null => fallback,
+        };
+        return severity <= 4 && level.severity() >= severity;
+    }
+
+    /// The most verbose severity any directive lets through, for a quick check before a line is built.
+    fn mostVerbose(borrow this) -> u8 {
+        var least: u8 = 5;
+        for (d in this.directives.view()) {
+            if (d.severity < least) {
+                least = d.severity;
+            }
+        }
+        return least;
+    }
+
+    public fn copied(borrow this) -> Result<LogFilter, AllocError> {
+        var directives = Vector<LogDirective>.create();
+        for (d in this.directives.view()) {
+            directives.push(d.copied()?)?;
+        }
+        return Ok(LogFilter { written: String.from(this.written.view())?, directives: directives });
+    }
+}
+
+/// Whether the directive target `directive` covers `target`: the same, or a module under it.
+fn coversTarget(directive: StringView, target: StringView) -> bool {
+    if (!target.startsWith(directive)) {
+        return false;
+    }
+    return target.length == directive.length || target[directive.length..].startsWith("::");
+}
+
+/// How each log line is written. Laravel for Rust's `LogFormat`.
+public enum LogFormat {
+    /// One readable line per event, for people.
+    Text,
+    /// One JSON object per line, for log aggregators.
+    Json,
+}
+
+/// Where a channel writes. Laravel for Rust's `Destination`, without Laravel Cloud's socket.
+public enum LogDestination {
+    /// Standard error, where process managers and containers collect logs.
+    Stderr,
+    /// Standard output.
+    Stdout,
+    /// One file a day in the section's `path`, keeping `days` of them.
+    Daily,
+}
+
+impl LogDestination {
+    /// The destination's name, as `LOG_CHANNEL` lists it.
+    public fn name(this) -> StringView => match (this) {
+        LogDestination.Stderr => "stderr",
+        LogDestination.Stdout => "stdout",
+        LogDestination.Daily => "daily",
+    };
+
+    fn levelVariable(this) -> StringView => match (this) {
+        LogDestination.Stderr => "LOG_STDERR_LEVEL",
+        LogDestination.Stdout => "LOG_STDOUT_LEVEL",
+        LogDestination.Daily => "LOG_DAILY_LEVEL",
+    };
+
+    fn named(name: StringView) -> LogDestination? {
+        let destinations = [LogDestination.Stderr, LogDestination.Stdout, LogDestination.Daily];
+        for (d in destinations) {
+            if (name.equalsIgnoreAsciiCase(d.name())) {
+                return Some(d);
+            }
+        }
+        return null;
+    }
+}
+
+/// A destination for log lines, with its own level and format where they differ from the section's. Laravel for
+/// Rust's `LogChannel`.
+public struct LogChannel {
+    public destination: LogDestination;
+    /// The channel's level or filter, or null for the section's.
+    public level: LogFilter?;
+    /// The channel's format, or null for the section's.
+    public format: LogFormat?;
+
+    /// A channel to standard error.
+    public fn stderr() -> LogChannel => LogChannel.to(LogDestination.Stderr);
+
+    /// A channel to standard output.
+    public fn stdout() -> LogChannel => LogChannel.to(LogDestination.Stdout);
+
+    /// A channel that writes one file a day in the section's `path`, and keeps `days` of them.
+    public fn daily() -> LogChannel => LogChannel.to(LogDestination.Daily);
+
+    fn to(destination: LogDestination) -> LogChannel =>
+        LogChannel { destination: destination, level: null, format: null };
+
+    /// The channel with its own level or filter, such as `warn`. A level that doesn't parse leaves the section's, and
+    /// `Err` says why.
+    public fn withLevel(this, level: StringView) -> Result<LogChannel, String> {
+        var channel = this;
+        match (LogFilter.parse(level)) {
+            Ok(Ok(filter)) => { channel.level = Some(filter); }
+            Ok(Err(why)) => { return Err(why); }
+            Err(_) => { return Err(String.from("out of memory").ok() ?? String.create()); }
+        }
+        return Ok(channel);
+    }
+
+    /// The channel with its own format.
+    public fn withFormat(this, format: LogFormat) -> LogChannel {
+        var channel = this;
+        channel.format = Some(format);
+        return channel;
+    }
+
+    public fn copied(borrow this) -> Result<LogChannel, AllocError> => Ok(LogChannel {
+        destination: this.destination,
+        level: match (borrow this.level) {
+            Some(l) => Some(l.copied()?),
+            null => null,
+        },
+        format: this.format,
+    });
+}
+
+/// The default log level and format, and the channels that receive each line. Laravel for Rust's `Logging`.
+///
+/// | Field | Variable | Default |
+/// | --- | --- | --- |
+/// | `level` | `RUST_LOG`, or `LOG_LEVEL` when `RUST_LOG` isn't set | `info` |
+/// | `format` | `LOG_FORMAT` (`text` or `json`) | `text` |
+/// | `channels` | `LOG_CHANNEL`, such as `daily,stderr` | `stderr` |
+/// | a channel's `level` | `LOG_DAILY_LEVEL`, `LOG_STDERR_LEVEL` or `LOG_STDOUT_LEVEL` | `level` |
+/// | `path` | | `storage/logs` |
+/// | `days` | `LOG_DAILY_DAYS` | `14` |
+///
+/// Every channel receives every line that passes its level. A destination may be listed once.
+public struct LoggingConfig {
+    public level: LogFilter;
+    public format: LogFormat;
+    public channels: Vector<LogChannel>;
+    /// The directory the `daily` channel writes in; a relative path is under the application's base path.
+    public path: String;
+    /// How many days of files the `daily` channel keeps, or 0 to keep every file.
+    public days: u64;
+
+    public fn fromEnv(env: borrow mut Env) -> Result<LoggingConfig, AllocError> {
+        let levelKey = if (env.isSet("RUST_LOG")) "RUST_LOG" else "LOG_LEVEL";
+        var level = LogFilter.info();
+        match (env.text(levelKey)) {
+            Some(text) => {
+                match (LogFilter.parse(text)?) {
+                    Ok(filter) => { level = filter; }
+                    Err(why) => { env.invalid(levelKey, why.view()); }
+                }
+            }
+            null => {}
+        }
+        var format = LogFormat.Text;
+        match (env.text("LOG_FORMAT")) {
+            Some(text) => {
+                if (text.equalsIgnoreAsciiCase("json")) {
+                    format = LogFormat.Json;
+                } else if (!text.equalsIgnoreAsciiCase("text")) {
+                    env.invalid("LOG_FORMAT", "`text` or `json` is expected");
+                }
+            }
+            null => {}
+        }
+        var channels = Vector<LogChannel>.create();
+        match (env.text("LOG_CHANNEL")) {
+            Some(list) => {
+                for (part in list.split(",")) {
+                    let name = part.trim();
+                    if (name.length == 0) {
+                        continue;
+                    }
+                    match (LogDestination.named(name)) {
+                        Some(d) => { channels.push(LogChannel.to(d))?; }
+                        null => {
+                            let reason = String.format($"`{name}` isn't one of: stderr, stdout, daily")?;
+                            env.invalid("LOG_CHANNEL", reason.view());
+                            channels.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+            null => {}
+        }
+        if (channels.length == 0 && env.text("LOG_CHANNEL").isNull()) {
+            channels.push(LogChannel.stderr())?;
+        }
+        for (i in 0..channels.length) {
+            let key = channels[i].destination.levelVariable();
+            match (env.text(key)) {
+                Some(text) => {
+                    match (LogFilter.parse(text)?) {
+                        Ok(filter) => { channels[i].level = Some(filter); }
+                        Err(why) => { env.invalid(key, why.view()); }
+                    }
+                }
+                null => {}
+            }
+        }
+        for (i in 0..channels.length) {
+            for (j in 0..i) {
+                if (channels[i].destination == channels[j].destination) {
+                    let name = channels[i].destination.name();
+                    let message = String.format($"`LOG_CHANNEL` lists the `{name}` channel twice")?;
+                    env.recordProblem("LOG_CHANNEL", message.view());
+                }
+            }
+        }
+        let days = env.number("LOG_DAILY_DAYS") ?? 14;
+        return Ok(LoggingConfig {
+            level: level,
+            format: format,
+            channels: channels,
+            path: String.from("storage/logs")?,
+            days: days,
+        });
+    }
+
+    /// A channel's level, else the section's.
+    fn levelOf(borrow this, channel: borrow LogChannel) -> borrow(this, channel) LogFilter {
+        match (borrow channel.level) {
+            Some(l) => { return l; }
+            null => { return borrow this.level; }
+        }
+    }
+
+    public fn copied(borrow this) -> Result<LoggingConfig, AllocError> {
+        var channels = Vector<LogChannel>.create();
+        for (c in this.channels.view()) {
+            channels.push(c.copied()?)?;
+        }
+        return Ok(LoggingConfig {
+            level: this.level.copied()?,
+            format: this.format,
+            channels: channels,
+            path: String.from(this.path.view())?,
+            days: this.days,
+        });
+    }
+}

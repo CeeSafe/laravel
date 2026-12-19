@@ -1,0 +1,380 @@
+// Logging, against Laravel for Rust's tests/logging.rs, the tests of crates/core/src/config/logging.rs and those of
+// src/foundation/logging.rs.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+fn loggingOf(pairs: Slice<StringView>) -> Result<(LoggingConfig, Env), TestFailure> {
+    var env = envOf(pairs)?;
+    let logging = LoggingConfig.fromEnv(mut env).ok() ?? { return Err(TestFailure.create("out of memory")); };
+    return Ok((logging, env));
+}
+
+fn problemsOf(env: borrow Env) -> String {
+    match (env.validate()) {
+        Ok() => { return String.create(); }
+        Err(e) => { return e.message().ok() ?? String.create(); }
+    }
+}
+
+@test
+fn logsRustLogWinsOverLogLevel() -> Result<void, TestFailure> {
+    let (logging, _) = loggingOf(["RUST_LOG", "debug", "LOG_LEVEL", "warn"][..])?;
+    return Check.equalText("debug", logging.level.text());
+}
+
+@test
+fn logsSyslogLevelsMapToTheirClosestTracingLevel() -> Result<void, TestFailure> {
+    let pairs: [StringView; 8] = ["notice", "info", "WARNING", "warn", "critical", "error", "emergency", "error"];
+    var i: usize = 0;
+    while (i < pairs.length) {
+        let filter = LogFilter.parse(pairs[i])!.ok() ?? { return Check.fail(pairs[i]); };
+        Check.equalText(pairs[i + 1], filter.text())?;
+        i += 2;
+    }
+    let mixed = LogFilter.parse("warning,my_app=notice")!.ok() ?? { return Check.fail("a filter"); };
+    return Check.equalText("warn,my_app=info", mixed.text());
+}
+
+@test
+fn logsFiltersMayHaveSpacesAroundTheirCommas() -> Result<void, TestFailure> {
+    let filters = ["info ,my_app=debug", "info, my_app=debug", " info , my_app=debug "];
+    for (f in filters) {
+        let filter = LogFilter.parse(f)!.ok() ?? { return Check.fail(f); };
+        Check.equalText("info,my_app=debug", filter.text())?;
+    }
+    return Ok();
+}
+
+@test
+fn logsWordsAndFiltersThatArentLevelsAreInvalid() -> Result<void, TestFailure> {
+    let levels = ["verbose", "info,verbose", "info,my_app=loud"];
+    for (l in levels) {
+        Check.isTrue(LogFilter.parse(l)!.isErr(), l)?;
+    }
+    let (_, env) = loggingOf(["LOG_STDERR_LEVEL", "loud"][..])?;
+    return Check.isTrue(env.validate().isErr(), "an invalid channel level is invalid");
+}
+
+@test
+fn logsFiltersChooseTheMostSpecificTarget() -> Result<void, TestFailure> {
+    let filter = LogFilter.parse("warn,my_app=debug,my_app::billing=error")!.ok() ?? { return Check.fail("a filter"); };
+    Check.isTrue(filter.enables("my_app::orders", LogLevel.Debug), "my_app's modules take debug")?;
+    Check.isTrue(!filter.enables("my_app::billing", LogLevel.Warn), "billing takes errors only")?;
+    Check.isTrue(!filter.enables("my_application", LogLevel.Info), "a longer name isn't a module")?;
+    Check.isTrue(filter.enables("laravel::queue", LogLevel.Warn), "others take warnings")?;
+    let only = LogFilter.parse("my_app=info")!.ok() ?? { return Check.fail("a filter"); };
+    return Check.isTrue(!only.enables("laravel", LogLevel.Error), "a filter without a level logs nothing else");
+}
+
+@test
+fn logsChannelsAreListedWithLevelsOfTheirOwn() -> Result<void, TestFailure> {
+    let (logging, env) = loggingOf(
+        ["LOG_CHANNEL", "daily, stderr,", "LOG_LEVEL", "debug", "LOG_DAILY_LEVEL", "warn", "LOG_DAILY_DAYS", "3"][..],
+    )?;
+    Check.equalU64(2, logging.channels.length as u64)?;
+    Check.isTrue(logging.channels[0].destination == LogDestination.Daily, "daily first")?;
+    Check.isTrue(logging.channels[1].destination == LogDestination.Stderr, "then stderr")?;
+    let daily = borrow logging.channels[0].level ?? { return Check.fail("the daily channel has its own level"); };
+    Check.equalText("warn", daily.text())?;
+    Check.isTrue(logging.channels[1].level.isNull(), "stderr takes the default")?;
+    Check.equalU64(3, logging.days)?;
+    Check.equalText("storage/logs", logging.path.view())?;
+    return Check.isTrue(env.validate().isOk(), "valid");
+}
+
+@test
+fn logsTheDefaultsAreInfoTextAndStandardError() -> Result<void, TestFailure> {
+    let (logging, _) = loggingOf([][..])?;
+    Check.equalText("info", logging.level.text())?;
+    Check.isTrue(logging.format == LogFormat.Text, "text")?;
+    Check.equalU64(1, logging.channels.length as u64)?;
+    Check.isTrue(logging.channels[0].destination == LogDestination.Stderr, "stderr")?;
+    return Check.equalU64(14, logging.days);
+}
+
+@test
+fn logsUnknownChannelsAndRepeatedOnesAreInvalid() -> Result<void, TestFailure> {
+    let (_, env) = loggingOf(["LOG_CHANNEL", "daily, slack"][..])?;
+    let problems = problemsOf(borrow env);
+    Check.isTrue(
+        problems.view().contains("which is invalid: `slack` isn't one of: stderr, stdout, daily"),
+        problems.view(),
+    )?;
+    let (_, twice) = loggingOf(["LOG_CHANNEL", "stderr,daily,stderr"][..])?;
+    let again = problemsOf(borrow twice);
+    return Check.isTrue(again.view().contains("lists the `stderr` channel twice"), again.view());
+}
+
+@test
+fn logsTheJsonFormatIsChosenByLogFormat() -> Result<void, TestFailure> {
+    let (logging, _) = loggingOf(["LOG_FORMAT", "JSON"][..])?;
+    Check.isTrue(logging.format == LogFormat.Json, "json")?;
+    let (_, env) = loggingOf(["LOG_FORMAT", "xml"][..])?;
+    return Check.isTrue(env.validate().isErr(), "xml isn't a format");
+}
+
+// ---- Requests
+
+/// Writes a line, then answers the request's ID.
+struct LooksUpTheUser {}
+
+impl Handler<AppState> for LooksUpTheUser {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        await Log.info("looking up the user").number("user", 1).write();
+        let found: String? = currentRequestId().ok() ?? null;
+        let id = found ?? String.create();
+        return await Reply.text(exchange, Status.ok(), id.view());
+    }
+}
+
+fn loggedRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/users/{user}", LooksUpTheUser {})?;
+    return Ok();
+}
+
+fn loggedApp(environment: StringView) -> Result<Application, TestFailure> {
+    var env = envOf(["APP_ENV", environment][..])?;
+    let built = Application.configure().withEnv(env).withRouting((routing) => {
+        routing.web(loggedRoutes);
+        routing.api(loggedRoutes);
+        routing.health("/up");
+    }).create();
+    return built.mapErr((e) => TestFailure.create("the routes were refused"));
+}
+
+fn logTextAt(value: borrow JsonValue?, pointer: StringView) -> String {
+    match (value) {
+        Some(v) => {
+            match (v.pointer(pointer)) {
+                Some(found) => { return String.from(found.asStr() ?? "")!; }
+                null => { return String.create(); }
+            }
+        }
+        null => { return String.create(); }
+    }
+}
+
+fn logNumberAt(value: borrow JsonValue?, pointer: StringView) -> u64 {
+    match (value) {
+        Some(v) => {
+            match (v.pointer(pointer)) {
+                Some(found) => { return found.asU64() ?? 0; }
+                null => { return 0; }
+            }
+        }
+        null => { return 0; }
+    }
+}
+
+@test
+async fn logsResponsesCarryTheirRequestId() -> Result<void, TestFailure> {
+    let app = loggedApp("testing")?;
+    let response = await app.get("/api/users/1")?;
+    let id = response.header("x-request-id") ?? { return Check.fail("a request ID"); };
+    Check.equalU64(32, id.length as u64)?;
+    return Check.equalText(id, StringView.fromUtf8(response.body()) ?? "");
+}
+
+@test
+async fn logsRequestIdsFromUpstreamAreKept() -> Result<void, TestFailure> {
+    let app = loggedApp("testing")?;
+    let kept = await app.getWith("/api/users/1", "x-request-id: lb-42")?;
+    kept.assertHeader("x-request-id", "lb-42")?;
+    kept.assertSee("lb-42")?;
+    let forged = await app.getWith("/api/users/1", "x-request-id: a b")?;
+    let id = forged.header("x-request-id") ?? { return Check.fail("a request ID"); };
+    return Check.equalU64(32, id.length as u64);
+}
+
+@test
+async fn logsLogLinesCarryTheRequestsFields() -> Result<void, TestFailure> {
+    let lines = Log.capture()!;
+    let app = loggedApp("testing")?;
+    let response = await app.get("/api/users/1")?;
+    let id = response.header("x-request-id") ?? "";
+    let line = lines.find("looking up the user")!;
+    Check.equalText(id, logTextAt(borrow line, "/request/id").view())?;
+    Check.equalText("GET", logTextAt(borrow line, "/request/method").view())?;
+    Check.equalText("/api/users/1", logTextAt(borrow line, "/request/path").view())?;
+    Check.equalText("/api/users/{user}", logTextAt(borrow line, "/request/route").view())?;
+    Check.equalText("info", logTextAt(borrow line, "/level").view())?;
+    Check.equalText("app", logTextAt(borrow line, "/target").view())?;
+    return Check.equalU64(1, logNumberAt(borrow line, "/fields/user"));
+}
+
+@test
+async fn logsEveryRequestIsLoggedWithItsStatus() -> Result<void, TestFailure> {
+    let lines = Log.capture()!;
+    let app = loggedApp("local")?;
+    (await app.get("/missing")?).assertNotFound()?;
+    let line = lines.find("GET /missing 404 ")!;
+    Check.equalText("info", logTextAt(borrow line, "/level").view())?;
+    Check.equalText("laravel::request", logTextAt(borrow line, "/target").view())?;
+    Check.equalU64(404, logNumberAt(borrow line, "/fields/status"))?;
+    (await app.call("DELETE", "/missing", "".bytes())?).assertStatus(405)?;
+    let unrouted = lines.find("DELETE /missing 405 ")!;
+    return Check.equalU64(405, logNumberAt(borrow unrouted, "/fields/status"));
+}
+
+@test
+async fn logsRequestsAreLoggedQuietlyOutsideLocalDevelopment() -> Result<void, TestFailure> {
+    let environments = ["staging", "production"];
+    for (environment in environments) {
+        let lines = Log.capture()!;
+        let app = loggedApp(environment)?;
+        (await app.get("/api/users/2")?).assertOk()?;
+        let line = lines.find("GET /api/users/2 200 ")!;
+        Check.equalText("debug", logTextAt(borrow line, "/level").view())?;
+        Check.equalText("/api/users/{user}", logTextAt(borrow line, "/request/route").view())?;
+    }
+    return Ok();
+}
+
+@test
+async fn logsHealthChecksAreLoggedQuietly() -> Result<void, TestFailure> {
+    let lines = Log.capture()!;
+    let app = loggedApp("local")?;
+    (await app.get("/up")?).assertOk()?;
+    let line = lines.find("GET /up 200 ")!;
+    return Check.equalText("debug", logTextAt(borrow line, "/level").view());
+}
+
+// ---- Formats
+
+fn lineFor(level: LogLevel, message: StringView) -> LogLine => Log.at(level, message).target("app::orders");
+
+@test
+fn logsTextLinesFollowTracingsFormat() -> Result<void, TestFailure> {
+    let at = UnixTime { seconds: 1764121485, nanoseconds: 210307000 };
+    let line = lineFor(LogLevel.Info, "order shipped").number("order_id", 7).text("step", "charge card");
+    let text = textLine(borrow line, [][..], at, false, false)!;
+    Check.equalText("2025-11-26T01:44:45.210307Z  INFO app::orders: order shipped order_id=7 step=\"charge card\"", text.view())?;
+    let warning = lineFor(LogLevel.Warn, "late");
+    let styled = textLine(borrow warning, [][..], at, true, false)!;
+    return Check.isTrue(styled.view().contains("\u{1b}[33mWARN\u{1b}[0m"), styled.view());
+}
+
+@test
+async fn logsTextLinesShowTheSpansTheyAreIn() -> Result<void, TestFailure> {
+    let span = Log.span("job").target("laravel::queue").text("job", "orders.charge").number("attempt", 2).start()!;
+    let text = await LOG_SPAN.scope(span, async () => {
+        let line = lineFor(LogLevel.Error, "the card was declined");
+        return textLine(borrow line, spanChain().view(), Clock.now(), false, false)!;
+    });
+    return Check.isTrue(
+        text.view().contains(" ERROR job{job=\"orders.charge\" attempt=2}: app::orders: the card was declined"),
+        text.view(),
+    );
+}
+
+@test
+fn logsLocalConsoleLinesShowFinishedRequestsInShort() -> Result<void, TestFailure> {
+    let line = Log.info("GET /users/1 200 0.4ms").target("laravel::request").unsigned("status", 200).decimal(
+        "duration_ms",
+        0.4,
+    );
+    let lean = textLine(borrow line, [][..], Clock.now(), false, true)!;
+    Check.equalText("GET     200  /users/1  0.4ms", lean.view())?;
+    let full = textLine(borrow line, [][..], Clock.now(), false, false)!;
+    return Check.isTrue(full.view().contains("laravel::request: GET /users/1 200 0.4ms status=200"), full.view());
+}
+
+@test
+async fn logsJsonLinesHaveAnObjectForEachWorkSpan() -> Result<void, TestFailure> {
+    let run = Log.span("workflow").target("laravel::workflow").text("workflow.name", "orders.ship").text(
+        "workflow.run",
+        "r1",
+    ).start()!;
+    let text = await LOG_SPAN.scope(run, async () => {
+        let step = Log.span("step").target("laravel::workflow").text("workflow.name", "orders.ship").text(
+            "workflow.run",
+            "r1",
+        ).text("workflow.step", "print label").number("workflow.attempt", 1).start()!;
+        return await LOG_SPAN.scope(step, async () => {
+            let mine = Log.span("checkout").number("cart", 3).start()!;
+            return await LOG_SPAN.scope(mine, async () => {
+                let line = lineFor(LogLevel.Warn, "label printed").number("order_id", 7);
+                return jsonLine(borrow line, spanChain().view(), Clock.now())!;
+            });
+        });
+    });
+    let value = Some(Json.parse(text.view().bytes())!);
+    Check.equalText("warning", logTextAt(borrow value, "/level").view())?;
+    Check.equalText("label printed", logTextAt(borrow value, "/message").view())?;
+    Check.equalText("orders.ship", logTextAt(borrow value, "/workflow/name").view())?;
+    Check.equalText("r1", logTextAt(borrow value, "/workflow/run").view())?;
+    Check.equalText("print label", logTextAt(borrow value, "/workflow/step").view())?;
+    Check.equalU64(1, logNumberAt(borrow value, "/workflow/attempt"))?;
+    Check.equalU64(3, logNumberAt(borrow value, "/spans/checkout/cart"))?;
+    Check.equalU64(7, logNumberAt(borrow value, "/fields/order_id"))?;
+    let time = logTextAt(borrow value, "/time");
+    let shown = time.view();
+    return Check.isTrue(shown.endsWith("Z") && shown.length == 27, shown);
+}
+
+// ---- Installing the logger
+
+async fn writeSomeLines() {
+    await Log.info("an info line").write();
+    await Log.warn("a warning").number("order_id", 7).write();
+}
+
+async fn writeAfterStopping(guard: LogGuard) {
+    await guard.shutdown();
+    await Log.error("after the logger stopped").write();
+}
+
+@test
+fn logsTheLoggerWritesToEveryChannelAtItsLevel() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    var env = envOf(["LOG_CHANNEL", "daily", "LOG_DAILY_LEVEL", "warn", "LOG_LEVEL", "debug"][..])?;
+    let app = Application.configure().withEnv(env).withBasePath(root.view()).create().mapErr(
+        (e) => TestFailure.create("the application"),
+    )?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    Check.isTrue(app.initLogging().isErr(), "a second logger isn't installed")?;
+    Async.run(writeSomeLines());
+    Log.error("from code that isn't a task").writeNow();
+    Async.run(writeAfterStopping(guard));
+    var path = String.from(root.view())!;
+    path.append("/storage/logs/laravel.")!;
+    path.append(dateText(Clock.now())!.view())!;
+    path.append(".log")!;
+    let contents = readFile(path.view()).mapErr((e) => TestFailure.create("the day's file"))?;
+    let text = StringView.fromUtf8(contents.view()) ?? "";
+    Check.isTrue(text.contains(" WARN app: a warning order_id=7\n"), text)?;
+    Check.isTrue(text.contains("ERROR app: from code that isn't a task"), text)?;
+    Check.isTrue(!text.contains("an info line"), "the daily channel takes warnings")?;
+    return Check.isTrue(!text.contains("after the logger stopped"), "nothing is written once it stops");
+}
+
+@test
+fn logsTheDailyChannelKeepsItsDays() -> Result<void, TestFailure> {
+    let root = Directory.temporary()!;
+    let names = ["laravel.2026-01-01.log", "laravel.2026-01-02.log", "laravel.2026-01-03.log", "other.log"];
+    for (name in names) {
+        var path = String.from(root.view())!;
+        path.append("/")!;
+        path.append(name)!;
+        let _ = File.create(path.view())!;
+    }
+    pruneDaily(root.view(), 2);
+    var left = Vector<String>.create();
+    let entries = Directory.entries(root.view())!;
+    for (i in 0..entries.length) {
+        left.push(String.from(StringView.fromUtf8(entries[i].name.view().bytes()) ?? "")!)!;
+    }
+    left.sortStableBy((a, b) => a.view().compare(b.view()));
+    Check.equalU64(3, left.length as u64)?;
+    Check.equalText("laravel.2026-01-02.log", left[0].view())?;
+    return Check.equalText("other.log", left[2].view());
+}

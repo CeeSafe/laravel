@@ -185,6 +185,8 @@ public struct Application {
     /// The time, which `travelTo` freezes and `schedule:run` moves on while it waits for a sub-minute repeat. Requests
     /// share it.
     clock: Arc<AppClock>;
+    /// What `withLogging` added, which `initLogging` takes.
+    logLayers: Mutex<LogLayers>;
 
     /// Starts building an application: `Application.configure().withRouting(...).create()`.
     public fn configure() -> ApplicationBuilder {
@@ -214,6 +216,7 @@ public struct Application {
             notificationChannels: Vector<NamedChannel>.create(),
             plainCookies: Vector<String>.create(),
             forgery: PreventRequestForgery.create(),
+            logLayers: LogLayers.create(),
             outOfMemory: false,
         };
     }
@@ -557,7 +560,7 @@ public struct Application {
             }
         }
         match (inputOf(borrow entry.signature, rest)) {
-            Ok(Ok(input)) => { return entry.command.handle(this, input, out); }
+            Ok(Ok(input)) => { return this.runCommand(name, entry, input, out); }
             Ok(Err(e)) => {
                 out.error(e.message());
                 return 2;
@@ -567,6 +570,50 @@ public struct Application {
                 return 1;
             }
         }
+    }
+
+    /// Runs the command `entry` in its `command` span: Laravel for Rust's console kernel. The span is traced unless the
+    /// command runs until it is stopped (`serve`, `queue:work`, `schedule:work`, `reverb:start`); outside any span it
+    /// continues the trace that `TRACEPARENT` and `TRACESTATE` name, as a scheduled command's process gets them. The
+    /// `Command finished` line, at `debug`, has its exit code and duration, and a failing exit code fails the span.
+    fn runCommand(
+        borrow this,
+        name: StringView,
+        entry: borrow Registered,
+        input: Input,
+        out: borrow mut Output,
+    ) -> i32 {
+        let longRunning = name == "serve" || name == "queue:work" || name == "schedule:work" || name == "reverb:start";
+        var builder = Log.span("command").target("laravel::console").text("command", name).otelName(name);
+        if (longRunning) {
+            builder = builder.untraced();
+        } else if (currentSpan().isNull()) {
+            builder = builder.continuing(traceFromProcess());
+        }
+        let span = match (builder.start()) {
+            Ok(s) => s,
+            Err(_) => { return entry.command.handle(this, input, out); },
+        };
+        return LOG_SPAN.scope<i32>(span.clone(), () => {
+            let code = entry.command.handle(this, input, out);
+            match (span.get().trace()) {
+                Some(t) => {
+                    t.setAttribute("process.exit.code", OtelValue.Int(code as i64));
+                    if (code != 0) {
+                        let shown = String.format($"{code}").ok() ?? String.create();
+                        let description = String.format($"exited with code {code}").ok() ?? String.create();
+                        t.fail(shown.view(), description.view());
+                    }
+                }
+                null => {}
+            }
+            Log.debug("Command finished").target("laravel::console").number("exit_code", code as i64).decimal(
+                "duration_ms",
+                durationMs(span.get().elapsedNanos()),
+            ).writeNow();
+            span.get().end();
+            return code;
+        });
     }
 
     /// The application's configuration.
@@ -681,6 +728,23 @@ public struct Application {
             }
             null => {}
         }
+        let logs = match (this.initLogging()) {
+            Ok(guard) => guard,
+            Err(e) => {
+                match (e.message()) {
+                    Ok(m) => { Console.writeErrorLine(m.view()); }
+                    Err(_) => { Console.writeErrorLine("the logger couldn't be installed"); }
+                }
+                return 1;
+            },
+        };
+        let code = this.runInstalled();
+        logs.finish();
+        return code;
+    }
+
+    /// `run`, once the logger is installed.
+    fn runInstalled(this) -> i32 {
         var words = Vector<String>.create();
         var i: usize = 1;
         while (i < Process.argumentCount()) {
@@ -911,7 +975,17 @@ public struct ApplicationBuilder {
     notificationChannels: Vector<NamedChannel>;
     plainCookies: Vector<String>;
     forgery: PreventRequestForgery;
+    logLayers: LogLayers;
     outOfMemory: bool;
+
+    /// Adds to the application's logging: an exporter for its spans, or whether requests continue their callers'
+    /// traces. `.withLogging((logging) => { logging.continueIncomingTraces(false); })`, Laravel for Rust's
+    /// `with_logging`.
+    public fn withLogging(this, declare: borrow @effects(alloc) fn(borrow mut LogLayers)) -> ApplicationBuilder {
+        var b = this;
+        declare(mut b.logLayers);
+        return b;
+    }
 
     /// Adds the application's commands: `.withCommands((commands) => { commands.add(Inspire {}); })`. A command
     /// named like a built-in one replaces it.
@@ -1399,6 +1473,7 @@ public struct ApplicationBuilder {
             SearchManager.create(borrow settings.search, builder.search).mapErr(routeMemory)?,
         ).mapErr(routeMemory)?;
         let inertia = builder.inertia.isSome();
+        let local = settings.app.isLocal();
         let state = AppState {
             settings: Arc<Config>.create(settings).mapErr(routeMemory)?,
             base: base,
@@ -1418,6 +1493,7 @@ public struct ApplicationBuilder {
         };
         var app = App<AppState>.create(state, Limits.defaults())?;
         app.use(Box.create(SaveWebRequest { inertia: inertia }).mapErr(routeMemory)?)?;
+        app.logTo(Box.create(RequestLog { local: local }).mapErr(routeMemory)?);
         var infos = Vector<RouteInfo>.create();
         for (r in routing.webRoutes.routes.drain()) {
             recordRoute(mut infos, r.method, "", r.pattern.view(), labelOf(borrow r.label))?;
@@ -1433,7 +1509,8 @@ public struct ApplicationBuilder {
         match (routing.healthPath) {
             Some(path) => {
                 recordRoute(mut infos, Method.Get, "", path.view(), Some("health"))?;
-                let h: Box<dyn Handler<AppState> + Send + Share> = match (Box.create(HealthCheck {})) {
+                let health = traced(HealthCheck {}, Some(path.view()), true).mapErr(routeMemory)?;
+                let h: Box<dyn Handler<AppState> + Send + Share> = match (Box.create(health)) {
                     Ok(b) => b,
                     Err(_) => { return Err(RouteError.OutOfMemory); },
                 };
@@ -1444,11 +1521,11 @@ public struct ApplicationBuilder {
         // The route that serves workflows' resume URLs, outside the `web` and `api` groups: Laravel for Rust's
         // `workflow::routes`. `route:list` shows the application's own routes, so it leaves this one out.
         let resumeGet: Box<dyn Handler<AppState> + Send + Share> = Box.create(
-            WorkflowResumeRoute {},
+            traced(WorkflowResumeRoute {}, Some(RESUME_PATH), false).mapErr(routeMemory)?,
         ).mapErr(routeMemory)?;
         app.route(Method.Get, RESUME_PATH, resumeGet)?;
         let resumePost: Box<dyn Handler<AppState> + Send + Share> = Box.create(
-            WorkflowResumeRoute {},
+            traced(WorkflowResumeRoute {}, Some(RESUME_PATH), false).mapErr(routeMemory)?,
         ).mapErr(routeMemory)?;
         app.route(Method.Post, RESUME_PATH, resumePost)?;
         // What no route matches is a file under public/, as Laravel for Rust serves its public directory: the Vite
@@ -1462,7 +1539,7 @@ public struct ApplicationBuilder {
             Err(_) => { return Err(RouteError.OutOfMemory); },
         };
         let publicFiles: Box<dyn Handler<AppState> + Send + Share> = match (Box.create(
-            PublicFiles { files: files, root: root },
+            traced(PublicFiles { files: files, root: root }, null, false).mapErr(routeMemory)?,
         )) {
             Ok(b) => b,
             Err(_) => { return Err(RouteError.OutOfMemory); },
@@ -1493,6 +1570,7 @@ public struct ApplicationBuilder {
             seederList: builder.seeders,
             seederProblem: seederProblem,
             clock: clock,
+            logLayers: Mutex<LogLayers>.create(builder.logLayers).mapErr(routeMemory)?,
         });
     }
 }

@@ -1,0 +1,1455 @@
+// The logger: log lines, the spans of work they belong to, the channels that write them, and the application's
+// `initLogging`. Laravel for Rust's `foundation::logging`, which builds on `tracing` and `tracing-subscriber`. CeeSafe
+// has neither, nor macros, so a line is a value built with `Log.info(..)` and written with `write()`, and a span is a
+// value bound to the task with the `LOG_SPAN` task local, where `tracing` enters a span guard.
+import json;
+
+/// A field of a log line or a span: its key, and its value as JSON.
+public struct LogField {
+    public key: String;
+    public value: JsonValue;
+
+    fn copied(borrow this) -> Result<LogField, AllocError> =>
+        Ok(LogField { key: this.key.clone()?, value: this.value.clone()? });
+}
+
+fn copiedFields(fields: Slice<LogField>) -> Result<Vector<LogField>, AllocError> {
+    var copy = Vector<LogField>.create();
+    for (f in fields) {
+        copy.push(f.copied()?)?;
+    }
+    return Ok(copy);
+}
+
+/// Sets `key` to `value` among `fields`, replacing an earlier value.
+fn putField(fields: borrow mut Vector<LogField>, key: StringView, value: JsonValue) -> Result<void, AllocError> {
+    for (i in 0..fields.length) {
+        if (fields[i].key.view() == key) {
+            fields[i].value = value;
+            return Ok();
+        }
+    }
+    fields.push(LogField { key: String.from(key)?, value: value })?;
+    return Ok();
+}
+
+fn fieldOf<region r>(fields: Slice<r, LogField>, key: StringView) -> borrow(r) JsonValue? {
+    for (i in 0..fields.length) {
+        if (fields[i].key.view() == key) {
+            return Some(borrow fields[i].value);
+        }
+    }
+    return null;
+}
+
+/// A span of work that log lines belong to: a `request`, a `command`, a `job`, a `scheduled_task`, a `workflow` run's
+/// advance or `step`, or one of the application's own. Each line written while the span is bound to the task
+/// (`LOG_SPAN`) carries its fields, and, with a tracer, the span is exported to OpenTelemetry, with the lines inside it
+/// as its events. Laravel for Rust's `tracing::Span`.
+public struct LogSpan {
+    spanName: String;
+    spanTarget: String;
+    spanFields: Mutex<Vector<LogField>>;
+    parentSpan: Arc<LogSpan>?;
+    traced: TraceSpan?;
+    startedNanos: u64;
+    /// Spans entered on this one's task without a scope of their own (`enterSpan`), the innermost last.
+    entered: Mutex<Vector<Arc<LogSpan>>>;
+    /// A number no other span of the process has.
+    serial: u64;
+
+    /// The span's name, such as `request`.
+    public fn name(borrow this) -> StringView => this.spanName.view();
+
+    /// The span's target, such as `laravel::queue`.
+    public fn target(borrow this) -> StringView => this.spanTarget.view();
+
+    /// The span that this one runs in, if any.
+    public fn parent(borrow this) -> borrow(this) Arc<LogSpan>? {
+        match (borrow this.parentSpan) {
+            Some(p) => { return Some(p); }
+            null => { return null; }
+        }
+    }
+
+    /// The span's OpenTelemetry side, when a tracer is installed.
+    public fn trace(borrow this) -> borrow(this) TraceSpan? {
+        match (borrow this.traced) {
+            Some(t) => { return Some(t); }
+            null => { return null; }
+        }
+    }
+
+    /// Records the field `key`, replacing its value if it has one, as `span.record(..)` does: a request's route once
+    /// it is known, a command's exit code.
+    public fn record(borrow this, key: StringView, value: JsonValue) {
+        var guard = locked(borrow this.spanFields);
+        let _ = putField(guard.data(), key, value);
+    }
+
+    /// Records the text field `key`.
+    public fn recordText(borrow this, key: StringView, value: StringView) {
+        match (JsonValue.string(value)) {
+            Ok(v) => { this.record(key, v); }
+            Err(_) => {}
+        }
+    }
+
+    /// The span's fields, in the order they were first recorded.
+    public fn fields(borrow this) -> Result<Vector<LogField>, AllocError> {
+        var guard = locked(borrow this.spanFields);
+        return copiedFields(guard.data().view());
+    }
+
+    /// The field `key`'s value as text, if it is text.
+    public fn textField(borrow this, key: StringView) -> Result<String?, AllocError> {
+        var guard = locked(borrow this.spanFields);
+        let value = fieldOf(guard.data().view(), key) ?? { return Ok(null); };
+        let text = value.asStr() ?? { return Ok(null); };
+        return Ok(Some(String.from(text)?));
+    }
+
+    /// Ends the span's OpenTelemetry side; its log fields stay with the lines already written.
+    public fn end(borrow this) {
+        match (borrow this.traced) {
+            Some(t) => { t.end(); }
+            null => {}
+        }
+    }
+
+    /// Marks the span's OpenTelemetry side as failed (`error.type` and a status description).
+    public fn fail(borrow this, errorType: StringView, description: StringView) {
+        match (borrow this.traced) {
+            Some(t) => { t.fail(errorType, description); }
+            null => {}
+        }
+    }
+
+    /// Nanoseconds since the span started, on the monotonic clock.
+    public fn elapsedNanos(borrow this) -> u64 => Clock.monotonicNanos() - this.startedNanos;
+}
+
+static SPAN_SERIALS: AtomicU64 = AtomicU64.constant(1);
+
+/// The span that the running task's work belongs to: bind one with `await LOG_SPAN.scope(span, async () => ...)`, as
+/// `tracing`'s `instrument` enters a span for a future. A child task that the work starts sees it too.
+public static LOG_SPAN: TaskLocal<Arc<LogSpan>> = TaskLocal<Arc<LogSpan>>.create();
+
+/// The span the running task's work belongs to, if any: the one bound to it, or the innermost entered on that one.
+fn currentSpan() -> Arc<LogSpan>? {
+    var at = LOG_SPAN.with((span) => span.clone()) ?? { return innermostUnbound(); };
+    loop {
+        let inner = innermostEntered(borrow at) ?? { return Some(at); };
+        at = inner;
+    }
+}
+
+fn innermostEntered(span: borrow Arc<LogSpan>) -> Arc<LogSpan>? {
+    var guard = locked(borrow span.get().entered);
+    let list = guard.data();
+    if (list.length == 0) {
+        return null;
+    }
+    return Some(list[list.length - 1].clone());
+}
+
+/// A span `enterSpan` entered: the span it was entered on, and its number.
+struct EnteredSpan {
+    on: Arc<LogSpan>?;
+    serial: u64;
+}
+
+/// Makes `span` the running task's span until `leaveSpan`, without a scope: for work that may run inside itself, such
+/// as a job on the `sync` connection that dispatches another, where a scope's task would contain itself (N0343), and
+/// for a workflow's steps, whose work is a closure the step is given. The task's other children see it too while it
+/// is entered, so lines of operations that run at once in an `Async.scope` may carry another's span.
+fn enterSpan(span: borrow Arc<LogSpan>) -> EnteredSpan {
+    let serial = span.get().serial;
+    let at = currentSpan() ?? {
+        var guard = locked(borrow UNBOUND_ENTERED);
+        let _ = guard.data().push(span.clone());
+        return EnteredSpan { on: null, serial: serial };
+    };
+    {
+        var guard = locked(borrow at.get().entered);
+        if (guard.data().push(span.clone()).isErr()) {
+            return EnteredSpan { on: null, serial: serial };
+        }
+    }
+    return EnteredSpan { on: Some(at), serial: serial };
+}
+
+/// Leaves the span that `enterSpan` entered.
+fn leaveSpan(entered: borrow EnteredSpan) {
+    match (borrow entered.on) {
+        Some(at) => {
+            var guard = locked(borrow at.get().entered);
+            let list = guard.data();
+            var i = list.length;
+            while (i > 0) {
+                i -= 1;
+                if (list[i].get().serial == entered.serial) {
+                    let _ = list.remove(i);
+                    return;
+                }
+            }
+        }
+        null => {
+            var guard = locked(borrow UNBOUND_ENTERED);
+            let list = guard.data();
+            var i = list.length;
+            while (i > 0) {
+                i -= 1;
+                if (list[i].get().serial == entered.serial) {
+                    let _ = list.remove(i);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Spans entered where no span is bound to the task, such as a job a test dispatches on the `sync` connection: any
+/// task without a span of its own sees the innermost.
+static UNBOUND_ENTERED: Mutex<Vector<Arc<LogSpan>>> = Mutex<Vector<Arc<LogSpan>>>.constant(
+    Vector<Arc<LogSpan>>.empty(),
+);
+
+fn innermostUnbound() -> Arc<LogSpan>? {
+    var at = lastUnbound() ?? { return null; };
+    loop {
+        let inner = innermostEntered(borrow at) ?? { return Some(at); };
+        at = inner;
+    }
+}
+
+fn lastUnbound() -> Arc<LogSpan>? {
+    var guard = locked(borrow UNBOUND_ENTERED);
+    let list = guard.data();
+    if (list.length == 0) {
+        return null;
+    }
+    return Some(list[list.length - 1].clone());
+}
+
+fn hasTrace(span: borrow LogSpan) -> bool => match (borrow span.traced) {
+    Some(_) => true,
+    null => false,
+};
+
+/// The nearest span of `span` and its parents that has an OpenTelemetry side.
+fn tracedOf(span: borrow Arc<LogSpan>) -> Arc<LogSpan>? {
+    var at = span.clone();
+    loop {
+        if (hasTrace(at.get())) {
+            return Some(at);
+        }
+        let parent = match (borrow at.get().parentSpan) {
+            Some(p) => p.clone(),
+            null => { return null; },
+        };
+        at = parent;
+    }
+}
+
+/// The trace context of the span the running task's work belongs to, or of its nearest traced parent, if any: what
+/// an outgoing request or a dispatched job carries to the next process.
+public fn currentTraceContext() -> Result<TraceContext?, AllocError> {
+    let span = currentSpan() ?? { return Ok(null); };
+    let traced = tracedOf(borrow span) ?? { return Ok(null); };
+    match (borrow traced.get().traced) {
+        Some(t) => { return Ok(Some(t.context().copied()?)); }
+        null => { return Ok(null); }
+    }
+}
+
+/// A span being described, before it starts: `Log.span("checkout").text("order", "7").start()`.
+public struct LogSpanBuilder {
+    name: String;
+    targetName: String;
+    fields: Vector<LogField>;
+    exportedName: String?;
+    spanKind: SpanKind;
+    attributes: Vector<OtelAttribute>;
+    remote: TraceContext?;
+    exported: bool;
+    lost: bool;
+
+    /// The span's target, `app` by default.
+    public fn target(this, target: StringView) -> LogSpanBuilder {
+        var b = this;
+        match (String.from(target)) {
+            Ok(t) => { b.targetName = t; }
+            Err(_) => { b.lost = true; }
+        }
+        return b;
+    }
+
+    /// The field `key` with a JSON value.
+    public fn field(this, key: StringView, value: JsonValue) -> LogSpanBuilder {
+        var b = this;
+        if (putField(mut b.fields, key, value).isErr()) {
+            b.lost = true;
+        }
+        return b;
+    }
+
+    /// The text field `key`.
+    public fn text(this, key: StringView, value: StringView) -> LogSpanBuilder {
+        match (JsonValue.string(value)) {
+            Ok(v) => { return this.field(key, v); }
+            Err(_) => {
+                var b = this;
+                b.lost = true;
+                return b;
+            }
+        }
+    }
+
+    /// The integer field `key`.
+    public fn number(this, key: StringView, value: i64) -> LogSpanBuilder => this.field(key, JsonValue.fromI64(value));
+
+    /// The name its OpenTelemetry span is exported under, the span's own name by default (`otel.name`).
+    public fn otelName(this, name: StringView) -> LogSpanBuilder {
+        var b = this;
+        b.exportedName = String.from(name).ok();
+        return b;
+    }
+
+    /// Its OpenTelemetry span's kind, `Internal` by default (`otel.kind`).
+    public fn kind(this, kind: SpanKind) -> LogSpanBuilder {
+        var b = this;
+        b.spanKind = kind;
+        return b;
+    }
+
+    /// An attribute of its OpenTelemetry span, which the log lines don't show.
+    public fn attribute(this, key: StringView, value: OtelValue) -> LogSpanBuilder {
+        var b = this;
+        match (OtelAttribute.of(key, value)) {
+            Ok(a) => {
+                if (b.attributes.push(a).isErr()) {
+                    b.lost = true;
+                }
+            }
+            Err(_) => { b.lost = true; }
+        }
+        return b;
+    }
+
+    /// A text attribute of its OpenTelemetry span.
+    public fn textAttribute(this, key: StringView, value: StringView) -> LogSpanBuilder {
+        match (OtelValue.text(value)) {
+            Ok(v) => { return this.attribute(key, v); }
+            Err(_) => { return this; }
+        }
+    }
+
+    /// Continues the trace that `remote` names, such as a request's caller's, instead of the running span's.
+    public fn continuing(this, remote: TraceContext?) -> LogSpanBuilder {
+        var b = this;
+        match (remote) {
+            Some(r) => { b.remote = Some(r); }
+            null => {}
+        }
+        return b;
+    }
+
+    /// Leaves the span out of OpenTelemetry: it only groups log lines, as Laravel for Rust's health checks and its
+    /// worker's upkeep are untraced.
+    public fn untraced(this) -> LogSpanBuilder {
+        var b = this;
+        b.exported = false;
+        return b;
+    }
+
+    /// Starts the span as a child of the span the running task's work belongs to. Bind it with `LOG_SPAN.scope`, and
+    /// `end()` it when its work ends.
+    public fn start(this) -> Result<Arc<LogSpan>, AllocError> {
+        let parent = currentSpan();
+        var traced: TraceSpan? = null;
+        if (this.exported) {
+            match (installedTracer()) {
+                Some(tracer) => {
+                    var parentContext: TraceContext? = null;
+                    match (borrow this.remote) {
+                        Some(r) => { parentContext = Some(r.copied()?); }
+                        null => {
+                            match (borrow parent) {
+                                Some(p) => {
+                                    match (tracedOf(p)) {
+                                        Some(t) => {
+                                            match (borrow t.get().traced) {
+                                                Some(ts) => { parentContext = Some(ts.context().copied()?); }
+                                                null => {}
+                                            }
+                                        }
+                                        null => {}
+                                    }
+                                }
+                                null => {}
+                            }
+                        }
+                    }
+                    let shown = match (borrow this.exportedName) {
+                        Some(n) => n.view(),
+                        null => this.name.view(),
+                    };
+                    traced = Some(startTraceSpan(tracer, shown, this.spanKind, parentContext, this.attributes)?);
+                }
+                null => {}
+            }
+        }
+        return Arc<LogSpan>.create(LogSpan {
+            spanName: this.name,
+            spanTarget: this.targetName,
+            spanFields: Mutex<Vector<LogField>>.create(this.fields)?,
+            parentSpan: parent,
+            traced: traced,
+            startedNanos: Clock.monotonicNanos(),
+            entered: Mutex<Vector<Arc<LogSpan>>>.create(Vector<Arc<LogSpan>>.create())?,
+            serial: SPAN_SERIALS.fetchAdd(1),
+        });
+    }
+}
+
+/// A log line being described, before it is written: `await Log.warn("the card was declined").number("order_id", 7)
+/// .write();`. Laravel for Rust's `tracing::warn!(order_id = 7, "the card was declined")`.
+public struct LogLine {
+    lineLevel: LogLevel;
+    lineTarget: String;
+    message: String;
+    fields: Vector<LogField>;
+
+    /// The line's target, `app` by default: `laravel::queue` and the like for the framework's own lines.
+    public fn target(this, target: StringView) -> LogLine {
+        var line = this;
+        match (String.from(target)) {
+            Ok(t) => { line.lineTarget = t; }
+            Err(_) => {}
+        }
+        return line;
+    }
+
+    /// The field `key` with a JSON value.
+    public fn field(this, key: StringView, value: JsonValue) -> LogLine {
+        var line = this;
+        let _ = putField(mut line.fields, key, value);
+        return line;
+    }
+
+    /// The text field `key`.
+    public fn text(this, key: StringView, value: StringView) -> LogLine {
+        match (JsonValue.string(value)) {
+            Ok(v) => { return this.field(key, v); }
+            Err(_) => { return this; }
+        }
+    }
+
+    /// The integer field `key`.
+    public fn number(this, key: StringView, value: i64) -> LogLine => this.field(key, JsonValue.fromI64(value));
+
+    /// The unsigned integer field `key`.
+    public fn unsigned(this, key: StringView, value: u64) -> LogLine => this.field(key, JsonValue.fromU64(value));
+
+    /// The decimal field `key`, such as a duration in milliseconds.
+    public fn decimal(this, key: StringView, value: f64) -> LogLine => this.field(key, JsonValue.fromF64(value));
+
+    /// The boolean field `key`.
+    public fn flag(this, key: StringView, value: bool) -> LogLine => this.field(key, JsonValue.fromBool(value));
+
+    /// The line's level.
+    public fn level(borrow this) -> LogLevel => this.lineLevel;
+
+    /// Writes the line to every channel whose level it passes, and to the tests' captures, from a task. Logging never
+    /// fails the work that logs: a channel that can't be written is skipped.
+    public async fn write(this) {
+        let outputs = deliver(borrow this);
+        for (output in outputs.view()) {
+            match (output.destination) {
+                LogDestination.Stderr => { let _ = await AsyncConsole.writeErrorLine(output.text.view()); }
+                LogDestination.Stdout => { let _ = await AsyncConsole.writeLine(output.text.view()); }
+                LogDestination.Daily => {
+                    match (borrow output.logger) {
+                        Some(logger) => {
+                            let l = logger.clone();
+                            let t = output.text.clone().ok() ?? String.create();
+                            await Async.blocking(() => appendDaily(l, t.view()));
+                        }
+                        null => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// `write`, from code that isn't a task, such as a command's own code.
+    public fn writeNow(this) {
+        let outputs = deliver(borrow this);
+        for (output in outputs.view()) {
+            match (output.destination) {
+                LogDestination.Stderr => { Console.writeErrorLine(output.text.view()); }
+                LogDestination.Stdout => { Console.writeLine(output.text.view()); }
+                LogDestination.Daily => {
+                    match (borrow output.logger) {
+                        Some(logger) => { appendDaily(logger, output.text.view()); }
+                        null => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Log lines and spans: `await Log.info("order shipped").number("order_id", 7).write();` and
+/// `Log.span("checkout").start()`. Laravel for Rust's `tracing` macros.
+public struct Log {
+    /// A line at `level`.
+    public fn at(level: LogLevel, message: StringView) -> LogLine => LogLine {
+        lineLevel: level,
+        lineTarget: String.from("app").ok() ?? String.create(),
+        message: String.from(message).ok() ?? String.create(),
+        fields: Vector<LogField>.create(),
+    };
+
+    public fn trace(message: StringView) -> LogLine => Log.at(LogLevel.Trace, message);
+
+    public fn debug(message: StringView) -> LogLine => Log.at(LogLevel.Debug, message);
+
+    public fn info(message: StringView) -> LogLine => Log.at(LogLevel.Info, message);
+
+    public fn warn(message: StringView) -> LogLine => Log.at(LogLevel.Warn, message);
+
+    public fn error(message: StringView) -> LogLine => Log.at(LogLevel.Error, message);
+
+    /// A span named `name`, to start.
+    public fn span(name: StringView) -> LogSpanBuilder => LogSpanBuilder {
+        name: String.from(name).ok() ?? String.create(),
+        targetName: String.from("app").ok() ?? String.create(),
+        fields: Vector<LogField>.create(),
+        exportedName: null,
+        spanKind: SpanKind.Internal,
+        attributes: Vector<OtelAttribute>.create(),
+        remote: null,
+        exported: true,
+        lost: false,
+    };
+
+    /// Keeps every line from now on, at every level, as its JSON line, for a test to read: Laravel for Rust's tests'
+    /// `Lines::capture()`. Lines are kept whether or not a logger is installed.
+    public fn capture() -> Result<LogCapture, AllocError> {
+        let lines = Arc<Mutex<Vector<String>>>.create(Mutex<Vector<String>>.create(Vector<String>.create())?)?;
+        var guard = locked(borrow LOGGING);
+        guard.data().captures.push(lines.clone())?;
+        return Ok(LogCapture { lines: lines });
+    }
+
+    /// Whether a line at `level` from `target` would be written anywhere: a quick check before building a line that
+    /// costs something.
+    public fn enabled(target: StringView, level: LogLevel) -> bool {
+        var guard = locked(borrow LOGGING);
+        let slot = guard.data();
+        if (slot.captures.length > 0) {
+            return true;
+        }
+        match (borrow slot.logger) {
+            Some(logger) => {
+                for (c in logger.get().channels.view()) {
+                    if (c.filter.enables(target, level)) {
+                        return true;
+                    }
+                }
+                let traced = match (borrow logger.get().tracer) {
+                    Some(_) => true,
+                    null => false,
+                };
+                return traced && logger.get().level.enables(target, level);
+            }
+            null => { return false; }
+        }
+    }
+}
+
+/// The lines that `Log.capture()` keeps.
+public struct LogCapture {
+    lines: Arc<Mutex<Vector<String>>>;
+
+    /// The lines so far, as JSON objects.
+    public fn json(borrow this) -> Result<Vector<JsonValue>, AllocError> {
+        var guard = locked(this.lines.get());
+        var values = Vector<JsonValue>.create();
+        for (line in guard.data().view()) {
+            match (Json.parse(line.view().bytes())) {
+                Ok(v) => { values.push(v)?; }
+                Err(_) => {}
+            }
+        }
+        return Ok(values);
+    }
+
+    /// The first line whose message is `message`, or starts with it.
+    public fn find(borrow this, message: StringView) -> Result<JsonValue?, AllocError> {
+        for (line in this.json()?.drain()) {
+            match (line.get("message")) {
+                Some(m) => {
+                    if ((m.asStr() ?? "").startsWith(message)) {
+                        return Ok(Some(line));
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok(null);
+    }
+
+    /// The lines so far, as written.
+    public fn texts(borrow this) -> Result<Vector<String>, AllocError> {
+        var guard = locked(this.lines.get());
+        var copy = Vector<String>.create();
+        for (line in guard.data().view()) {
+            copy.push(line.clone()?)?;
+        }
+        return Ok(copy);
+    }
+}
+
+/// The process's logger and the tests' captures: one logger a process, as `tracing` has one global subscriber.
+struct LoggingSlot {
+    logger: Arc<Logger>?;
+    captures: Vector<Arc<Mutex<Vector<String>>>>;
+}
+
+static LOGGING: Mutex<LoggingSlot> = Mutex<LoggingSlot>.constant(
+    LoggingSlot { logger: null, captures: Vector<Arc<Mutex<Vector<String>>>>.empty() },
+);
+
+/// The installed logger's tracer, if it exports spans.
+fn installedTracer() -> Arc<Tracer>? {
+    var guard = locked(borrow LOGGING);
+    match (borrow guard.data().logger) {
+        Some(logger) => {
+            match (borrow logger.get().tracer) {
+                Some(t) => { return Some(t.clone()); }
+                null => { return null; }
+            }
+        }
+        null => { return null; }
+    }
+}
+
+/// Whether incoming requests continue the trace their `traceparent` names.
+fn continuesIncomingTraces() -> bool {
+    let tracer = installedTracer() ?? { return false; };
+    return tracer.get().continueIncoming;
+}
+
+/// The installed logger.
+fn installedLogger() -> Arc<Logger>? {
+    var guard = locked(borrow LOGGING);
+    match (borrow guard.data().logger) {
+        Some(logger) => { return Some(logger.clone()); }
+        null => { return null; }
+    }
+}
+
+/// A channel as the logger writes it.
+struct ChannelWriter {
+    destination: LogDestination;
+    filter: LogFilter;
+    format: LogFormat;
+    ansi: bool;
+}
+
+/// The `daily` channel's file: one a day, `laravel.2026-12-18.log`, the oldest removed past `days` files.
+struct DailyFile {
+    directory: String;
+    days: u64;
+    date: String;
+    file: File?;
+}
+
+/// The installed logger: the channels, the section's level for span events, and the tracer.
+struct Logger {
+    level: LogFilter;
+    channels: Vector<ChannelWriter>;
+    /// Whether `APP_ENV` is `local`, where the console channels show finished requests in short.
+    local: bool;
+    daily: Mutex<DailyFile>;
+    tracer: Arc<Tracer>?;
+}
+
+/// A formatted line to write to one destination.
+struct LogOutput {
+    destination: LogDestination;
+    text: String;
+    logger: Arc<Logger>?;
+}
+
+/// Formats `line` for the captures, which get it at once, and for every channel it passes, and adds it to the running
+/// span's events; returns what the channels write.
+fn deliver(line: borrow LogLine) -> Vector<LogOutput> {
+    var outputs = Vector<LogOutput>.create();
+    let snapshot = loggingSnapshot();
+    let logger = snapshot.logger;
+    let captures = snapshot.captures;
+    if (logger.isNull() && captures.length == 0) {
+        return outputs;
+    }
+    let chain = spanChain();
+    let now = Clock.now();
+    if (captures.length > 0) {
+        match (jsonLine(line, chain.view(), now)) {
+            Ok(text) => {
+                for (c in captures.view()) {
+                    var guard = locked(c.get());
+                    match (text.clone()) {
+                        Ok(t) => { let _ = guard.data().push(t); }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let installed = logger ?? { return outputs; };
+    let l = installed.get();
+    let traced = match (borrow l.tracer) {
+        Some(_) => true,
+        null => false,
+    };
+    if (traced && l.level.enables(line.lineTarget.view(), line.lineLevel)) {
+        addSpanEvent(line, chain.view());
+    }
+    for (c in l.channels.view()) {
+        if (!c.filter.enables(line.lineTarget.view(), line.lineLevel)) {
+            continue;
+        }
+        let console = c.destination != LogDestination.Daily;
+        let formatted = match (c.format) {
+            LogFormat.Json => jsonLine(line, chain.view(), now),
+            LogFormat.Text => textLine(line, chain.view(), now, c.ansi, console && l.local),
+        };
+        match (formatted) {
+            Ok(text) => {
+                let _ = outputs.push(
+                    LogOutput { destination: c.destination, text: text, logger: Some(installed.clone()) },
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    return outputs;
+}
+
+/// The installed logger and the captures, as one line sees them.
+struct LoggingSnapshot {
+    logger: Arc<Logger>?;
+    captures: Vector<Arc<Mutex<Vector<String>>>>;
+}
+
+fn loggingSnapshot() -> LoggingSnapshot {
+    var guard = locked(borrow LOGGING);
+    let slot = guard.data();
+    var copies = Vector<Arc<Mutex<Vector<String>>>>.create();
+    for (c in slot.captures.view()) {
+        let _ = copies.push(c.clone());
+    }
+    let logger = match (borrow slot.logger) {
+        Some(x) => Some(x.clone()),
+        null => null,
+    };
+    return LoggingSnapshot { logger: logger, captures: copies };
+}
+
+/// The running span and its parents, the outermost first.
+fn spanChain() -> Vector<Arc<LogSpan>> {
+    var chain = Vector<Arc<LogSpan>>.create();
+    var at = currentSpan();
+    loop {
+        let span = at ?? { break; };
+        let parent = match (borrow span.get().parentSpan) {
+            Some(p) => Some(p.clone()),
+            null => null,
+        };
+        let _ = chain.insert(0, span);
+        at = parent;
+    }
+    return chain;
+}
+
+/// The fields that Laravel's own lines export as a span event, shared with Laravel for Go: Laravel for Rust's
+/// `EXPORTED_FIELDS`.
+static EXPORTED_FIELDS: [StringView; 34] = [
+    "action", "asset", "attachments", "attempt", "batch", "callback", "channel", "channels", "dialect", "duration_ms",
+    "error", "event", "exit_code", "id", "job", "key", "location", "mailable", "mailer", "method", "path", "program",
+    "queue", "reason", "route", "sender", "socket", "socket_id", "spans", "sql", "stack", "status", "step", "store",
+];
+
+/// The fields of lines that show a message's content, such as the `log` mailer's preview, which stay in the local log.
+static CONTENT_FIELDS: [StringView; 7] = ["to", "from", "cc", "bcc", "subject", "html", "text"];
+
+fn isFramework(target: StringView) -> bool => target == "laravel" || target.startsWith("laravel::");
+
+/// Adds `line` to the running span's OpenTelemetry events: the application's lines as written, Laravel's with only
+/// the exported fields, and none that show a message's content or come from the exporter itself.
+fn addSpanEvent(line: borrow LogLine, chain: Slice<Arc<LogSpan>>) {
+    if (chain.length == 0) {
+        return;
+    }
+    let target = line.lineTarget.view();
+    if (target.startsWith("laravel::opentelemetry")) {
+        return;
+    }
+    let framework = isFramework(target);
+    if (framework) {
+        for (f in line.fields.view()) {
+            for (c in CONTENT_FIELDS) {
+                if (f.key.view() == c) {
+                    return;
+                }
+            }
+        }
+    }
+    let span = borrow chain[chain.length - 1];
+    let traced = match (borrow span.get().traced) {
+        Some(t) => t,
+        null => { return; },
+    };
+    var attributes = Vector<OtelAttribute>.create();
+    match (OtelAttribute.text("level", line.lineLevel.tracingName())) {
+        Ok(a) => { let _ = attributes.push(a); }
+        Err(_) => {}
+    }
+    match (OtelAttribute.text("target", target)) {
+        Ok(a) => { let _ = attributes.push(a); }
+        Err(_) => {}
+    }
+    for (f in line.fields.view()) {
+        var exported = !framework;
+        for (e in EXPORTED_FIELDS) {
+            if (f.key.view() == e) {
+                exported = true;
+            }
+        }
+        if (!exported) {
+            continue;
+        }
+        match (otelValueOf(borrow f.value)) {
+            Ok(v) => {
+                match (OtelAttribute.of(f.key.view(), v)) {
+                    Ok(a) => { let _ = attributes.push(a); }
+                    Err(_) => {}
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    traced.addEvent(line.message.view(), attributes);
+}
+
+/// A JSON value as an attribute's value: text, an integer, a decimal or a boolean, else its JSON text.
+fn otelValueOf(value: borrow JsonValue) -> Result<OtelValue, AllocError> {
+    match (value.asStr()) {
+        Some(t) => { return OtelValue.text(t); }
+        null => {}
+    }
+    match (value.asBool()) {
+        Some(b) => { return Ok(OtelValue.Bool(b)); }
+        null => {}
+    }
+    match (value.asNumber()) {
+        Some(n) => {
+            if (n.isInteger()) {
+                match (n.asI64()) {
+                    Some(i) => { return Ok(OtelValue.Int(i)); }
+                    null => {}
+                }
+            }
+            return Ok(OtelValue.Double(n.asF64()));
+        }
+        null => {}
+    }
+    let bytes = value.toBytes().mapErr((e) => AllocError.OutOfMemory)?;
+    return OtelValue.text(StringView.fromUtf8(bytes.view()) ?? "");
+}
+
+// ---- Formats
+
+/// `at` as the lines show it: `2026-11-26T01:34:45.210307Z`.
+fn timestampText(at: UnixTime) -> Result<String, AllocError> {
+    let c = civilOf(at.seconds);
+    let year = c.year;
+    let month = c.month;
+    let day = c.day;
+    let hour = c.hour;
+    let minute = c.minute;
+    let second = c.second;
+    let micros = at.nanoseconds / 1000;
+    return String.format($"{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}Z");
+}
+
+/// Writes `text` in the ANSI style `code`, such as `2` for dim, when `ansi` is on.
+fn styled(out: borrow mut String, ansi: bool, code: StringView, text: StringView) -> Result<void, AllocError> {
+    if (ansi) {
+        out.append("\u{1b}[")?;
+        out.append(code)?;
+        out.append("m")?;
+        out.append(text)?;
+        out.append("\u{1b}[0m")?;
+        return Ok();
+    }
+    return out.append(text);
+}
+
+/// A field's value as a text line shows it: text quoted, as `tracing`'s `Debug` of a string, and anything else as its
+/// JSON.
+fn appendLogValue(out: borrow mut String, value: borrow JsonValue) -> Result<void, AllocError> {
+    let bytes = value.toBytes().mapErr((e) => AllocError.OutOfMemory)?;
+    return out.append(StringView.fromUtf8(bytes.view()) ?? "");
+}
+
+fn appendFields(
+    out: borrow mut String,
+    fields: Slice<LogField>,
+    ansi: bool,
+    leading: bool,
+) -> Result<void, AllocError> {
+    for (i in 0..fields.length) {
+        if (leading || i > 0) {
+            out.append(" ")?;
+        }
+        styled(out, ansi, "3", fields[i].key.view())?;
+        styled(out, ansi, "2", "=")?;
+        appendLogValue(out, borrow fields[i].value)?;
+    }
+    return Ok();
+}
+
+/// The text format's line, `tracing_subscriber`'s full format: `2026-11-26T01:34:45.210307Z  INFO
+/// request{id="7b8b" method="GET" path="/orders"}: app::orders: order shipped order_id=7`. With `lean`, a finished
+/// request is `GET     200  /orders  12.0ms`, as Laravel for Rust shows it on a local console.
+fn textLine(
+    line: borrow LogLine,
+    chain: Slice<Arc<LogSpan>>,
+    at: UnixTime,
+    ansi: bool,
+    lean: bool,
+) -> Result<String, AllocError> {
+    if (lean && line.lineTarget.view() == "laravel::request" &&
+        (line.lineLevel == LogLevel.Info || line.lineLevel == LogLevel.Debug) &&
+        fieldOf(line.fields.view(), "status").isSome() && fieldOf(line.fields.view(), "duration_ms").isSome()) {
+        match (leanRequestLine(line.message.view(), ansi)?) {
+            Some(text) => { return Ok(text); }
+            null => {}
+        }
+    }
+    var out = String.create();
+    styled(mut out, ansi, "2", timestampText(at)?.view())?;
+    out.append(" ")?;
+    let name = line.lineLevel.upperName();
+    if (name.length < 5) {
+        out.append(" ")?;
+    }
+    let color = match (line.lineLevel) {
+        LogLevel.Trace => "35",
+        LogLevel.Debug => "34",
+        LogLevel.Info => "32",
+        LogLevel.Warn => "33",
+        LogLevel.Error => "31",
+    };
+    styled(mut out, ansi, color, name)?;
+    out.append(" ")?;
+    for (span in chain) {
+        let s = span.get();
+        styled(mut out, ansi, "1", s.spanName.view())?;
+        let fields = s.fields()?;
+        if (fields.length > 0) {
+            styled(mut out, ansi, "1", "{")?;
+            appendFields(mut out, fields.view(), ansi, false)?;
+            styled(mut out, ansi, "1", "}")?;
+        }
+        styled(mut out, ansi, "2", ":")?;
+    }
+    if (chain.length > 0) {
+        out.append(" ")?;
+    }
+    var target = String.from(line.lineTarget.view())?;
+    target.append(":")?;
+    styled(mut out, ansi, "2", target.view())?;
+    out.append(" ")?;
+    out.append(line.message.view())?;
+    appendFields(mut out, line.fields.view(), ansi, line.message.length > 0)?;
+    return Ok(out);
+}
+
+/// `GET     200  /users/1  0.4ms` for the message `GET /users/1 200 0.4ms`: the method padded to 7, the status in its
+/// tone, the path and the time.
+fn leanRequestLine(message: StringView, ansi: bool) -> Result<String?, AllocError> {
+    let last = message.lastIndexOf(" ") ?? { return Ok(null); };
+    let duration = message[last + 1..];
+    let rest = message[0..last];
+    let second = rest.lastIndexOf(" ") ?? { return Ok(null); };
+    let status = rest[second + 1..];
+    let request = rest[0..second];
+    let split = request.splitOnce(" ") ?? { return Ok(null); };
+    let method = split.left;
+    let path = split.right;
+    var out = String.create();
+    var padded = String.from(method)?;
+    while (padded.length < 7) {
+        padded.append(" ")?;
+    }
+    styled(mut out, ansi, "36", padded.view())?;
+    out.append(" ")?;
+    let tone = if (status.startsWith(
+        "2",
+    )) "32" else (if (status.startsWith("3")) "34" else (if (status.startsWith("4")) "33" else "31"));
+    styled(mut out, ansi, tone, status)?;
+    out.append("  ")?;
+    out.append(path)?;
+    out.append("  ")?;
+    styled(mut out, ansi, "2", duration)?;
+    return Ok(Some(out));
+}
+
+/// How a work span maps onto a top-level object of a JSON line: Laravel for Rust's `WORK_SPANS`.
+struct WorkSpan<region r> {
+    target: StringView<r>;
+    span: StringView<r>;
+    object: StringView<r>;
+    /// The field that holds the work's name, or "" for none.
+    nameField: StringView<r>;
+    omit: [StringView<r>; 2];
+    prefix: StringView<r>;
+}
+
+/// The work span that the span `name` of `target` is, if any.
+fn workSpanOf(target: StringView, name: StringView) -> WorkSpan<static>? {
+    let specs: [WorkSpan<static>; 7] = [
+        WorkSpan {
+            target: "laravel::request",
+            span: "request",
+            object: "request",
+            nameField: "",
+            omit: ["", ""],
+            prefix: "",
+        },
+        WorkSpan {
+            target: "laravel::console",
+            span: "command",
+            object: "command",
+            nameField: "command",
+            omit: ["", ""],
+            prefix: "",
+        },
+        WorkSpan { target: "laravel::queue", span: "job", object: "job", nameField: "job", omit: ["", ""], prefix: "" },
+        WorkSpan {
+            target: "laravel::schedule",
+            span: "scheduled_task",
+            object: "scheduled_task",
+            nameField: "task",
+            omit: ["", ""],
+            prefix: "",
+        },
+        WorkSpan {
+            target: "laravel::tick",
+            span: "tick",
+            object: "tick",
+            nameField: "tick",
+            omit: ["", ""],
+            prefix: "",
+        },
+        WorkSpan {
+            target: "laravel::workflow",
+            span: "workflow",
+            object: "workflow",
+            nameField: "name",
+            omit: ["", ""],
+            prefix: "workflow.",
+        },
+        WorkSpan {
+            target: "laravel::workflow",
+            span: "step",
+            object: "workflow",
+            nameField: "",
+            omit: ["run", "name"],
+            prefix: "workflow.",
+        },
+    ];
+    for (spec in specs) {
+        if (spec.target == target && spec.span == name) {
+            return Some(spec);
+        }
+    }
+    return null;
+}
+
+/// The JSON format's line, Laravel for Rust's `JsonLine`: `{"time":"…","level":"info","message":"…","target":"…",
+/// "trace_id":"…","span_id":"…","request":{"id":"…","method":"GET","path":"/orders","route":"/orders"},
+/// "job":{"name":"…",…},"spans":{"checkout":{…}},"fields":{"order_id":7}}`. Each work span is an object of its own,
+/// with the work's name as `name`; a workflow's step is folded into its run's object. Other spans are in `spans`, by
+/// name; empty objects are left out.
+fn jsonLine(line: borrow LogLine, chain: Slice<Arc<LogSpan>>, at: UnixTime) -> Result<String, AllocError> {
+    var object = JsonValue.object();
+    object.insert("time", JsonValue.string(timestampText(at)?.view())?)?;
+    object.insert("level", JsonValue.string(line.lineLevel.jsonName())?)?;
+    object.insert("message", JsonValue.string(line.message.view())?)?;
+    object.insert("target", JsonValue.string(line.lineTarget.view())?)?;
+    if (chain.length > 0) {
+        match (tracedOf(borrow chain[chain.length - 1])) {
+            Some(t) => {
+                match (borrow t.get().traced) {
+                    Some(ts) => {
+                        object.insert("trace_id", JsonValue.string(ts.context().traceIdHex()?.view())?)?;
+                        object.insert("span_id", JsonValue.string(ts.context().spanIdHex()?.view())?)?;
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+    }
+    var spans = JsonValue.object();
+    for (span in chain) {
+        let s = span.get();
+        let fields = s.fields()?;
+        let spec = workSpanOf(s.spanTarget.view(), s.spanName.view()) ?? {
+            var inner = JsonValue.object();
+            for (f in fields.view()) {
+                inner.insert(f.key.view(), f.value.clone()?)?;
+            }
+            spans.insert(s.spanName.view(), inner)?;
+            continue;
+        };
+        var work = JsonValue.object();
+        if (spec.nameField.length > 0) {
+            match (fieldOf(fields.view(), spec.nameField)) {
+                Some(v) => { work.insert("name", v.clone()?)?; }
+                null => {}
+            }
+        }
+        for (f in fields.view()) {
+            var key = f.key.view();
+            if (spec.nameField.length > 0 && key == spec.nameField) {
+                continue;
+            }
+            if (spec.prefix.length > 0 && key.startsWith(spec.prefix)) {
+                key = key[spec.prefix.length..];
+            }
+            if (key == spec.omit[0] || key == spec.omit[1]) {
+                continue;
+            }
+            work.insert(key, f.value.clone()?)?;
+        }
+        if (spec.object != spec.span) {
+            match (object.getMut(spec.object)) {
+                Some(parent) => {
+                    match (work.asObject()) {
+                        Some(members) => {
+                            for (i in 0..members.length()) {
+                                parent.insert(members.keyAt(i), members.valueAt(i).clone()?)?;
+                            }
+                        }
+                        null => {}
+                    }
+                    continue;
+                }
+                null => {}
+            }
+        }
+        object.insert(spec.object, work)?;
+    }
+    if (spans.length() > 0) {
+        object.insert("spans", spans)?;
+    }
+    if (line.fields.length > 0) {
+        var fields = JsonValue.object();
+        for (f in line.fields.view()) {
+            fields.insert(f.key.view(), f.value.clone()?)?;
+        }
+        object.insert("fields", fields)?;
+    }
+    let bytes = object.toBytes().mapErr((e) => AllocError.OutOfMemory)?;
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "");
+}
+
+// ---- The daily channel
+
+/// Appends `text` and a newline to today's file of the `daily` channel, opening a new file when the day changes and
+/// removing the oldest past the days it keeps. A failure drops the line.
+fn appendDaily(logger: borrow Arc<Logger>, text: StringView) {
+    let l = logger.get();
+    var guard = l.daily.lock();
+    let daily = guard.data();
+    let today = match (dateText(Clock.now())) {
+        Ok(d) => d,
+        Err(_) => { return; },
+    };
+    if (daily.file.isNull() || daily.date.view() != today.view()) {
+        daily.file = null;
+        if (makeDirectories(daily.directory.view()).isErr()) {
+            return;
+        }
+        let path = match (String.format($"{daily.directory}/laravel.{today}.log")) {
+            Ok(p) => p,
+            Err(_) => { return; },
+        };
+        match (File.openAppend(path.view())) {
+            Ok(f) => {
+                daily.file = Some(f);
+                daily.date = today;
+            }
+            Err(_) => { return; }
+        }
+        pruneDaily(daily.directory.view(), daily.days);
+    }
+    match (borrow mut daily.file) {
+        Some(f) => {
+            let _ = f.write(text.bytes());
+            let _ = f.write("\n".bytes());
+        }
+        null => {}
+    }
+}
+
+/// `at`'s date in UTC: `2026-12-18`, as `tracing-appender` names a day's file.
+fn dateText(at: UnixTime) -> Result<String, AllocError> {
+    let c = civilOf(at.seconds);
+    let year = c.year;
+    let month = c.month;
+    let day = c.day;
+    return String.format($"{year:04}-{month:02}-{day:02}");
+}
+
+/// Removes the oldest `laravel.*.log` files in `directory` past the newest `days`; none when `days` is 0.
+fn pruneDaily(directory: StringView, days: u64) {
+    if (days == 0) {
+        return;
+    }
+    let entries = match (Directory.entries(directory)) {
+        Ok(found) => found,
+        Err(_) => { return; },
+    };
+    var names = Vector<String>.create();
+    for (i in 0..entries.length) {
+        let name = StringView.fromUtf8(entries[i].name.view().bytes()) ?? { continue; };
+        if (name.startsWith("laravel.") && name.endsWith(".log")) {
+            match (String.from(name)) {
+                Ok(n) => { let _ = names.push(n); }
+                Err(_) => {}
+            }
+        }
+    }
+    names.sortStableBy((a, b) => a.view().compare(b.view()));
+    var excess = if (names.length as u64 > days) names.length as u64 - days else 0;
+    var i: usize = 0;
+    while (excess > 0 && i < names.length) {
+        let name = names[i].view();
+        match (String.format($"{directory}/{name}")) {
+            Ok(path) => { let _ = File.remove(path.view()); }
+            Err(_) => {}
+        }
+        excess -= 1;
+        i += 1;
+    }
+}
+
+// ---- Installing the logger
+
+/// What an application adds to its logging: Laravel for Rust's `LogLayers`, from `ApplicationBuilder.withLogging`.
+public struct LogLayers {
+    exporter: Box<dyn SpanExporter + Send + Share>?;
+    ignoreIncomingTraces: bool;
+
+    fn create() -> LogLayers => LogLayers { exporter: null, ignoreIncomingTraces: false };
+
+    /// Exports spans to `exporter`, instead of the OTLP exporter that the `OTEL_*` variables configure: Laravel for
+    /// Rust's `tracer_provider`. A test exports to a `MemorySpanExporter`.
+    public fn exportSpansTo<E: SpanExporter + Send + Share>(borrow mut this, exporter: E) {
+        match (Box.create(exporter)) {
+            Ok(b) => { this.exporter = Some(b); }
+            Err(_) => {}
+        }
+    }
+
+    /// Whether incoming requests continue the trace that their W3C `traceparent` and `tracestate` headers name: true
+    /// by default. Pass false for an application that untrusted clients reach directly, so that they can't choose
+    /// trace IDs, sway sampling or inject `tracestate` values that outgoing requests pass on.
+    public fn continueIncomingTraces(borrow mut this, enabled: bool) {
+        this.ignoreIncomingTraces = !enabled;
+    }
+}
+
+/// Why the logger couldn't be installed: Laravel for Rust's `LoggingError`.
+public enum LoggingError {
+    /// The `daily` channel's directory can't be written.
+    Files(String),
+    /// The process already has a logger.
+    AlreadyInstalled,
+    OutOfMemory,
+}
+
+impl LoggingError {
+    public fn message(borrow this) -> Result<String, AllocError> => match (this) {
+        LoggingError.Files(path) => String.format($"log files can't be written in `{path}`"),
+        LoggingError.AlreadyInstalled => String.from("a logger is already installed"),
+        LoggingError.OutOfMemory => String.from("out of memory"),
+    };
+}
+
+/// Keeps the logger installed. Laravel for Rust's `LogGuard`, which flushes as it drops; CeeSafe's drops can't wait,
+/// so a program flushes it: `await guard.shutdown()` from a task, or `guard.finish()` from `main`.
+public struct LogGuard {
+    logger: Arc<Logger>;
+
+    /// Exports the spans that wait for an export.
+    public async fn flush(borrow this) {
+        match (borrow this.logger.get().tracer) {
+            Some(tracer) => { await exportFrom(tracer); }
+            null => {}
+        }
+    }
+
+    /// Exports the waiting spans and uninstalls the logger.
+    public async fn shutdown(this) {
+        await this.flush();
+        var guard = locked(borrow LOGGING);
+        let slot = guard.data();
+        slot.logger = null;
+    }
+
+    /// `shutdown`, from code that isn't a task, such as `Application.run`.
+    public fn finish(this) {
+        let _ = Async.run(this.shutdown());
+    }
+}
+
+/// Exports `tracer`'s waiting spans, and logs a failure on the `laravel::opentelemetry` target.
+async fn exportFrom(tracer: borrow Arc<Tracer>) {
+    match (await tracer.get().exportAll()) {
+        Ok() => {}
+        Err(why) => {
+            await Log.warn("Spans couldn't be exported").target("laravel::opentelemetry").text(
+                "error",
+                why.view(),
+            ).write();
+        }
+    }
+}
+
+/// Exports the waiting spans if they are due: full enough for one export, or five seconds old. Requests, jobs and
+/// commands call it as they end, as there is no background exporter.
+async fn exportDueSpans() {
+    let tracer = installedTracer() ?? { return; };
+    if (tracer.get().isDue()) {
+        await exportFrom(borrow tracer);
+    }
+}
+
+/// Whether `NO_COLOR` and `FORCE_COLOR` let a channel to a terminal (`terminal`) be colored, as Laravel for Rust's
+/// `use_ansi`: a nonempty `NO_COLOR` turns colors off; a `FORCE_COLOR` other than `0` turns them on when piped.
+fn usesAnsi(terminal: bool) -> bool {
+    match (processVariable("NO_COLOR")) {
+        Some(v) => {
+            if (v.length > 0) {
+                return false;
+            }
+        }
+        null => {}
+    }
+    match (processVariable("FORCE_COLOR")) {
+        Some(v) => { return v != "0"; }
+        null => { return terminal; }
+    }
+}
+
+impl Application {
+    /// What `withLogging` added, taken once.
+    fn takeLogLayers(borrow this) -> LogLayers {
+        var guard = locked(borrow this.logLayers);
+        let pending = guard.data();
+        let taken = LogLayers {
+            exporter: replace(mut pending.exporter, null),
+            ignoreIncomingTraces: pending.ignoreIncomingTraces,
+        };
+        return taken;
+    }
+
+    /// Installs the application's logger: from then on, every line goes to each configured channel whose level it
+    /// passes, and, when the `opentelemetry` section sets an endpoint or the application gave an exporter
+    /// (`withLogging`), spans are exported. Laravel for Rust's `init_logging`; `run` installs it for every command.
+    public fn initLogging(borrow this) -> Result<LogGuard, LoggingError> {
+        let config = this.config();
+        let section = borrow config.logging;
+        var channels = Vector<ChannelWriter>.create();
+        var directory = String.create();
+        for (c in section.channels.view()) {
+            let terminal = match (c.destination) {
+                LogDestination.Stderr => Console.isTerminal(ConsoleStream.Error),
+                LogDestination.Stdout => Console.isTerminal(ConsoleStream.Output),
+                LogDestination.Daily => false,
+            };
+            let format = c.format ?? section.format;
+            channels.push(ChannelWriter {
+                destination: c.destination,
+                filter: section.levelOf(c).copied().mapErr(loggingMemory)?,
+                format: format,
+                ansi: c.destination != LogDestination.Daily && format == LogFormat.Text && usesAnsi(terminal),
+            }).mapErr(loggingMemory)?;
+            if (c.destination == LogDestination.Daily) {
+                directory = if (section.path.view().startsWith("/")) section.path.clone().mapErr(loggingMemory)?
+                    else this.app.state().path(section.path.view()).mapErr(loggingMemory)?;
+                if (makeDirectories(directory.view()).isErr()) {
+                    return Err(LoggingError.Files(directory));
+                }
+            }
+        }
+        let layers = this.takeLogLayers();
+        let exporter: Box<dyn SpanExporter + Send + Share>? = match (layers.exporter) {
+            Some(e) => Some(e),
+            null => match (borrow config.opentelemetry.endpoint) {
+                Some(endpoint) => Some(
+                    Box.create(
+                        OtlpHttpExporter {
+                            endpoint: endpoint.clone().mapErr(loggingMemory)?,
+                            headers: config.opentelemetry.copied().mapErr(loggingMemory)?.headers,
+                            timeoutMs: otlpTimeoutMs(),
+                        },
+                    ).mapErr(loggingMemory)?,
+                ),
+                null => null,
+            },
+        };
+        let tracer = match (exporter) {
+            Some(e) => Some(
+                Arc<Tracer>.create(
+                    Tracer.create(
+                        config.opentelemetry.sampler,
+                        serviceResource(config).mapErr(loggingMemory)?,
+                        e,
+                        !layers.ignoreIncomingTraces,
+                    ).mapErr(loggingMemory)?,
+                ).mapErr(loggingMemory)?,
+            ),
+            null => null,
+        };
+        let logger = Arc<Logger>.create(Logger {
+            level: section.level.copied().mapErr(loggingMemory)?,
+            channels: channels,
+            local: config.app.isLocal(),
+            daily: Mutex<DailyFile>.create(
+                DailyFile { directory: directory, days: section.days, date: String.create(), file: null },
+            ).mapErr(loggingMemory)?,
+            tracer: tracer,
+        }).mapErr(loggingMemory)?;
+        var guard = locked(borrow LOGGING);
+        let slot = guard.data();
+        if (slot.logger.isSome()) {
+            return Err(LoggingError.AlreadyInstalled);
+        }
+        slot.logger = Some(logger.clone());
+        return Ok(LogGuard { logger: logger });
+    }
+}
+
+fn loggingMemory(e: AllocError) -> LoggingError => LoggingError.OutOfMemory;

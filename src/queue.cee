@@ -525,6 +525,9 @@ struct JobPayload {
     group: String?;
     /// The job's deduplication ID on an SQS FIFO queue: `PendingDispatch.deduplicationId`.
     deduplicationId: String?;
+    /// The W3C trace context of the span that dispatched the job, which each of its attempts continues: Laravel for
+    /// Rust's `trace`, written as `{"traceparent": .., "tracestate": ..}`.
+    trace: TraceContext?;
 
     /// The payload of `job`, dispatched at `now`.
     fn of<J: Job + ToJson>(job: borrow J, id: StringView, now: UnixTime) -> Result<JobPayload, JobError> {
@@ -539,6 +542,7 @@ struct JobPayload {
             displayName: null,
             group: null,
             deduplicationId: null,
+            trace: currentTraceContext().mapErr(jobMemory)?,
         });
     }
 
@@ -582,6 +586,21 @@ struct JobPayload {
             }
             null => {}
         }
+        match (borrow this.trace) {
+            Some(t) => {
+                w.key("trace")?;
+                w.beginObject()?;
+                w.key("traceparent")?;
+                let parent = t.traceparent().mapErr((e) => JsonWriteError.OutOfMemory)?;
+                w.string(parent.view())?;
+                if (t.traceState.length > 0) {
+                    w.key("tracestate")?;
+                    w.string(t.traceState.view())?;
+                }
+                w.endObject()?;
+            }
+            null => {}
+        }
         w.endObject()?;
         return w.finish();
     }
@@ -611,9 +630,58 @@ struct JobPayload {
             displayName: memberText(borrow value, "display_name").mapErr(jobMemory)?,
             group: memberText(borrow value, "group").mapErr(jobMemory)?,
             deduplicationId: memberText(borrow value, "deduplication_id").mapErr(jobMemory)?,
+            trace: payloadTrace(borrow value),
         });
     }
 }
+
+/// The trace context a payload's `trace` object carries, if it is valid.
+fn payloadTrace(value: borrow JsonValue) -> TraceContext? {
+    let trace = value.get("trace") ?? { return null; };
+    let parent = trace.get("traceparent") ?? { return null; };
+    let state = match (trace.get("tracestate")) {
+        Some(s) => s.asStr(),
+        null => null,
+    };
+    return TraceContext.parse(parent.asStr() ?? "", state);
+}
+
+/// The `job` span of an attempt: its log fields (`id`, `job`, `connection`, `queue`, `attempt`) and its consumer
+/// span, named after the job, with OpenTelemetry's messaging attributes. `remote` is the trace its payload carries.
+/// Laravel for Rust's `Payload::span`.
+fn jobSpan(
+    app: borrow AppState,
+    id: StringView,
+    job: StringView,
+    connection: StringView,
+    queue: StringView,
+    attempt: u32,
+    remote: TraceContext?,
+) -> Result<Arc<LogSpan>, AllocError> =>
+    Log.span("job").target("laravel::queue").text("id", id).text("job", job).text("connection", connection).text(
+        "queue",
+        queue,
+    ).number("attempt", attempt as i64).otelName(job).kind(SpanKind.Consumer).textAttribute(
+        "messaging.system",
+        messagingSystem(app, connection),
+    ).textAttribute("messaging.operation.name", "process").textAttribute("messaging.operation.type", "process")
+        .textAttribute("messaging.destination.name", queue).textAttribute("messaging.message.id", id).continuing(remote)
+        .start();
+
+/// OpenTelemetry's `messaging.system` for the connection `name`: `aws_sqs` on SQS, else its driver's name.
+fn messagingSystem(app: borrow AppState, name: StringView) -> StringView<static> {
+    let connection = app.settings.get().queue.connection(name) ?? { return "_OTHER"; };
+    return match (borrow connection.kind) {
+        QueueConnectionKind.Sync => "sync",
+        QueueConnectionKind.Discard => "discard",
+        QueueConnectionKind.Database(_) => "database",
+        QueueConnectionKind.Redis(_) => "redis",
+        QueueConnectionKind.Sqs(_) => "aws_sqs",
+    };
+}
+
+/// Marks a job's span as failed by `error`.
+fn failJobSpan(span: borrow Arc<LogSpan>, error: borrow JobError) => span.get().fail("_OTHER", error.message());
 
 /// The text of `value`'s member `key`, when it has one.
 fn memberText(value: borrow JsonValue, key: StringView) -> Result<String?, AllocError> {
@@ -1113,6 +1181,28 @@ public struct Queue {
 /// Runs `job` once, as the `sync` connection does: a failure runs its `failed` hook and is the error; a release is
 /// ignored. Laravel for Rust's `Payload::run_once`. The job runs as dispatched, rather than read back from its data.
 async fn runInline<J: Job>(
+    job: borrow J,
+    app: borrow AppState,
+    id: StringView,
+    connection: StringView,
+    queue: StringView,
+) -> Result<void, JobError> {
+    let span = jobSpan(app, id, J.name(), connection, queue, 1, null).mapErr(jobMemory)?;
+    // Not `LOG_SPAN.scope`: a job that dispatches another inline would make that task contain itself (N0343), so the
+    // span is entered on the running one's.
+    let entered = enterSpan(borrow span);
+    let ran = await runInlineAttempt<J>(job, app, id, connection, queue);
+    leaveSpan(borrow entered);
+    match (borrow ran) {
+        Err(e) => { failJobSpan(borrow span, e); }
+        Ok() => {}
+    }
+    span.get().end();
+    return ran;
+}
+
+/// `runInline`'s attempt, in its span.
+async fn runInlineAttempt<J: Job>(
     job: borrow J,
     app: borrow AppState,
     id: StringView,

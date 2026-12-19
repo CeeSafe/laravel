@@ -1,0 +1,185 @@
+// Outgoing requests in the traces: a client span for each request the application sends through httpclient, and the
+// W3C `traceparent` and `tracestate` headers that carry the trace to the service it calls. Laravel for Rust's
+// `http::client` sending, when the `opentelemetry` feature is on.
+import httpclient.Request;
+import httpclient.HttpError;
+import httpclient.HttpErrors;
+
+/// The client span of one outgoing request, between `startOutgoing` and `finishOutgoing`.
+struct OutgoingSpan {
+    span: Arc<LogSpan>?;
+}
+
+/// `url` as `url.full` exports it: without credentials, and with each query value replaced by `REDACTED`, as a query
+/// can hold a token.
+fn redactedUrl(url: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    var rest = url;
+    match (rest.indexOf("://")) {
+        Some(at) => {
+            out.append(rest[0..at + 3])?;
+            rest = rest[at + 3..];
+        }
+        null => {}
+    }
+    var authorityEnd = rest.length;
+    for (stop in ["/", "?", "#"]) {
+        match (rest.indexOf(stop)) {
+            Some(i) => {
+                if (i < authorityEnd) {
+                    authorityEnd = i;
+                }
+            }
+            null => {}
+        }
+    }
+    let authority = rest[0..authorityEnd];
+    match (authority.lastIndexOf("@")) {
+        Some(i) => { out.append(authority[i + 1..])?; }
+        null => { out.append(authority)?; }
+    }
+    rest = rest[authorityEnd..];
+    match (rest.indexOf("#")) {
+        Some(i) => { rest = rest[0..i]; }
+        null => {}
+    }
+    let split = rest.splitOnce("?") ?? {
+        out.append(rest)?;
+        return Ok(out);
+    };
+    out.append(split.left)?;
+    out.append("?")?;
+    var first = true;
+    for (pair in split.right.split("&")) {
+        if (!first) {
+            out.append("&")?;
+        }
+        first = false;
+        match (pair.splitOnce("=")) {
+            Some(kv) => {
+                out.append(kv.left)?;
+                out.append("=REDACTED")?;
+            }
+            null => { out.append(pair)?; }
+        }
+    }
+    return Ok(out);
+}
+
+/// The host and port of `url`: the port it names, else 443 for `https` and 80 for `http`.
+fn outgoingServerOf(url: StringView) -> Result<(String, i64), AllocError> {
+    let https = url.startsWith("https://");
+    var rest = url;
+    match (rest.indexOf("://")) {
+        Some(at) => { rest = rest[at + 3..]; }
+        null => {}
+    }
+    var end = rest.length;
+    for (stop in ["/", "?", "#"]) {
+        match (rest.indexOf(stop)) {
+            Some(i) => {
+                if (i < end) {
+                    end = i;
+                }
+            }
+            null => {}
+        }
+    }
+    var authority = rest[0..end];
+    match (authority.lastIndexOf("@")) {
+        Some(i) => { authority = authority[i + 1..]; }
+        null => {}
+    }
+    var port: i64 = if (https) 443 else 80;
+    var host = authority;
+    if (!authority.endsWith("]")) {
+        match (authority.lastIndexOf(":")) {
+            Some(i) => {
+                port = authority[i + 1..].parseInt<i64>() ?? port;
+                host = authority[0..i];
+            }
+            null => {}
+        }
+    }
+    return Ok((String.from(host)?, port));
+}
+
+/// Starts the client span of a `method` request for `url`, as a child of the running span, and adds its trace to
+/// `request` as `traceparent` and `tracestate`. Nothing without a tracer.
+fn startOutgoing(request: borrow mut Request, method: StringView, url: StringView) -> OutgoingSpan {
+    if (installedTracer().isNull()) {
+        return OutgoingSpan { span: null };
+    }
+    let attribute = otelMethod(method);
+    let shown = redactedUrl(url).ok() ?? String.create();
+    let server = outgoingServerOf(url).ok();
+    var builder = Log.span("http.client").target("laravel::http").otelName(otelMethodName(method)).kind(
+        SpanKind.Client,
+    ).textAttribute("http.request.method", attribute);
+    if (attribute == "_OTHER") {
+        builder = builder.textAttribute("http.request.method_original", method);
+    }
+    builder = builder.textAttribute("url.full", shown.view());
+    match (server) {
+        Some((host, port)) => {
+            builder = builder.textAttribute("server.address", host.view()).attribute(
+                "server.port",
+                OtelValue.Int(port),
+            );
+        }
+        null => {}
+    }
+    let span = builder.start().ok() ?? { return OutgoingSpan { span: null }; };
+    match (span.get().trace()) {
+        Some(t) => {
+            match (t.context().traceparent()) {
+                Ok(parent) => { let _ = request.header("traceparent", parent.view()); }
+                Err(_) => {}
+            }
+            let state = t.context().traceState.view();
+            if (state.length > 0) {
+                let _ = request.header("tracestate", state);
+            }
+        }
+        null => {}
+    }
+    return OutgoingSpan { span: Some(span) };
+}
+
+/// Ends the client span with the response's `status`, which a `4xx` or `5xx` fails.
+fn finishOutgoing(outgoing: borrow OutgoingSpan, status: u16) {
+    let span = borrow outgoing.span ?? { return; };
+    match (span.get().trace()) {
+        Some(t) => {
+            t.setAttribute("http.response.status_code", OtelValue.Int(status as i64));
+            if (status >= 400) {
+                let code = String.format($"{status}").ok() ?? String.create();
+                let description = String.format($"HTTP {status}").ok() ?? String.create();
+                t.fail(code.view(), description.view());
+            }
+        }
+        null => {}
+    }
+    span.get().end();
+}
+
+/// Ends the client span of a request that got no response, with the failure's kind: `timeout`,
+/// `connection_refused`, `tls`, `dns` or `_OTHER`.
+fn failOutgoing(outgoing: borrow OutgoingSpan, error: borrow HttpError) {
+    let span = borrow outgoing.span ?? { return; };
+    let described = HttpErrors.describe(error);
+    let kind = match (error) {
+        HttpError.NoAddress => "dns",
+        HttpError.NoTls => "tls",
+        _ => if (described.contains(
+            "timed out",
+        ) || described.contains(
+            "timeout",
+        )) "timeout" else (if (described.contains(
+            "refused",
+        )) "connection_refused" else (if (described.contains("TLS") ||
+            described.contains("certificate")) "tls" else "_OTHER")),
+    };
+    span.get().fail(kind, kind);
+    span.get().end();
+}

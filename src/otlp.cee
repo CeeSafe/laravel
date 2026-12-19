@@ -1,0 +1,278 @@
+// OTLP over HTTP with protobuf: the trace export request, encoded by hand, and its POST. Laravel for Rust exports
+// with `opentelemetry-otlp`'s `http-proto` feature; CeeSafe has no protobuf library, so this writes the messages that
+// a trace export needs, from opentelemetry-proto's `collector/trace/v1`, `trace/v1`, `resource/v1` and `common/v1`.
+import httpclient.Method;
+import httpclient.Client;
+import httpclient.ClientOptions;
+import httpclient.Request;
+import httpclient.HttpErrors;
+import ceetls_web.TlsConfig;
+
+/// Protobuf's wire types.
+const WIRE_VARINT: u64 = 0;
+const WIRE_FIXED64: u64 = 1;
+const WIRE_LENGTH: u64 = 2;
+const WIRE_FIXED32: u64 = 5;
+
+/// A protobuf message being written: its fields in order, each a tag and a value.
+struct ProtoWriter {
+    out: Vector<u8>;
+
+    fn create() -> ProtoWriter => ProtoWriter { out: Vector<u8>.create() };
+
+    fn varint(borrow mut this, value: u64) -> Result<void, AllocError> {
+        var v = value;
+        while (v >= 128) {
+            this.out.push(truncate<u8>(v) | 128)?;
+            v = v >> 7;
+        }
+        this.out.push(truncate<u8>(v))?;
+        return Ok();
+    }
+
+    fn tag(borrow mut this, field: u64, wire: u64) -> Result<void, AllocError> => this.varint((field << 3) | wire);
+
+    /// A `uint64`, `int64` (two's complement), `bool` or enum field; nothing for 0, protobuf 3's default.
+    fn uint(borrow mut this, field: u64, value: u64) -> Result<void, AllocError> {
+        if (value == 0) {
+            return Ok();
+        }
+        this.tag(field, WIRE_VARINT)?;
+        return this.varint(value);
+    }
+
+    /// A `fixed64` field; nothing for 0.
+    fn fixed64(borrow mut this, field: u64, value: u64) -> Result<void, AllocError> {
+        if (value == 0) {
+            return Ok();
+        }
+        this.tag(field, WIRE_FIXED64)?;
+        var v = value;
+        for (i in 0..8) {
+            this.out.push(truncate<u8>(v))?;
+            v = v >> 8;
+        }
+        return Ok();
+    }
+
+    /// A `fixed32` field; nothing for 0.
+    fn fixed32(borrow mut this, field: u64, value: u32) -> Result<void, AllocError> {
+        if (value == 0) {
+            return Ok();
+        }
+        this.tag(field, WIRE_FIXED32)?;
+        var v = value;
+        for (i in 0..4) {
+            this.out.push(truncate<u8>(v))?;
+            v = v >> 8;
+        }
+        return Ok();
+    }
+
+    /// A `bytes` field; nothing when empty.
+    fn bytes(borrow mut this, field: u64, value: Slice<u8>) -> Result<void, AllocError> {
+        if (value.length == 0) {
+            return Ok();
+        }
+        return this.bytesAlways(field, value);
+    }
+
+    /// A `bytes` or embedded message field, written even when empty, as a oneof member or a repeated message is.
+    fn bytesAlways(borrow mut this, field: u64, value: Slice<u8>) -> Result<void, AllocError> {
+        this.tag(field, WIRE_LENGTH)?;
+        this.varint(value.length as u64)?;
+        this.out.extend(value)?;
+        return Ok();
+    }
+
+    fn text(borrow mut this, field: u64, value: StringView) -> Result<void, AllocError> =>
+        this.bytes(field, value.bytes());
+
+    fn message(borrow mut this, field: u64, inner: ProtoWriter) -> Result<void, AllocError> =>
+        this.bytesAlways(field, inner.out.view());
+}
+
+/// The protobuf body of OTLP's `ExportTraceServiceRequest` for `batch`: one `ResourceSpans` with one `ScopeSpans`.
+fn encodeTraceExport(batch: borrow TraceExport) -> Result<Vector<u8>, AllocError> {
+    var resource = ProtoWriter.create();
+    for (a in batch.resource.view()) {
+        resource.message(1, keyValue(a)?)?;
+    }
+    var scope = ProtoWriter.create();
+    scope.text(1, batch.scopeName.view())?;
+    scope.text(2, batch.scopeVersion.view())?;
+    var scopeSpans = ProtoWriter.create();
+    scopeSpans.message(1, scope)?;
+    for (span in batch.spans.view()) {
+        scopeSpans.message(2, encodeSpan(span)?)?;
+    }
+    var resourceSpans = ProtoWriter.create();
+    resourceSpans.message(1, resource)?;
+    resourceSpans.message(2, scopeSpans)?;
+    var request = ProtoWriter.create();
+    request.message(1, resourceSpans)?;
+    return Ok(request.out);
+}
+
+/// The trace flags in a span's or link's `flags`, with the bits that say whether its parent, or the linked span, is
+/// remote: `SPAN_FLAGS_CONTEXT_HAS_IS_REMOTE_MASK` (0x100) and `SPAN_FLAGS_CONTEXT_IS_REMOTE_MASK` (0x200).
+fn spanFlags(sampled: bool, remote: bool) -> u32 {
+    var flags: u32 = if (sampled) 1 else 0;
+    flags = flags | 256;
+    if (remote) {
+        flags = flags | 512;
+    }
+    return flags;
+}
+
+fn encodeSpan(span: borrow SpanData) -> Result<ProtoWriter, AllocError> {
+    var w = ProtoWriter.create();
+    w.bytes(1, span.context.traceId[..])?;
+    w.bytes(2, span.context.spanId[..])?;
+    w.text(3, span.context.traceState.view())?;
+    match (span.parentSpanId) {
+        Some(p) => { w.bytes(4, p[..])?; }
+        null => {}
+    }
+    w.text(5, span.name.view())?;
+    w.uint(6, span.kind.otlp())?;
+    w.fixed64(7, span.startNanos)?;
+    w.fixed64(8, span.endNanos)?;
+    for (a in span.attributes.view()) {
+        w.message(9, keyValue(a)?)?;
+    }
+    for (e in span.events.view()) {
+        var event = ProtoWriter.create();
+        event.fixed64(1, e.timeNanos)?;
+        event.text(2, e.name.view())?;
+        for (a in e.attributes.view()) {
+            event.message(3, keyValue(a)?)?;
+        }
+        w.message(11, event)?;
+    }
+    for (l in span.links.view()) {
+        var link = ProtoWriter.create();
+        link.bytes(1, l.context.traceId[..])?;
+        link.bytes(2, l.context.spanId[..])?;
+        link.text(3, l.context.traceState.view())?;
+        for (a in l.attributes.view()) {
+            link.message(4, keyValue(a)?)?;
+        }
+        link.fixed32(6, spanFlags(l.context.sampled, l.context.remote))?;
+        w.message(13, link)?;
+    }
+    var status = ProtoWriter.create();
+    match (borrow span.status) {
+        SpanStatus.Unset => {}
+        SpanStatus.Ok => { status.uint(3, 1)?; }
+        SpanStatus.Error(d) => {
+            status.text(2, d.view())?;
+            status.uint(3, 2)?;
+        }
+    }
+    w.message(15, status)?;
+    w.fixed32(16, spanFlags(span.context.sampled, span.parentRemote))?;
+    return Ok(w);
+}
+
+fn keyValue(attribute: borrow OtelAttribute) -> Result<ProtoWriter, AllocError> {
+    var w = ProtoWriter.create();
+    w.text(1, attribute.key.view())?;
+    w.message(2, anyValue(borrow attribute.value)?)?;
+    return Ok(w);
+}
+
+fn anyValue(value: borrow OtelValue) -> Result<ProtoWriter, AllocError> {
+    var w = ProtoWriter.create();
+    match (value) {
+        OtelValue.Text(t) => { w.bytesAlways(1, t.view().bytes())?; }
+        OtelValue.Bool(b) => {
+            w.tag(2, WIRE_VARINT)?;
+            w.varint(if (*b) 1 else 0)?;
+        }
+        OtelValue.Int(n) => {
+            w.tag(3, WIRE_VARINT)?;
+            w.varint(truncate<u64>(*n))?;
+        }
+        OtelValue.Double(d) => {
+            w.tag(4, WIRE_FIXED64)?;
+            var bits = d.bits();
+            for (i in 0..8) {
+                w.out.push(truncate<u8>(bits))?;
+                bits = bits >> 8;
+            }
+        }
+        OtelValue.Array(items) => {
+            var array = ProtoWriter.create();
+            for (item in items.view()) {
+                array.message(1, anyValue(item)?)?;
+            }
+            w.message(5, array)?;
+        }
+        OtelValue.Map(members) => {
+            var list = ProtoWriter.create();
+            for (m in members.view()) {
+                list.message(1, keyValue(m)?)?;
+            }
+            w.message(6, list)?;
+        }
+        OtelValue.Bytes(b) => { w.bytesAlways(7, b.view())?; }
+    }
+    return Ok(w);
+}
+
+/// Posts `body` to the OTLP endpoint `endpoint` with `headers`, within `timeoutMs`: an answer other than 2xx fails.
+async fn postOtlp(
+    endpoint: StringView,
+    headers: Slice<OtelPair>,
+    timeoutMs: u64,
+    body: Slice<u8>,
+) -> Result<void, String> {
+    var request = match (Request.create(Method.Post, endpoint)) {
+        Ok(r) => r,
+        Err(e) => { return Err(otlpFailure(HttpErrors.describe(borrow e))); },
+    };
+    match (request.header("Content-Type", "application/x-protobuf")) {
+        Ok() => {}
+        Err(e) => { return Err(otlpFailure(HttpErrors.describe(borrow e))); }
+    }
+    for (h in headers) {
+        match (request.header(h.key.view(), h.value.view())) {
+            Ok() => {}
+            Err(e) => { return Err(otlpFailure(HttpErrors.describe(borrow e))); }
+        }
+    }
+    var options = ClientOptions.defaults();
+    if (timeoutMs > 0) {
+        options.responseMs = timeoutMs;
+        options.connectMs = timeoutMs;
+        options.handshakeMs = timeoutMs;
+    }
+    let client = if (endpoint.startsWith("https://")) {
+        let tls = match (await Async.blocking(() => otlpTls())) {
+            Ok(t) => t,
+            Err(why) => { return Err(why); },
+        };
+        Client.withTls(options, tls)
+    } else {
+        Client.create(options)
+    };
+    let response = match (await client.send(borrow request, body)) {
+        Ok(r) => r,
+        Err(e) => { return Err(otlpFailure(HttpErrors.describe(borrow e))); },
+    };
+    let status = response.status();
+    if (status < 200 || status >= 300) {
+        return Err(String.format($"the OTLP endpoint answered HTTP {status}").ok() ?? String.create());
+    }
+    return Ok();
+}
+
+fn otlpTls() -> Result<TlsConfig, String> {
+    var tls = TlsConfig.client().mapErr((e) => otlpFailure("couldn't set up TLS"))?;
+    tls.trustSystem().mapErr((e) => otlpFailure("couldn't read the system's trusted certificates"))?;
+    return Ok(tls);
+}
+
+fn otlpFailure(reason: StringView) -> String =>
+    String.format($"couldn't export the spans: {reason}").ok() ?? String.create();
