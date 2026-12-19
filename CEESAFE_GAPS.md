@@ -133,6 +133,10 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | `Arc<dyn I + Send + Share>` is refused: a `dyn` type isn't `Share` (N0334), and an `Arc<M>` doesn't convert to one. | papercut | A group's middleware, shared by every route of the group. | `Arc<Box<dyn RouteMiddleware + Send + Share>>`. |
 | **Compiler bug**, in 0.95.107: a closure given to a parameter of function type that takes an optional borrow of a type parameter, `decide: borrow fn(borrow P, borrow U?) -> Access`, passes `check` but its C doesn't compile (`typedef struct ceeO_P<error>`, an unresolved type in an optional pointer). | papercut | A policy's ability that also decides for guests, `fn view(user: Option<&User>, ..)`. | `Gate.checkGuest` takes two closures, one for a user and one for a guest. |
 | An async policy ability can't be given to `Gate`, as an async closure can't be a parameter that is stored or called later (see the stored async closures above). | workaround | `#[policy]` methods may be `async`. | `Gate.check` takes a sync `borrow fn`; an ability that needs the database loads what it needs before the check. |
+| `if (c) -1 else 1` reads `-1` as a subtraction from the condition, `(c) - 1`, and the `else` is then a parse error. | papercut | Comparisons that give -1, 0 or 1, as the date rules' orderings. | A function that returns the ordering with `return if (a < b) -1 else 1;` after an `if` statement. |
+| `_` can't be a `for` loop's variable: `for (_ in text.split(":"))` is a parse error (N0100). | papercut | Counting a split's pieces, as the `ipv6` rule does. | A named variable that isn't read. |
+| A validation that may query the database is async, and a synchronous `Rules.validate` can't await it inside its checks; CeeSafe has no generic way to run the same checks sync and async. | workaround | Laravel for Rust's one async `Rules::validate`, where `unique` and `exists` run in their place among a field's rules. | `Rules.validate` stays synchronous and refuses database rules; `validateIn(db, input)` runs the other checks first, then each database check, whose message comes after the field's others. |
+| No derive or attributes for a struct's fields (the macros gap above). | workaround | `#[derive(Validate)]` with `#[validate(required, max_length(255))]` on each field, which writes the rules and the decoding. | A form request writes its rules in `FormRequest.rules()`, and `laravel-gen` writes `FormInput.fromInput` from the struct's fields. |
 
 ## httpserver (CeeSafe/httpserver)
 
@@ -171,6 +175,14 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | No literal for a JSON value (`json!`). An object of one key is four lines and two error checks. | workaround | Every `assert_json(json!({...}))` in Laravel's tests, and many handlers. | Built by hand with `JsonValue.object()` and `insert`. The generator could turn a JSON literal into this code. |
 | `ToJson` and `FromJson` have no impls for `StringView`, `Vector<T>` or optionals, and another package can't add them (N0267, and no blanket impls). | papercut | `cache::put("name", "Taylor", ttl)`, `cache::put("users", vec![...], ttl)` and `cache::get::<Option<User>>`, which go through serde. | A text goes in as a `String`, a list as a type with impls of its own, and a null as `JsonValue.Null`. |
 | No derive for `ToJson` and `FromJson` (no macros, above), so each type's JSON is written by hand: a struct of two fields takes about twenty lines. | workaround | `#[derive(Queueable)]`: every job's data goes into its payload through serde. | Each job implements both by hand, with `Decode.field` and `JsonWriter`. A generator could write them, as `laravel-gen` writes models. |
+
+## regex (CeeSafe/CeeSafeLibs)
+
+Checked against b4bd46d.
+
+| Gap | Kind | Laravel needs it for | Here |
+|---|---|---|---|
+| No Unicode classes (`\p{L}`, `\pN`, `\p{Lu}`): a pattern with one is refused (`UnsupportedUnicodeClass`), and `\d \w \s` are ASCII. | workaround | The `regex` and `notRegex` rules with an application's patterns, 4 of Laravel for Rust's pattern fixtures, and the password rule's `\pL`, `\p{Ll}`/`\p{Lu}`, `\pN` and `\p{Z}\|\p{S}\|\p{P}`. | `Rule.regex` returns the compile error, and the fixtures with Unicode classes are skipped; the password rule checks with `Unicode.isAlphabetic`, `isLowercase`, `isUppercase` and `isNumeric`, and counts as a symbol any character that isn't a letter, a number or a control. |
 
 ## bcrypt (CeeSafe/CeeSafeLibs)
 
@@ -254,7 +266,7 @@ Each is a blocker for the Laravel feature named.
 | **Done:** `regex` in CeeSafeLibs (ADR 0369). Regex | validation rules (`regex`), routing constraints |
 | Time zone database | `Carbon`-style dates in a zone, the scheduler's zones |
 | Command-line parser | `artisan`-style commands (`serve`, `migrate`, `make:*`) |
-| Validation | `validate!` and form requests. This package has its own `Rules` (`src/validation.cee`), with Laravel's common rules and messages; a library would hold the rest (dates, files, IDNA for `email`, a WHATWG URL parser for `url`). |
+| Validation | `validate!` and form requests. This package has its own `Rules` (`src/validation.cee`, `src/validation_checks.cee`), with most of Laravel for Rust's rules and messages; a library would hold the rest (`date_format` and `timezone`, which need strftime-style parsing and a time zone database, exact decimals for `decimal` and `multiple_of`, IDNA for `email`, a WHATWG URL parser for `url`). |
 | Fake data | model factories. `src/faker.cee` has its own generator and short lists of names, words and places, where Laravel for Rust uses the crate `fake`; a CeeSafeLibs package could hold them. |
 | Pluralizer | `Str::plural`, table names from model names |
 | IDNA (UTS 46) | email addresses with international domains: `Address` encodes a domain beyond ASCII with Punycode itself, folding only ASCII letters to lower case, without UTS 46's mapping and checks. |

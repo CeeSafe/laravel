@@ -46,7 +46,8 @@ impl BodyKind {
 /// The body a request sent, as the route's handler reads it: `let input = await RequestInput.load(request, exchange)?;`.
 ///
 /// The body is read from the exchange once, and kept: CSRF protection may have read it first, to find `_token`, and
-/// the handler gets the same bytes. A form's fields are texts; a JSON object's members are as they were sent; a
+/// the handler gets the same bytes. A form's fields are texts, with lists and objects for names with brackets
+/// (`tags[]`, `address[city]`); a JSON object's members are as they were sent; a
 /// multipart form's fields are its parts without a file name, and its files are `UploadedFile`s, `file(name)`. A
 /// multipart form may hold 16 MB, its text fields 2 MB and its files `SERVER_MAX_FILE_UPLOADS` (20) at most; more is
 /// a `413`, as Laravel for Rust's `LimitUploads` and `LimitBody` answer. `bytes()` is the body as sent, for anything
@@ -75,6 +76,21 @@ public struct RequestInput {
         return Ok(
             RequestInput { content: body, bodyKind: kind, values: values, fileList: Vector<UploadedFile>.create() },
         );
+    }
+
+    /// An input of `values` without files, as a test or a command makes one.
+    public fn of(values: JsonObject) -> RequestInput => RequestInput {
+        content: Vector<u8>.create(),
+        bodyKind: BodyKind.Json,
+        values: values,
+        fileList: Vector<UploadedFile>.create(),
+    };
+
+    /// This input with `file` uploaded too.
+    public fn withFile(this, file: UploadedFile) -> Result<RequestInput, AllocError> {
+        var input = this;
+        input.fileList.push(file)?;
+        return Ok(input);
     }
 
     /// An empty input, of a request without a body.
@@ -188,7 +204,7 @@ fn fieldsOf(kind: BodyKind, body: Slice<u8>, request: borrow Request) -> Result<
     }
 }
 
-/// A URL-encoded form's fields, each a text; the last of a name that repeats.
+/// A URL-encoded form's fields: texts, and lists and objects for names with brackets (`tags[]`).
 fn formFields(body: Slice<u8>) -> Result<JsonObject, AllocError> {
     var values = JsonObject.create();
     var at: usize = 0;
@@ -211,9 +227,81 @@ fn formFields(body: Slice<u8>) -> Result<JsonObject, AllocError> {
         }
         let key = StringView.fromUtf8(name.view()) ?? { continue; };
         let text = StringView.fromUtf8(value.view()) ?? { continue; };
-        let _ = values.insert(key, JsonValue.String(String.from(text)?))?;
+        insertField(mut values, key, text)?;
     }
     return Ok(values);
+}
+
+/// The deepest that brackets may nest in a field's name: Laravel for Rust's `MAX_NESTING`.
+const MAX_NESTING: usize = 64;
+
+/// Puts the text `value` into `values` at the field `key`, whose brackets name lists and objects in it, as PHP and
+/// Laravel for Rust read a form: `tags[]` adds an item to the list `tags`, `address[city]` sets `city` in the object
+/// `address`, and `items[0][name]` sets `name` in the member `0` of the object `items`. A later field of a name
+/// replaces an earlier one. Laravel for Rust's `parse_pairs`.
+fn insertField(values: borrow mut JsonObject, key: StringView, value: StringView) -> Result<void, AllocError> {
+    let bracket = key.indexOf("[") ?? {
+        let _ = values.insert(key, JsonValue.string(value)?)?;
+        return Ok();
+    };
+    let first = key[..bracket];
+    if (first.length == 0) {
+        return Ok();
+    }
+    var segments = Vector<StringView>.create();
+    var rest = key[bracket..];
+    while (rest.startsWith("[")) {
+        let close = rest.indexOf("]") ?? { break; };
+        if (segments.length >= MAX_NESTING) {
+            return Ok();
+        }
+        segments.push(rest[1..close])?;
+        rest = rest[close + 1..];
+    }
+    return insertMember(values, first, segments.view(), value);
+}
+
+/// Sets `name` in `fields` to `value`, or, with more `segments`, puts `value` inside it.
+fn insertMember(
+    fields: borrow mut JsonObject,
+    name: StringView,
+    segments: Slice<StringView>,
+    value: StringView,
+) -> Result<void, AllocError> {
+    if (segments.length == 0) {
+        let _ = fields.insert(name, JsonValue.string(value)?)?;
+        return Ok();
+    }
+    if (fields.get(name).isNull()) {
+        let _ = fields.insert(name, JsonValue.string("")?)?;
+    }
+    let child = fields.getMut(name) ?? { return Ok(); };
+    return insertInside(child, segments[0], segments[1..], value);
+}
+
+/// Puts `value` inside `target` at `segment` and the `segments` after it: an empty segment adds an item to a list,
+/// any other sets a member of an object. A value of another kind is replaced by the list or object.
+fn insertInside(
+    target: borrow mut JsonValue,
+    segment: StringView,
+    segments: Slice<StringView>,
+    value: StringView,
+) -> Result<void, AllocError> {
+    if (segment.length == 0) {
+        var item = JsonValue.string(if (segments.length == 0) value else "")?;
+        if (segments.length > 0) {
+            insertInside(mut item, segments[0], segments[1..], value)?;
+        }
+        if (!target.isArray()) {
+            target = JsonValue.array();
+        }
+        return target.push(item);
+    }
+    if (!target.isObject()) {
+        target = JsonValue.object();
+    }
+    let fields = target.asObjectMut() ?? { return Ok(); };
+    return insertMember(fields, segment, segments, value);
 }
 
 /// A multipart form's fields: its parts without a file name, as texts. With `beforeFiles`, only those before the
@@ -232,7 +320,7 @@ fn multipartFields(body: Slice<u8>, contentType: Slice<u8>, beforeFiles: bool) -
         }
         let key = StringView.fromUtf8(part.name) ?? { continue; };
         let text = StringView.fromUtf8(part.data) ?? { continue; };
-        let _ = values.insert(key, JsonValue.String(String.from(text)?))?;
+        insertField(mut values, key, text)?;
     }
     let _ = parts.failed();
     return Ok(values);
@@ -289,7 +377,7 @@ fn multipartForm(body: Slice<u8>, contentType: Slice<u8>, maxFiles: u64) -> Resu
                     break;
                 }
                 let value = StringView.fromUtf8(part.data) ?? { continue; };
-                let _ = form.values.insert(key, JsonValue.String(String.from(value)?))?;
+                insertField(mut form.values, key, value)?;
             }
         }
     }

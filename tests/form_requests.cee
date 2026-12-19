@@ -1,0 +1,200 @@
+// Typed form requests, against Laravel for Rust's tests/validation.rs (`Valid<T>`, `ValidatesRequest::authorize`) and
+// tests/http.rs (`tags[]` form arrays), and the old input that `withDontFlash` and password rules keep out.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+/// A sign-up form, as a struct with `#[derive(Validate)]` would be.
+struct SignUp {
+    name: String;
+    tags: Vector<String>;
+    age: i64?;
+}
+
+impl FormRequest for SignUp {
+    @effects(alloc) fn rules() -> Rules =>
+        Rules.create()
+            .field("name", Rule.create().required().maxLength(5))
+            .field("secret", Rule.create().password(PasswordRule.min(8)))
+            .field("tags", Rule.create().array())
+            .each("tags", Rule.create().alphaDash())
+            .field("age", Rule.create().nullable().integer());
+}
+
+// What laravel-gen writes for `SignUp`.
+impl FormInput for SignUp {
+    @effects(alloc) fn fromInput(input: borrow JsonObject) -> Result<SignUp, AllocError> =>
+        Ok(SignUp {
+            name: FormField.read<String>(input, "name")?,
+            tags: FormField.list<String>(input, "tags")?,
+            age: FormField.optional<i64>(input, "age")?,
+        });
+}
+
+/// A form that no request may send.
+struct Locked {
+    name: String;
+}
+
+impl FormRequest for Locked {
+    @effects(alloc) fn rules() -> Rules => Rules.create().field("name", Rule.create().required());
+
+    async fn authorize(state: borrow AppState, request: borrow Request) -> bool => false;
+}
+
+impl FormInput for Locked {
+    @effects(alloc) fn fromInput(input: borrow JsonObject) -> Result<Locked, AllocError> =>
+        Ok(Locked { name: FormField.read<String>(input, "name")? });
+}
+
+enum FormAction {
+    SignUp,
+    Locked,
+    /// Answers the default form's flashed errors and the old input, as JSON.
+    Old,
+}
+
+struct FormHandler {
+    does: FormAction;
+}
+
+fn formRoom(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+impl Handler<AppState> for FormHandler {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        match (this.does) {
+            FormAction.SignUp => {
+                let form = await Valid<SignUp>.load(ctx.state(), request, exchange)? ?? { return Ok(); };
+                let name = form.name.view();
+                let count = form.tags.length;
+                let age = form.age ?? -1;
+                let text = String.format($"{name}|{count}|{age}").mapErr(formRoom)?;
+                return await Reply.text(exchange, Status.ok(), text.view());
+            }
+            FormAction.Locked => {
+                let form = await Valid<Locked>.load(ctx.state(), request, exchange)? ?? { return Ok(); };
+                return await Reply.text(exchange, Status.ok(), form.name.view());
+            }
+            FormAction.Old => {
+                let session = Session.current() ?? { return Err(HandlerError.Internal); };
+                var answer = JsonValue.object();
+                answer.insert("errors", session.get<JsonValue>("errors.default") ?? JsonValue.Null).mapErr(formRoom)?;
+                for (key in "name ssn card secret secret_confirmation tags".split(" ")) {
+                    answer.insert(key, session.old<JsonValue>(key) ?? JsonValue.Null).mapErr(formRoom)?;
+                }
+                let bytes = Json.encode(borrow answer).mapErr((e) => HandlerError.Internal)?;
+                return await Reply.json(exchange, Status.ok(), bytes.view());
+            }
+        }
+    }
+}
+
+fn formWebRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/signup", FormHandler { does: FormAction.SignUp })?;
+    route.get("/old", FormHandler { does: FormAction.Old })?;
+    return Ok();
+}
+
+fn formApiRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/signup", FormHandler { does: FormAction.SignUp })?;
+    route.post("/locked", FormHandler { does: FormAction.Locked })?;
+    return Ok();
+}
+
+fn formApp() -> Result<Application, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("APP_KEY", SEVENS).isOk() && env.set("SESSION_DRIVER", "memory").isOk(), "the environment")?;
+    return Application.configure()
+        .withEnv(env)
+        .withBasePath("tests/fixtures/validation")
+        .withDontFlash(["ssn", "card.cvc"][..])
+        .withRouting((routing) => {
+            routing.web(formWebRoutes);
+            routing.api(formApiRoutes);
+        })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"));
+}
+
+fn formJson(text: StringView) -> Result<JsonValue, TestFailure> =>
+    Json.parse(text.bytes()).mapErr((e) => TestFailure.create("not JSON"));
+
+/// Laravel for Rust's `Valid<T>`: valid input reaches the handler as the struct, `tags[]` as a list; invalid input
+/// gets `422` with the messages, before the handler runs.
+@test
+async fn validInputReachesTheHandlerAsTheStruct() -> Result<void, TestFailure> {
+    let app = formApp()?;
+    let form = await app.callWith(
+        "POST",
+        "/api/signup",
+        "content-type: application/x-www-form-urlencoded",
+        "name=Ann&tags[]=a&tags[]=b-c&age=31".bytes(),
+    )?;
+    form.assertOk()?;
+    form.assertSee("Ann|2|31")?;
+    let json = await app.callWith(
+        "POST",
+        "/api/signup",
+        "content-type: application/json\naccept: application/json",
+        """
+            {"name": "Annabel", "tags": ["ok", "not ok"], "age": null}
+            """.bytes(),
+    )?;
+    json.assertStatus(422)?;
+    return json.assertJson(
+        borrow formJson(
+            """
+                {"errors": {"name": ["The name field must not be greater than 5 characters."], "tags.1": ["The tags.1 field must only contain letters, numbers, dashes, and underscores."]}}
+                """,
+        )?,
+    );
+}
+
+/// Laravel for Rust's `ValidatesRequest::authorize`: a request that may not send the input gets `403`.
+@test
+async fn aFormThatRefusesTheRequestAnswers403() -> Result<void, TestFailure> {
+    let app = formApp()?;
+    let response = await app.callWith(
+        "POST",
+        "/api/locked",
+        "content-type: application/json\naccept: application/json",
+        """
+            {"name": "Ann"}
+            """.bytes(),
+    )?;
+    return response.assertStatus(403);
+}
+
+/// Laravel for Rust's `errors.dont_flash`: an invalid browser form flashes its input but the fields named there and
+/// those its rules make passwords; nested input from bracketed names comes back as it was sent.
+@test
+async fn oldInputLeavesOutTheFieldsNotToFlash() -> Result<void, TestFailure> {
+    let app = formApp()?;
+    let response = await app.callWith(
+        "POST",
+        "/signup",
+        "referer: /old\ncontent-type: application/x-www-form-urlencoded",
+        "name=Annabel&ssn=123&card[number]=4242&card[cvc]=999&secret=short&secret_confirmation=short&tags[]=x".bytes(),
+    )?;
+    response.assertStatus(302)?;
+    response.assertHeader("location", "/old")?;
+    let next = await app.getWith("/old", response.cookieHeader()?.view())?;
+    return next.assertExactJson(
+        borrow formJson(
+            """
+            {"errors": {"name": ["The name field must not be greater than 5 characters."],
+                        "secret": ["The secret field must be at least 8 characters."]},
+             "name": "Annabel", "ssn": null, "card": {"number": "4242"}, "secret": null,
+             "secret_confirmation": null, "tags": ["x"]}
+            """,
+        )?,
+    );
+}

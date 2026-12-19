@@ -24,7 +24,10 @@ has-many, many-to-many with join rows, through and polymorphic relations), eager
 related rows, counts and aggregates, writes through relations, factories with relations, scoped route model binding
 and loading relations into search results, and then the rest of the web stack: named routes and their URLs,
 fallback routes with Laravel's `405`s, route middleware, the authentication middleware, signed URLs, email
-verification, password resets, gates and policies, and uploads. The plan for the rest is in the porting plan doc.
+verification, password resets, gates and policies, and uploads, and then the rest of validation: the date, list,
+pattern, password, file, conditional and database rules, `bail` and messages of the application's own, form arrays
+(`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`. The plan for the rest is in the porting
+plan doc.
 
 ## What's here
 
@@ -163,18 +166,45 @@ verification, password resets, gates and policies, and uploads. The plan for the
     user, "update", (p, u) => p.update(u, borrow post))` denies a guest without running the ability, and
     `Gate.checkGuest(.., decide, guest)` has a second closure that decides for a guest.
   - Validation, Laravel for Rust's `Rules` and `Rule`: `Rules.create().field("email", Rule.create().required().email()
-    .maxLength(255)).label("email", "email address")`, then `rules.validate(input.all())`. The rules are `required`,
-    `nullable`, `sometimes`, `string`, `integer`, `numeric`, `boolean`, `accepted`, `minLength`, `maxLength`,
-    `minValue`, `maxValue`, `email`, `url`/`urlWith(schemes)`, `confirmed`, `same`, `different`, `oneOf`,
-    `startsWith`, `endsWith`, `alpha`, `alphaNum`, `alphaDash`, `lowercase` and `uppercase`, with Laravel's messages
-    and its handling of missing, blank and null values; a field may be a dotted path into nested input. A failure is
+    .maxLength(255)).label("email", "email address")`, then `rules.validate(input.all())`, or
+    `rules.validateInput(borrow input)` to see the uploaded files. The rules are `required`, `nullable`, `sometimes`,
+    `filled`, `present`, `missing`, `prohibited`, `bail`, `string`, `integer`, `numeric`, `boolean`, `accepted`,
+    `declined`, `minLength`, `maxLength`, `minValue`, `maxValue`, `between`, `email`, `url`/`urlWith(schemes)`,
+    `confirmed`, `same`, `different`, `oneOf`, `notOneOf`, `startsWith`, `endsWith`, `doesntStartWith`,
+    `doesntEndWith`, `alpha`, `alphaNum`, `alphaDash`, `ascii`, `lowercase`, `uppercase`, `digits`, `digitsBetween`,
+    `uuid`/`uuidVersion(n)`, `ulid`, `ip`, `ipv4`, `ipv6`, `macAddress`, `hexColor`, `json`, `regex` and `notRegex`
+    (through CeeSafeLibs' `regex`); the date rules `date` (`YYYY-MM-DD`), `datetime` (RFC 3339), `after`,
+    `afterOrEqual`, `before`, `beforeOrEqual`, `dateEquals` (against another field) and `afterToday`,
+    `todayOrAfter`, `beforeToday`, `todayOrBefore` (in UTC, on the clock `rules.at(now)` gives); the conditional
+    rules `requiredIf`, `requiredUnless`, `prohibitedIf`, `prohibitedUnless`, `acceptedIf`, `declinedIf` (with a
+    `RuleValue`: `text`, `integer`, `Boolean`, `Null`, `anyOf`), `requiredIfAccepted`, `requiredIfDeclined`,
+    `prohibitedIfAccepted`, `prohibitedIfDeclined`, `requiredWith`, `requiredWithAll`, `requiredWithout`,
+    `requiredWithoutAll` and `prohibits`; the list rules `array`, `list`, `minItems`, `maxItems`, `distinct`,
+    `contains`, `doesntContain`, `allowedKeys` and `requiredKeys`, and `rules.each("tags", rule)` for each item
+    (`tags.*`, with `:index` and `:position`); `password(PasswordRule.min(12).letters().mixedCase().numbers()
+    .symbols())`, with a message for each requirement missed; the file rules `file`, `image`, `mimes`, `extensions`,
+    `minKilobytes` and `maxKilobytes`, on the request's uploads (`photos[]` too); and the database rules `unique` and
+    `exists`, or `database(DatabaseRule.unique("users", "email").ignore(Value.Integer(id)).filter(..))`, which
+    `await rules.validateIn(mut db, borrow input)` runs through the query builder. `.message("Please enter your
+    :attribute.")` after a rule replaces its message. Each has Laravel's messages and its handling of missing, blank
+    and null values, checked against Laravel for Rust's fixtures; a field may be a dotted path into nested input,
+    lists included (`items.0.name`). A failure is
     an `InvalidInput` (a handler makes one itself too, `InvalidInput.create().with("email", "…")?`), whose
     `respond(request, exchange, borrow input)` answers as Laravel for Rust does: `422` with `{"message", "errors"}` to
     a client that expects JSON; on a web route, a redirect back (the same-origin `Referer`, else the session's
-    previous URL) with the messages flashed as `errors` and the input, without passwords, as old input; on an `api`
-    route, JSON. Views have `error("email")`, `error("email", "login")` for a form named with `forForm`, and
-    `old("email")`; Inertia pages get the messages as the `errors` prop. `Auth<User>.failedLogin()` is the failed
-    login's message on the login field.
+    previous URL) with the messages flashed as `errors` and the input as old input, without passwords: the
+    `password`, `password_confirmation` and `current_password` fields, those with a `password` rule and their
+    confirmations, and the dotted paths `withDontFlash(["ssn", "card.cvc"])` names (Laravel for Rust's
+    `errors.dont_flash`); on an `api` route, JSON. Views have `error("email")`, `error("email", "login")` for a form
+    named with `forForm`, and `old("email")`; Inertia pages get the messages as the `errors` prop.
+    `Auth<User>.failedLogin()` is the failed login's message on the login field.
+  - Typed form requests, Laravel for Rust's `#[derive(Validate)]` and `Valid<T>`: a struct in `src/requests/` with an
+    `impl FormRequest` (its `rules()`, and `authorize`, which answers `403` when it says no), for which `laravel-gen`
+    writes `impl FormInput` (`fromInput`), reading each field from the input member of its name in snake case. A field
+    is a `String`, `i64`, `i32`, `u64`, `f64` or `bool`, with `?` or in a `Vector`. `let post = await
+    Valid<StorePost>.load(ctx.state(), request, exchange)? ?? { return Ok(); };` checks the request's input and
+    reads it, running the database rules on the default connection; invalid input is answered as `InvalidInput`
+    answers, and the handler gets null.
   - Redirects, Laravel for Rust's `Redirect`: `await Redirect.to("/users/2").withQuery("tab", "comments")
     .withFragment("reply").withText("status", "Saved!").send(exchange)`, with `back(request)` (the `Referer` only when
     it is this site's, else the session's previous URL, else `/`), `with(key, json)`, `withErrors`, `withInput`,
@@ -223,7 +253,9 @@ verification, password resets, gates and policies, and uploads. The plan for the
     for `redirect!(posts::show, &post)`. `ctx.state().database()` gives a handler the database connections, Laravel
     for Rust's `db::default_connection()`.
   - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
-    `get`, `text`, `has`, `all` and `bytes`. CSRF protection may read a form or JSON body first, so a web route's handler
+    `get`, `text`, `has`, `all` and `bytes`. A form's names with brackets are lists and objects, as in PHP and Laravel
+    for Rust: `tags[]=a&tags[]=b` is `{"tags": ["a", "b"]}` and `address[city]=Paris` `{"address": {"city":
+    "Paris"}}`. `RequestInput.of(values)` and `withFile(file)` make one in a test. CSRF protection may read a form or JSON body first, so a web route's handler
     reads it this way, not from the exchange.
   - Uploads, Laravel for Rust's `UploadedFile`: a multipart form's files are `input.file("avatar")` (`hasFile`,
     `files()`), with `clientName` (after the last `/` or `\`), `clientExtension`, `clientContentType`, `contentType`
@@ -523,10 +555,11 @@ verification, password resets, gates and policies, and uploads. The plan for the
     orders.ship`) and steps (`step charge`) are spans too. Log lines become their span's events (the framework's with
     only its exported fields) and JSON lines carry `trace_id` and `span_id`. `logging.exportSpansTo(exporter)` sends
     spans to an `impl SpanExporter` instead, such as `MemorySpanExporter` in a test.
-- `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
-  `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
-  one is out of date. It runs `ceesafec`, which must be in `PATH`.
-  `gen/fixture/` is a small package of models that tests the generated code on a database.
+- `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` and `#[derive(Validate)]` macros do.
+  For each model file in `src/models/`, and each file of form requests in `src/requests/`, it writes a `.gen.cee`
+  file beside it, which is committed. `--check` writes nothing and fails when one is out of date. It runs `ceesafec`,
+  which must be in `PATH`.
+  `gen/fixture/` is a small package of models and a form request that tests the generated code.
 - `tests/`: the package's tests.
 - `differential/posts/`: the posts handlers of Laravel for Rust's handlers and models guides (list, show, store,
   update, destroy, with route model binding, validation, redirects and error pages) twice, on Laravel for Rust 0.3.0
@@ -610,13 +643,27 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   (`signed_url_ignore`). There is no `laravel-gen` writing of `impl Authenticatable` (`#[derive(Authenticatable)]`).
   A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. The check reads
   bodies up to 2 MB, with no per-route `LimitBody`. A form's
-  fields are texts, the last of a name that repeats: no `name[]` arrays yet.
-  Validation has no typed form requests (`#[derive(Validate)]`, `Valid<T>`; a generator could write them), no
-  `bail`, custom messages per rule, closures or database rules (`unique`, `exists`), and none of the date, file,
-  list, password-strength, `regex`, `ip`, `uuid` and conditional (`required_if`, `required_with`) rules yet. `email`
+  fields are texts, the last of a name that repeats, or lists and objects for bracketed names; a form has no
+  limit on its fields (`SERVER_MAX_INPUT_VARS`).
+  Validation has no custom rules of the application's own (`ValidationRule`, closures), `current_password`,
+  `uncompromised`, `date_format`, `timezone`, the decimal and comparison rules (`decimal`, `multiple_of`, `gt`,
+  `lte` and the rest), `present_if`/`missing_if` and their kin, `exclude` rules, `nested`/`each` with a form
+  request's own type, item labels (`item_label`, `item_invalid`), `invalid` messages for a type, Precognition or
+  query input (`Query<T>`). A form request is decoded after its rules pass, so a field of the wrong type takes its
+  type's empty value rather than failing as Laravel for Rust's decoding does; its rules are a function, not
+  attributes on the fields, and a field can't be a date, a UUID or a nested struct yet. `Rules.validate` is
+  synchronous, so the database rules run in `validateIn` after a field's other checks, and their messages come after
+  the others; they compare the value as sent (text as text) on the connection given, with no `connection` option or
+  route model filters. `regex` takes CeeSafeLibs' syntax, which has no Unicode classes (`\p{L}`) (CEESAFE_GAPS.md).
+  `date` and `datetime` take `YYYY-MM-DD` and RFC 3339 alone, as Laravel for Rust's do, and the rules about today
+  read the system's clock unless `at` gives a time, not the application's (`travelTo`). A password's symbols are
+  what isn't a letter, a number or a control character, where Laravel for Rust's regex counts Unicode's punctuation,
+  symbols and spaces. The file rules see the files uploaded as the field's name or with brackets after it, not
+  items reached by a dotted path. `email`
   takes a domain beyond ASCII without mapping it as IDNA does (its labels' Punycode length is checked), `alpha` counts
   Unicode's Alphabetic characters as letters, and `url` is a hand-written check of what the WHATWG parser takes,
-  not the parser. Old input keeps every field but the three password fields: there is no `dont_flash`.
+  not the parser. Old input leaves out passwords found by the field's rules only when `InvalidInput.respond`
+  flashes it after validation, not in `Redirect.withInput`.
   `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
 - A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. The `database` session
   driver opens a connection for each operation, as database connections aren't pooled. The `redis` driver expires a
@@ -760,8 +807,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - Models have no hooks, events, casts or `FromJson`; a create that lacks a required column is an error when
   it runs, not when it compiles; their columns are named by text (`col("votes")`), not by typed constants; and
   a model says its table's name, where Laravel for Rust makes the plural of the struct's. There is no `Password` type for a form's
-  field yet, as there are no forms. `laravel-gen` writes only models so far, not handlers' adapters,
-  validators or registries.
+  field. `laravel-gen` writes models and form requests' decoding, not handlers' adapters or registries.
 - Factories have no `recycle` or `after_creating`, as CeeSafe can't store an async closure, and `has` takes a
   has-one, has-many or many-to-many relation (no join row values, Laravel for Rust's `has_attached`); their closures capture nothing, so a value from outside goes in with `with`. `Faker` has lists of its
   own, so a seed gives other values than Laravel for Rust's, and no decimals, dates or ULIDs. Seeders' lines are

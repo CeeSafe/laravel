@@ -5,6 +5,8 @@
 import web_http;
 import json;
 import httpserver.Reply;
+import regex.Regex;
+import regex.RegexError;
 
 /// Validation stops at this many failed fields, or bytes of names and messages, so that a huge input can't make a
 /// response many times its size. Laravel for Rust's `MAX_FAILED_FIELDS` and `MAX_ERROR_BYTES`.
@@ -21,9 +23,12 @@ public struct InvalidInput {
     fields: JsonObject;
     bytes: usize;
     formName: String?;
+    /// The fields that the rules found to be passwords, which aren't flashed as old input.
+    hidden: Vector<String>;
 
     /// No messages yet.
-    public fn create() -> InvalidInput => InvalidInput { fields: JsonObject.create(), bytes: 0, formName: null };
+    public fn create() -> InvalidInput =>
+        InvalidInput { fields: JsonObject.create(), bytes: 0, formName: null, hidden: Vector<String>.create() };
 
     /// Adds `message` to `field`'s messages.
     public fn add(borrow mut this, field: StringView, message: StringView) -> Result<void, AllocError> {
@@ -132,7 +137,9 @@ public struct InvalidInput {
             Some(name) => name.view(),
             null => submittedForm(input.all()) ?? "default",
         };
-        return await Redirect.back(request).withErrorsOf(form, this).withInput(input).send(exchange);
+        return await Redirect.back(request).withErrorsOf(form, this).withInputHiding(input, this.hidden.view()).send(
+            exchange,
+        );
     }
 
     fn jsonBody(borrow this) -> Result<JsonValue, AllocError> {
@@ -153,19 +160,41 @@ fn submittedForm(input: borrow JsonObject) -> StringView? {
     return if (name.length == 0) null else Some(name);
 }
 
-/// The input to flash as old input: all of it but the passwords.
-fn flashableInput(input: borrow JsonObject) -> Result<JsonObject, AllocError> {
+/// The input to flash as old input: all of it but the passwords, the fields `hidden` and those the application named
+/// with `withDontFlash`, each a dotted path.
+fn flashableInput(input: borrow JsonObject, hidden: Slice<String>) -> Result<JsonObject, AllocError> {
     var kept = input.clone()?;
     for (name in UNFLASHED_FIELDS) {
         let _ = kept.remove(name);
     }
+    for (i in 0..hidden.length) {
+        forgetPath(mut kept, hidden[i].view());
+    }
+    let configured = (WEB_REQUEST.with((web) => web.services.get().unflashed()) ?? Ok(Vector<String>.create()))?;
+    for (i in 0..configured.length) {
+        forgetPath(mut kept, configured[i].view());
+    }
     return Ok(kept);
 }
 
-/// Why validation didn't pass: the input is invalid, or there wasn't the memory to check it.
+/// Removes the member at the dotted `path` from `input`.
+fn forgetPath(input: borrow mut JsonObject, path: StringView) {
+    if (input.contains(path)) {
+        let _ = input.remove(path);
+        return;
+    }
+    let halves = path.splitOnce(".") ?? { return; };
+    let inner = input.getMut(halves.left) ?? { return; };
+    let object = inner.asObjectMut() ?? { return; };
+    forgetPath(object, halves.right);
+}
+/// Why validation didn't pass: the input is invalid, there wasn't the memory to check it, or a check couldn't run.
 public enum ValidationError {
     Invalid(InvalidInput),
     OutOfMemory,
+    /// A rule's query failed, or a rule that queries the database was checked without a connection
+    /// (`validateIn` has one). Laravel for Rust's `ValidationError::Failed`.
+    Failed(DbError),
 }
 
 impl ValidationError {
@@ -179,53 +208,317 @@ impl ValidationError {
         match (this) {
             ValidationError.Invalid(invalid) => { return await invalid.respond(request, exchange, input); }
             ValidationError.OutOfMemory => { return Err(HandlerError.Internal); }
+            ValidationError.Failed(_) => { return Err(HandlerError.Internal); }
         }
     }
+
+    /// The messages, when the input is invalid.
+    public fn invalid(borrow this) -> borrow(this) InvalidInput? => match (this) {
+        ValidationError.Invalid(invalid) => Some(invalid),
+        _ => null,
+    };
+}
+
+/// A value that a conditional rule compares another field with: the `"ship"` of
+/// `requiredIf("delivery", RuleValue.text("ship"))`. Laravel for Rust's `RuleValue`. A text matches text alone, a
+/// number a number or text of one (`2` matches `"02"`), a boolean what `accepted` or `declined` takes, and `Null` a
+/// null or a missing field.
+public enum RuleValue {
+    Null,
+    Boolean(bool),
+    Number(f64),
+    Text(String),
+    /// Any of these texts.
+    AnyText(Vector<String>),
+    /// A value that couldn't be made, as memory ran out: it matches nothing.
+    Failed,
+}
+
+impl RuleValue {
+    /// The text `value`.
+    public fn text(value: StringView) -> RuleValue => match (String.from(value)) {
+        Ok(text) => RuleValue.Text(text),
+        Err(_) => RuleValue.Failed,
+    };
+
+    /// The whole number `value`.
+    public fn integer(value: i64) -> RuleValue => RuleValue.Number(round<f64>(value));
+
+    /// Any of `values`, as `requiredIf("role", RuleValue.anyOf(["admin", "owner"]))`.
+    public fn anyOf(values: Slice<StringView>) -> RuleValue => match (texts(values)) {
+        Ok(owned) => RuleValue.AnyText(owned),
+        Err(_) => RuleValue.Failed,
+    };
+
+    /// Whether `actual`, a field's value or null for a missing field, is this value.
+    fn matches(borrow this, actual: borrow JsonValue?) -> bool {
+        match (this) {
+            RuleValue.Null => {
+                return match (actual) {
+                    Some(v) => v.isNull(),
+                    null => true,
+                };
+            }
+            _ => {}
+        }
+        let v = actual ?? { return false; };
+        match (this) {
+            RuleValue.Null => { return false; }
+            RuleValue.Boolean(b) => { return parseBool(v) == Some(b); }
+            RuleValue.Number(n) => {
+                return match (numberOf(v)) {
+                    Some(found) => found == n,
+                    null => false,
+                };
+            }
+            RuleValue.Text(t) => { return v.asStr() == Some(t.view()); }
+            RuleValue.AnyText(ts) => {
+                let text = v.asStr() ?? { return false; };
+                return hasText(ts.view(), text);
+            }
+            RuleValue.Failed => { return false; }
+        }
+    }
+
+    /// The value as messages show it: `empty` for null, numbers in decimal, several values joined with ", ".
+    fn display(borrow this) -> Result<String, AllocError> {
+        var out = String.create();
+        match (this) {
+            RuleValue.Null => { out.append("empty")?; }
+            RuleValue.Boolean(b) => { out.append(if (b) "true" else "false")?; }
+            RuleValue.Number(n) => { appendNumberText(n, mut out)?; }
+            RuleValue.Text(t) => { out.append(t.view())?; }
+            RuleValue.AnyText(ts) => { return joinedValues(ts.view()); }
+            RuleValue.Failed => {}
+        }
+        return Ok(out);
+    }
+}
+
+/// Writes `n` as a message shows it: a whole number without a fraction.
+fn appendNumberText(n: f64, out: borrow mut String) -> Result<void, AllocError> {
+    match (checkedTruncate<i64>(n)) {
+        Some(whole) => {
+            if (round<f64>(whole) == n) {
+                out.appendNumber(whole)?;
+                return Ok();
+            }
+        }
+        null => {}
+    }
+    out.append(String.format($"{n}")?.view())?;
+    return Ok();
+}
+
+/// `value` as Laravel's `:value` shows it: `empty` for a null or missing value, `array` for a list or object, `true`
+/// or `false`, a number in decimal, text as it is.
+fn displayValue(value: borrow JsonValue?) -> Result<String, AllocError> {
+    var out = String.create();
+    let v = value ?? {
+        out.append("empty")?;
+        return Ok(out);
+    };
+    if (v.isNull()) {
+        out.append("empty")?;
+    } else if (v.isArray() || v.isObject()) {
+        out.append("array")?;
+    } else if (v.isBool()) {
+        out.append(if (v.asBool() == Some(true)) "true" else "false")?;
+    } else {
+        let _ = textOrNumber(v, mut out)?;
+    }
+    return Ok(out);
+}
+
+/// What `accepted` and `declined` read a value as: `true`, `1`, `"1"`, `"true"`, `"on"` and `"yes"` are true, and
+/// `false`, `0`, `"0"`, `"false"`, `"off"` and `"no"` false. Laravel for Rust's `parse_bool`.
+fn parseBool(value: borrow JsonValue) -> bool? {
+    match (value.asBool()) {
+        Some(b) => { return Some(b); }
+        null => {}
+    }
+    match (value.asNumber()) {
+        Some(n) => {
+            if (!n.isInteger()) {
+                return null;
+            }
+            let i = n.asI64() ?? { return null; };
+            return if (i == 1) Some(true) else (if (i == 0) Some(false) else null);
+        }
+        null => {}
+    }
+    let text = value.asStr() ?? { return null; };
+    if (text == "1" || text == "true" || text == "on" || text == "yes") {
+        return Some(true);
+    }
+    if (text == "0" || text == "false" || text == "off" || text == "no") {
+        return Some(false);
+    }
+    return null;
+}
+
+/// How a date rule compares a field's date with another.
+@derive(Equal)
+enum DateOrder {
+    After,
+    AfterOrEqual,
+    Before,
+    BeforeOrEqual,
+    Equal,
+}
+
+impl DateOrder {
+    /// Whether `order` (negative, zero or positive, as the field's date is before, on or after the other) is this one.
+    fn holds(this, order: i32) -> bool => match (this) {
+        DateOrder.After => order > 0,
+        DateOrder.AfterOrEqual => order >= 0,
+        DateOrder.Before => order < 0,
+        DateOrder.BeforeOrEqual => order <= 0,
+        DateOrder.Equal => order == 0,
+    };
 }
 
 /// One check of a field's rule.
 enum RuleCheck {
+    Bail,
     Required,
     Nullable,
     Sometimes,
+    Filled,
+    Present,
+    Missing,
+    Prohibited,
     Text,
     Integer,
     Numeric,
     Boolean,
     Accepted,
+    Declined,
+    RequiredIf(String, RuleValue),
+    RequiredUnless(String, RuleValue),
+    ProhibitedIf(String, RuleValue),
+    ProhibitedUnless(String, RuleValue),
+    AcceptedIf(String, RuleValue),
+    DeclinedIf(String, RuleValue),
+    RequiredIfAccepted(String),
+    RequiredIfDeclined(String),
+    ProhibitedIfAccepted(String),
+    ProhibitedIfDeclined(String),
+    RequiredWith(Vector<String>),
+    RequiredWithAll(Vector<String>),
+    RequiredWithout(Vector<String>),
+    RequiredWithoutAll(Vector<String>),
+    Prohibits(Vector<String>),
     MinLength(usize),
     MaxLength(usize),
     MinValue(i64),
     MaxValue(i64),
+    Between(i64, i64),
     Email,
     Url(Vector<String>),
     Confirmed,
     Same(String),
     Different(String),
     OneOf(Vector<String>),
+    NotOneOf(Vector<String>),
     StartsWith(Vector<String>),
     EndsWith(Vector<String>),
+    DoesntStartWith(Vector<String>),
+    DoesntEndWith(Vector<String>),
     Alpha,
     AlphaNum,
     AlphaDash,
+    Ascii,
     Lowercase,
     Uppercase,
+    Digits(usize),
+    DigitsBetween(usize, usize),
+    Uuid(u8?),
+    Ulid,
+    Ip,
+    Ipv4,
+    Ipv6,
+    MacAddress,
+    HexColor,
+    Json,
+    Matches(Regex),
+    DoesntMatch(Regex),
+    Date,
+    DateTime,
+    DateCompare(DateOrder, String),
+    AgainstToday(DateOrder),
+    Array,
+    List,
+    MinItems(usize),
+    MaxItems(usize),
+    Distinct,
+    Contains(Vector<String>),
+    DoesntContain(Vector<String>),
+    AllowedKeys(Vector<String>),
+    RequiredKeys(Vector<String>),
+    Password(PasswordRule),
+    File,
+    Image,
+    Mimes(Vector<String>),
+    Extensions(Vector<String>),
+    MinKilobytes(usize),
+    MaxKilobytes(usize),
+    Database(DatabaseRule),
+}
+
+impl RuleCheck {
+    /// Whether the check runs on a missing field, blank text and a null the rule allows: the checks of presence, as
+    /// Laravel's implicit rules.
+    fn isImplicit(borrow this) -> bool => match (this) {
+        RuleCheck.Required => true,
+        RuleCheck.Filled => true,
+        RuleCheck.Present => true,
+        RuleCheck.Missing => true,
+        RuleCheck.Accepted => true,
+        RuleCheck.Declined => true,
+        RuleCheck.RequiredIf(_, _) => true,
+        RuleCheck.RequiredUnless(_, _) => true,
+        RuleCheck.AcceptedIf(_, _) => true,
+        RuleCheck.DeclinedIf(_, _) => true,
+        RuleCheck.RequiredIfAccepted(_) => true,
+        RuleCheck.RequiredIfDeclined(_) => true,
+        RuleCheck.RequiredWith(_) => true,
+        RuleCheck.RequiredWithAll(_) => true,
+        RuleCheck.RequiredWithout(_) => true,
+        RuleCheck.RequiredWithoutAll(_) => true,
+        _ => false,
+    };
+
+    /// Whether a failure stops the field's later checks: those of presence, as a missing value fails every later
+    /// check the same way, and those of a number's type, whose later checks would each say again that it isn't one.
+    fn stops(borrow this) -> bool => match (this) {
+        RuleCheck.Integer => true,
+        RuleCheck.Numeric => true,
+        RuleCheck.Boolean => true,
+        _ => this.isImplicit(),
+    };
 }
 
 static WEB_SCHEMES: [StringView; 2] = ["http", "https"];
 
+/// A check and the message it reports in place of its own, if `message` gave one.
+struct RuleEntry {
+    check: RuleCheck;
+    message: String?;
+}
+
 /// The checks of one field, in the order they run: `Rule.create().required().email().maxLength(255)`. Laravel's
 /// `required|email|max:255`, Laravel for Rust's `[Rule::required(), Rule::email(), Rule::max_length(255)]`.
 public struct Rule {
-    checks: Vector<RuleCheck>;
+    entries: Vector<RuleEntry>;
     outOfMemory: bool;
 
     /// No checks: any value passes.
-    public fn create() -> Rule => Rule { checks: Vector<RuleCheck>.create(), outOfMemory: false };
+    public fn create() -> Rule => Rule { entries: Vector<RuleEntry>.create(), outOfMemory: false };
 
     fn adding(this, check: RuleCheck) -> Rule {
         var rule = this;
-        if (rule.checks.push(check).isErr()) {
+        if (rule.entries.push(RuleEntry { check: check, message: null }).isErr()) {
             rule.outOfMemory = true;
         }
         return rule;
@@ -237,12 +530,15 @@ public struct Rule {
         return rule;
     }
 
-    /// Whether the rule has `sometimes` (or, with `nullable`, whether it has `nullable`).
-    fn marks(borrow this, nullable: bool) -> bool {
-        for (i in 0..this.checks.length) {
-            let found = match (borrow this.checks[i]) {
-                RuleCheck.Sometimes => !nullable,
-                RuleCheck.Nullable => nullable,
+    /// Whether the rule has a check that `has` picks.
+    fn has(borrow this, mark: Mark) -> bool {
+        for (i in 0..this.entries.length) {
+            let found = match (borrow this.entries[i].check) {
+                RuleCheck.Sometimes => mark == Mark.Sometimes,
+                RuleCheck.Nullable => mark == Mark.Nullable,
+                RuleCheck.Bail => mark == Mark.Bail,
+                RuleCheck.Password(_) => mark == Mark.Password,
+                RuleCheck.Database(_) => mark == Mark.Database,
                 _ => false,
             };
             if (found) {
@@ -252,6 +548,27 @@ public struct Rule {
         return false;
     }
 
+    /// The message the last check reports when it fails, in place of its own: `required().message("Please enter
+    /// your :attribute.")`. It may use the check's placeholders, such as `:attribute`, `:min`, `:other` and `:values`,
+    /// and `:index` and `:position` in a list. Laravel for Rust's `Rule::message`.
+    public fn message(this, message: StringView) -> Rule {
+        var rule = this;
+        if (rule.entries.length == 0) {
+            return rule;
+        }
+        match (String.from(message)) {
+            Ok(text) => {
+                let last = rule.entries.length - 1;
+                rule.entries[last].message = Some(text);
+            }
+            Err(_) => { rule.outOfMemory = true; }
+        }
+        return rule;
+    }
+
+    /// Any failure stops the field's later checks. Laravel's `bail`.
+    public fn bail(this) -> Rule => this.adding(RuleCheck.Bail);
+
     /// The field must be present and not blank: not null, not text of only whitespace, not an empty list or object.
     public fn required(this) -> Rule => this.adding(RuleCheck.Required);
 
@@ -260,6 +577,18 @@ public struct Rule {
 
     /// The field is checked only when the input has it.
     public fn sometimes(this) -> Rule => this.adding(RuleCheck.Sometimes);
+
+    /// The field may be missing, but not blank when it is present. Laravel's `filled`.
+    public fn filled(this) -> Rule => this.adding(RuleCheck.Filled);
+
+    /// The field must be in the input, even if blank. Laravel's `present`.
+    public fn present(this) -> Rule => this.adding(RuleCheck.Present);
+
+    /// The field must not be in the input. Laravel's `missing`.
+    public fn missing(this) -> Rule => this.adding(RuleCheck.Missing);
+
+    /// The field must be missing or blank. Laravel's `prohibited`.
+    public fn prohibited(this) -> Rule => this.adding(RuleCheck.Prohibited);
 
     /// The field must be text. Laravel's `string`.
     public fn string(this) -> Rule => this.adding(RuleCheck.Text);
@@ -276,6 +605,99 @@ public struct Rule {
     /// The field must be `"yes"`, `"on"`, `1`, `"1"`, `true` or `"true"`, as a checkbox for terms of service.
     public fn accepted(this) -> Rule => this.adding(RuleCheck.Accepted);
 
+    /// The field must be `"no"`, `"off"`, `0`, `"0"`, `false` or `"false"`. Laravel's `declined`.
+    public fn declined(this) -> Rule => this.adding(RuleCheck.Declined);
+
+    /// The field is required when the field `other` is `value`. Laravel's `required_if`.
+    public fn requiredIf(this, other: StringView, value: RuleValue) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.RequiredIf(name, value)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field is required unless the field `other` is `value`. Laravel's `required_unless`.
+    public fn requiredUnless(this, other: StringView, value: RuleValue) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.RequiredUnless(name, value)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be missing or blank when the field `other` is `value`. Laravel's `prohibited_if`.
+    public fn prohibitedIf(this, other: StringView, value: RuleValue) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.ProhibitedIf(name, value)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be missing or blank unless the field `other` is `value`. Laravel's `prohibited_unless`.
+    public fn prohibitedUnless(this, other: StringView, value: RuleValue) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.ProhibitedUnless(name, value)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be accepted when the field `other` is `value`. Laravel's `accepted_if`.
+    public fn acceptedIf(this, other: StringView, value: RuleValue) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.AcceptedIf(name, value)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be declined when the field `other` is `value`. Laravel's `declined_if`.
+    public fn declinedIf(this, other: StringView, value: RuleValue) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.DeclinedIf(name, value)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field is required when the field `other` is accepted. Laravel's `required_if_accepted`.
+    public fn requiredIfAccepted(this, other: StringView) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.RequiredIfAccepted(name)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field is required when the field `other` is declined. Laravel's `required_if_declined`.
+    public fn requiredIfDeclined(this, other: StringView) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.RequiredIfDeclined(name)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be missing or blank when the field `other` is accepted. Laravel's `prohibited_if_accepted`.
+    public fn prohibitedIfAccepted(this, other: StringView) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.ProhibitedIfAccepted(name)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be missing or blank when the field `other` is declined. Laravel's `prohibited_if_declined`.
+    public fn prohibitedIfDeclined(this, other: StringView) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.ProhibitedIfDeclined(name)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field is required when any of `others` is filled. Laravel's `required_with`.
+    public fn requiredWith(this, others: Slice<StringView>) -> Rule => match (texts(others)) {
+        Ok(owned) => this.adding(RuleCheck.RequiredWith(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field is required when all of `others` are filled. Laravel's `required_with_all`.
+    public fn requiredWithAll(this, others: Slice<StringView>) -> Rule => match (texts(others)) {
+        Ok(owned) => this.adding(RuleCheck.RequiredWithAll(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field is required when any of `others` is missing or blank. Laravel's `required_without`.
+    public fn requiredWithout(this, others: Slice<StringView>) -> Rule => match (texts(others)) {
+        Ok(owned) => this.adding(RuleCheck.RequiredWithout(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field is required when all of `others` are missing or blank. Laravel's `required_without_all`.
+    public fn requiredWithoutAll(this, others: Slice<StringView>) -> Rule => match (texts(others)) {
+        Ok(owned) => this.adding(RuleCheck.RequiredWithoutAll(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// When the field is filled, `others` must be missing or blank. Laravel's `prohibits`.
+    public fn prohibits(this, others: Slice<StringView>) -> Rule => match (texts(others)) {
+        Ok(owned) => this.adding(RuleCheck.Prohibits(owned)),
+        Err(_) => this.failing(),
+    };
+
     /// The field must be text of at least `min` characters. Laravel's `min:` on a string.
     public fn minLength(this, min: usize) -> Rule => this.adding(RuleCheck.MinLength(min));
 
@@ -287,6 +709,9 @@ public struct Rule {
 
     /// The field must be a number, or text of one, of at most `max`. Laravel's `max:` on a number.
     public fn maxValue(this, max: i64) -> Rule => this.adding(RuleCheck.MaxValue(max));
+
+    /// The field must be a number, or text of one, from `min` to `max`. Laravel's `between:` on a number.
+    public fn between(this, min: i64, max: i64) -> Rule => this.adding(RuleCheck.Between(min, max));
 
     /// The field must be an email address.
     public fn email(this) -> Rule => this.adding(RuleCheck.Email);
@@ -321,6 +746,12 @@ public struct Rule {
         Err(_) => this.failing(),
     };
 
+    /// The field must not be one of `values`. Laravel's `not_in:`.
+    public fn notOneOf(this, values: Slice<StringView>) -> Rule => match (texts(values)) {
+        Ok(owned) => this.adding(RuleCheck.NotOneOf(owned)),
+        Err(_) => this.failing(),
+    };
+
     /// The field must be text that starts with one of `values`.
     public fn startsWith(this, values: Slice<StringView>) -> Rule => match (texts(values)) {
         Ok(owned) => this.adding(RuleCheck.StartsWith(owned)),
@@ -333,6 +764,18 @@ public struct Rule {
         Err(_) => this.failing(),
     };
 
+    /// The field must be text that starts with none of `values`. Laravel's `doesnt_start_with`.
+    public fn doesntStartWith(this, values: Slice<StringView>) -> Rule => match (texts(values)) {
+        Ok(owned) => this.adding(RuleCheck.DoesntStartWith(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be text that ends with none of `values`. Laravel's `doesnt_end_with`.
+    public fn doesntEndWith(this, values: Slice<StringView>) -> Rule => match (texts(values)) {
+        Ok(owned) => this.adding(RuleCheck.DoesntEndWith(owned)),
+        Err(_) => this.failing(),
+    };
+
     /// The field must be text of letters only.
     public fn alpha(this) -> Rule => this.adding(RuleCheck.Alpha);
 
@@ -342,11 +785,187 @@ public struct Rule {
     /// The field must be text of letters, digits, dashes and underscores only.
     public fn alphaDash(this) -> Rule => this.adding(RuleCheck.AlphaDash);
 
+    /// The field must be text of ASCII characters only. Laravel's `ascii`.
+    public fn ascii(this) -> Rule => this.adding(RuleCheck.Ascii);
+
     /// The field must be text without uppercase letters.
     public fn lowercase(this) -> Rule => this.adding(RuleCheck.Lowercase);
 
     /// The field must be text without lowercase letters.
     public fn uppercase(this) -> Rule => this.adding(RuleCheck.Uppercase);
+
+    /// The field must be `count` digits. Laravel's `digits:`.
+    public fn digits(this, count: usize) -> Rule => this.adding(RuleCheck.Digits(count));
+
+    /// The field must be from `min` to `max` digits. Laravel's `digits_between:`.
+    public fn digitsBetween(this, min: usize, max: usize) -> Rule => this.adding(RuleCheck.DigitsBetween(min, max));
+
+    /// The field must be a UUID in its hyphenated form, of any version. Laravel's `uuid`.
+    public fn uuid(this) -> Rule => this.adding(RuleCheck.Uuid(null));
+
+    /// The field must be a UUID of `version` (1 to 8, or 0 for the nil UUID). Laravel's `uuid:` with a version.
+    public fn uuidVersion(this, version: u8) -> Rule => this.adding(RuleCheck.Uuid(Some(version)));
+
+    /// The field must be a ULID. Laravel's `ulid`.
+    public fn ulid(this) -> Rule => this.adding(RuleCheck.Ulid);
+
+    /// The field must be an IPv4 or IPv6 address. Laravel's `ip`.
+    public fn ip(this) -> Rule => this.adding(RuleCheck.Ip);
+
+    /// The field must be an IPv4 address. Laravel's `ipv4`.
+    public fn ipv4(this) -> Rule => this.adding(RuleCheck.Ipv4);
+
+    /// The field must be an IPv6 address. Laravel's `ipv6`.
+    public fn ipv6(this) -> Rule => this.adding(RuleCheck.Ipv6);
+
+    /// The field must be a MAC address: six pairs of hex digits split by `:` or `-`, or three fours split by `.`.
+    public fn macAddress(this) -> Rule => this.adding(RuleCheck.MacAddress);
+
+    /// The field must be a color in hex: `#` and 3, 4, 6 or 8 hex digits. Laravel's `hex_color`.
+    public fn hexColor(this) -> Rule => this.adding(RuleCheck.HexColor);
+
+    /// The field must be text of JSON. Laravel's `json`.
+    public fn json(this) -> Rule => this.adding(RuleCheck.Json);
+
+    /// The field must be text, or a number, that `pattern` matches somewhere: Laravel's `regex:`, in the syntax of
+    /// CeeSafeLibs' `regex` (Rust's `regex`, without Unicode classes). A pattern that doesn't compile is the error.
+    public fn regex(this, pattern: StringView) -> Result<Rule, RegexError> =>
+        Ok(this.adding(RuleCheck.Matches(Regex.compile(pattern)?)));
+
+    /// The field must be text, or a number, that `pattern` doesn't match anywhere. Laravel's `not_regex:`.
+    public fn notRegex(this, pattern: StringView) -> Result<Rule, RegexError> =>
+        Ok(this.adding(RuleCheck.DoesntMatch(Regex.compile(pattern)?)));
+
+    /// The field must be a date, `YYYY-MM-DD`. Laravel for Rust's `date`.
+    public fn date(this) -> Rule => this.adding(RuleCheck.Date);
+
+    /// The field must be a time in RFC 3339, `2024-02-29T13:45:00Z`, with its offset. Laravel for Rust's `datetime`.
+    public fn datetime(this) -> Rule => this.adding(RuleCheck.DateTime);
+
+    /// The field must be a date, or a time, after the field `other`'s. Laravel's `after:`.
+    public fn after(this, other: StringView) -> Rule => this.comparing(DateOrder.After, other);
+
+    /// The field must be a date, or a time, on or after the field `other`'s. Laravel's `after_or_equal:`.
+    public fn afterOrEqual(this, other: StringView) -> Rule => this.comparing(DateOrder.AfterOrEqual, other);
+
+    /// The field must be a date, or a time, before the field `other`'s. Laravel's `before:`.
+    public fn before(this, other: StringView) -> Rule => this.comparing(DateOrder.Before, other);
+
+    /// The field must be a date, or a time, on or before the field `other`'s. Laravel's `before_or_equal:`.
+    public fn beforeOrEqual(this, other: StringView) -> Rule => this.comparing(DateOrder.BeforeOrEqual, other);
+
+    /// The field must be the same date, or time, as the field `other`'s. Laravel's `date_equals:`.
+    public fn dateEquals(this, other: StringView) -> Rule => this.comparing(DateOrder.Equal, other);
+
+    fn comparing(this, order: DateOrder, other: StringView) -> Rule => match (String.from(other)) {
+        Ok(name) => this.adding(RuleCheck.DateCompare(order, name)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be a date after today, in UTC. Laravel for Rust's `after_today`.
+    public fn afterToday(this) -> Rule => this.adding(RuleCheck.AgainstToday(DateOrder.After));
+
+    /// The field must be today or a later date, in UTC. Laravel for Rust's `today_or_after`.
+    public fn todayOrAfter(this) -> Rule => this.adding(RuleCheck.AgainstToday(DateOrder.AfterOrEqual));
+
+    /// The field must be a date before today, in UTC. Laravel for Rust's `before_today`.
+    public fn beforeToday(this) -> Rule => this.adding(RuleCheck.AgainstToday(DateOrder.Before));
+
+    /// The field must be today or an earlier date, in UTC. Laravel for Rust's `today_or_before`.
+    public fn todayOrBefore(this) -> Rule => this.adding(RuleCheck.AgainstToday(DateOrder.BeforeOrEqual));
+
+    /// The field must be a list or an object. Laravel's `array`.
+    public fn array(this) -> Rule => this.adding(RuleCheck.Array);
+
+    /// The field must be a list: a JSON list, or an object whose keys are 0, 1, 2 and on. Laravel's `list`.
+    public fn list(this) -> Rule => this.adding(RuleCheck.List);
+
+    /// The field must be a list or object of at least `min` items. Laravel's `min:` on an array.
+    public fn minItems(this, min: usize) -> Rule => this.adding(RuleCheck.MinItems(min));
+
+    /// The field must be a list or object of at most `max` items. Laravel's `max:` on an array.
+    public fn maxItems(this, max: usize) -> Rule => this.adding(RuleCheck.MaxItems(max));
+
+    /// The field must be a list or object with no item twice. Laravel's `distinct`, on the field itself.
+    public fn distinct(this) -> Rule => this.adding(RuleCheck.Distinct);
+
+    /// The field must be a list or object that holds each of `values`, as text. Laravel's `contains:`.
+    public fn contains(this, values: Slice<StringView>) -> Rule => match (texts(values)) {
+        Ok(owned) => this.adding(RuleCheck.Contains(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be a list or object that holds none of `values`, as text. Laravel's `doesnt_contain:`.
+    public fn doesntContain(this, values: Slice<StringView>) -> Rule => match (texts(values)) {
+        Ok(owned) => this.adding(RuleCheck.DoesntContain(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be an object with no keys but `keys`, or a list whose indexes are among them. Laravel's
+    /// `array:` with keys, Laravel for Rust's `allowed_keys`.
+    public fn allowedKeys(this, keys: Slice<StringView>) -> Rule => match (texts(keys)) {
+        Ok(owned) => this.adding(RuleCheck.AllowedKeys(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be an object with each of `keys`, or a list with each of them as an index. Laravel's
+    /// `required_array_keys`.
+    public fn requiredKeys(this, keys: Slice<StringView>) -> Rule => match (texts(keys)) {
+        Ok(owned) => this.adding(RuleCheck.RequiredKeys(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be a password as strong as `password` asks, with a message for each requirement it misses.
+    /// Laravel's `Password` rule; the field is never flashed as old input.
+    public fn password(this, password: PasswordRule) -> Rule => this.adding(RuleCheck.Password(password));
+
+    /// The field must be an uploaded file, or files. Laravel's `file`.
+    public fn file(this) -> Rule => this.adding(RuleCheck.File);
+
+    /// The field must be an uploaded image: JPEG, PNG, GIF, BMP or WebP, by its contents. Laravel's `image`.
+    public fn image(this) -> Rule => this.adding(RuleCheck.Image);
+
+    /// The field must be an uploaded file whose contents are one of `types`: an extension such as `pdf`, a content
+    /// type such as `application/pdf`, or a family such as `video/*`. Laravel's `mimes:` and `mimetypes:`.
+    public fn mimes(this, types: Slice<StringView>) -> Rule => match (texts(types)) {
+        Ok(owned) => this.adding(RuleCheck.Mimes(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be an uploaded file whose name ends in one of `extensions`. Laravel's `extensions:`.
+    public fn extensions(this, extensions: Slice<StringView>) -> Rule => match (texts(extensions)) {
+        Ok(owned) => this.adding(RuleCheck.Extensions(owned)),
+        Err(_) => this.failing(),
+    };
+
+    /// The field must be an uploaded file of at least `min` kilobytes. Laravel's `min:` on a file.
+    public fn minKilobytes(this, min: usize) -> Rule => this.adding(RuleCheck.MinKilobytes(min));
+
+    /// The field must be an uploaded file of at most `max` kilobytes. Laravel's `max:` on a file.
+    public fn maxKilobytes(this, max: usize) -> Rule => this.adding(RuleCheck.MaxKilobytes(max));
+
+    /// The field must pass a rule that queries the database, `DatabaseRule.unique(..)` or `DatabaseRule.exists(..)`.
+    /// The rules are checked with `Rules.validateIn`, which has a connection.
+    public fn database(this, rule: DatabaseRule) -> Rule =>
+        if (rule.failed) this.failing() else this.adding(RuleCheck.Database(rule));
+
+    /// No row of `table` may have the field's value in `column`. Laravel's `unique:`.
+    public fn unique(this, table: StringView, column: StringView) -> Rule =>
+        this.database(DatabaseRule.unique(table, column));
+
+    /// A row of `table` must have the field's value in `column`. Laravel's `exists:`.
+    public fn exists(this, table: StringView, column: StringView) -> Rule =>
+        this.database(DatabaseRule.exists(table, column));
+}
+
+/// What `Rule.has` looks for.
+@derive(Equal)
+enum Mark {
+    Sometimes,
+    Nullable,
+    Bail,
+    Password,
+    Database,
 }
 
 fn texts(values: Slice<StringView>) -> Result<Vector<String>, AllocError> {
@@ -360,6 +979,8 @@ fn texts(values: Slice<StringView>) -> Result<Vector<String>, AllocError> {
 struct FieldRule {
     name: String;
     rule: Rule;
+    /// Whether the rule is for each item of the field, not the field.
+    each: bool;
 }
 
 struct FieldLabel {
@@ -367,24 +988,39 @@ struct FieldLabel {
     label: String;
 }
 
+/// A check of a rule that queries the database, found while the other checks ran: `Rules.validateIn` runs it.
+struct DeferredCheck {
+    /// The field's path, which the message goes under.
+    path: String;
+    attribute: String;
+    /// Where the check is: its field rule and its entry.
+    field: usize;
+    entry: usize;
+    value: Value;
+}
+
 /// The rules of a request's fields: `Rules.create().field("email", Rule.create().required().email())`. Laravel's
 /// `$request->validate([...])`, Laravel for Rust's `Rules::new().field(..)`. A field name may be a dotted path into
-/// nested input, `address.city`.
+/// nested input, `address.city` or `tags.0`.
 public struct Rules {
     fields: Vector<FieldRule>;
     labels: Vector<FieldLabel>;
+    today: UnixTime?;
     outOfMemory: bool;
 
     /// No fields.
-    public fn create() -> Rules =>
-        Rules { fields: Vector<FieldRule>.create(), labels: Vector<FieldLabel>.create(), outOfMemory: false };
+    public fn create() -> Rules => Rules {
+        fields: Vector<FieldRule>.create(),
+        labels: Vector<FieldLabel>.create(),
+        today: null,
+        outOfMemory: false,
+    };
 
-    /// These rules and `name`'s `rule`.
-    public fn field(this, name: StringView, rule: Rule) -> Rules {
+    fn adding(this, name: StringView, rule: Rule, each: bool) -> Rules {
         var rules = this;
         match (String.from(name)) {
             Ok(owned) => {
-                if (rule.outOfMemory || rules.fields.push(FieldRule { name: owned, rule: rule }).isErr()) {
+                if (rule.outOfMemory || rules.fields.push(FieldRule { name: owned, rule: rule, each: each }).isErr()) {
                     rules.outOfMemory = true;
                 }
             }
@@ -392,6 +1028,13 @@ public struct Rules {
         }
         return rules;
     }
+
+    /// These rules and `name`'s `rule`.
+    public fn field(this, name: StringView, rule: Rule) -> Rules => this.adding(name, rule, false);
+
+    /// These rules and `rule` for each item of the list or object `name`, as `tags.0`, `tags.1` and on: Laravel's
+    /// `tags.*`, Laravel for Rust's `each_value`. A message's `:index` is the item's index and `:position` one more.
+    public fn each(this, name: StringView, rule: Rule) -> Rules => this.adding(name, rule, true);
 
     /// What messages call `name`: `label` in place of its name in words, as `:attribute`.
     public fn label(this, name: StringView, label: StringView) -> Rules {
@@ -407,20 +1050,86 @@ public struct Rules {
         return rules;
     }
 
-    /// Checks `input`: `Ok` when every field passes, else `ValidationError.Invalid` with every field's messages.
-    public fn validate(borrow this, input: borrow JsonObject) -> Result<void, ValidationError> {
-        if (this.outOfMemory) {
-            return Err(ValidationError.OutOfMemory);
-        }
-        var invalid = InvalidInput.create();
+    /// The time that `afterToday` and the other rules about today take as now; the system's clock without it.
+    public fn at(this, now: UnixTime) -> Rules {
+        var rules = this;
+        rules.today = Some(now);
+        return rules;
+    }
+
+    /// Whether a rule queries the database, so that the rules are checked with `validateIn`.
+    public fn queriesDatabase(borrow this) -> bool {
         for (i in 0..this.fields.length) {
-            if (invalid.isFull()) {
-                break;
+            if (this.fields[i].rule.has(Mark.Database)) {
+                return true;
             }
-            let field = borrow this.fields[i];
-            match (this.checkField(field, input, mut invalid)) {
-                Ok() => {}
-                Err(_) => { return Err(ValidationError.OutOfMemory); }
+        }
+        return false;
+    }
+
+    /// Checks `input`: `Ok` when every field passes, else `ValidationError.Invalid` with every field's messages.
+    /// Rules that query the database need `validateIn`, and fail here.
+    public fn validate(borrow this, input: borrow JsonObject) -> Result<void, ValidationError> =>
+        this.validateFiles(input, []);
+
+    /// Checks a request's input, its uploaded files included. Rules that query the database need `validateIn`.
+    public fn validateInput(borrow this, input: borrow RequestInput) -> Result<void, ValidationError> =>
+        this.validateFiles(input.all(), input.files());
+
+    fn validateFiles(
+        borrow this,
+        input: borrow JsonObject,
+        files: Slice<UploadedFile>,
+    ) -> Result<void, ValidationError> {
+        if (this.queriesDatabase()) {
+            return Err(ValidationError.Failed(DbError.create(
+                "a rule that queries the database (`unique`, `exists`) is checked with `Rules.validateIn`",
+            )));
+        }
+        var deferred = Vector<DeferredCheck>.create();
+        let invalid = this.checkAll(input, files, mut deferred)?;
+        if (invalid.isEmpty()) {
+            return Ok();
+        }
+        return Err(ValidationError.Invalid(invalid));
+    }
+
+    /// Checks a request's input, its files included, running the rules that query the database (`unique`,
+    /// `exists`) on `db`. A query that fails is `ValidationError.Failed`. Laravel for Rust's async `validate`.
+    public async fn validateIn(
+        borrow this,
+        db: borrow mut Connection,
+        input: borrow RequestInput,
+    ) -> Result<void, ValidationError> {
+        var deferred = Vector<DeferredCheck>.create();
+        var invalid = this.checkAll(input.all(), input.files(), mut deferred)?;
+        for (d in 0..deferred.length) {
+            let check = borrow deferred[d];
+            let entry = borrow this.fields[check.field].rule.entries[check.entry];
+            let rule = match (borrow entry.check) {
+                RuleCheck.Database(r) => r,
+                _ => { continue; },
+            };
+            let passes = match (await rule.passes(db, borrow check.value)) {
+                Ok(p) => p,
+                Err(e) => { return Err(ValidationError.Failed(e)); },
+            };
+            if (passes) {
+                continue;
+            }
+            let failure = Failure { message: rule.failureMessage(), params: Params.none() };
+            let template = match (borrow entry.message) {
+                Some(m) => m.view(),
+                null => failure.message.template(),
+            };
+            let text = render(template, check.attribute.view(), borrow failure.params, check.path.view())
+                .mapErr(validationOutOfMemory)?;
+            let seen = match (invalid.errors().get(check.path.view())) {
+                Some(messages) => hasMessage(messages, text.view()),
+                null => false,
+            };
+            if (!seen) {
+                invalid.add(check.path.view(), text.view()).mapErr(validationOutOfMemory)?;
             }
         }
         if (invalid.isEmpty()) {
@@ -429,7 +1138,71 @@ public struct Rules {
         return Err(ValidationError.Invalid(invalid));
     }
 
-    /// What messages call `name`: its label, or its name in words.
+    /// Runs every check but those that query the database, which go into `deferred`.
+    fn checkAll(
+        borrow this,
+        input: borrow JsonObject,
+        files: Slice<UploadedFile>,
+        deferred: borrow mut Vector<DeferredCheck>,
+    ) -> Result<InvalidInput, ValidationError> {
+        if (this.outOfMemory) {
+            return Err(ValidationError.OutOfMemory);
+        }
+        let today = todayOf(this.today ?? Clock.now());
+        var invalid = InvalidInput.create();
+        for (i in 0..this.fields.length) {
+            let field = borrow this.fields[i];
+            if (!field.each && field.rule.has(Mark.Password)) {
+                invalid.hidden.push(field.name.clone().mapErr(validationOutOfMemory)?).mapErr(validationOutOfMemory)?;
+                invalid.hidden.push(String.format($"{field.name}_confirmation").mapErr(validationOutOfMemory)?)
+                    .mapErr(validationOutOfMemory)?;
+            }
+        }
+        for (i in 0..this.fields.length) {
+            if (invalid.isFull()) {
+                break;
+            }
+            let field = borrow this.fields[i];
+            let scope = FieldScope { input: input, files: files, today: today, field: i };
+            if (!field.each) {
+                this.checkField(field.name.view(), borrow field.rule, borrow scope, mut invalid, deferred)
+                    .mapErr(validationOutOfMemory)?;
+                continue;
+            }
+            let collection = lookup(input, field.name.view()) ?? { continue; };
+            match (collection.asArray()) {
+                Some(items) => {
+                    for (n in 0..items.length) {
+                        if (invalid.isFull()) {
+                            break;
+                        }
+                        let path = String.format($"{field.name}.{n}").mapErr(validationOutOfMemory)?;
+                        this.checkField(path.view(), borrow field.rule, borrow scope, mut invalid, deferred)
+                            .mapErr(validationOutOfMemory)?;
+                    }
+                }
+                null => {}
+            }
+            match (collection.asObject()) {
+                Some(members) => {
+                    for (n in 0..members.length()) {
+                        if (invalid.isFull()) {
+                            break;
+                        }
+                        let key = members.keyAt(n);
+                        let path = String.format($"{field.name}.{key}").mapErr(validationOutOfMemory)?;
+                        this.checkField(path.view(), borrow field.rule, borrow scope, mut invalid, deferred)
+                            .mapErr(validationOutOfMemory)?;
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok(invalid);
+    }
+
+    /// What messages call `name`: its label, or its name in words. An item of a list takes its list's label for
+    /// `name.*`.
     fn labelOf(borrow this, name: StringView) -> Result<String, AllocError> {
         for (i in 0..this.labels.length) {
             if (this.labels[i].name.view() == name) {
@@ -441,248 +1214,195 @@ public struct Rules {
 
     fn checkField(
         borrow this,
-        field: borrow FieldRule,
-        input: borrow JsonObject,
+        name: StringView,
+        rule: borrow Rule,
+        scope: borrow FieldScope,
         invalid: borrow mut InvalidInput,
+        deferred: borrow mut Vector<DeferredCheck>,
     ) -> Result<void, AllocError> {
-        let name = field.name.view();
-        let rule = borrow field.rule;
-        let value = lookup(input, name);
-        let present = value.isSome();
-        if (!present && rule.marks(false)) {
+        let value = lookup(scope.input, name);
+        let fileCount = filesNamed(scope.files, name);
+        let present = value.isSome() || fileCount > 0;
+        if (!present && rule.has(Mark.Sometimes)) {
             return Ok();
         }
-        let nullable = rule.marks(true);
-        let isNull = match (value) {
+        let nullable = rule.has(Mark.Nullable);
+        let bail = rule.has(Mark.Bail);
+        let isNull = fileCount == 0 && match (value) {
             Some(v) => v.isNull(),
             null => false,
         };
-        let blankText = match (value) {
+        let blankText = fileCount == 0 && match (value) {
             Some(v) => isBlankText(v),
             null => false,
         };
         let attribute = this.labelOf(name)?;
         var failed = Vector<String>.create();
-        for (c in 0..rule.checks.length) {
-            let check = borrow rule.checks[c];
-            let implicit = match (check) {
-                RuleCheck.Required => true,
-                RuleCheck.Accepted => true,
-                _ => false,
-            };
-            // Only a rule that requires a value checks a missing field, or text of only whitespace; and nothing
-            // checks a null that the rule allows.
-            if (!implicit && (!present || blankText || (isNull && nullable))) {
+        for (c in 0..rule.entries.length) {
+            let entry = borrow rule.entries[c];
+            let check = borrow entry.check;
+            // Only a rule of presence checks a missing field, or text of only whitespace; and nothing checks a null
+            // that the rule allows.
+            if (!check.isImplicit() && (!present || blankText || (isNull && nullable))) {
                 continue;
             }
-            let outcome = this.run(check, name, value, input)?;
-            let message = match (outcome) {
+            match (check) {
+                RuleCheck.Database(database) => {
+                    match (database.bound(value)?) {
+                        Some(bound) => {
+                            deferred.push(DeferredCheck {
+                                path: String.from(name)?,
+                                attribute: attribute.clone()?,
+                                field: scope.field,
+                                entry: c,
+                                value: bound,
+                            })?;
+                        }
+                        null => {
+                            let template = match (borrow entry.message) {
+                                Some(m) => m.view(),
+                                null => database.failureMessage().template(),
+                            };
+                            let text = render(template, attribute.view(), borrow Params.none(), name)?;
+                            invalid.add(name, text.view())?;
+                            if (bail) {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let outcome = this.run(check, name, value, scope)?;
+            let failures = match (outcome) {
                 Checked.Passed => { continue; }
-                Checked.Failed(m) => m,
+                Checked.Failed(f) => f,
             };
-            let text = render(message.message.template(), attribute.view(), borrow message.params)?;
-            var seen = false;
-            for (f in 0..failed.length) {
-                if (failed[f].view() == text.view()) {
-                    seen = true;
+            if (failures.length == 0) {
+                continue;
+            }
+            let overridden = match (borrow entry.message) {
+                Some(m) => Some(m.view()),
+                null => null,
+            };
+            var texts = Vector<String>.create();
+            match (overridden) {
+                Some(template) => {
+                    // One message for the check, with the placeholders of each failure.
+                    var params = Params.none();
+                    for (f in 0..failures.length) {
+                        params.extend(borrow failures[f].params)?;
+                    }
+                    texts.push(render(template, attribute.view(), borrow params, name)?)?;
+                }
+                null => {
+                    for (f in 0..failures.length) {
+                        let failure = borrow failures[f];
+                        texts.push(render(failure.message.template(), attribute.view(), borrow failure.params, name)?)?;
+                    }
                 }
             }
-            if (!seen) {
-                invalid.add(name, text.view())?;
-                failed.push(text)?;
+            for (t in 0..texts.length) {
+                let text = texts[t].view();
+                var seen = false;
+                for (f in 0..failed.length) {
+                    if (failed[f].view() == text) {
+                        seen = true;
+                    }
+                }
+                if (!seen) {
+                    invalid.add(name, text)?;
+                    failed.push(String.from(text)?)?;
+                }
             }
-            // A missing value, or one of the wrong type, fails every later check the same way.
-            let stops = match (check) {
-                RuleCheck.Required => true,
-                RuleCheck.Text => true,
-                RuleCheck.Integer => true,
-                RuleCheck.Numeric => true,
-                RuleCheck.Boolean => true,
-                _ => false,
-            };
-            if (stops) {
+            if (bail || check.stops()) {
                 break;
             }
         }
         return Ok();
     }
+}
 
-    fn run(
-        borrow this,
-        check: borrow RuleCheck,
-        name: StringView,
-        value: borrow JsonValue?,
-        input: borrow JsonObject,
-    ) -> Result<Checked, AllocError> {
-        let v = match (value) {
-            Some(v) => v,
-            null => {
-                return match (check) {
-                    RuleCheck.Required => ruleFailed(RuleMessage.Required),
-                    RuleCheck.Accepted => ruleFailed(RuleMessage.Accepted),
-                    _ => Ok(Checked.Passed),
-                };
-            }
-        };
-        match (check) {
-            RuleCheck.Required => {
-                return if (isBlankValue(v)) ruleFailed(RuleMessage.Required) else Ok(Checked.Passed);
-            }
-            RuleCheck.Nullable => { return Ok(Checked.Passed); }
-            RuleCheck.Sometimes => { return Ok(Checked.Passed); }
-            RuleCheck.Text => { return passIf(v.isString(), RuleMessage.Text); }
-            RuleCheck.Integer => { return passIf(isInteger(v), RuleMessage.Integer); }
-            RuleCheck.Numeric => { return passIf(numberOf(v).isSome(), RuleMessage.Numeric); }
-            RuleCheck.Boolean => { return passIf(isBoolean(v), RuleMessage.Boolean); }
-            RuleCheck.Accepted => { return passIf(isAccepted(v), RuleMessage.Accepted); }
-            RuleCheck.MinLength(min) => {
-                let text = v.asStr() ?? { return ruleFailed(RuleMessage.Text); };
-                if (characters(text) >= min) {
-                    return Ok(Checked.Passed);
-                }
-                return ruleFailedWith(RuleMessage.MinLength, Params.number(Placeholder.Min, min)?);
-            }
-            RuleCheck.MaxLength(max) => {
-                let text = v.asStr() ?? { return ruleFailed(RuleMessage.Text); };
-                if (characters(text) <= max) {
-                    return Ok(Checked.Passed);
-                }
-                return ruleFailedWith(
-                    RuleMessage.MaxLength,
-                    Params.number(Placeholder.Max, max)?,
-                );
-            }
-            RuleCheck.MinValue(min) => {
-                let n = numberOf(v) ?? { return ruleFailed(RuleMessage.Numeric); };
-                if (n >= round<f64>(min)) {
-                    return Ok(Checked.Passed);
-                }
-                return ruleFailedWith(RuleMessage.MinValue, Params.signed(Placeholder.Min, min)?);
-            }
-            RuleCheck.MaxValue(max) => {
-                let n = numberOf(v) ?? { return ruleFailed(RuleMessage.Numeric); };
-                if (n <= round<f64>(max)) {
-                    return Ok(Checked.Passed);
-                }
-                return ruleFailedWith(RuleMessage.MaxValue, Params.signed(Placeholder.Max, max)?);
-            }
-            RuleCheck.Email => {
-                let valid = match (v.asStr()) {
-                    Some(text) => isEmail(text),
-                    null => false,
-                };
-                return passIf(valid, RuleMessage.Email);
-            }
-            RuleCheck.Url(schemes) => {
-                let valid = match (v.asStr()) {
-                    Some(text) => isUrl(text, schemes.view()),
-                    null => false,
-                };
-                return passIf(valid, RuleMessage.Url);
-            }
-            RuleCheck.Confirmed => {
-                var other = String.from(name)?;
-                other.append("_confirmation")?;
-                let matches = match (lookup(input, other.view())) {
-                    Some(confirmation) => confirmation.equals(v),
-                    null => false,
-                };
-                return passIf(matches, RuleMessage.Confirmed);
-            }
-            RuleCheck.Same(other) => {
-                let matches = match (lookup(input, other.view())) {
-                    Some(theirs) => theirs.equals(v),
-                    null => v.isNull(),
-                };
-                if (matches) {
-                    return Ok(Checked.Passed);
-                }
-                return ruleFailedWith(RuleMessage.Same, Params.text(Placeholder.Other, this.labelOf(other.view())?)?);
-            }
-            RuleCheck.Different(other) => {
-                let theirs = lookup(input, other.view()) ?? { return Ok(Checked.Passed); };
-                if (!theirs.equals(v)) {
-                    return Ok(Checked.Passed);
-                }
-                return ruleFailedWith(
-                    RuleMessage.Different,
-                    Params.text(Placeholder.Other, this.labelOf(other.view())?)?,
-                );
-            }
-            RuleCheck.OneOf(values) => {
-                var text = String.create();
-                let chosen = textOrNumber(v, mut text)? && hasText(values.view(), text.view());
-                if (chosen) {
-                    return Ok(Checked.Passed);
-                }
-                return ruleFailedWith(
-                    RuleMessage.OneOf,
-                    Params.text(Placeholder.Values, joinedValues(values.view())?)?,
-                );
-            }
-            RuleCheck.StartsWith(values) => {
-                let text = v.asStr() ?? "";
-                for (i in 0..values.length) {
-                    if (v.isString() && text.startsWith(values[i].view())) {
-                        return Ok(Checked.Passed);
-                    }
-                }
-                return ruleFailedWith(
-                    RuleMessage.StartsWith,
-                    Params.text(Placeholder.Values, joinedValues(values.view())?)?,
-                );
-            }
-            RuleCheck.EndsWith(values) => {
-                let text = v.asStr() ?? "";
-                for (i in 0..values.length) {
-                    if (v.isString() && text.endsWith(values[i].view())) {
-                        return Ok(Checked.Passed);
-                    }
-                }
-                return ruleFailedWith(
-                    RuleMessage.EndsWith,
-                    Params.text(Placeholder.Values, joinedValues(values.view())?)?,
-                );
-            }
-            RuleCheck.Alpha => {
-                let valid = match (v.asStr()) {
-                    Some(text) => allCharacters(text, CharacterClass.Letters),
-                    null => false,
-                };
-                return passIf(valid, RuleMessage.Alpha);
-            }
-            RuleCheck.AlphaNum => {
-                var text = String.create();
-                let valid = textOrNumber(v, mut text)? && allCharacters(text.view(), CharacterClass.LettersAndDigits);
-                return passIf(valid, RuleMessage.AlphaNum);
-            }
-            RuleCheck.AlphaDash => {
-                var text = String.create();
-                let valid = textOrNumber(v, mut text)? && allCharacters(text.view(), CharacterClass.Identifier);
-                return passIf(valid, RuleMessage.AlphaDash);
-            }
-            RuleCheck.Lowercase => {
-                let valid = match (v.asStr()) {
-                    Some(text) => sameCase(text, false),
-                    null => false,
-                };
-                return passIf(valid, RuleMessage.Lowercase);
-            }
-            RuleCheck.Uppercase => {
-                let valid = match (v.asStr()) {
-                    Some(text) => sameCase(text, true),
-                    null => false,
-                };
-                return passIf(valid, RuleMessage.Uppercase);
-            }
+/// What a field's checks read besides its value: the whole input, the uploaded files, today's date as days since
+/// 1970, and which of the rules' fields is checked.
+struct FieldScope<region s> {
+    input: borrow(s) JsonObject;
+    files: Slice<s, UploadedFile>;
+    today: i64;
+    field: usize;
+}
+
+fn validationOutOfMemory(e: AllocError) -> ValidationError => ValidationError.OutOfMemory;
+
+/// Whether `messages`, a JSON list, holds the text `message`.
+fn hasMessage(messages: borrow JsonValue, message: StringView) -> bool {
+    let list = messages.asArray() ?? { return false; };
+    for (i in 0..list.length) {
+        if (list[i].asStr() == Some(message)) {
+            return true;
         }
     }
+    return false;
+}
+
+/// The days since 1970-01-01 of `now`'s date in UTC.
+fn todayOf(now: UnixTime) -> i64 {
+    var days = now.seconds / 86400;
+    if (now.seconds % 86400 < 0) {
+        days -= 1;
+    }
+    return days;
+}
+
+/// How many files were uploaded as `name`, or as `name[]` and the like.
+fn filesNamed(files: Slice<UploadedFile>, name: StringView) -> usize {
+    var count: usize = 0;
+    for (i in 0..files.length) {
+        if (isFileOf(borrow files[i], name)) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Whether `file` was uploaded as the field `name`: as `name` itself, or as `name[]`, `name[0]` and the like.
+fn isFileOf(file: borrow UploadedFile, name: StringView) -> bool {
+    let field = file.field();
+    if (field == name) {
+        return true;
+    }
+    if (!field.startsWith(name)) {
+        return false;
+    }
+    let rest = field[name.length..];
+    return rest.startsWith("[");
 }
 
 /// The message of a failed check: Laravel's default message of the rule.
 enum RuleMessage {
     Required,
+    Filled,
+    Present,
+    Missing,
+    Prohibited,
     Accepted,
+    Declined,
+    RequiredIf,
+    RequiredUnless,
+    ProhibitedIf,
+    ProhibitedUnless,
+    AcceptedIf,
+    DeclinedIf,
+    RequiredIfAccepted,
+    RequiredIfDeclined,
+    ProhibitedIfAccepted,
+    ProhibitedIfDeclined,
+    RequiredWith,
+    RequiredWithAll,
+    RequiredWithout,
+    RequiredWithoutAll,
+    Prohibits,
     Text,
     Integer,
     Numeric,
@@ -691,6 +1411,7 @@ enum RuleMessage {
     MaxLength,
     MinValue,
     MaxValue,
+    Between,
     Email,
     Url,
     Confirmed,
@@ -699,17 +1420,82 @@ enum RuleMessage {
     OneOf,
     StartsWith,
     EndsWith,
+    DoesntStartWith,
+    DoesntEndWith,
     Alpha,
     AlphaNum,
     AlphaDash,
+    Ascii,
     Lowercase,
     Uppercase,
+    Digits,
+    DigitsBetween,
+    Uuid,
+    Ulid,
+    Ip,
+    Ipv4,
+    Ipv6,
+    MacAddress,
+    HexColor,
+    Json,
+    Regex,
+    Date,
+    DateEquals,
+    After,
+    AfterOrEqual,
+    Before,
+    BeforeOrEqual,
+    AfterToday,
+    TodayOrAfter,
+    BeforeToday,
+    TodayOrBefore,
+    Array,
+    List,
+    MinItems,
+    MaxItems,
+    Distinct,
+    Contains,
+    DoesntContain,
+    AllowedKeys,
+    RequiredKeys,
+    PasswordLetters,
+    PasswordMixedCase,
+    PasswordNumbers,
+    PasswordSymbols,
+    File,
+    Image,
+    Mimes,
+    Extensions,
+    MinKilobytes,
+    MaxKilobytes,
+    Unique,
+    Exists,
 }
 
 impl RuleMessage {
     fn template(this) -> StringView => match (this) {
         RuleMessage.Required => "The :attribute field is required.",
+        RuleMessage.Filled => "The :attribute field must have a value.",
+        RuleMessage.Present => "The :attribute field must be present.",
+        RuleMessage.Missing => "The :attribute field must be missing.",
+        RuleMessage.Prohibited => "The :attribute field is prohibited.",
         RuleMessage.Accepted => "The :attribute field must be accepted.",
+        RuleMessage.Declined => "The :attribute field must be declined.",
+        RuleMessage.RequiredIf => "The :attribute field is required when :other is :value.",
+        RuleMessage.RequiredUnless => "The :attribute field is required unless :other is in :values.",
+        RuleMessage.ProhibitedIf => "The :attribute field is prohibited when :other is :value.",
+        RuleMessage.ProhibitedUnless => "The :attribute field is prohibited unless :other is in :values.",
+        RuleMessage.AcceptedIf => "The :attribute field must be accepted when :other is :value.",
+        RuleMessage.DeclinedIf => "The :attribute field must be declined when :other is :value.",
+        RuleMessage.RequiredIfAccepted => "The :attribute field is required when :other is accepted.",
+        RuleMessage.RequiredIfDeclined => "The :attribute field is required when :other is declined.",
+        RuleMessage.ProhibitedIfAccepted => "The :attribute field is prohibited when :other is accepted.",
+        RuleMessage.ProhibitedIfDeclined => "The :attribute field is prohibited when :other is declined.",
+        RuleMessage.RequiredWith => "The :attribute field is required when :values is present.",
+        RuleMessage.RequiredWithAll => "The :attribute field is required when :values are present.",
+        RuleMessage.RequiredWithout => "The :attribute field is required when :values is not present.",
+        RuleMessage.RequiredWithoutAll => "The :attribute field is required when none of :values are present.",
+        RuleMessage.Prohibits => "The :attribute field prohibits :other from being present.",
         RuleMessage.Text => "The :attribute field must be a string.",
         RuleMessage.Integer => "The :attribute field must be an integer.",
         RuleMessage.Numeric => "The :attribute field must be a number.",
@@ -718,6 +1504,7 @@ impl RuleMessage {
         RuleMessage.MaxLength => "The :attribute field must not be greater than :max characters.",
         RuleMessage.MinValue => "The :attribute field must be at least :min.",
         RuleMessage.MaxValue => "The :attribute field must not be greater than :max.",
+        RuleMessage.Between => "The :attribute field must be between :min and :max.",
         RuleMessage.Email => "The :attribute field must be a valid email address.",
         RuleMessage.Url => "The :attribute field must be a valid URL.",
         RuleMessage.Confirmed => "The :attribute field confirmation does not match.",
@@ -726,11 +1513,58 @@ impl RuleMessage {
         RuleMessage.OneOf => "The selected :attribute is invalid.",
         RuleMessage.StartsWith => "The :attribute field must start with one of the following: :values.",
         RuleMessage.EndsWith => "The :attribute field must end with one of the following: :values.",
+        RuleMessage.DoesntStartWith => "The :attribute field must not start with one of the following: :values.",
+        RuleMessage.DoesntEndWith => "The :attribute field must not end with one of the following: :values.",
         RuleMessage.Alpha => "The :attribute field must only contain letters.",
         RuleMessage.AlphaNum => "The :attribute field must only contain letters and numbers.",
         RuleMessage.AlphaDash => "The :attribute field must only contain letters, numbers, dashes, and underscores.",
+        RuleMessage.Ascii =>
+            "The :attribute field must only contain single-byte alphanumeric characters and symbols.",
         RuleMessage.Lowercase => "The :attribute field must be lowercase.",
         RuleMessage.Uppercase => "The :attribute field must be uppercase.",
+        RuleMessage.Digits => "The :attribute field must be :digits digits.",
+        RuleMessage.DigitsBetween => "The :attribute field must be between :min and :max digits.",
+        RuleMessage.Uuid => "The :attribute field must be a valid UUID.",
+        RuleMessage.Ulid => "The :attribute field must be a valid ULID.",
+        RuleMessage.Ip => "The :attribute field must be a valid IP address.",
+        RuleMessage.Ipv4 => "The :attribute field must be a valid IPv4 address.",
+        RuleMessage.Ipv6 => "The :attribute field must be a valid IPv6 address.",
+        RuleMessage.MacAddress => "The :attribute field must be a valid MAC address.",
+        RuleMessage.HexColor => "The :attribute field must be a valid hexadecimal color.",
+        RuleMessage.Json => "The :attribute field must be a valid JSON string.",
+        RuleMessage.Regex => "The :attribute field format is invalid.",
+        RuleMessage.Date => "The :attribute field must be a valid date.",
+        RuleMessage.DateEquals => "The :attribute field must be a date equal to :date.",
+        RuleMessage.After => "The :attribute field must be a date after :date.",
+        RuleMessage.AfterOrEqual => "The :attribute field must be a date after or equal to :date.",
+        RuleMessage.Before => "The :attribute field must be a date before :date.",
+        RuleMessage.BeforeOrEqual => "The :attribute field must be a date before or equal to :date.",
+        RuleMessage.AfterToday => "The :attribute field must be a date after today.",
+        RuleMessage.TodayOrAfter => "The :attribute field must be a date after or equal to today.",
+        RuleMessage.BeforeToday => "The :attribute field must be a date before today.",
+        RuleMessage.TodayOrBefore => "The :attribute field must be a date before or equal to today.",
+        RuleMessage.Array => "The :attribute field must be an array.",
+        RuleMessage.List => "The :attribute field must be a list.",
+        RuleMessage.MinItems => "The :attribute field must have at least :min items.",
+        RuleMessage.MaxItems => "The :attribute field must not have more than :max items.",
+        RuleMessage.Distinct => "The :attribute field has a duplicate value.",
+        RuleMessage.Contains => "The :attribute field is missing a required value.",
+        RuleMessage.DoesntContain => "The :attribute field must not contain any of the following: :values.",
+        RuleMessage.AllowedKeys => "The :attribute field must only contain the following keys: :values.",
+        RuleMessage.RequiredKeys => "The :attribute field must contain entries for: :values.",
+        RuleMessage.PasswordLetters => "The :attribute field must contain at least one letter.",
+        RuleMessage.PasswordMixedCase =>
+            "The :attribute field must contain at least one uppercase and one lowercase letter.",
+        RuleMessage.PasswordNumbers => "The :attribute field must contain at least one number.",
+        RuleMessage.PasswordSymbols => "The :attribute field must contain at least one symbol.",
+        RuleMessage.File => "The :attribute field must be a file.",
+        RuleMessage.Image => "The :attribute field must be an image.",
+        RuleMessage.Mimes => "The :attribute field must be a file of type: :values.",
+        RuleMessage.Extensions => "The :attribute field must have one of the following extensions: :values.",
+        RuleMessage.MinKilobytes => "The :attribute field must be at least :min kilobytes.",
+        RuleMessage.MaxKilobytes => "The :attribute field must not be greater than :max kilobytes.",
+        RuleMessage.Unique => "The :attribute has already been taken.",
+        RuleMessage.Exists => "The selected :attribute is invalid.",
     };
 }
 
@@ -740,65 +1574,117 @@ struct Failure {
     params: Params;
 }
 
+/// What a check found: nothing wrong, or a failure for each requirement the value misses (one for most checks).
 enum Checked {
     Passed,
-    Failed(Failure),
+    Failed(Vector<Failure>),
 }
 
 fn passIf(passed: bool, message: RuleMessage) -> Result<Checked, AllocError> =>
     if (passed) Ok(Checked.Passed) else ruleFailed(message);
 
-fn ruleFailed(message: RuleMessage) -> Result<Checked, AllocError> =>
-    Ok(Checked.Failed(Failure { message: message, params: Params.none() }));
+fn ruleFailed(message: RuleMessage) -> Result<Checked, AllocError> => ruleFailedWith(message, Params.none());
 
-fn ruleFailedWith(message: RuleMessage, params: Params) -> Result<Checked, AllocError> =>
-    Ok(Checked.Failed(Failure { message: message, params: params }));
+fn ruleFailedWith(message: RuleMessage, params: Params) -> Result<Checked, AllocError> {
+    var failures = Vector<Failure>.create();
+    failures.push(Failure { message: message, params: params })?;
+    return Ok(Checked.Failed(failures));
+}
 
-/// A message's placeholder besides `:attribute`.
+/// A message's placeholder besides `:attribute`, `:index` and `:position`.
+@derive(Equal)
 enum Placeholder {
-    Nothing,
     Min,
     Max,
     Other,
+    Value,
     Values,
+    Date,
+    Digits,
+    Unexpected,
 }
 
 impl Placeholder {
     fn name(this) -> StringView => match (this) {
-        Placeholder.Nothing => "",
         Placeholder.Min => "min",
         Placeholder.Max => "max",
         Placeholder.Other => "other",
+        Placeholder.Value => "value",
         Placeholder.Values => "values",
+        Placeholder.Date => "date",
+        Placeholder.Digits => "digits",
+        Placeholder.Unexpected => "unexpected",
     };
 }
 
-/// The value of a message's one placeholder besides `:attribute`, such as `:min`.
-struct Params {
+struct Param {
     placeholder: Placeholder;
     value: String;
+}
 
-    fn none() -> Params => Params { placeholder: Placeholder.Nothing, value: String.create() };
+/// The values of a message's placeholders besides `:attribute`, such as `:min`. When one is given twice, the first
+/// is used.
+struct Params {
+    items: Vector<Param>;
+
+    fn none() -> Params => Params { items: Vector<Param>.create() };
 
     fn text(placeholder: Placeholder, value: String) -> Result<Params, AllocError> =>
-        Ok(Params { placeholder: placeholder, value: value });
+        Params.none().with(placeholder, value);
 
     fn number(placeholder: Placeholder, n: usize) -> Result<Params, AllocError> {
         var value = String.create();
         value.appendNumber(n)?;
-        return Ok(Params { placeholder: placeholder, value: value });
+        return Params.text(placeholder, value);
     }
 
     fn signed(placeholder: Placeholder, n: i64) -> Result<Params, AllocError> {
         var value = String.create();
         value.appendNumber(n)?;
-        return Ok(Params { placeholder: placeholder, value: value });
+        return Params.text(placeholder, value);
+    }
+
+    /// These and `placeholder`'s `value`.
+    fn with(this, placeholder: Placeholder, value: String) -> Result<Params, AllocError> {
+        var params = this;
+        params.items.push(Param { placeholder: placeholder, value: value })?;
+        return Ok(params);
+    }
+
+    /// Adds copies of `other`'s values after these.
+    fn extend(borrow mut this, other: borrow Params) -> Result<void, AllocError> {
+        for (i in 0..other.items.length) {
+            this.items.push(Param { placeholder: other.items[i].placeholder, value: other.items[i].value.clone()? })?;
+        }
+        return Ok();
+    }
+
+    /// The value of the placeholder called `name`, if these have it.
+    fn find(borrow this, name: StringView) -> StringView? {
+        for (i in 0..this.items.length) {
+            if (this.items[i].placeholder.name() == name) {
+                return Some(this.items[i].value.view());
+            }
+        }
+        return null;
     }
 }
 
 /// `template` with its placeholders filled: `:attribute`, `:Attribute` and `:ATTRIBUTE` with `attribute` as it is,
-/// capitalized and in capitals, and the placeholder `params` names with its value. An unknown placeholder stays.
-fn render(template: StringView, attribute: StringView, params: borrow Params) -> Result<String, AllocError> {
+/// capitalized and in capitals; `:index` and `:position` with the first index in `path` and one more; and the
+/// placeholders `params` give with their values. A value goes in as it is, and an unknown placeholder stays.
+fn render(
+    template: StringView,
+    attribute: StringView,
+    params: borrow Params,
+    path: StringView,
+) -> Result<String, AllocError> {
+    var index: u64? = null;
+    for (segment in path.split(".")) {
+        if (index.isNull() && segment.length > 0) {
+            index = segment.parseInt<u64>();
+        }
+    }
     var out = String.create();
     var rest = template;
     loop {
@@ -827,11 +1713,18 @@ fn render(template: StringView, attribute: StringView, params: borrow Params) ->
             for (ch in attribute.chars()) {
                 let _ = out.appendChar(Unicode.toUppercase(ch.value))?;
             }
-        } else if (name.length > 0 && name == params.placeholder.name()) {
-            out.append(params.value.view())?;
+        } else if (name == "index" && index.isSome()) {
+            out.appendNumber(index ?? 0)?;
+        } else if (name == "position" && index.isSome()) {
+            out.appendNumber((index ?? 0).saturatingAdd(1))?;
         } else {
-            out.append(":")?;
-            out.append(name)?;
+            match (params.find(name)) {
+                Some(value) => { out.append(value)?; }
+                null => {
+                    out.append(":")?;
+                    out.append(name)?;
+                }
+            }
         }
     }
 }
@@ -865,7 +1758,8 @@ fn displayName(path: StringView) -> Result<String, AllocError> {
     return Ok(out);
 }
 
-/// `input`'s value at `path`: its member of that name, else the value its dotted path reaches.
+/// `input`'s value at `path`: its member of that name, else the value its dotted path reaches through objects and
+/// lists (`items.0.name`).
 fn lookup(input: borrow JsonObject, path: StringView) -> borrow(input) JsonValue? {
     match (input.get(path)) {
         Some(v) => { return Some(v); }
@@ -873,8 +1767,29 @@ fn lookup(input: borrow JsonObject, path: StringView) -> borrow(input) JsonValue
     }
     let halves = path.splitOnce(".") ?? { return null; };
     let inner = input.get(halves.left) ?? { return null; };
-    let object = inner.asObject() ?? { return null; };
-    return lookup(object, halves.right);
+    return lookupIn(inner, halves.right);
+}
+
+/// `value`'s member or item at `path`: an object's member, or a list's item by its index.
+fn lookupIn(value: borrow JsonValue, path: StringView) -> borrow(value) JsonValue? {
+    match (value.asObject()) {
+        Some(object) => { return lookup(object, path); }
+        null => {}
+    }
+    let items = value.asArray() ?? { return null; };
+    let segment = match (path.splitOnce(".")) {
+        Some(halves) => halves.left,
+        null => path,
+    };
+    let index = segment.parseInt<usize>() ?? { return null; };
+    if (index >= items.length) {
+        return null;
+    }
+    let item = borrow items[index];
+    if (segment.length == path.length) {
+        return Some(item);
+    }
+    return lookupIn(item, path[segment.length + 1..]);
 }
 
 /// PHP's `trim` characters, which Laravel's blank text is made of: space, tab, newline, carriage return, NUL and
@@ -1009,7 +1924,8 @@ fn isAccepted(value: borrow JsonValue) -> bool {
     return text == "1" || text == "yes" || text == "on" || text == "true";
 }
 
-/// Writes `value`'s text to `out`, a number's in decimal: false for any other value.
+/// Writes `value`'s text to `out`, a number's in decimal (a fraction in its shortest form): false for any other
+/// value.
 fn textOrNumber(value: borrow JsonValue, out: borrow mut String) -> Result<bool, AllocError> {
     match (value.asStr()) {
         Some(text) => {
@@ -1033,7 +1949,8 @@ fn textOrNumber(value: borrow JsonValue, out: borrow mut String) -> Result<bool,
         }
         null => {}
     }
-    return Ok(false);
+    appendNumberText(n.asF64(), out)?;
+    return Ok(true);
 }
 
 fn hasText(values: Slice<String>, text: StringView) -> bool {
