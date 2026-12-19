@@ -171,7 +171,7 @@ sessions, CSRF protection, logging in, validation, redirects, route model bindin
 
 ## Use it
 
-Needs ceesafec 0.95.108 or later.
+Needs ceesafec 0.95.110 or later.
 
 ```sh
 ceesafec test                          # the package's tests
