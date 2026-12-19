@@ -19,7 +19,10 @@ buckets), the `sqs` queue driver and the `ses` mailer, and full-text search (Lar
 the `database` engine and the Meilisearch, Typesense and turbopuffer engines, and then logging and tracing: the
 `logging` section's channels and formats, request IDs, the spans of requests, commands, jobs, scheduled tasks and
 workflows, and OpenTelemetry's traces exported over OTLP/HTTP in protobuf, with W3C trace context carried through
-requests, queued jobs and outgoing requests. The plan for the rest is in the porting plan doc.
+requests, queued jobs and outgoing requests. Phase 7 so far: models' relationships (belongs-to, has-one,
+has-many, many-to-many with join rows, through and polymorphic relations), eager and lazy loading, filtering by
+related rows, counts and aggregates, writes through relations, factories with relations, scoped route model binding
+and loading relations into search results. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -77,6 +80,28 @@ requests, queued jobs and outgoing requests. The plan for the rest is in the por
     `fresh`, `refresh`, `replicate` and `isSame`; and `User.query()`, the query builder's clauses with rows that are
     models. `User.row()` stands in for Laravel for Rust's `create!`, `row!` and `update!`: a function for each column.
     An update writes only the columns that changed. Writes set `created_at` and `updated_at`.
+  - Relationships (Laravel for Rust's `#[has_many]`, `#[has_one]`, `#[belongs_to]` and `#[belongs_to_many]`): a field
+    `posts: HasMany<Post>`, `profile: HasOne<Profile>`, `author: BelongsTo<User>` or `roles: BelongsToMany<Role>`,
+    with the options a `relations()` text gives (`"posts(foreign_key = author_id), roles(table = role_user, pivot =
+    level, timestamps)"`; also `local_key`, `owner_key`, `foreign_join_key`, `related_join_key`, `through =
+    environments.deployments` for a has-one or has-many through, and `morph`, `morphed_by` and `morph_name` for
+    polymorphic ones). The keys default as Laravel's do. `laravel-gen` writes `User.postsRelation()`, the relation, and
+    `user.postsQuery()`, a lazy `ModelQuery<Post>` of the user's posts. `User.query().with(User.postsRelation())`
+    loads them into each user, a nested load is `User.postsRelation().with(Post.commentsRelation())`, and a relation
+    takes `filter`, `orderBy`, `latest`, `limit` (applied to each parent) and `offset`; `withWhere`, `withRequired`
+    (Laravel for Rust's required relations: parents without rows are left out) and `withRequiredWhere` too. A loaded
+    field has `all()`, `at(i)`, `length()`, `get()` and `tryGet()` (one model), and a many-to-many's `joinRow(i)`
+    reads the join table's columns (`read<String>("level")`). Reading a relation that isn't loaded panics, as
+    Laravel for Rust's does. `has`, `hasWhere`, `doesntHave` and `doesntHaveWhere` filter parents by related rows,
+    and `User.postsRelation().count()`, `countWhere(..)` and `exists()` are conditions and order keys of their own.
+    `withCount`, `withCountWhere`, `withExists`, `withSum`, `withMax`, `withMin` and `withAvg` fill the field's
+    `count()`, `exists()`, `sum()`, `max()`, `min()` and `avg()`, and the JSON has `posts_count` and the like beside
+    the loaded rows. `user.load(db, relation)`, `loadMissing` and `loadCount`, and `ModelList.load`, `loadWhere`,
+    `loadMissing`, `loadCount`, `loadExists` and `loadAggregate` load into models a program has. Writes go through
+    the relation: `User.postsRelation().create(db, borrow user, Post.row()..)`, `createMany`, `save`,
+    `Post.authorRelation().associate(db, mut post, borrow user)` and `dissociate`, and for a many-to-many
+    `attach`, `attachWith` (join row values), `detach`, `detachAll`, `sync` (a `SyncChanges`), `attachMissing`,
+    `toggle` and `updateJoinRow`. A query a program builds can be copied with `copied()`.
   - Password hashing, with CeeSafeLibs' `bcrypt`: `User.row().password("secret")` hashes the password when the row is
     written, and `passwordHash(hash)` takes one that is hashed already. `app.hasher()` has `make`, `check` and
     `needsRehash`, with `BCRYPT_ROUNDS` rounds (12 by default). The hashes are Laravel's `$2y$`, and those of Laravel
@@ -129,7 +154,10 @@ requests, queued jobs and outgoing requests. The plan for the rest is in the por
   - Route model binding: `let post = await RouteModel.find<Post>(ctx, "post")?;` finds the model that `{post}` names
     by its route key (`id`, or what `impl Model`'s `routeKey()` says, Laravel for Rust's `route_key`), or by the column
     the route names, `/blog/{post:slug}`. No row, or a key that can't be one, is `BindingError.NotFound`, whose
-    `httpError()` is a `404`; httpserver's own kinds (`{id:int}`) stay as they are.
+    `httpError()` is a `404`; httpserver's own kinds (`{id:int}`) stay as they are. A nested parameter is scoped to
+    its parent through a relation, as `/users/{user}/posts/{post:slug}` is in Laravel for Rust:
+    `RouteModel.findIn(ctx, borrow user, User.postsRelation(), "post")` finds only the user's post, and
+    `RouteModel.findOwned(ctx, borrow user, Post.userRelation(), "post")` uses a belongs-to relation instead.
   - Error pages, as Laravel for Rust's error handler renders them: a route's handler that fails with
     `HandlerError.Status(..)` or `Internal`, and a path that no route or file under `public/` matches, gets
     `{"message": "Not Found"}` when the client wants JSON or the route is an `api` one, else a page: the Inertia
@@ -149,7 +177,10 @@ requests, queued jobs and outgoing requests. The plan for the rest is in the por
     reads it this way, not from the exchange.
   - Factories: a model's file with `impl UserFactory { public fn definition(fake: borrow mut Faker) -> UserRow … }` gets
     `User.factory()` from `laravel-gen`, with `state`, `with(User.row().name("Taylor"))` for Laravel for Rust's
-    `create!(User::factory() { .. })`, `count(3)`, `sequence`, `create` and `insert`. The application's own states,
+    `create!(User::factory() { .. })`, `count(3)`, `sequence`, `create` and `insert`. `Post.factory().forModel(
+    Post.authorRelation(), borrow user)` and `forFactory(Post.authorRelation(), User.factory())` give the rows a
+    parent (Laravel for Rust's `for_`), and `User.factory().has(User.postsRelation(), Post.factory().count(3))` makes
+    children (`has`), in one transaction. The application's own states,
     such as the skeleton's `unverified`, are functions beside the definition. `Faker` has names, addresses, words,
     numbers, times and more, `fake.unique()` gives values that don't repeat, and `db.seedFaker(42)` makes them the same
     every time. Users that factories make with the same password share its hash. The generator belongs to the connection.
@@ -504,9 +535,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in, validation, redirects,
   route model binding and error pages, and the posts example behaves as on Laravel for Rust (`differential/posts/`). Error pages have no debug page (`APP_DEBUG`), reporters, renderers or
   responders (`with_errors`), `abort!`/`abort_with` (a handler fails with `HandlerError.Status`, or calls
-  `ErrorPage.send` for a message), and a failure's message is always "Server Error". Route model binding is a call, not a handler argument, and has no scoped bindings
-  (`/users/{user}/blog/{post:slug}` finds the post by its slug alone, where Laravel for Rust scopes it to the user
-  through a relationship): relationships aren't ported. A key column other than `id` is compared as text. There are
+  `ErrorPage.send` for a message), and a failure's message is always "Server Error". Route model binding is a call, not a handler argument, and a scoped binding is a
+  call too (`findIn`, `findOwned`), not read from the route: `RouteModel.find` on `/users/{user}/blog/{post:slug}` finds
+  the post by its slug alone. A key column other than `id` is compared as text. There are
   no named routes, so no `Redirect::route` or
   `Redirect::intended`; a redirect route answers GET and HEAD, not every method, and a parameter in its destination
   that isn't UTF-8 is a `404`. There
@@ -612,8 +643,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   field are text, integers, floats, booleans and timestamps, with no dates, UUIDs or decimals. The `database` engine
   matches the terms as a whole with `like`, ranks nothing (newest first), and can't run a semantic or hybrid search
   or an engine's `options`, as the query builder has no vector columns, full-text indexes or vector comparisons
-  (see the query builder below): so it has no fusion of the two rankings and stores no embeddings in the table. Results don't
-  load relations (`with`), as models have none, and pages are a `SearchPage` (items, total, page, more) with no links.
+  (see the query builder below): so it has no fusion of the two rankings and stores no embeddings in the table. Results load
+  relations with `with` and `withCount` only, and `indexed` can't load relations for the indexed values (it takes
+  the table's untyped `Builder`; CEESAFE_GAPS.md), and pages are a `SearchPage` (items, total, page, more) with no links.
   A queued sync isn't debounced, as the queue has no debounced jobs, and an update of many rows by a query doesn't
   sync. A custom engine is one registered instance, not a factory with settings of its own. The embedder is the
   application's `impl SearchEmbedder`, as there is no AI service to call. A connection syncs only when it was opened
@@ -645,13 +677,22 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (the scheduler doesn't take cache locks yet: a task
   that asks for them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
   offset or the system's (`timezone(...)`); there is no time zone database.
-- Models have no relations, hooks, events, casts or `FromJson`; a create that lacks a required column is an error when
+- Relationships have no inverse polymorphic relation (`morph_to`, a relation to one of several models), no
+  `latest_of_many`, `oldest_of_many` or `of_many`, and no `filter = ..` option in a relation's declaration (a
+  relation's rows are filtered where it is used). A many-to-many's join row is a `JoinRow` read by column, not a
+  typed pivot struct (`#[pivot]`). `refresh` keeps the relations a model had loaded rather than loading them again,
+  `loadMissing` doesn't reach into relations of models that are loaded already, and a self relation's `has` can't
+  nest another `has` of the same table, as there is one reserved alias. A nested load of the wrong model is an error
+  when the query runs, not when it compiles (CEESAFE_GAPS.md). Relations are declared in `relations()`, a text that
+  `laravel-gen` reads, not by attributes, and their accessors are `postsRelation()` and `postsQuery()`, as a method
+  can't share a field's name.
+- Models have no hooks, events, casts or `FromJson`; a create that lacks a required column is an error when
   it runs, not when it compiles; their columns are named by text (`col("votes")`), not by typed constants; and
   a model says its table's name, where Laravel for Rust makes the plural of the struct's. There is no `Password` type for a form's
   field yet, as there are no forms. `laravel-gen` writes only models so far, not handlers' adapters,
   validators or registries.
-- Factories have no `has`, `for_`, `recycle` or `after_creating`, as models have no relations and CeeSafe can't store an
-  async closure; their closures capture nothing, so a value from outside goes in with `with`. `Faker` has lists of its
+- Factories have no `recycle` or `after_creating`, as CeeSafe can't store an async closure, and `has` takes a
+  has-one, has-many or many-to-many relation (no join row values, Laravel for Rust's `has_attached`); their closures capture nothing, so a value from outside goes in with `with`. `Faker` has lists of its
   own, so a seed gives other values than Laravel for Rust's, and no decimals, dates or ULIDs. Seeders' lines are
   written when the run ends, not as each finishes. Tests have no `seed`, `seed_once` or `refresh_database`.
 - Redis has no clusters, Sentinel, subscriptions (`laravel::redis`'s pub/sub) or typed command helpers: a lease is
@@ -667,7 +708,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   as SQL, not run. Laravel for Rust's
   migrations only go forward; `down` and `migrate:rollback`, `reset` and `refresh` follow PHP Laravel.
 - The query builder has no `truncate`, `chunk`, `chunk_by_id`, cursors, pagination, full-text search, vectors,
-  `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`). A query can't be cloned.
+  `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`). A query is cloned with `copied()`, which can fail, not `clone()`.
   Rows come as `Rows`, not as a type. An aggregate of a distinct or limited query that joins needs its columns named,
   and one of a union can't name a member's table (`sum("peer.id")`): both are errors, where Laravel for Rust reads the
   columns' names from the database first. A `String` goes into a condition as `text.view()` (CEESAFE_GAPS.md).
