@@ -1,0 +1,214 @@
+// Request guards, against Laravel for Rust's tests/authentication.rs (`request_guards_authenticate_routes_without_a_
+// session`, `request_guard_or_session_accepts_bearer_tokens_or_sessions_and_rejects_guests`,
+// `request_guard_chains_fallbacks_with_or_and_optional`): `Authenticate.via`, `or`, `orSession`, `optional`,
+// `TokenGuard` and `actingAs`. The readers are those of tests/auth_routes.cee.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+/// The ID of the reader whose email address is `email`, or null.
+async fn readerIdByEmail(state: borrow AppState, email: StringView) -> Result<u64?, AuthError> {
+    let manager = state.database().mapErr((e) => AuthError.OutOfMemory)?;
+    var db = (await manager.defaultConnection()).mapErr((e) => AuthError.Database(e))?;
+    let found = await ModelQuery<Reader>.create().filter(col("email").eq(email)).first(mut db);
+    let _ = await db.close();
+    let reader = found.mapErr((e) => AuthError.Database(e))? ?? { return Ok(null); };
+    return Ok(Some(reader.id));
+}
+
+/// Authenticates a request whose bearer token is a reader's email address.
+struct EmailTokens {}
+
+impl RequestGuard for EmailTokens {
+    @effects() fn name(borrow this) -> StringView => "tests::EmailTokens";
+
+    async fn authenticate(borrow this, state: borrow AppState, request: borrow Request) -> Result<u64?, AuthError> {
+        let token = bearerToken(request) ?? { return Ok(null); };
+        return await readerIdByEmail(state, token);
+    }
+}
+
+/// Authenticates a request whose `x-api-email` header is a reader's email address.
+struct HeaderEmails {}
+
+impl RequestGuard for HeaderEmails {
+    @effects() fn name(borrow this) -> StringView => "tests::HeaderEmails";
+
+    async fn authenticate(borrow this, state: borrow AppState, request: borrow Request) -> Result<u64?, AuthError> {
+        let header = request.headers().getNamed("x-api-email") ?? { return Ok(null); };
+        let email = StringView.fromUtf8(header) ?? { return Ok(null); };
+        return await readerIdByEmail(state, email);
+    }
+}
+
+/// Fails when the request has an `x-fail-guard` header, as a guard whose store is down.
+struct FailingTokens {}
+
+impl RequestGuard for FailingTokens {
+    @effects() fn name(borrow this) -> StringView => "tests::FailingTokens";
+
+    async fn authenticate(borrow this, state: borrow AppState, request: borrow Request) -> Result<u64?, AuthError> {
+        if (request.headers().getNamed("x-fail-guard").isSome()) {
+            return Err(AuthError.Database(DbError.create("the token store is down")));
+        }
+        return Ok(null);
+    }
+}
+
+/// Answers "Hello, <email>" for the reader `Auth` finds, or "guest".
+struct Greets {}
+
+impl Handler<AppState> for Greets {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        var auth = Auth<Reader>.current(ctx.state()).mapErr(readerRefused)?;
+        let reader = (await auth.user()).mapErr(readerRefused)? ?? {
+            return await Reply.text(exchange, Status.ok(), "guest");
+        };
+        let email = reader.email.view();
+        let text = String.format($"Hello, {email}").mapErr((e) => HandlerError.Internal)?;
+        return await Reply.text(exchange, Status.ok(), text.view());
+    }
+}
+
+fn guardedWebRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    readerRoutes(route)?;
+    route.middleware(Authenticate.via(EmailTokens {}).orSession()).get("/hybrid", Greets {})?;
+    route.middleware(Authenticate.via(EmailTokens {}).optional()).get("/isolated", Greets {})?;
+    return Ok();
+}
+
+fn guardedApiRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.middleware(Authenticate.via(EmailTokens {})).get("/me", Greets {})?;
+    route.middleware(Authenticate.via(EmailTokens {}).or(HeaderEmails {})).get("/or", Greets {})?;
+    route.middleware(Authenticate.via(EmailTokens {}).or(HeaderEmails {}).optional()).get("/or-optional", Greets {})?;
+    route.middleware(Authenticate.via(FailingTokens {}).or(HeaderEmails {})).get("/or-error", Greets {})?;
+    route.middleware(Authenticate.via(EmailTokens {}).orSession()).get("/stateless-hybrid", Greets {})?;
+    route.middleware(Authenticate.via(TokenGuard<Reader>.inColumn("email"))).get("/tokens", Greets {})?;
+    route.get("/open", Greets {})?;
+    return Ok();
+}
+
+fn guardedReaders(url: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("APP_KEY", SEVENS).isOk() && env.set("SESSION_DRIVER", "memory").isOk() &&
+        env.set("BCRYPT_ROUNDS", "4").isOk() && env.set("DB_CONNECTION", "primary").isOk() &&
+        env.set("DATABASE_URL", url).isOk() && env.set("CACHE_STORE", "memory").isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withAuth<Reader>()
+        .withMigrations((migrations) => { migrations.add(CreateReaders {}); })
+        .withRouting((routing) => {
+            routing.web(guardedWebRoutes);
+            routing.api(guardedApiRoutes);
+        })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"))?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    Async.run(addReader(app, "taylor@example.com", "secret")).mapErr(dbFailed)?;
+    Async.run(addReader(app, "abigail@example.com", "secret")).mapErr(dbFailed)?;
+    return Ok(app);
+}
+
+fn onGuardedReaders(body: fn(borrow Application) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = match (guardedReaders(url.view())) {
+        Ok(app) => body(app),
+        Err(e) => Err(e),
+    };
+    temp.remove();
+    return result;
+}
+
+/// The reader whose email address is `email`.
+async fn readerNamed(app: borrow Application, email: StringView) -> Result<Reader, TestFailure> {
+    let manager = app.database().mapErr((e) => testFailure("out of memory"))?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let found = await ModelQuery<Reader>.create().filter(col("email").eq(email)).first(mut db);
+    let _ = await db.close();
+    let reader = found.mapErr(dbFailed)? ?? { return Err(testFailure("no such reader")); };
+    return Ok(reader);
+}
+
+const TAYLOR_TOKEN: StringView = "authorization: Bearer taylor@example.com";
+
+/// Laravel for Rust's `request_guards_authenticate_routes_without_a_session`, with `actingAs` and a `TokenGuard`.
+@test
+fn requestGuardsAuthenticateRoutesWithoutASession() -> Result<void, TestFailure> =>
+    onGuardedReaders((app) => Async.run(withoutASession(app)));
+
+async fn withoutASession(app: borrow Application) -> Result<void, TestFailure> {
+    let me = await app.getWith("/api/me", TAYLOR_TOKEN)?;
+    me.assertOk()?;
+    me.assertSee("Hello, taylor@example.com")?;
+    (await app.getWith("/api/me", "authorization: Bearer nobody@example.com"))?.assertStatus(401)?;
+    (await app.get("/api/me"))?.assertStatus(401)?;
+    let taylor = await readerNamed(app, "taylor@example.com")?;
+    let acting = await app.actingAs(borrow taylor).get("/api/me")?;
+    acting.assertOk()?;
+    acting.assertSee("Hello, taylor@example.com")?;
+    let token = await app.get("/api/tokens?api_token=abigail%40example.com")?;
+    token.assertOk()?;
+    token.assertSee("Hello, abigail@example.com")?;
+    (await app.getWith("/api/tokens", "authorization: Bearer abigail@example.com"))?.assertSee("abigail")?;
+    (await app.get("/api/tokens?api_token=nobody"))?.assertStatus(401)?;
+    // A route without a guard or a session has no user to give.
+    (await app.getWith("/api/open", TAYLOR_TOKEN))?.assertStatus(500)?;
+    return Ok();
+}
+
+/// Laravel for Rust's `request_guard_chains_fallbacks_with_or_and_optional`: guards run in order until one finds a
+/// user, `optional` lets guests through, `actingAs` skips the guards, and a failing guard stops the chain.
+@test
+fn guardsChainWithOrAndOptional() -> Result<void, TestFailure> =>
+    onGuardedReaders((app) => Async.run(chainsGuards(app)));
+
+async fn chainsGuards(app: borrow Application) -> Result<void, TestFailure> {
+    (await app.get("/api/or"))?.assertStatus(401)?;
+    let both = await app.getWith("/api/or", "authorization: Bearer taylor@example.com\nx-api-email: abigail@example.com")?;
+    both.assertSee("Hello, taylor@example.com")?;
+    (await app.getWith("/api/or", "x-api-email: abigail@example.com"))?.assertSee("Hello, abigail@example.com")?;
+    (await app.get("/api/or-optional"))?.assertSee("guest")?;
+    (await app.getWith("/api/or-optional", "x-api-email: abigail@example.com"))?.assertSee("abigail")?;
+    let abigail = await readerNamed(app, "abigail@example.com")?;
+    (await app.actingAs(borrow abigail).get("/api/or"))?.assertSee("Hello, abigail@example.com")?;
+    (await app.getWith("/api/or-error", "x-fail-guard: 1\nx-api-email: abigail@example.com"))?.assertStatus(500)?;
+    (await app.getWith("/api/or-error", "x-api-email: abigail@example.com"))?.assertSee("abigail")?;
+    return Ok();
+}
+
+/// Laravel for Rust's `request_guard_or_session_accepts_bearer_tokens_or_sessions_and_rejects_guests`: a bearer token
+/// comes before the session, an unknown one falls back to it, and a guest goes to log in; `orSession` without a
+/// session fails. An optional guard without `orSession` leaves the session's user out.
+@test
+fn orSessionTakesATokenOrTheSession() -> Result<void, TestFailure> =>
+    onGuardedReaders((app) => Async.run(tokenOrSession(app)));
+
+async fn tokenOrSession(app: borrow Application) -> Result<void, TestFailure> {
+    let guest = await app.get("/hybrid")?;
+    guest.assertStatus(302)?;
+    guest.assertHeader("location", "http://localhost/login")?;
+    (await app.getWith("/hybrid", "accept: application/json"))?.assertStatus(401)?;
+    (await app.get("/api/stateless-hybrid"))?.assertStatus(500)?;
+    let login = await postAs(app, "/login", guest.cookieHeader()?.view(), "email=taylor%40example.com&password=secret")?;
+    login.assertStatus(302)?;
+    let session = login.cookieHeader()?;
+    (await app.getWith("/hybrid", session.view()))?.assertSee("Hello, taylor@example.com")?;
+    (await app.getWith("/hybrid", TAYLOR_TOKEN))?.assertSee("Hello, taylor@example.com")?;
+    let withToken = String.format($"{session}\nauthorization: Bearer abigail@example.com").mapErr((e) => testFailure("out of memory"))?;
+    (await app.getWith("/hybrid", withToken.view()))?.assertSee("Hello, abigail@example.com")?;
+    let unknown = String.format($"{session}\nauthorization: Bearer nobody@example.com").mapErr((e) => testFailure("out of memory"))?;
+    (await app.getWith("/hybrid", unknown.view()))?.assertSee("Hello, taylor@example.com")?;
+    (await app.getWith("/isolated", session.view()))?.assertSee("guest")?;
+    return Ok();
+}

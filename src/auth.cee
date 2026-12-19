@@ -114,9 +114,10 @@ fn authSession(e: SessionError) -> AuthError => AuthError.Session(e);
 /// `await auth.attempt(email, password, remember)`, `await auth.user()`, `await auth.logout()`. Laravel for Rust's
 /// `Auth<User>`.
 public struct Auth<U: Authenticatable + Send> {
-    session: Session;
+    /// The route's session; null on a route without one, where only a request guard's user is known.
+    session: Session?;
     jar: CookieJar;
-    encrypter: Encrypter;
+    encrypter: Encrypter?;
     database: DatabaseManager;
     hasher: Hasher;
     /// The user this request has found: null before it looks, then the ID, or 0 for a guest.
@@ -124,11 +125,15 @@ public struct Auth<U: Authenticatable + Send> {
     /// The remember token this request set or logged in with, for a new remember cookie.
     rememberToken: String?;
 
-    /// The request's users. Fails outside a `web` route, or without `APP_KEY`.
+    /// The request's users: the session's, or the one a request guard found (`Authenticate.via`). Fails outside a
+    /// request, and on a route with a session without `APP_KEY`.
     public fn current(state: borrow AppState) -> Result<Auth<U>, AuthError> {
-        let session = Session.current() ?? { return Err(AuthError.NoSession); };
         let jar = CookieJar.current() ?? { return Err(AuthError.NoSession); };
-        let encrypter = state.encrypter().ok() ?? { return Err(AuthError.NoKey); };
+        let session = Session.current();
+        let encrypter = state.encrypter().ok();
+        if (session.isSome() && encrypter.isNull()) {
+            return Err(AuthError.NoKey);
+        }
         var database = DatabaseManager.create(
             borrow state.settings.get().database,
             state.base.view(),
@@ -150,13 +155,29 @@ public struct Auth<U: Authenticatable + Send> {
         });
     }
 
-    /// The logged-in user, or null for a guest. The session holds their ID, or a remember cookie logs them in. A
-    /// session or cookie whose password fingerprint is stale, because the password changed, logs nobody in.
+    /// The logged-in user, or null for a guest. A request guard's user (`Authenticate.via`), or a test's `actingAs`,
+    /// comes first; else the session holds their ID, or a remember cookie logs them in. A session or cookie whose
+    /// password fingerprint is stale, because the password changed, logs nobody in. `AuthError.NoSession` on a route
+    /// without a session where no request guard ran.
     public async fn user(borrow mut this) -> Result<U?, AuthError> {
         match (this.known) {
             Some(0) => { return Ok(null); }
             Some(id) => { return await this.find(id); }
             null => {}
+        }
+        match (guardedUser()) {
+            GuardedUser.User(id) => {
+                this.known = Some(id);
+                return await this.find(id);
+            }
+            GuardedUser.Guest => {
+                this.known = Some(0);
+                return Ok(null);
+            }
+            GuardedUser.Nobody => {}
+        }
+        if (this.session.isNull()) {
+            return Err(AuthError.NoSession);
         }
         let found = await this.load()?;
         this.known = Some(match (borrow found) {
@@ -262,7 +283,7 @@ public struct Auth<U: Authenticatable + Send> {
             null => {}
         }
         this.forgetRememberCookie();
-        this.session.invalidate().mapErr(authSession)?;
+        this.sessionOf()?.invalidate().mapErr(authSession)?;
         this.known = Some(0);
         this.rememberToken = null;
         return Ok();
@@ -285,7 +306,7 @@ public struct Auth<U: Authenticatable + Send> {
         await this.updateColumn(id, "password", hash.asText())?;
         let updated = await this.find(id)? ?? { return await this.logout(); };
         this.startSession(borrow updated)?;
-        this.session.destroyOtherSessions(JsonValue.fromU64(id));
+        this.sessionOf()?.destroyOtherSessions(JsonValue.fromU64(id));
         match (this.reusableToken(borrow updated)?) {
             Some(token) => { this.rememberCookie(borrow updated, token)?; }
             null => {}
@@ -297,7 +318,8 @@ public struct Auth<U: Authenticatable + Send> {
 
     /// The user the session or the remember cookie holds.
     async fn load(borrow mut this) -> Result<U?, AuthError> {
-        match (this.session.get<JsonValue>(AUTH_SESSION_KEY)) {
+        let session = this.sessionOf()?;
+        match (session.get<JsonValue>(AUTH_SESSION_KEY)) {
             Some(stored) => {
                 let id = idIn(borrow stored);
                 let fingerprint = String.from(textIn(borrow stored, "fingerprint")).mapErr(authMemory)?;
@@ -310,7 +332,7 @@ public struct Auth<U: Authenticatable + Send> {
                     }
                     null => {}
                 }
-                this.session.invalidate().mapErr(authSession)?;
+                session.invalidate().mapErr(authSession)?;
                 this.forgetRememberCookie();
                 return Ok(null);
             }
@@ -343,12 +365,13 @@ public struct Auth<U: Authenticatable + Send> {
 
     /// A new session ID, holding `user` and their password's fingerprint.
     fn startSession(borrow mut this, user: borrow U) -> Result<void, AuthError> {
-        this.session.regenerate().mapErr(authSession)?;
+        let session = this.sessionOf()?;
+        session.regenerate().mapErr(authSession)?;
         var stored = JsonObject.create();
         let _ = stored.insert("id", JsonValue.fromU64(user.authId())).mapErr(authMemory)?;
         let fingerprint = this.fingerprint(user)?;
         let _ = stored.insert("fingerprint", JsonValue.String(fingerprint)).mapErr(authMemory)?;
-        this.session.put(AUTH_SESSION_KEY, JsonValue.Object(stored));
+        session.put(AUTH_SESSION_KEY, JsonValue.Object(stored));
         return Ok();
     }
 
@@ -388,12 +411,23 @@ public struct Auth<U: Authenticatable + Send> {
         }
     }
 
+    /// The route's session; `AuthError.NoSession` on a route without one, as for a request guard's user.
+    fn sessionOf(borrow this) -> Result<Session, AuthError> => match (borrow this.session) {
+        Some(s) => Ok(s.clone()),
+        null => Err(AuthError.NoSession),
+    };
+
     /// The keyed hash of `user`'s password hash, which changes whenever their password does.
-    fn fingerprint(borrow this, user: borrow U) -> Result<String, AuthError> =>
-        this.encrypter.sign((user.authPassword() ?? "").bytes()).mapErr(authMemory);
+    fn fingerprint(borrow this, user: borrow U) -> Result<String, AuthError> => match (borrow this.encrypter) {
+        Some(e) => e.sign((user.authPassword() ?? "").bytes()).mapErr(authMemory),
+        null => Err(AuthError.NoKey),
+    };
 
     fn fingerprintMatches(borrow this, user: borrow U, fingerprint: StringView) -> bool =>
-        this.encrypter.signed((user.authPassword() ?? "").bytes(), fingerprint);
+        match (borrow this.encrypter) {
+            Some(e) => e.signed((user.authPassword() ?? "").bytes(), fingerprint),
+            null => false,
+        };
 
     // ---- The users table
 

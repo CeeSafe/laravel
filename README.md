@@ -26,7 +26,8 @@ and loading relations into search results, and then the rest of the web stack: n
 fallback routes with Laravel's `405`s, route middleware, the authentication middleware, signed URLs, email
 verification, password resets, gates and policies, and uploads, and then the rest of validation: the date, list,
 pattern, password, file, conditional and database rules, `bail` and messages of the application's own, form arrays
-(`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`. The plan for the rest is in the porting
+(`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`, and request guards with `acting_as`
+for tests. The plan for the rest is in the porting
 plan doc.
 
 ## What's here
@@ -136,6 +137,16 @@ plan doc.
     password hash under `_auth.web`, and "remember me" is the `remember_web` cookie, as Laravel for Rust's, so the two
     read each other's. A changed password logs the user's other sessions and remember cookies out; logging out gives
     them a new remember token. A hash with too few rounds is replaced when they log in.
+  - Request guards, Laravel for Rust's `RequestGuard` and `Authenticate::via`: a struct with an `impl RequestGuard`
+    (`name`, and `async authenticate(state, request)`, the ID of the user the request authenticates as, or null)
+    protects a route as `route.middleware(Authenticate.via(ApiKeys {})).get(..)`. `.or(DeviceKeys {})` tries
+    another guard when the ones before find nobody, `.orSession()` falls back to the session guard (a `500` on a
+    route without a session), and `.optional()` lets a guest through, without reading the session. `Auth<User>` then
+    gives the guard's user, on `api` routes too, while `login` and `logout` still need a session.
+    `TokenGuard<User>.create()` is PHP Laravel's `token` guard: a bearer token, or `?api_token=`, that a user has in
+    the `api_token` column (`inColumn(..)` names another); `bearerToken(request)` reads the header. In a test,
+    `await app.actingAs(borrow user).get("/api/me")` makes a request as that user, which request guards leave in
+    place (Laravel for Rust's `acting_as`).
   - Route middleware, Laravel for Rust's `Middleware`: a struct with an `impl RouteMiddleware` (`name` and `async
     handle`, which answers `Flow.Continue` or `Flow.Responded`), on one route, `route.middleware(m).get(..)`, or a
     group, `RouteGroup.create().middleware(m)`, the groups' first, after the `web` group's session and CSRF
@@ -630,8 +641,11 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   call too (`findIn`, `findOwned`), not read from the route: `RouteModel.find` on `/users/{user}/blog/{post:slug}` finds
   the post by its slug alone. A key column other than `id` is compared as text. A
   redirect route answers GET and HEAD, not every method, and a parameter in its destination that isn't UTF-8 is a
-  `404`. There are no request guards (`Authenticate::via::<ApiKeys>()`, `or_session`, `optional`) or `acting_as`,
-  and user IDs are `u64`, where Laravel for Rust's `Authenticatable::Id` may be a signed integer, a UUID or text.
+  `404`. A request guard gives the ID of the user it found, which `Auth` then
+  reads from the users table, where Laravel for Rust's gives the user; it can't add values to the request (token
+  scopes), and it is a value given to `Authenticate.via`, not a service from the container. `actingAs` is a test
+  request of its own, `app.actingAs(user).get(..)`, and the plain `Authenticate` counts the user it acts as, or a
+  request guard's, as logged in. There is no `Authenticated<U>` extractor, and user IDs are `u64`, where Laravel for Rust's `Authenticatable::Id` may be a signed integer, a UUID or text.
   The auth pages are named routes, not `#[auth::page(..)]` marks, so a missing page or a page's route without its
   parameters (`{token}`, `{id}` and `{hash}`) is found when a link is built, not when the application starts.
   Policies are structs with an `impl Policy<User>` whose abilities are methods given to `Gate` as closures, not
