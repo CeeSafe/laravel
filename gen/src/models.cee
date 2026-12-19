@@ -18,13 +18,57 @@ struct ModelColumn {
 
 /// The names of the functions that the generated code gives a model or its row type, which a field can't have.
 const TAKEN_NAMES: StringView =
-    "all, columns, create, defaults, delete, destroy, factory, find, findMany, findOrFail, firstOrCreate, firstWhere, fresh, fromRow, hidden, increment, decrement, insert, intoModelValues, isRequired, isSame, modelName, query, refresh, replicate, row, rowCells, rowOf, table, toJson, update, updateOrCreate, updateValues, upsert, values";
+    "all, columns, copied, create, defaults, delete, destroy, factory, find, findMany, findOrFail, firstOrCreate, firstWhere, fresh, fromRow, hidden, increment, decrement, insert, intoModelValues, isRequired, isSame, load, loadCount, loadMissing, modelName, morphName, query, refresh, relations, replicate, row, rowCells, rowOf, table, takeRelations, toJson, update, updateOrCreate, updateValues, upsert, values";
+
+/// The types of a relation field, as laravel names them.
+@derive(Equal)
+enum RelationType {
+    HasOne,
+    HasMany,
+    BelongsTo,
+    BelongsToMany,
+}
+
+impl RelationType {
+    fn written(this) -> StringView => match (this) {
+        RelationType.HasOne => "HasOne",
+        RelationType.HasMany => "HasMany",
+        RelationType.BelongsTo => "BelongsTo",
+        RelationType.BelongsToMany => "BelongsToMany",
+    };
+
+    /// The relation's options, as `relations()` takes them.
+    fn options(this) -> StringView => match (this) {
+        RelationType.BelongsTo => "`foreign_key` and `owner_key`",
+        RelationType.BelongsToMany =>
+            "`table`, `foreign_join_key`, `related_join_key`, `pivot`, `timestamps`, `morph`, `morphed_by` and `morph_name`",
+        _ => "`foreign_key`, `local_key`, `morph` and `through`",
+    };
+}
+
+/// A relation field of a model, with what declares it: Laravel for Rust's `#[has_many]` and the other relation
+/// attributes.
+struct ModelRelation {
+    field: String;
+    /// The field's name in snake case, its key in the model's JSON.
+    key: String;
+    kind: RelationType;
+    /// The related model's type.
+    related: String;
+    /// The expression that makes the relation, as the generated code writes it.
+    declaration: String;
+    holdsOne: bool;
+    /// For a belongs-to relation, the foreign key column and the related model's column it holds.
+    foreignKey: String;
+    ownerKey: String;
+}
 
 struct ModelInfo {
     name: String;
     /// Whether the file has an `impl UserFactory` with the definition of the model's factory.
     hasFactory: bool;
     columns: Vector<ModelColumn>;
+    relations: Vector<ModelRelation>;
     /// The marked columns, for a model with `impl Searchable`, in field order.
     marks: Vector<SearchMark>?;
 }
@@ -396,6 +440,7 @@ fn structNamed(unit: borrow Node, name: StringView) -> borrow(unit) Node? {
 
 fn modelOf(name: StringView, declared: borrow Node, settings: Slice<Node>) -> Result<ModelInfo, ModelError> {
     var columns = Vector<ModelColumn>.create();
+    var relationFields = Vector<RelationField>.create();
     var hasKey = false;
     for (part in declared.parts()) {
         if (part.isList("type-params")) {
@@ -403,6 +448,13 @@ fn modelOf(name: StringView, declared: borrow Node, settings: Slice<Node>) -> Re
         }
         if (!part.isList("field")) {
             continue;
+        }
+        match (relationFieldOf(name, part)?) {
+            Some(r) => {
+                relationFields.push(r).mapErr(noRoom)?;
+                continue;
+            }
+            null => {}
         }
         let column = columnOf(name, part)?;
         for (other in columns) {
@@ -457,7 +509,16 @@ fn modelOf(name: StringView, declared: borrow Node, settings: Slice<Node>) -> Re
     for (i in defaults) {
         columns[i].hasDefault = true;
     }
-    return Ok(ModelInfo { name: String.from(name).mapErr(noRoom)?, hasFactory: false, columns: columns, marks: null });
+    let relations = relationsOf(name, settings, relationFields.view(), borrow columns)?;
+    return Ok(
+        ModelInfo {
+            name: String.from(name).mapErr(noRoom)?,
+            hasFactory: false,
+            columns: columns,
+            relations: relations,
+            marks: null,
+        },
+    );
 }
 
 /// The column of `(field public emailVerifiedAt (optional UnixTime))`.
@@ -560,4 +621,409 @@ fn settingText(model: StringView, setting: StringView, settings: Slice<Node>) ->
         );
     }
     return Ok(String.create());
+}
+
+/// A relation field as the struct declares it, before its options are read.
+struct RelationField {
+    field: String;
+    kind: RelationType;
+    related: String;
+}
+
+/// The relation field of `(field public posts (HasMany Post))`; null for a field of any other type.
+fn relationFieldOf(model: StringView, field: borrow Node) -> Result<RelationField?, ModelError> {
+    let parts = field.parts();
+    if (parts.length < 4) {
+        return Ok(null);
+    }
+    let written = parts[3].parts();
+    if (written.length == 0) {
+        return Ok(null);
+    }
+    let head = unqualified(written[0].word() ?? "");
+    let kind = if (head == "HasOne") RelationType.HasOne
+        else if (head == "HasMany") RelationType.HasMany
+        else if (head == "BelongsTo") RelationType.BelongsTo
+        else if (head == "BelongsToMany") RelationType.BelongsToMany
+        else { return Ok(null); };
+    let name = parts[2].word() ?? "";
+    let related = (if (written.length == 2) written[1].word() else null) ?? {
+        return Err(
+            problem(String.format($"`{model}`: `{name}` is a `{head}` of a model, such as `{head}<Post>`")),
+        );
+    };
+    return Ok(
+        Some(
+            RelationField {
+                field: String.from(name).mapErr(noRoom)?,
+                kind: kind,
+                related: String.from(unqualified(related)).mapErr(noRoom)?,
+            },
+        ),
+    );
+}
+
+/// An option of a relation in `relations()`: `foreign_key = author_id`, or a flag such as `timestamps`.
+struct RelationOption {
+    name: String;
+    value: String;
+}
+
+/// The value of the option `name`; null when the relation doesn't give it.
+fn optionValue<region r>(options: borrow(r) Vector<RelationOption>, name: StringView) -> StringView<r>? {
+    for (o in options) {
+        if (o.name.view() == name) {
+            return Some(o.value.view());
+        }
+    }
+    return null;
+}
+
+/// `name`'s first letter in upper case: `Posts`.
+fn capitalized(name: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    if (name.length == 0) {
+        return Ok(out);
+    }
+    let first = name.bytes()[0];
+    if (first >= 'a' && first <= 'z') {
+        let at = (first - 'a') as usize;
+        out.append("ABCDEFGHIJKLMNOPQRSTUVWXYZ"[at..at + 1])?;
+    } else {
+        out.append(name[..1])?;
+    }
+    out.append(name[1..])?;
+    return Ok(out);
+}
+
+/// The relations of the model `model`, with the options its `relations()` gives each: Laravel for Rust's relation
+/// attributes, with the same defaults.
+fn relationsOf(
+    model: StringView,
+    settings: Slice<Node>,
+    fields: Slice<RelationField>,
+    columns: borrow Vector<ModelColumn>,
+) -> Result<Vector<ModelRelation>, ModelError> {
+    let snake = snakeCase(model).mapErr(noRoom)?;
+    let ownMorph = settingText(model, "morphName", settings)?;
+    let morphName = if (ownMorph.view().length > 0) ownMorph.view() else snake.view();
+    // The options of each relation, by its field.
+    var given = Vector<String>.create();
+    var givenOptions = Vector<Vector<RelationOption>>.create();
+    let text = settingText(model, "relations", settings)?;
+    for (entry in topLevelParts(text.view()).mapErr(noRoom)?.view()) {
+        let written = entry.view().trim();
+        if (written.length == 0) {
+            continue;
+        }
+        let open = written.indexOf("(");
+        let field = (match (open) {
+            Some(o) => written[..o],
+            null => written,
+        }).trim();
+        var options = Vector<RelationOption>.create();
+        match (open) {
+            Some(o) => {
+                if (!written.endsWith(")")) {
+                    return Err(
+                        problem(String.format($"`{model}`: the relation `{written}` has no closing parenthesis")),
+                    );
+                }
+                for (raw in written[o + 1..written.length - 1].split(",")) {
+                    let option = raw.trim();
+                    if (option.length == 0) {
+                        continue;
+                    }
+                    var key = option;
+                    var value: StringView = "";
+                    match (option.splitOnce("=")) {
+                        Some(pair) => {
+                            key = pair.left.trim();
+                            value = pair.right.trim();
+                        }
+                        null => {}
+                    }
+                    options.push(
+                        RelationOption {
+                            name: String.from(key).mapErr(noRoom)?,
+                            value: String.from(value).mapErr(noRoom)?,
+                        },
+                    ).mapErr(noRoom)?;
+                }
+            }
+            null => {}
+        }
+        var isField = false;
+        for (f in fields) {
+            isField = isField || f.field.view() == field;
+        }
+        if (!isField) {
+            return Err(
+                problem(
+                    String.format($"`{model}`: `relations()` names `{field}`, which isn't one of its relation fields"),
+                ),
+            );
+        }
+        given.push(String.from(field).mapErr(noRoom)?).mapErr(noRoom)?;
+        givenOptions.push(options).mapErr(noRoom)?;
+    }
+    var relations = Vector<ModelRelation>.create();
+    for (f in fields) {
+        let field = f.field.view();
+        for (c in columns) {
+            if (c.field.view() == field) {
+                return Err(problem(String.format($"`{model}`: two fields are named `{field}`")));
+            }
+        }
+        for (suffix in ["Relation", "Query"]) {
+            let taken = String.format($"{field}{suffix}").mapErr(noRoom)?;
+            for (c in columns) {
+                if (c.field.view() == taken.view()) {
+                    return Err(
+                        problem(
+                            String.format(
+                                $"`{model}`: `{taken}` is the name of a function that laravel-gen writes for `{field}`; rename the field",
+                            ),
+                        ),
+                    );
+                }
+            }
+        }
+        var options = Vector<RelationOption>.create();
+        for (i in 0..given.length) {
+            if (given[i].view() == field) {
+                options = replace(mut givenOptions[i], Vector<RelationOption>.create());
+            }
+        }
+        relations.push(relationOf(model, snake.view(), morphName, f, borrow options, fields, columns)?).mapErr(noRoom)?;
+    }
+    return Ok(relations);
+}
+
+/// The relation of field `f`, with its options checked and its defaults filled in.
+fn relationOf(
+    model: StringView,
+    snake: StringView,
+    morphName: StringView,
+    f: borrow RelationField,
+    options: borrow Vector<RelationOption>,
+    fields: Slice<RelationField>,
+    columns: borrow Vector<ModelColumn>,
+) -> Result<ModelRelation, ModelError> {
+    let field = f.field.view();
+    let related = f.related.view();
+    let kind = f.kind;
+    let allowed = match (kind) {
+        RelationType.BelongsTo => "foreign_key owner_key",
+        RelationType.BelongsToMany =>
+            "table foreign_join_key related_join_key pivot timestamps morph morphed_by morph_name",
+        _ => "foreign_key local_key morph through",
+    };
+    for (o in options) {
+        var known = false;
+        for (a in allowed.split(" ")) {
+            known = known || a == o.name.view();
+        }
+        if (!known) {
+            let option = o.name.view();
+            let kindName = kind.written();
+            let list = kind.options();
+            return Err(
+                problem(
+                    String.format($"`{model}`: `{field}` is a `{kindName}`, which takes {list}, not `{option}`"),
+                ),
+            );
+        }
+    }
+    let typeName = String.format($"Relation<{model}, {related}>").mapErr(noRoom)?;
+    let capital = capitalized(field).mapErr(noRoom)?;
+    let state = String.format($"relationOf{model}{capital}").mapErr(noRoom)?;
+    let name = String.format($"{model}.{field}").mapErr(noRoom)?;
+    let relatedSnake = snakeCase(related).mapErr(noRoom)?;
+    var foreignKey = String.create();
+    var ownerKey = String.create();
+    var declaration = String.create();
+    match (kind) {
+        RelationType.BelongsTo => {
+            let fieldSnake = snakeCase(field).mapErr(noRoom)?;
+            let defaultForeign = String.format($"{fieldSnake}_id").mapErr(noRoom)?;
+            let foreign = optionValue(options, "foreign_key") ?? defaultForeign.view();
+            let owner = optionValue(options, "owner_key") ?? "id";
+            var column: (borrow ModelColumn)? = null;
+            for (c in columns) {
+                if (c.column.view() == foreign) {
+                    column = Some(c);
+                }
+            }
+            let held = column ?? {
+                return Err(
+                    problem(
+                        String.format(
+                            $"`{model}`: the belongs-to relation `{field}` needs its foreign key column `{foreign}`; add the field, or name another in `relations()` with `{field}(foreign_key = ...)`",
+                        ),
+                    ),
+                );
+            };
+            let required = if (held.isOptional) "false" else "true";
+            declaration = String.format(
+                $"{typeName}.belongsTo(\"{name}\", \"{foreign}\", \"{owner}\", {required}, {state})",
+            ).mapErr(noRoom)?;
+            foreignKey = String.from(foreign).mapErr(noRoom)?;
+            ownerKey = String.from(owner).mapErr(noRoom)?;
+        }
+        RelationType.BelongsToMany => {
+            let morphed = optionValue(options, "morph");
+            let morphedBy = optionValue(options, "morphed_by");
+            if (morphed.isSome() && morphedBy.isSome()) {
+                return Err(problem(String.format($"`{model}`: `{field}` takes one of `morph` and `morphed_by`")));
+            }
+            var defaultTable = String.create();
+            var defaultForeign = String.format($"{snake}_id").mapErr(noRoom)?;
+            var defaultRelated = String.format($"{relatedSnake}_id").mapErr(noRoom)?;
+            var morphCall = String.create();
+            match (morphed) {
+                Some(m) => {
+                    defaultTable = String.format($"{m}s").mapErr(noRoom)?;
+                    defaultForeign = String.format($"{m}_id").mapErr(noRoom)?;
+                    morphCall = String.format($".morph(\"{m}_type\", \"{morphName}\")").mapErr(noRoom)?;
+                }
+                null => {}
+            }
+            match (morphedBy) {
+                Some(m) => {
+                    let relatedMorph = optionValue(options, "morph_name") ?? relatedSnake.view();
+                    defaultTable = String.format($"{m}s").mapErr(noRoom)?;
+                    defaultRelated = String.format($"{m}_id").mapErr(noRoom)?;
+                    morphCall = String.format($".morph(\"{m}_type\", \"{relatedMorph}\")").mapErr(noRoom)?;
+                }
+                null => {}
+            }
+            if (morphed.isNull() && morphedBy.isNull()) {
+                if (optionValue(options, "morph_name").isSome()) {
+                    return Err(problem(String.format($"`{model}`: `{field}`'s `morph_name` goes with `morphed_by`")));
+                }
+                let pair = if (snake.compare(relatedSnake.view()) <= 0) String.format($"{snake}_{relatedSnake}")
+                    else String.format($"{relatedSnake}_{snake}");
+                defaultTable = pair.mapErr(noRoom)?;
+            }
+            let table = optionValue(options, "table") ?? defaultTable.view();
+            let foreign = optionValue(options, "foreign_join_key") ?? defaultForeign.view();
+            let relatedKey = optionValue(options, "related_join_key") ?? defaultRelated.view();
+            if (foreign == relatedKey) {
+                return Err(
+                    problem(
+                        String.format(
+                            $"`{model}`: `{field}` gives both of its join table's columns the name `{foreign}`; name the related model's column, such as `{field}(related_join_key = friend_id)`",
+                        ),
+                    ),
+                );
+            }
+            declaration = String.format(
+                $"{typeName}.belongsToMany(\"{name}\", \"{table}\", \"{foreign}\", \"{relatedKey}\", {state}){morphCall}",
+            ).mapErr(noRoom)?;
+            match (optionValue(options, "pivot")) {
+                Some(p) => {
+                    declaration.append(String.format($".pivot(\"{p}\")").mapErr(noRoom)?.view()).mapErr(noRoom)?;
+                }
+                null => {}
+            }
+            if (optionValue(options, "timestamps").isSome()) {
+                declaration.append(".withTimestamps()").mapErr(noRoom)?;
+            }
+        }
+        _ => {
+            let holdsOne = kind == RelationType.HasOne;
+            match (optionValue(options, "through")) {
+                Some(path) => {
+                    for (o in ["foreign_key", "local_key", "morph"]) {
+                        if (optionValue(options, o).isSome()) {
+                            return Err(
+                                problem(
+                                    String.format(
+                                        $"`{model}`: `{field}` goes through other relations, whose keys it takes; remove `{o}`",
+                                    ),
+                                ),
+                            );
+                        }
+                    }
+                    let pair = path.splitOnce(".") ?? {
+                        return Err(
+                            problem(
+                                String.format(
+                                    $"`{model}`: write `through` as the relation of `{model}` and then the intermediate model's: `{field}(through = environments.deployments)`",
+                                ),
+                            ),
+                        );
+                    };
+                    let first = pair.left.trim();
+                    let second = pair.right.trim();
+                    var intermediate: StringView? = null;
+                    for (other in fields) {
+                        if (other.field.view() == first &&
+                            (other.kind == RelationType.HasMany || other.kind == RelationType.HasOne)) {
+                            intermediate = Some(other.related.view());
+                        }
+                    }
+                    let through = intermediate ?? {
+                        return Err(
+                            problem(
+                                String.format(
+                                    $"`{model}`: `{field}` reaches the intermediate model through `{first}`, which must be a has-one or has-many relation field of `{model}`",
+                                ),
+                            ),
+                        );
+                    };
+                    let one = if (holdsOne) "true" else "false";
+                    declaration = String.format(
+                        $"RelationThrough.of<{model}, {through}, {related}>(\"{name}\", {model}.{first}Relation(), {through}.{second}Relation(), {one}, {state})",
+                    ).mapErr(noRoom)?;
+                }
+                null => {
+                    let local = optionValue(options, "local_key") ?? "id";
+                    var isColumn = false;
+                    for (c in columns) {
+                        isColumn = isColumn || c.column.view() == local;
+                    }
+                    if (!isColumn) {
+                        return Err(
+                            problem(
+                                String.format($"`{model}`: `{field}`'s `local_key` `{local}` isn't one of its columns"),
+                            ),
+                        );
+                    }
+                    let morphed = optionValue(options, "morph");
+                    let defaultForeign = match (morphed) {
+                        Some(m) => String.format($"{m}_id"),
+                        null => String.format($"{snake}_id"),
+                    }.mapErr(noRoom)?;
+                    let foreign = optionValue(options, "foreign_key") ?? defaultForeign.view();
+                    let method = if (holdsOne) "hasOne" else "hasMany";
+                    declaration = String.format(
+                        $"{typeName}.{method}(\"{name}\", \"{local}\", \"{foreign}\", {state})",
+                    ).mapErr(noRoom)?;
+                    match (morphed) {
+                        Some(m) => {
+                            declaration.append(
+                                String.format($".morph(\"{m}_type\", \"{morphName}\")").mapErr(noRoom)?.view(),
+                            )
+                                .mapErr(noRoom)?;
+                        }
+                        null => {}
+                    }
+                }
+            }
+        }
+    }
+    return Ok(
+        ModelRelation {
+            field: String.from(field).mapErr(noRoom)?,
+            key: snakeCase(field).mapErr(noRoom)?,
+            kind: kind,
+            related: String.from(related).mapErr(noRoom)?,
+            declaration: declaration,
+            holdsOne: kind == RelationType.HasOne || kind == RelationType.BelongsTo,
+            foreignKey: foreignKey,
+            ownerKey: ownerKey,
+        },
+    );
 }

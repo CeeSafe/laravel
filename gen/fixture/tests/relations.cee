@@ -1,0 +1,648 @@
+// Relations that laravel-gen declares, against Laravel for Rust's tests/model_relations.rs, model_through.rs and
+// model_morphs.rs: eager loading, nested and constrained, counts and the other values computed from related rows,
+// filtering by related rows, loading into models a program has, and polymorphic and through relations. Where those
+// count statements, these check what loaded. On PostgreSQL too when LARAVEL_TEST_POSTGRES_URL names a database the
+// tests may change.
+import json;
+import laravel.ConnectionConfig;
+import laravel.Connection;
+import laravel.DatabaseConfig;
+import laravel.DatabaseManager;
+import laravel.DbError;
+import laravel.Driver;
+import laravel.Env;
+import laravel.ModelList;
+import laravel.RelationFunction;
+import laravel.Value;
+import laravel.Values;
+import laravel.col;
+
+fn relationText(text: Result<String, AllocError>) -> Result<String, DbError> =>
+    text.mapErr((e) => DbError.outOfMemory());
+
+/// An error that says which step went wrong.
+fn wrong(step: StringView, what: StringView) -> DbError =>
+    match (String.format($"{step}: {what}")) {
+        Ok(t) => DbError.create(t.view()),
+        Err(e) => DbError.outOfMemory(),
+    };
+
+fn holds(step: StringView, condition: bool) -> Result<void, DbError> =>
+    if (condition) Ok() else Err(wrong(step, "not so"));
+
+fn sameText(step: StringView, expected: StringView, actual: StringView) -> Result<void, DbError> =>
+    if (expected == actual) Ok()
+        else Err(wrong(step, relationText(String.format($"expected `{expected}`, got `{actual}`"))?.view()));
+
+fn sameCount(step: StringView, expected: u64, actual: u64) -> Result<void, DbError> =>
+    if (expected == actual) Ok()
+        else Err(wrong(step, relationText(String.format($"expected {expected}, got {actual}"))?.view()));
+
+async fn exec(db: borrow mut Connection, sql: StringView) -> Result<void, DbError> {
+    let none = Vector<Value>.create();
+    let _ = await db.statement(sql, none.view())?;
+    return Ok();
+}
+
+const TABLES: StringView =
+    "authors profiles articles comments tags article_tag roles role_user categories projects environments deployments videos remarks labels labelables";
+
+async fn dropAll(db: borrow mut Connection) -> Result<void, DbError> {
+    for (table in TABLES.split(" ")) {
+        let sql = relationText(String.format($"drop table if exists {table}"))?;
+        await exec(db, sql.view())?;
+    }
+    return Ok();
+}
+
+/// Taylor has 3 articles, Abigail 1, and James none. Taylor's articles have 3, 1 and 0 comments, and one comment
+/// belongs to no article. Article 1 has tags 1 and 2, article 2 has tag 2. Abigail has a profile, and edited article 1.
+async fn seed(db: borrow mut Connection) -> Result<void, DbError> {
+    await dropAll(db)?;
+    let id = if (db.driver() == Driver.Postgres) "bigserial primary key" else "integer primary key autoincrement";
+    let at = if (db.driver() == Driver.Postgres) "timestamp(6) with time zone" else "datetime";
+    let tables = [
+        "authors (id @ID, name varchar(255) not null)",
+        "profiles (id @ID, author_id bigint not null, bio varchar(255) not null)",
+        "articles (id @ID, author_id bigint not null, editor_id bigint, title varchar(255) not null, votes bigint not null default 0)",
+        "comments (id @ID, article_id bigint not null, body varchar(255) not null)",
+        "tags (id @ID, name varchar(255) not null)",
+        "article_tag (article_id bigint not null, tag_id bigint not null, pinned boolean not null default false)",
+        "roles (id @ID, name varchar(255) not null, created_at @AT not null)",
+        "role_user (id @ID, author_id bigint not null, role_id bigint not null, level varchar(255) not null default 'member', expires_at @AT, created_at @AT, updated_at @AT)",
+        "categories (id @ID, parent_id bigint, name varchar(255) not null)",
+        "projects (id @ID, name varchar(255) not null)",
+        "environments (id @ID, project_id bigint not null, name varchar(255) not null)",
+        "deployments (id @ID, environment_id bigint not null, commit_hash varchar(255) not null)",
+        "videos (id @ID, title varchar(255) not null)",
+        "remarks (id @ID, remarkable_type varchar(255) not null, remarkable_id bigint not null, body varchar(255) not null)",
+        "labels (id @ID, name varchar(255) not null)",
+        "labelables (label_id bigint not null, labelable_type varchar(255) not null, labelable_id bigint not null)",
+    ];
+    for (t in tables) {
+        var sql = relationText(String.from("create table "))?;
+        for (piece in t.split("@")) {
+            var rest = piece;
+            if (piece.startsWith("ID")) {
+                sql.append(id).mapErr((e) => DbError.outOfMemory())?;
+                rest = piece[2..];
+            } else if (piece.startsWith("AT")) {
+                sql.append(at).mapErr((e) => DbError.outOfMemory())?;
+                rest = piece[2..];
+            }
+            sql.append(rest).mapErr((e) => DbError.outOfMemory())?;
+        }
+        await exec(db, sql.view())?;
+    }
+    let rows = [
+        "authors (name) values ('Taylor'), ('Abigail'), ('James')",
+        "profiles (author_id, bio) values (2, 'Hi')",
+        "articles (author_id, editor_id, title, votes) values (1, 2, 'One', 10), (1, null, 'Two', 30), (1, null, 'Three', 20), (2, null, 'Four', 5)",
+        "comments (article_id, body) values (1, 'a'), (1, 'b'), (1, 'c'), (2, 'd'), (99, 'orphan')",
+        "tags (name) values ('rust'), ('php'), ('go')",
+        "article_tag (article_id, tag_id, pinned) values (1, 1, true), (1, 2, false), (2, 2, false)",
+        "roles (name, created_at) values ('admin', '2026-01-01 00:00:00'), ('editor', '2026-01-02 00:00:00')",
+        "role_user (author_id, role_id, level, expires_at, created_at, updated_at) values (1, 1, 'owner', null, '2026-02-01 00:00:00', '2026-02-01 00:00:00'), (1, 2, 'guest', '2027-01-01 00:00:00', '2026-02-02 00:00:00', '2026-02-02 00:00:00'), (2, 2, 'member', null, '2026-02-03 00:00:00', '2026-02-03 00:00:00')",
+        "categories (parent_id, name) values (null, 'Root'), (1, 'Child'), (null, 'Lonely')",
+        "projects (name) values ('Forge'), ('Vapor')",
+        "environments (project_id, name) values (1, 'production'), (1, 'staging'), (2, 'production')",
+        "deployments (environment_id, commit_hash) values (1, 'aaa'), (1, 'bbb'), (2, 'ccc')",
+        "videos (title) values ('Intro')",
+        "remarks (remarkable_type, remarkable_id, body) values ('article', 1, 'nice'), ('video', 1, 'watched'), ('article', 2, 'ok'), ('video', 2, 'gone')",
+        "labels (name) values ('featured'), ('draft')",
+        "labelables (label_id, labelable_type, labelable_id) values (1, 'article', 1), (1, 'video', 1), (2, 'article', 2)",
+    ];
+    for (r in rows) {
+        let sql = relationText(String.format($"insert into {r}"))?;
+        await exec(db, sql.view())?;
+    }
+    return Ok();
+}
+
+fn titles(articles: borrow Vector<Article>) -> Result<String, DbError> {
+    var out = String.create();
+    for (i in 0..articles.length) {
+        if (i > 0) {
+            out.append(",").mapErr((e) => DbError.outOfMemory())?;
+        }
+        out.append(articles[i].title.view()).mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(out);
+}
+
+fn names(authors: borrow Vector<Author>) -> Result<String, DbError> {
+    var out = String.create();
+    for (i in 0..authors.length) {
+        if (i > 0) {
+            out.append(",").mapErr((e) => DbError.outOfMemory())?;
+        }
+        out.append(authors[i].name.view()).mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(out);
+}
+
+/// Each author's article titles, separated by `|`.
+fn postsOf(authors: borrow Vector<Author>) -> Result<String, DbError> {
+    var out = String.create();
+    for (i in 0..authors.length) {
+        if (i > 0) {
+            out.append("|").mapErr((e) => DbError.outOfMemory())?;
+        }
+        out.append(titles(authors[i].posts.all())?.view()).mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(out);
+}
+
+async fn eagerLoadingFillsEachParentsRelations(db: borrow mut Connection) -> Result<void, DbError> {
+    let authors = await Author.query().with(Author.postsRelation()).with(Author.profileRelation()).orderBy("id").get(db)?;
+    sameText("each author's articles", "One,Two,Three|Four|", postsOf(borrow authors)?.view())?;
+    holds("no profile", authors[0].profile.isLoaded() && authors[0].profile.tryGet().isNull())?;
+    sameText("Abigail's profile", "Hi", authors[1].profile.get().bio.view())?;
+    holds("James has none", authors[2].profile.tryGet().isNull())?;
+
+    let articles = await Article.query()
+        .with(Article.authorRelation())
+        .with(Article.editorRelation())
+        .with(Article.tagsRelation())
+        .orderBy("id")
+        .get(db)?;
+    var authorsOf = String.create();
+    var tags = String.create();
+    for (a in articles.view()) {
+        authorsOf.append(a.author.get().name.view()).mapErr((e) => DbError.outOfMemory())?;
+        authorsOf.append(",").mapErr((e) => DbError.outOfMemory())?;
+        for (t in a.tags.all().view()) {
+            tags.append(t.name.view()).mapErr((e) => DbError.outOfMemory())?;
+            tags.append(",").mapErr((e) => DbError.outOfMemory())?;
+        }
+        tags.append("|").mapErr((e) => DbError.outOfMemory())?;
+    }
+    sameText("authors", "Taylor,Taylor,Taylor,Abigail,", authorsOf.view())?;
+    sameText("the editor", "Abigail", articles[0].editor.get().name.view())?;
+    holds("no editor", articles[1].editor.tryGet().isNull())?;
+    sameText("tags", "rust,php,|php,|||", tags.view())?;
+    sameText("a join row", "true", if (articles[0].tags.joinRow(0).read<bool>("pinned")?) "true" else "false")?;
+
+    let tag = await Tag.query().with(Tag.articlesRelation()).findOrFail(db, 2)?;
+    return sameText("a tag's articles", "One,Two", titles(tag.articles.all())?.view());
+}
+
+async fn eachLevelOfANestedLoadLoads(db: borrow mut Connection) -> Result<void, DbError> {
+    let authors = await Author.query()
+        .with(Author.postsRelation().with(Article.commentsRelation()).with(Article.tagsRelation()))
+        .orderBy("id")
+        .get(db)?;
+    var counts = String.create();
+    for (a in authors.view()) {
+        for (p in a.posts.all().view()) {
+            let n = p.comments.length();
+            let t = p.tags.length();
+            counts.append(relationText(String.format($"{n}/{t},"))?.view()).mapErr((e) => DbError.outOfMemory())?;
+        }
+        counts.append("|").mapErr((e) => DbError.outOfMemory())?;
+    }
+    sameText("comments and tags of each article", "3/2,1/1,0/0,|0/0,||", counts.view())?;
+    // A nested relation of another model is an error when the query runs.
+    let wrongNesting = await Author.query().with(Author.postsRelation().with(Tag.articlesRelation())).get(db);
+    match (wrongNesting) {
+        Ok(_) => { return Err(wrong("a relation of the wrong model", "loaded")); }
+        Err(e) => {
+            sameText(
+                "the wrong model",
+                "`Author.posts` loads `Article` models, and a relation of `Tag` can't load into them; nest a relation of `Article`",
+                e.message(),
+            )?;
+        }
+    }
+    // Two levels down, and back up to the author through each comment.
+    let deep = await Author.query()
+        .with(Author.postsRelation().with(Article.commentsRelation().with(Comment.articleRelation().with(Article.authorRelation()))))
+        .findOrFail(db, 1)?;
+    let comment = deep.posts.at(0).comments.at(0);
+    return sameText("back to the author", "Taylor", comment.article.get().author.get().name.view());
+}
+
+async fn requiredLoadsKeepOnlyParentsWithRows(db: borrow mut Connection) -> Result<void, DbError> {
+    let required = await Author.query().withRequired(Author.postsRelation()).orderBy("id").get(db)?;
+    sameText("with articles", "Taylor,Abigail", names(borrow required)?.view())?;
+    sameText("their articles", "One,Two,Three|Four", postsOf(borrow required)?.view())?;
+    let filtered = await Author.query().withWhere(Author.postsRelation(), col("votes").gt(10)).orderBy("id").get(db)?;
+    sameText("every author", "Taylor,Abigail,James", names(borrow filtered)?.view())?;
+    sameText("only the matching articles", "Two,Three||", postsOf(borrow filtered)?.view())?;
+    let both = await Author.query().withRequiredWhere(Author.postsRelation(), col("votes").gt(10)).get(db)?;
+    sameText("the authors with a matching article", "Taylor", names(borrow both)?.view())?;
+    return sameText("those articles", "Two,Three", postsOf(borrow both)?.view());
+}
+
+async fn countingAndLoadingMatchingRows(db: borrow mut Connection) -> Result<void, DbError> {
+    var authors = await Author.query().withCountWhere(Author.postsRelation(), col("votes").gt(10)).orderBy("id").get(db)?;
+    sameCount("Taylor's", 2, authors[0].posts.count())?;
+    sameCount("Abigail's", 0, authors[1].posts.count())?;
+    holds("not loaded", !authors[0].posts.isLoaded())?;
+    await ModelList.loadWhere(db, mut authors, Author.postsRelation(), col("votes").le(10))?;
+    sameText("loaded into the list", "One|Four|", postsOf(borrow authors)?.view())?;
+    await authors[0].load(db, Author.postsRelation().filter(col("votes").eq(30)))?;
+    sameText("loaded into one", "Two", titles(authors[0].posts.all())?.view())?;
+    // A computed count wins over the loaded models, which a count falls back to.
+    sameCount("the computed count", 2, authors[0].posts.count())?;
+    sameCount("Abigail's computed count", 0, authors[1].posts.count())?;
+    let abigail = await Author.query().with(Author.postsRelation()).findOrFail(db, 2)?;
+    return sameCount("the loaded count", 1, abigail.posts.count());
+}
+
+async fn aLimitAppliesToEachParent(db: borrow mut Connection) -> Result<void, DbError> {
+    let authors = await Author.query()
+        .with(Author.postsRelation().orderBy(col("votes").desc()).limit(2))
+        .orderBy("id")
+        .get(db)?;
+    sameText("two of each, by votes", "Two,Three|Four|", postsOf(borrow authors)?.view())?;
+    let skipped = await Author.query()
+        .with(Author.postsRelation().orderBy(col("votes").desc()).offset(1).limit(1).with(Article.commentsRelation()))
+        .orderBy("id")
+        .get(db)?;
+    sameText("the second of each", "Three||", postsOf(borrow skipped)?.view())?;
+    return sameCount("with its comments", 0, skipped[0].posts.at(0).comments.count());
+}
+
+async fn aggregatesPutEachValueInTheField(db: borrow mut Connection) -> Result<void, DbError> {
+    let authors = await Author.query()
+        .withSum(Author.postsRelation(), "votes")
+        .withMax(Author.postsRelation(), "votes")
+        .withMin(Author.postsRelation(), "votes")
+        .withAvg(Author.postsRelation(), "votes")
+        .withExists(Author.postsRelation())
+        .withCount(Author.rolesRelation())
+        .orderBy("id")
+        .get(db)?;
+    sameCount("Taylor's sum", 60, truncate<u64>(authors[0].posts.sum<i64>("votes")?))?;
+    sameCount("James's sum", 0, truncate<u64>(authors[2].posts.sum<i64>("votes")?))?;
+    sameCount("Taylor's most", 30, truncate<u64>(authors[0].posts.max<i64>("votes")? ?? 0))?;
+    sameCount("Taylor's least", 10, truncate<u64>(authors[0].posts.min<i64>("votes")? ?? 0))?;
+    holds("James's none", authors[2].posts.max<i64>("votes")?.isNull())?;
+    let average = authors[0].posts.avg("votes")? ?? 0.0;
+    holds("Taylor's average", average > 19.9 && average < 20.1)?;
+    holds("exists", authors[0].posts.exists() && authors[1].posts.exists() && !authors[2].posts.exists())?;
+    sameCount("roles", 2, authors[0].roles.count())?;
+    sameCount("Abigail's roles", 1, authors[1].roles.count())?;
+    // Belongs-to and has-one relations count 0 or 1.
+    let articles = await Article.query().withCount(Article.editorRelation()).withExists(Article.authorRelation()).orderBy("id").get(db)?;
+    sameCount("an editor", 1, articles[0].editor.count())?;
+    sameCount("no editor", 0, articles[1].editor.count())?;
+    holds("an author", articles[3].author.exists())?;
+    // On a list a program has.
+    var all = await Author.query().orderBy("id").get(db)?;
+    await ModelList.loadCount(db, mut all, Author.postsRelation())?;
+    await ModelList.loadAggregate(db, mut all, Author.postsRelation(), RelationFunction.Sum, "votes")?;
+    sameCount("a list's count", 3, all[0].posts.count())?;
+    return sameCount("a list's sum", 5, truncate<u64>(all[1].posts.sum<i64>("votes")?));
+}
+
+async fn loadMissingLoadsOnlyWhatIsMissing(db: borrow mut Connection) -> Result<void, DbError> {
+    var authors = await Author.query().with(Author.postsRelation().filter(col("votes").gt(10))).orderBy("id").limit(1).get(db)?;
+    var more = await Author.query().filter(col("id").gt(1)).orderBy("id").get(db)?;
+    for (a in more.drain()) {
+        authors.push(a).mapErr((e) => DbError.outOfMemory())?;
+    }
+    await ModelList.loadMissing(db, mut authors, Author.postsRelation())?;
+    sameText("the first kept its own", "Two,Three|Four|", postsOf(borrow authors)?.view())?;
+    await authors[1].loadMissing(db, Author.postsRelation().filter(col("votes").gt(100)))?;
+    return sameText("a model that holds it", "Four", titles(authors[1].posts.all())?.view());
+}
+
+async fn relatedRowsFilterParents(db: borrow mut Connection) -> Result<void, DbError> {
+    sameText("has", "Taylor,Abigail", names(borrow await Author.query().has(Author.postsRelation()).orderBy("id").get(db)?)?.view())?;
+    sameText(
+        "hasWhere",
+        "Taylor",
+        names(borrow await Author.query().hasWhere(Author.postsRelation(), col("votes").gt(10)).get(db)?)?.view(),
+    )?;
+    sameText("doesntHave", "James", names(borrow await Author.query().doesntHave(Author.postsRelation()).get(db)?)?.view())?;
+    sameText(
+        "doesntHaveWhere",
+        "Abigail,James",
+        names(borrow await Author.query().doesntHaveWhere(Author.postsRelation(), col("votes").gt(10)).orderBy("id").get(db)?)?.view(),
+    )?;
+    // A count is a condition, and combines with `or`.
+    sameText(
+        "a count",
+        "Taylor",
+        names(borrow await Author.query().filter(Author.postsRelation().count().ge(3)).get(db)?)?.view(),
+    )?;
+    sameText(
+        "or",
+        "Taylor,Abigail",
+        names(
+            borrow await Author.query()
+                .filter(Author.postsRelation().countWhere(col("votes").gt(10)).ge(2).or(Author.profileRelation().exists()))
+                .orderBy("id")
+                .get(db)?,
+        )?.view(),
+    )?;
+    // Nested: authors with an article that has a comment.
+    sameText(
+        "nested",
+        "Taylor",
+        names(borrow await Author.query().hasWhere(Author.postsRelation(), Article.commentsRelation().exists()).get(db)?)?.view(),
+    )?;
+    let ordered = await Author.query().orderBy(Author.postsRelation().count().desc()).orderBy("id").get(db)?;
+    sameText("ordered by a count", "Taylor,Abigail,James", names(borrow ordered)?.view())?;
+    // Many-to-many and belongs-to.
+    sameCount("tagged articles", 2, await Article.query().has(Article.tagsRelation()).count(db)?)?;
+    sameCount("articles with an editor", 1, await Article.query().has(Article.editorRelation()).count(db)?)?;
+    let rusty = await Article.query().hasWhere(Article.tagsRelation(), col("tags.name").eq("rust")).get(db)?;
+    return sameText("tagged rust", "One", titles(borrow rusty)?.view());
+}
+
+async fn aModelRelatesToItself(db: borrow mut Connection) -> Result<void, DbError> {
+    let categories = await Category.query()
+        .with(Category.parentRelation())
+        .with(Category.childrenRelation())
+        .orderBy("id")
+        .get(db)?;
+    sameText("the child's parent", "Root", categories[1].parent.get().name.view())?;
+    holds("the root has none", categories[0].parent.tryGet().isNull())?;
+    sameText("the root's child", "Child", categories[0].children.at(0).name.view())?;
+    let parents = await Category.query().has(Category.childrenRelation()).get(db)?;
+    sameCount("one has children", 1, parents.length as u64)?;
+    sameText("the root", "Root", parents[0].name.view())?;
+    let orphans = await Category.query().doesntHave(Category.parentRelation()).orderBy("id").get(db)?;
+    return sameCount("two have no parent", 2, orphans.length as u64);
+}
+
+async fn joinRowsHoldTheirColumns(db: borrow mut Connection) -> Result<void, DbError> {
+    let taylor = await Author.query().with(Author.rolesRelation().orderBy("roles.id")).findOrFail(db, 1)?;
+    sameCount("two roles", 2, taylor.roles.length() as u64)?;
+    sameText("the first", "admin", taylor.roles.at(0).name.view())?;
+    sameText("its level", "owner", taylor.roles.joinRow(0).read<String>("level")?.view())?;
+    holds("no expiry", taylor.roles.joinRow(0).readOptional<UnixTime>("expires_at")?.isNull())?;
+    holds("an expiry", taylor.roles.joinRow(1).readOptional<UnixTime>("expires_at")?.isSome())?;
+    // The role keeps its own `created_at`, and the join row its own.
+    let joined = taylor.roles.joinRow(0).read<UnixTime>("created_at")?;
+    holds("different times", joined.seconds != taylor.roles.at(0).createdAt.seconds)?;
+    let filtered = await Author.query().with(Author.rolesRelation().filter(col("role_user.level").eq("member"))).findOrFail(db, 2)?;
+    return sameText("filtered by the join row", "editor", filtered.roles.at(0).name.view());
+}
+
+async fn relationsAreInTheJson(db: borrow mut Connection) -> Result<void, DbError> {
+    let author = await Author.query()
+        .with(Author.postsRelation().filter(col("votes").ge(20)).orderBy("id"))
+        .with(Author.profileRelation())
+        .withCount(Author.rolesRelation())
+        .withSum(Author.postsRelation(), "votes")
+        .findOrFail(db, 1)?;
+    var w = JsonWriter.compact();
+    author.toJson(mut w).mapErr((e) => DbError.create("the JSON"))?;
+    let bytes = w.finish().mapErr((e) => DbError.create("the JSON"))?;
+    let text = StringView.fromUtf8(bytes.view()) ?? "";
+    sameText(
+        "the author",
+        "{\"id\":1,\"name\":\"Taylor\",\"posts\":[{\"id\":2,\"author_id\":1,\"editor_id\":null,\"title\":\"Two\",\"votes\":30},{\"id\":3,\"author_id\":1,\"editor_id\":null,\"title\":\"Three\",\"votes\":20}],\"posts_sum_votes\":60,\"profile\":null,\"roles_count\":2}",
+        text,
+    )?;
+    let role = await Author.query().with(Author.rolesRelation().filter(col("roles.id").eq(2))).findOrFail(db, 2)?;
+    var rw = JsonWriter.compact();
+    role.toJson(mut rw).mapErr((e) => DbError.create("the JSON"))?;
+    let roleBytes = rw.finish().mapErr((e) => DbError.create("the JSON"))?;
+    let roleText = StringView.fromUtf8(roleBytes.view()) ?? "";
+    return holds(
+        "a join row under `join`",
+        roleText.contains("\"name\":\"editor\"") && roleText.contains("\"join\":{\"level\":\"member\",\"expires_at\":null"),
+    );
+}
+
+async fn throughRelationsReachTheirRows(db: borrow mut Connection) -> Result<void, DbError> {
+    let projects = await Project.query()
+        .with(Project.deploymentsRelation())
+        .with(Project.firstDeploymentRelation())
+        .withCount(Project.deploymentsRelation())
+        .orderBy("id")
+        .get(db)?;
+    sameCount("Forge's deployments", 3, projects[0].deployments.length() as u64)?;
+    sameCount("Vapor's", 0, projects[1].deployments.length() as u64)?;
+    sameCount("counted", 3, projects[0].deployments.count())?;
+    sameText("the first", "aaa", projects[0].firstDeployment.get().commitHash.view())?;
+    holds("none", projects[1].firstDeployment.tryGet().isNull())?;
+    let deployed = await Project.query().has(Project.deploymentsRelation()).get(db)?;
+    sameCount("projects with a deployment", 1, deployed.length as u64)?;
+    let staging = await Project.query().hasWhere(Project.deploymentsRelation(), col("deployments.commit_hash").eq("ccc")).get(db)?;
+    sameCount("deployed to staging", 1, staging.length as u64)?;
+    let forge = await Project.findOrFail(db, 1)?;
+    let hashes = await forge.deploymentsQuery().orderBy(col("deployments.id").desc()).pluck(db, "commit_hash")?;
+    return sameCount("a lazy query", 3, hashes.length as u64);
+}
+
+async fn polymorphicRelationsReadTheirType(db: borrow mut Connection) -> Result<void, DbError> {
+    let articles = await Article.query().with(Article.remarksRelation()).with(Article.labelsRelation()).orderBy("id").get(db)?;
+    sameCount("article 1's remarks", 1, articles[0].remarks.length() as u64)?;
+    sameText("its remark", "nice", articles[0].remarks.at(0).body.view())?;
+    sameText("article 2's", "ok", articles[1].remarks.at(0).body.view())?;
+    sameText("article 1's label", "featured", articles[0].labels.at(0).name.view())?;
+    sameText("article 2's label", "draft", articles[1].labels.at(0).name.view())?;
+    let video = await Video.query().with(Video.remarksRelation()).with(Video.labelsRelation()).findOrFail(db, 1)?;
+    sameText("the video's remark", "watched", video.remarks.at(0).body.view())?;
+    sameText("the video's label", "featured", video.labels.at(0).name.view())?;
+    let label = await Label.query().with(Label.articlesRelation()).with(Label.videosRelation()).findOrFail(db, 1)?;
+    sameText("the label's articles", "One", titles(label.articles.all())?.view())?;
+    sameText("the label's videos", "Intro", label.videos.at(0).title.view())?;
+    sameCount("remarked videos", 1, await Video.query().has(Video.remarksRelation()).count(db)?)?;
+    return sameCount("an article's remarks, lazily", 1, await articles[1].remarksQuery().count(db)?);
+}
+
+async fn lazyQueriesAndWritesKeepRelations(db: borrow mut Connection) -> Result<void, DbError> {
+    let taylor = await Author.findOrFail(db, 1)?;
+    let posts = await taylor.postsQuery().filter(col("votes").gt(10)).orderBy("id").get(db)?;
+    sameText("Taylor's articles over 10", "Two,Three", titles(borrow posts)?.view())?;
+    sameCount("a lazy many-to-many", 2, await taylor.rolesQuery().count(db)?)?;
+    var article = await Article.query().with(Article.authorRelation()).with(Article.commentsRelation()).findOrFail(db, 1)?;
+    await article.update(db, Article.row().title("Uno"))?;
+    sameText("the update", "Uno", article.title.view())?;
+    holds("kept its relations", article.author.isLoaded() && article.comments.length() == 3)?;
+    await article.refresh(db)?;
+    holds("a refresh keeps them", article.comments.isLoaded())?;
+    // A required belongs-to relation that finds no row is an error.
+    await exec(db, "insert into articles (author_id, title) values (77, 'Orphan')")?;
+    let orphan = await Article.query().with(Article.authorRelation()).get(db);
+    return match (orphan) {
+        Ok(_) => Err(wrong("a missing author", "loaded")),
+        Err(e) => holds("the message names the relation", e.message().contains("`Article.author` found no `Author`")),
+    };
+}
+
+async fn writesThroughRelations(db: borrow mut Connection) -> Result<void, DbError> {
+    await seed(db)?;
+    let james = await Author.findOrFail(db, 3)?;
+    let created = await Author.postsRelation().create(db, borrow james, Article.row().title("Five"))?;
+    sameCount("the foreign key", 3, truncate<u64>(created.authorId))?;
+    let more = await Author.postsRelation().createMany(db, borrow james, twoArticles(Article.row().title("Six"), Article.row().title("Seven"))?)?;
+    sameCount("two more", 2, more.length as u64)?;
+    sameCount("James's articles", 3, await james.postsQuery().count(db)?)?;
+    // A polymorphic relation sets its type too.
+    let video = await Video.findOrFail(db, 1)?;
+    let remark = await Video.remarksRelation().create(db, borrow video, Remark.row().body("again"))?;
+    sameText("the type", "video", remark.remarkableType.view())?;
+    // Many-to-many: create and link, then save one there is.
+    let tagged = await Article.findOrFail(db, 4)?;
+    let tag = await Article.tagsRelation().create(db, borrow tagged, Tag.row().name("zig"))?;
+    var go = await Tag.findOrFail(db, 3)?;
+    await Article.tagsRelation().save(db, borrow tagged, mut go)?;
+    let names = await tagged.tagsQuery().orderBy("tags.id").pluck(db, "name")?;
+    sameCount("two tags", 2, names.length as u64)?;
+    holds("the new tag", tag.id > 3)?;
+    // A has-many save moves the model.
+    var four = await Article.findOrFail(db, 4)?;
+    await Author.postsRelation().save(db, borrow james, mut four)?;
+    sameCount("moved", 3, truncate<u64>(four.authorId))?;
+    // A belongs-to relation's parent.
+    let abigail = await Author.findOrFail(db, 2)?;
+    var two = await Article.findOrFail(db, 2)?;
+    await Article.editorRelation().associate(db, mut two, borrow abigail)?;
+    sameText("the editor", "Abigail", two.editor.get().name.view())?;
+    sameCount("written", 2, truncate<u64>((await Article.findOrFail(db, 2)?).editorId ?? 0))?;
+    await Article.editorRelation().dissociate(db, mut two)?;
+    holds("cleared", two.editorId.isNull() && two.editor.tryGet().isNull())?;
+    let refused = await Article.authorRelation().dissociate(db, mut two);
+    holds("a required one can't be cleared", refused.isErr())?;
+    let forge = await Project.findOrFail(db, 1)?;
+    let throughRefused = await Project.deploymentsRelation().create(db, borrow forge, Deployment.row().commitHash("x"));
+    return holds("a through relation is read-only", throughRefused.isErr());
+}
+
+fn twoArticles(first: ArticleRow, second: ArticleRow) -> Result<Vector<ArticleRow>, DbError> {
+    var rows = Vector<ArticleRow>.create();
+    rows.push(first).mapErr((e) => DbError.outOfMemory())?;
+    rows.push(second).mapErr((e) => DbError.outOfMemory())?;
+    return Ok(rows);
+}
+
+fn keysText(keys: borrow Vector<Value>) -> Result<String, DbError> {
+    var out = String.create();
+    for (i in 0..keys.length) {
+        if (i > 0) {
+            out.append(",").mapErr((e) => DbError.outOfMemory())?;
+        }
+        let n = keys[i].integer() ?? -1;
+        out.append(relationText(String.format($"{n}"))?.view()).mapErr((e) => DbError.outOfMemory())?;
+    }
+    return Ok(out);
+}
+
+async fn roleIds(db: borrow mut Connection, author: borrow Author) -> Result<String, DbError> {
+    let ids = await author.rolesQuery().orderBy("roles.id").pluck(db, "roles.id")?;
+    return keysText(borrow ids);
+}
+
+async fn joinTableWrites(db: borrow mut Connection) -> Result<void, DbError> {
+    await seed(db)?;
+    await exec(db, "insert into roles (name, created_at) values ('viewer', '2026-01-03 00:00:00'), ('guest', '2026-01-04 00:00:00')")?;
+    let james = await Author.findOrFail(db, 3)?;
+    let roles = Author.rolesRelation();
+    await roles.attachWith(db, borrow james, [1, 2][..], Values.create().set("level", "member"))?;
+    sameText("attached", "1,2", (await roleIds(db, borrow james))?.view())?;
+    let loaded = await Author.query().with(Author.rolesRelation()).findOrFail(db, 3)?;
+    sameText("its level", "member", loaded.roles.joinRow(0).read<String>("level")?.view())?;
+    holds("stamped", loaded.roles.joinRow(0).readOptional<UnixTime>("created_at")?.isSome())?;
+    sameCount("detached", 1, await Author.rolesRelation().detach(db, borrow james, [1][..])?)?;
+    sameText("after detach", "2", (await roleIds(db, borrow james))?.view())?;
+    await Author.rolesRelation().attach(db, borrow james, [3][..])?;
+    sameText("the table's default level", "2,3", (await roleIds(db, borrow james))?.view())?;
+    let synced = await Author.rolesRelation().sync(db, borrow james, [2, 4][..])?;
+    sameText("synced in", "4", keysText(borrow synced.attached)?.view())?;
+    sameText("synced out", "3", keysText(borrow synced.detached)?.view())?;
+    sameText("after sync", "2,4", (await roleIds(db, borrow james))?.view())?;
+    sameCount("updated", 1, await Author.rolesRelation().updateJoinRow(db, borrow james, [2][..], Values.create().set("level", "owner"))?)?;
+    let owner = await Author.query().with(Author.rolesRelation()).findOrFail(db, 3)?;
+    sameText("the new level", "owner", owner.roles.joinRow(0).read<String>("level")?.view())?;
+    // Tags' join table needs no values.
+    let one = await Article.findOrFail(db, 1)?;
+    let changes = await Article.tagsRelation().sync(db, borrow one, [2, 3][..])?;
+    sameText("sync attached", "3", keysText(borrow changes.attached)?.view())?;
+    sameText("sync detached", "1", keysText(borrow changes.detached)?.view())?;
+    let toggled = await Article.tagsRelation().toggle(db, borrow one, [1, 2][..])?;
+    sameText("toggle attached", "1", keysText(borrow toggled.attached)?.view())?;
+    sameText("toggle detached", "2", keysText(borrow toggled.detached)?.view())?;
+    let kept = await Article.tagsRelation().attachMissing(db, borrow one, [1, 3][..])?;
+    sameCount("nothing missing", 0, kept.attached.length as u64)?;
+    sameCount("everything stays", 2, await one.tagsQuery().count(db)?)?;
+    sameCount("detach all", 2, await Article.tagsRelation().detachAll(db, borrow one)?)?;
+    // A polymorphic join table keeps each model's rows apart.
+    let video = await Video.findOrFail(db, 1)?;
+    await Video.labelsRelation().attach(db, borrow video, [2][..])?;
+    sameCount("the video's labels", 2, await video.labelsQuery().count(db)?)?;
+    return sameCount("article 1's labels stay", 1, await (await Article.findOrFail(db, 1)?).labelsQuery().count(db)?);
+}
+
+async fn factoriesWithRelations(db: borrow mut Connection) -> Result<void, DbError> {
+    await seed(db)?;
+    let taylor = await Author.findOrFail(db, 1)?;
+    let article = await Article.factory().forModel(Article.authorRelation(), borrow taylor).create(db)?;
+    sameCount("for a model", 1, truncate<u64>(article.authorId))?;
+    let three = await Article.factory().forFactory(Article.authorRelation(), Author.factory()).count(3).create(db)?;
+    holds("one parent for all", three[0].authorId == three[2].authorId && three[0].authorId > 3)?;
+    let author = await Author.factory()
+        .has(Author.postsRelation(), Article.factory().count(2).state((a, fake) => a.votes(9)))
+        .has(Author.rolesRelation(), Role.factory().count(1))
+        .create(db)?;
+    let posts = await author.postsQuery().get(db)?;
+    sameCount("two articles", 2, posts.length as u64)?;
+    sameCount("with the state", 9, truncate<u64>(posts[0].votes))?;
+    let failed = await Article.factory().has(Article.authorRelation(), Author.factory().count(1)).create(db);
+    holds("has refuses a belongs-to relation", failed.isErr())?;
+    let tagged = await Article.factory()
+        .forModel(Article.authorRelation(), borrow taylor)
+        .has(Article.tagsRelation(), Tag.factory().count(2))
+        .create(db)?;
+    sameCount("tagged", 2, await tagged.tagsQuery().count(db)?)?;
+    let commented = await Comment.factory().forFactory(Comment.articleRelation(), Article.factory().forModel(Article.authorRelation(), borrow taylor)).create(db)?;
+    return holds("a parent's own parent", commented.articleId > 4);
+}
+
+async fn relationConnection(url: StringView) -> Result<Connection, DbError> {
+    var config = DatabaseConfig.defaults().mapErr((e) => DbError.outOfMemory())?;
+    let settings = ConnectionConfig.create(url).mapErr((e) => DbError.outOfMemory())?;
+    config.addConnection("primary", settings).mapErr((e) => DbError.outOfMemory())?;
+    let manager = DatabaseManager.create(borrow config, ".").mapErr((e) => DbError.outOfMemory())?;
+    return await manager.connection("primary");
+}
+
+async fn relationsOn(url: StringView) -> Result<void, DbError> {
+    var db = await relationConnection(url)?;
+    await seed(mut db)?;
+    await eagerLoadingFillsEachParentsRelations(mut db)?;
+    await eachLevelOfANestedLoadLoads(mut db)?;
+    await requiredLoadsKeepOnlyParentsWithRows(mut db)?;
+    await countingAndLoadingMatchingRows(mut db)?;
+    await aLimitAppliesToEachParent(mut db)?;
+    await aggregatesPutEachValueInTheField(mut db)?;
+    await loadMissingLoadsOnlyWhatIsMissing(mut db)?;
+    await relatedRowsFilterParents(mut db)?;
+    await aModelRelatesToItself(mut db)?;
+    await joinRowsHoldTheirColumns(mut db)?;
+    await relationsAreInTheJson(mut db)?;
+    await throughRelationsReachTheirRows(mut db)?;
+    await polymorphicRelationsReadTheirType(mut db)?;
+    await lazyQueriesAndWritesKeepRelations(mut db)?;
+    await writesThroughRelations(mut db)?;
+    await joinTableWrites(mut db)?;
+    await factoriesWithRelations(mut db)?;
+    await dropAll(mut db)?;
+    return await db.close();
+}
+
+fn relationFailure(e: DbError) -> TestFailure => TestFailure.create(e.message());
+
+@test
+fn relationsOnSqlite() -> Result<void, TestFailure> =>
+    Async.run(relationsOn("sqlite::memory:")).mapErr(relationFailure);
+
+@test
+fn relationsOnPostgres() -> Result<void, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let url = match (env.text("LARAVEL_TEST_POSTGRES_URL")) {
+        Some(u) => String.from(u).mapErr((e) => TestFailure.create("out of memory"))?,
+        null => {
+            Console.writeLine("skipped: LARAVEL_TEST_POSTGRES_URL is not set");
+            return Ok();
+        },
+    };
+    return Async.run(relationsOn(url.view())).mapErr(relationFailure);
+}

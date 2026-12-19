@@ -10,11 +10,13 @@ fn generated(models: Slice<ModelInfo>) -> Result<String, AllocError> {
     out.append(
         "\nimport json;\nimport laravel.Condition;\nimport laravel.Connection;\nimport laravel.DbError;\n",
     )?;
+    var hasFactory = false;
     for (m in models) {
-        if (m.hasFactory) {
-            out.append("import laravel.Factory;\nimport laravel.FactoryRows;\nimport laravel.Faker;\n")?;
-            break;
-        }
+        hasFactory = hasFactory || m.hasFactory;
+    }
+    if (hasFactory) {
+        out.append("import laravel.Factory;\nimport laravel.FactoryChildren;\nimport laravel.FactoryParent;\n")?;
+        out.append("import laravel.FactoryRows;\nimport laravel.Faker;\nimport laravel.ParentMaker;\n")?;
     }
     out.append(
         "import laravel.FoundOrCreated;\nimport laravel.IntoCondition;\nimport laravel.ModelField;\nimport laravel.ModelQuery;\nimport laravel.ModelRow;\nimport laravel.ModelRowValues;\nimport laravel.ModelValues;\nimport laravel.ModelWriter;\n",
@@ -22,6 +24,32 @@ fn generated(models: Slice<ModelInfo>) -> Result<String, AllocError> {
     for (secret in "PasswordHash RememberToken".split(" ")) {
         if (uses(models, secret)) {
             out.append(String.format($"import laravel.{secret};\n")?.view())?;
+        }
+    }
+    var hasRelations = false;
+    for (m in models) {
+        hasRelations = hasRelations || m.relations.length > 0;
+    }
+    if (hasRelations || hasFactory) {
+        out.append("import laravel.Relation;\n")?;
+    }
+    if (hasRelations) {
+        out.append("import laravel.ModelList;\nimport laravel.RelationJson;\n")?;
+        out.append("import laravel.RelationQuery;\nimport laravel.RelationState;\n")?;
+        for (kind in "BelongsTo BelongsToMany HasMany HasOne".split(" ")) {
+            if (usesRelation(models, kind)) {
+                out.append(String.format($"import laravel.{kind};\n")?.view())?;
+            }
+        }
+        for (m in models) {
+            var through = false;
+            for (r in m.relations) {
+                through = through || r.declaration.view().startsWith("RelationThrough");
+            }
+            if (through) {
+                out.append("import laravel.RelationThrough;\n")?;
+                break;
+            }
         }
     }
     out.append("import laravel.Rows;\n")?;
@@ -38,6 +66,17 @@ fn generated(models: Slice<ModelInfo>) -> Result<String, AllocError> {
         writeModel(mut out, m)?;
     }
     return Ok(out);
+}
+
+fn usesRelation(models: Slice<ModelInfo>, kind: StringView) -> bool {
+    for (m in models) {
+        for (r in m.relations) {
+            if (r.kind.written() == kind) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 fn uses(models: Slice<ModelInfo>, typeName: StringView) -> bool {
@@ -75,6 +114,12 @@ fn writeModel(out: borrow mut String, m: borrow ModelInfo) -> Result<void, Alloc
             String.format($"{field}: ModelField.{read}<{typeName}>(rows, row, \"{column}\")?,\n")?.view(),
         )?;
     }
+    for (r in m.relations) {
+        let field = r.field.view();
+        let kind = r.kind.written();
+        let related = r.related.view();
+        out.append(String.format($"{field}: {kind}<{related}>.empty(),\n")?.view())?;
+    }
     out.append(
         "});\n\n@effects(alloc) fn values(borrow this) -> Result<ModelValues, DbError> =>\nOk(ModelValues.create()\n",
     )?;
@@ -102,9 +147,12 @@ fn writeModel(out: borrow mut String, m: borrow ModelInfo) -> Result<void, Alloc
         out.append(String.format($"column == \"{column}\"")?.view())?;
         isFirst = false;
     }
-    out.append(if (isFirst) "false;\n}\n\n" else ";\n}\n\n")?;
+    out.append(if (isFirst) "false;\n" else ";\n")?;
+    writeCopies(out, m)?;
+    out.append("}\n\n")?;
     writeRowType(mut out, m)?;
     writeFunctions(mut out, m)?;
+    writeRelations(out, m)?;
     if (m.hasFactory) {
         writePieces(mut out, FACTORY, m.name.view(), "", "")?;
     }
@@ -126,6 +174,15 @@ fn writeModel(out: borrow mut String, m: borrow ModelInfo) -> Result<void, Alloc
         let typeName = c.typeName.view();
         let write = if (c.isOptional) "writeOptionalJson" else "writeJson";
         out.append(String.format($"ModelField.{write}<{typeName}>(w, \"{column}\", borrow this.{field})?;\n")?.view())?;
+    }
+    for (r in m.relations) {
+        let field = r.field.view();
+        let key = r.key.view();
+        let related = r.related.view();
+        let one = if (r.holdsOne) "true" else "false";
+        out.append(
+            String.format($"RelationJson.write<{related}>(w, \"{key}\", this.{field}.view(), {one})?;\n")?.view(),
+        )?;
     }
     return out.append("return w.endObject();\n}\n}\n");
 }
@@ -174,6 +231,20 @@ fn writeRowType(out: borrow mut String, m: borrow ModelInfo) -> Result<void, All
                 else String.format($"{field}.toValue()"))?.view(),
         )?;
         out.append(") };\n")?;
+    }
+    for (r in m.relations) {
+        if (r.kind != RelationType.BelongsTo) {
+            continue;
+        }
+        let field = r.field.view();
+        let related = r.related.view();
+        let foreign = r.foreignKey.view();
+        let owner = r.ownerKey.view();
+        out.append(
+            String.format(
+                $"\n/// The `{field}` that the row belongs to: its `{owner}` in `{foreign}`.\npublic fn {field}(this, {field}: borrow {related}) -> {name}Row =>\n{name}Row \{ rowCells: this.rowCells.with(\"{foreign}\", ModelField.keyOf<{related}>({field}, \"{owner}\")) \};\n",
+            )?.view(),
+        )?;
     }
     return out.append(
         String.format(
@@ -245,8 +316,31 @@ const FACTORY: StringView = """
         /// `count` rows, which are made together.
         public fn count(this, count: usize) -> FactoryRows<@M, @MRow> => this.rows.count(count);
 
-        /// Creates one row and returns its model.
+        /// Creates one row, with its parents and related models, and returns its model.
         public async fn create(this, db: borrow mut Connection) -> Result<@M, DbError> => await this.rows.create(db);
+
+        /// Gives each row `parent` through `relation`, a belongs-to relation.
+        public fn forModel<P: ModelRow + Send>(this, relation: Relation<@M, P>, parent: borrow P) -> @MFactory =>
+            @MFactory { rows: this.rows.forModel(relation, parent) };
+
+        /// Gives each row a parent that `parent`, a factory, creates through `relation`, a belongs-to relation: one
+        /// parent for all the rows of a create.
+        public fn forFactory<P: ModelRow + Send, F: FactoryParent>(
+            this,
+            relation: Relation<@M, P>,
+            parent: F,
+        ) -> @MFactory => @MFactory { rows: this.rows.forFactory(relation, parent) };
+
+        /// Creates `children`, such as `Post.factory().count(3)`, with each row, through `relation`.
+        public fn has<N: ModelRow + Send, C: FactoryChildren>(
+            this,
+            relation: Relation<@M, N>,
+            children: C,
+        ) -> @MFactory => @MFactory { rows: this.rows.has(relation, children) };
+    }
+
+    impl FactoryParent for @MFactory {
+        @effects(alloc) fn intoParentMaker(this) -> Result<Box<dyn ParentMaker>, DbError> => this.rows.intoParentMaker();
     }
 
     impl @M {
@@ -462,4 +556,97 @@ const SEARCH_FUNCTIONS: StringView = """
         /// `keys`, `paginate` or `simplePaginate`.
         public fn search(terms: StringView) -> SearchQuery<@M> => SearchQuery<@M>.create(terms);
     }
+    """;
+
+/// `copied`, which copies the relations too, and `takeRelations` for a model with relation fields.
+fn writeCopies(out: borrow mut String, m: borrow ModelInfo) -> Result<void, AllocError> {
+    let name = m.name.view();
+    out.append(
+        String.format(
+            $"\n@effects(alloc) fn copied(borrow this) -> Result<{name}, DbError> =>\nOk({name} \{\n",
+        )?.view(),
+    )?;
+    for (c in m.columns) {
+        let field = c.field.view();
+        let typeName = c.typeName.view();
+        let copy = if (c.isOptional) "copyOptional" else "copy";
+        out.append(String.format($"{field}: ModelField.{copy}<{typeName}>(borrow this.{field})?,\n")?.view())?;
+    }
+    for (r in m.relations) {
+        let field = r.field.view();
+        out.append(String.format($"{field}: this.{field}.copied()?,\n")?.view())?;
+    }
+    out.append("});\n")?;
+    if (m.relations.length == 0) {
+        return Ok();
+    }
+    out.append(
+        String.format($"\n@effects() fn takeRelations(borrow mut this, other: borrow mut {name}) \{\n")?.view(),
+    )?;
+    for (r in m.relations) {
+        let field = r.field.view();
+        out.append(String.format($"swap(mut this.{field}, mut other.{field});\n")?.view())?;
+    }
+    return out.append("}\n");
+}
+
+/// The model's relations, `User.postsRelation()`, the queries of one model's related rows, `user.postsQuery()`, and
+/// the functions that load relations into a model.
+fn writeRelations(out: borrow mut String, m: borrow ModelInfo) -> Result<void, AllocError> {
+    if (m.relations.length == 0) {
+        return Ok();
+    }
+    let name = m.name.view();
+    out.append(String.format($"\nimpl {name} \{\n")?.view())?;
+    for (r in m.relations) {
+        let field = r.field.view();
+        let related = r.related.view();
+        let declaration = r.declaration.view();
+        out.append(
+            String.format(
+                $"/// The `{field}` relation, for `with`, `has`, `withCount` and the rest. Laravel for Rust's `{name}::{field}`.\npublic fn {field}Relation() -> Relation<{name}, {related}> => {declaration};\n\n",
+            )?.view(),
+        )?;
+        out.append(
+            String.format(
+                $"/// The model's `{field}`, as a query.\npublic fn {field}Query(borrow this) -> ModelQuery<{related}> =>\nRelationQuery.of<{name}, {related}>({name}.{field}Relation(), this);\n\n",
+            )?.view(),
+        )?;
+    }
+    writePieces(out, LOADS, name, "", "")?;
+    out.append("}\n")?;
+    for (r in m.relations) {
+        let field = r.field.view();
+        let related = r.related.view();
+        let capital = capitalized(field)?;
+        out.append(
+            String.format(
+                $"\n@effects() fn relationOf{name}{capital}(model: borrow mut {name}) -> borrow mut RelationState<{related}> =>\nmodel.{field}.state();\n",
+            )?.view(),
+        )?;
+    }
+    return Ok();
+}
+
+const LOADS: StringView = """
+        /// Loads `relation` into the model. Laravel for Rust's `load`.
+        public async fn load<N: ModelRow + Send>(
+            borrow mut this,
+            db: borrow mut Connection,
+            relation: Relation<@M, N>,
+        ) -> Result<void, DbError> => await ModelList.loadInto<@M, N>(db, this, relation);
+
+        /// Loads `relation` into the model unless it holds it already. Laravel for Rust's `load_missing`.
+        public async fn loadMissing<N: ModelRow + Send>(
+            borrow mut this,
+            db: borrow mut Connection,
+            relation: Relation<@M, N>,
+        ) -> Result<void, DbError> => await ModelList.loadMissingInto<@M, N>(db, this, relation);
+
+        /// Counts the model's related rows of `relation`. Laravel for Rust's `load_count`.
+        public async fn loadCount<N: ModelRow + Send>(
+            borrow mut this,
+            db: borrow mut Connection,
+            relation: Relation<@M, N>,
+        ) -> Result<void, DbError> => await ModelList.loadCountInto<@M, N>(db, this, relation);
     """;
