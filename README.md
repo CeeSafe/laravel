@@ -22,8 +22,9 @@ workflows, and OpenTelemetry's traces exported over OTLP/HTTP in protobuf, with 
 requests, queued jobs and outgoing requests. Phase 7 so far: models' relationships (belongs-to, has-one,
 has-many, many-to-many with join rows, through and polymorphic relations), eager and lazy loading, filtering by
 related rows, counts and aggregates, writes through relations, factories with relations, scoped route model binding
-and loading relations into search results, and then the rest of the web stack: named routes and their URLs, and
-fallback routes with Laravel's `405`s. The plan for the rest is in the porting plan doc.
+and loading relations into search results, and then the rest of the web stack: named routes and their URLs,
+fallback routes with Laravel's `405`s, route middleware, the authentication middleware, signed URLs, email
+verification, password resets, and gates and policies. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -132,6 +133,35 @@ fallback routes with Laravel's `405`s. The plan for the rest is in the porting p
     password hash under `_auth.web`, and "remember me" is the `remember_web` cookie, as Laravel for Rust's, so the two
     read each other's. A changed password logs the user's other sessions and remember cookies out; logging out gives
     them a new remember token. A hash with too few rounds is replaced when they log in.
+  - Route middleware, Laravel for Rust's `Middleware`: a struct with an `impl RouteMiddleware` (`name` and `async
+    handle`, which answers `Flow.Continue` or `Flow.Responded`), on one route, `route.middleware(m).get(..)`, or a
+    group, `RouteGroup.create().middleware(m)`, the groups' first, after the `web` group's session and CSRF
+    protection. `route:list --json` lists them. `withAuth<User>()` registers the session guard the authentication
+    middleware check (`.with_auth(|auth| auth.session::<Users<User>>())`). `Authenticate` sends a guest to the route
+    named `login` (Laravel for Rust's `#[auth::page(login)]`), remembering a `GET`'s page, or answers `401`
+    "Unauthenticated." to a client that expects JSON or without that route; `Redirect.intended(state, "home",
+    params)` returns there after logging in. `RedirectIfAuthenticated` sends a logged-in user to the route named
+    `home`, else `/`. `RequireVerifiedEmail` sends an unverified user to `verification.notice`, or answers `403`.
+    `Url.signedRoute(state, name, params)` and `temporarySignedRoute(.., expires)` sign a route's URL with `APP_KEY`
+    (Laravel for Rust's `signed_route`), `Url.hasValidSignature(state, request)` checks one against the request's
+    scheme and host with the current and previous keys, and `ValidateSignature` lets only those through.
+  - Email verification and password resets, Laravel for Rust's `EmailVerification` and `Passwords`: a user type with
+    `impl MustVerifyEmail` (`emailForVerification`, and `hasVerifiedEmail` from `Authenticatable`) gets
+    `EmailVerification<User>.url(state, user)`, an hour's signed link to the route named `verification.verify`
+    (`/verify-email/{id}/{hash}`, the SHA-1 of the address), `sendLink`, which queues `VerificationEmail`, and
+    `verify(ctx, request)`, which checks the logged-in user's link, sets `email_verified_at` and dispatches
+    `EmailVerified`. With `impl CanResetPassword`, `Passwords<User>.sendResetLink(state, email)` queues
+    `ResetPasswordEmail`, a link to the route named `password.reset` (`/reset-password/{token}?email=..`) whose token
+    is kept in the default cache store for an hour as a keyed hash; an unknown address, or a second request within a
+    minute, sends nothing. `validate(state, email, token)` and `reset(state, email, token, password)` (once, then
+    the other sessions are logged out, `PasswordReset`) check it, and `Passwords<User>.invalid()` is "This password
+    reset token is invalid." on `email`.
+  - Gates and policies, Laravel for Rust's `Access` and `#[policy]`: `Access.allow()`, `deny(message)`,
+    `denyWithStatus(code)`, `denyAsNotFound()` and `Access.of(bool)`; `await access.authorize(ctx, request,
+    exchange)?` answers a denial with its error page. A policy is a struct with an `impl Policy<User>` (`before`,
+    which may allow or deny every ability first) whose abilities are its methods: `Gate.check(borrow policy, borrow
+    user, "update", (p, u) => p.update(u, borrow post))` denies a guest without running the ability, and
+    `Gate.checkGuest(.., decide, guest)` has a second closure that decides for a guest.
   - Validation, Laravel for Rust's `Rules` and `Rule`: `Rules.create().field("email", Rule.create().required().email()
     .maxLength(255)).label("email", "email address")`, then `rules.validate(input.all())`. The rules are `required`,
     `nullable`, `sometimes`, `string`, `integer`, `numeric`, `boolean`, `accepted`, `minLength`, `maxLength`,
@@ -557,12 +587,19 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   responders (`with_errors`), `abort!`/`abort_with` (a handler fails with `HandlerError.Status`, or calls
   `ErrorPage.send` for a message), and a failure's message is always "Server Error". Route model binding is a call, not a handler argument, and a scoped binding is a
   call too (`findIn`, `findOwned`), not read from the route: `RouteModel.find` on `/users/{user}/blog/{post:slug}` finds
-  the post by its slug alone. A key column other than `id` is compared as text. There are
-  no `Redirect::intended`; a redirect route answers GET and HEAD, not every method, and a parameter in its destination
-  that isn't UTF-8 is a `404`. There
-  is no `Authenticate` or `RedirectIfAuthenticated` middleware, no auth pages (`#[auth::page(login)]`) or
-  `Redirect::intended`, no request guards, policies, email verification or password resets, and user IDs are
-  `u64`. The skeleton's `User` doesn't implement `Authenticatable` yet.
+  the post by its slug alone. A key column other than `id` is compared as text. A
+  redirect route answers GET and HEAD, not every method, and a parameter in its destination that isn't UTF-8 is a
+  `404`. There are no request guards (`Authenticate::via::<ApiKeys>()`, `or_session`, `optional`) or `acting_as`,
+  and user IDs are `u64`, where Laravel for Rust's `Authenticatable::Id` may be a signed integer, a UUID or text.
+  The auth pages are named routes, not `#[auth::page(..)]` marks, so a missing page or a page's route without its
+  parameters (`{token}`, `{id}` and `{hash}`) is found when a link is built, not when the application starts.
+  Policies are structs with an `impl Policy<User>` whose abilities are methods given to `Gate` as closures, not
+  `#[policy]` impls, so an ability can't be async and a user has no `can`/`authorize` (`Authorizable`).
+  `MustVerifyEmail` and `CanResetPassword` are implemented by hand, and a verifying type also returns its own
+  `hasVerifiedEmail`, where Laravel for Rust's derive registers it. The verification and reset emails have no layout
+  (the template step has no `{% extends %}`); they are built in code with the views' words. Reset tokens are 64
+  letters and digits, where Laravel for Rust's are 32 random bytes in Base64. Signed URLs ignore no parameters
+  (`signed_url_ignore`). There is no `laravel-gen` writing of `impl Authenticatable` (`#[derive(Authenticatable)]`).
   A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. The check reads
   bodies up to 2 MB, with no per-route `LimitBody`. A form's
   fields are texts, the last of a name that repeats: no `name[]` arrays yet.
@@ -644,8 +681,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   the template step has no `{% if %}`), no lottery values (Laravel for Rust's `Lottery`), and no blanket
   `HasFeatures` for users: a user type implements it, as `ScopeKey.of("User", id)`. `all` checks the store once for
   the flags it hasn't read, but an `all` of many scopes isn't one read. Methods by name and `all` take the scope's
-  type (`activeNamed<User>(..)`) (CEESAFE_GAPS.md). `RequireFeature` wraps a route's handler, as routes have no
-  middleware of their own. The `database` store opens a connection for each operation.
+  type (`activeNamed<User>(..)`) (CEESAFE_GAPS.md). `RequireFeature` wraps a route's handler rather than being route
+  middleware. The `database` store opens a connection for each operation.
 - Workflows are structs registered with `withWorkflows`, not `#[workflow]` impls, and `handle` takes the
   `AppState` where Laravel for Rust injects services; a step's work is an async closure given to `run(..)`. Steps
   have no `timeout`, as an async closure that is a parameter can't be run under `Async.timeout` (CEESAFE_GAPS.md). A

@@ -1,0 +1,356 @@
+// Email verification and password resets: Laravel for Rust's `EmailVerification` and `Passwords`, with their emails
+// and events. A verification link is a temporary signed URL of the route named `verification.verify`
+// (`/verify-email/{id}/{hash}`), and a reset link the route named `password.reset` (`/reset-password/{token}`), with
+// the email address in its query: Laravel for Rust's `#[auth::page(verify_email)]` and `#[auth::page(reset_password)]`.
+import web_http;
+import json;
+import httpserver.Context;
+
+/// How long a verification or reset link works.
+const LINK_MINUTES: i64 = 60;
+
+/// How long after a reset link is sent another is refused, quietly.
+const RESEND_SECONDS: i64 = 60;
+
+/// The length of the reset tokens.
+const RESET_TOKEN_LENGTH: usize = 64;
+
+/// What a failed reset says, on the `email` field.
+const INVALID_RESET: StringView = "This password reset token is invalid.";
+
+/// The route a verification email links to.
+const VERIFY_PAGE: StringView = "verification.verify";
+
+/// The route a reset email links to.
+const RESET_PAGE: StringView = "password.reset";
+
+/// A user who verifies their email address before using parts of the application: Laravel for Rust's
+/// `#[derive(MustVerifyEmail)]`. The type also returns whether they have from `Authenticatable`'s
+/// `hasVerifiedEmail`, which `RequireVerifiedEmail` checks, and its table has `email_verified_at`, which
+/// `EmailVerification.verify` sets.
+public interface MustVerifyEmail: Authenticatable {
+    /// The address verification emails go to. A link works only while the user still has this address.
+    fn emailForVerification(borrow this) -> StringView;
+}
+
+/// A user who can reset a forgotten password by email: PHP Laravel's `CanResetPassword`, where Laravel for Rust
+/// needs `&User: Into<Address>`. The table's `email` column finds them.
+public interface CanResetPassword: Authenticatable {
+    /// The address reset emails go to.
+    fn emailForPasswordReset(borrow this) -> StringView;
+}
+
+/// A user verified their email address: Laravel for Rust's `EmailVerified`, with the user's ID.
+public struct EmailVerified {
+    public userId: u64;
+}
+
+/// A reset link was sent: Laravel for Rust's `PasswordResetLinkSent`, with the user's ID.
+public struct PasswordResetLinkSent {
+    public userId: u64;
+}
+
+/// A user reset their password: Laravel for Rust's `PasswordReset`, with the user's ID.
+public struct PasswordReset {
+    public userId: u64;
+}
+
+/// The email `EmailVerification.sendLink` queues: Laravel for Rust's `VerificationEmail`.
+public struct VerificationEmail {
+    public url: String;
+}
+
+impl Mailable for VerificationEmail {
+    fn build(borrow this) -> Result<Message, MailError> => linkEmail(
+        "Verify your email address",
+        "Use the button below to verify the email address for your account.",
+        "Verify email address",
+        this.url.view(),
+        "If you didn't create an account, you can ignore this email.",
+    );
+}
+
+/// The email `Passwords.sendResetLink` queues: Laravel for Rust's `ResetPasswordEmail`.
+public struct ResetPasswordEmail {
+    public url: String;
+    public token: String;
+}
+
+impl Mailable for ResetPasswordEmail {
+    fn build(borrow this) -> Result<Message, MailError> => linkEmail(
+        "Reset your password",
+        "We received a request to reset the password for your account. Use the button below to choose a new password.",
+        "Reset password",
+        this.url.view(),
+        "If you didn't ask to reset your password, you can ignore this email.",
+    );
+}
+
+/// An email with a link: the HTML and text of Laravel for Rust's `laravel::auth` views, without their layout, which
+/// the template step can't extend (no `{% extends %}`).
+fn linkEmail(
+    subject: StringView,
+    lead: StringView,
+    button: StringView,
+    url: StringView,
+    ignore: StringView,
+) -> Result<Message, MailError> {
+    var link = Vector<u8>.create();
+    escapeHtml(mut link, url.bytes()).mapErr((e) => MailError.outOfMemory())?;
+    let href = StringView.fromUtf8(link.view()) ?? "";
+    let html = String.format(
+        $"<h1>{subject}</h1>\n<p>{lead}</p>\n<p><a href=\"{href}\">{button}</a></p>\n<p>This link expires in {LINK_MINUTES} minutes. {ignore}</p>\n<p>If the button doesn't work, paste this URL into your browser: <a href=\"{href}\">{href}</a></p>\n",
+    ).mapErr((e) => MailError.outOfMemory())?;
+    let text = String.format($"{subject}\n\n{lead}\n\n{url}\n\nThis link expires in {LINK_MINUTES} minutes. {ignore}\n")
+        .mapErr((e) => MailError.outOfMemory())?;
+    return Ok(Message.create().subject(subject).html(html.view()).text(text.view()));
+}
+
+/// The hexadecimal SHA-1 of `email`, which a verification link carries.
+fn emailHash(email: StringView) -> Result<String, AllocError> {
+    var sha = Sha1.create();
+    sha.update(email.bytes());
+    let digest = sha.finish();
+    var hex = String.create();
+    let digits = "0123456789abcdef".bytes();
+    for (b in digest) {
+        hex.appendChar(digits[(b >> 4) as usize] as u32)?;
+        hex.appendChar(digits[(b & 15) as usize] as u32)?;
+    }
+    return Ok(hex);
+}
+
+/// Sending and checking verification links for users of type `U`: Laravel for Rust's `EmailVerification<U>`.
+public struct EmailVerification<U: MustVerifyEmail + Send> {
+    /// The signed link that verifies `user`'s address: the route named `verification.verify` with `{id}` and
+    /// `{hash}`, the SHA-1 of the address, which works for an hour.
+    public fn url(state: borrow AppState, user: borrow U) -> Result<String, UrlError> {
+        let id = user.authId();
+        let hash = emailHash(user.emailForVerification()).mapErr(urlMemory)?;
+        var expires = state.now();
+        expires.seconds = expires.seconds.saturatingAdd(LINK_MINUTES * 60);
+        return Url.temporarySignedRoute(
+            state,
+            VERIFY_PAGE,
+            RouteParams.create().withNumber("id", saturatingTruncate<i64>(id)).with("hash", hash.view()),
+            expires,
+        );
+    }
+
+    /// Queues the verification email to a user who hasn't verified their address. Laravel for Rust's `send_link`.
+    public async fn sendLink(state: borrow AppState, user: borrow U) -> Result<void, MailError> {
+        if (user.hasVerifiedEmail()) {
+            return Ok();
+        }
+        let url = EmailVerification<U>.url(state, user).mapErr((e) => MailError.create(
+            (e.describe().ok() ?? String.create()).view(),
+        ))?;
+        let to = String.from(user.emailForVerification()).mapErr((e) => MailError.outOfMemory())?;
+        return await Mail.to(to).queue(VerificationEmail { url: url }).send(state);
+    }
+
+    /// Verifies the logged-in user's address from a verification link, in the handler of the route named
+    /// `verification.verify`: the link's signature, then its `{id}` and `{hash}` against the user. A guest fails
+    /// with `AuthError.Unauthenticated`, a bad link with `InvalidSignature` or `InvalidVerificationLink` (`403`s).
+    /// A user who has verified already is given back as they are; otherwise `email_verified_at` is set, the
+    /// `EmailVerified` event is dispatched, and the updated user is given back.
+    public async fn verify(
+        ctx: borrow Context<AppState>,
+        request: borrow Request,
+    ) -> Result<U, AuthError> {
+        let state = ctx.state();
+        var auth = Auth<U>.current(state)?;
+        let user = await auth.user()? ?? { return Err(AuthError.Unauthenticated); };
+        if (!Url.hasValidSignature(state, request).mapErr(authMemory)?) {
+            return Err(AuthError.InvalidSignature);
+        }
+        let userId = user.authId();
+        let id = String.format($"{userId}").mapErr(authMemory)?;
+        let hash = emailHash(user.emailForVerification()).mapErr(authMemory)?;
+        let givenId = ctx.param("id") ?? "";
+        let givenHash = ctx.param("hash") ?? "";
+        let idMatches = sameSecret(givenId.bytes(), id.view().bytes());
+        let hashMatches = sameSecret(givenHash.bytes(), hash.view().bytes());
+        if (!(idMatches && hashMatches)) {
+            return Err(AuthError.InvalidVerificationLink);
+        }
+        if (user.hasVerifiedEmail()) {
+            return Ok(user);
+        }
+        let users = UserTable<U>.of(state)?;
+        await users.markEmailAsVerified(user.authId(), state.now())?;
+        let verified = await users.find(user.authId())? ?? { return Err(AuthError.Unauthenticated); };
+        let _ = await state.dispatch(EmailVerified { userId: verified.authId() });
+        return Ok(verified);
+    }
+}
+
+/// Sending reset links and resetting forgotten passwords for users of type `U`: Laravel for Rust's `Passwords<U>`.
+/// Tokens are kept in the default cache store for an hour, as a keyed hash of the token and the address, under
+/// `password_reset:web:{id}`.
+public struct Passwords<U: CanResetPassword + Send> {
+    /// Sends `email`'s user a link to the route named `password.reset`, with the token in `{token}` and the address
+    /// in the query. An address no user has is ignored, as is a second request within a minute, so the response
+    /// says nothing of who has an account. Laravel for Rust's `send_reset_link`.
+    public async fn sendResetLink(state: borrow AppState, email: StringView) -> Result<void, AuthError> {
+        let auth = UserTable<U>.of(state)?;
+        let user = await auth.findByColumn("email", email)? ?? { return Ok(); };
+        let key = resetKey(user.authId()).mapErr(authMemory)?;
+        let cache = state.cache();
+        let now = state.now().seconds;
+        match ((await cache.get<JsonValue>(key.view())).mapErr(authCache)?) {
+            Some(entry) => {
+                let created = match (entry.get("created")) {
+                    Some(c) => c.asI64() ?? 0,
+                    null => 0,
+                };
+                if (now - created < RESEND_SECONDS) {
+                    return Ok();
+                }
+            }
+            null => {}
+        }
+        let token = randomText(RESET_TOKEN_LENGTH).mapErr(authSession)?;
+        let signedValue = resetValue(token.view(), email).mapErr(authMemory)?;
+        let hash = auth.encrypter.sign(signedValue.view().bytes()).mapErr(authMemory)?;
+        var entry = JsonValue.object();
+        entry.insert("hash", JsonValue.String(hash)).mapErr(authMemory)?;
+        entry.insert("created", JsonValue.fromI64(now)).mapErr(authMemory)?;
+        (await cache.put(key.view(), borrow entry, Span.minutes(LINK_MINUTES))).mapErr(authCache)?;
+        let url = match (Url.route(
+            state,
+            RESET_PAGE,
+            RouteParams.create().with("token", token.view()).with("email", email),
+        )) {
+            Ok(u) => u,
+            Err(e) => {
+                let _ = await cache.forget(key.view());
+                let why = e.describe().mapErr(authMemory)?;
+                return Err(AuthError.Mail(why));
+            },
+        };
+        let to = String.from(user.emailForPasswordReset()).mapErr(authMemory)?;
+        match (await Mail.to(to).queue(ResetPasswordEmail { url: url, token: token }).send(state)) {
+            Ok() => {}
+            Err(e) => {
+                let _ = await cache.forget(key.view());
+                return Err(AuthError.Mail(String.from(e.message()).mapErr(authMemory)?));
+            }
+        }
+        let _ = await state.dispatch(PasswordResetLinkSent { userId: user.authId() });
+        return Ok();
+    }
+
+    /// The user whose reset `token` this is, for `email`; null when it isn't valid. Laravel for Rust's `validate`.
+    public async fn validate(state: borrow AppState, email: StringView, token: StringView) -> Result<U?, AuthError> {
+        let auth = UserTable<U>.of(state)?;
+        let user = await auth.findByColumn("email", email)? ?? { return Ok(null); };
+        let key = resetKey(user.authId()).mapErr(authMemory)?;
+        let entry = (await state.cache().get<JsonValue>(key.view())).mapErr(authCache)? ?? { return Ok(null); };
+        let hash = match (entry.get("hash")) {
+            Some(h) => h.asStr() ?? "",
+            null => "",
+        };
+        let signedValue = resetValue(token, email).mapErr(authMemory)?;
+        if (hash.length == 0 || !auth.encrypter.signed(signedValue.view().bytes(), hash)) {
+            return Ok(null);
+        }
+        return Ok(Some(user));
+    }
+
+    /// Gives `email`'s user the new `password` when `token` is valid, ends the token, and logs their other sessions
+    /// out: Laravel for Rust's `reset`. An invalid token fails with `AuthError.InvalidResetToken`, which
+    /// `Passwords.invalid()` answers as a validation error on `email`. Dispatches `PasswordReset`.
+    public async fn reset(
+        state: borrow AppState,
+        email: StringView,
+        token: StringView,
+        password: StringView,
+    ) -> Result<U, AuthError> {
+        let user = await Passwords<U>.validate(state, email, token)? ?? { return Err(AuthError.InvalidResetToken); };
+        let auth = UserTable<U>.of(state)?;
+        let hash = (await auth.hasher.make(password)).mapErr((e) => AuthError.OutOfMemory)?;
+        let key = resetKey(user.authId()).mapErr(authMemory)?;
+        // Of the requests that checked the token, only the one that deletes it goes on.
+        if (!(await state.cache().forget(key.view())).mapErr(authCache)?) {
+            return Err(AuthError.InvalidResetToken);
+        }
+        await auth.updateColumn(user.authId(), "password", hash.asText())?;
+        let updated = await auth.find(user.authId())? ?? { return Err(AuthError.InvalidResetToken); };
+        match (Session.current()) {
+            Some(session) => { session.destroyOtherSessions(JsonValue.fromU64(updated.authId())); }
+            null => {}
+        }
+        let _ = await state.dispatch(PasswordReset { userId: updated.authId() });
+        return Ok(updated);
+    }
+
+    /// The validation error of an invalid token: "This password reset token is invalid." on `email`.
+    public fn invalid() -> Result<InvalidInput, AllocError> => InvalidInput.create().with("email", INVALID_RESET);
+}
+
+fn resetKey(id: u64) -> Result<String, AllocError> => String.format($"password_reset:web:{id}");
+
+fn resetValue(token: StringView, email: StringView) -> Result<String, AllocError> => String.format($"{token}\n{email}");
+
+fn authCache(e: CacheError) -> AuthError => AuthError.Cache(e);
+
+/// The users table of `U`, for the writes that verification and resets make outside a session.
+struct UserTable<U: Authenticatable + Send> {
+    database: DatabaseManager;
+    hasher: Hasher;
+    encrypter: Encrypter;
+
+    fn of(state: borrow AppState) -> Result<UserTable<U>, AuthError> {
+        let encrypter = state.encrypter().ok() ?? { return Err(AuthError.NoKey); };
+        var database = DatabaseManager.create(
+            borrow state.settings.get().database,
+            state.base.view(),
+        ).mapErr(authMemory)?;
+        database.hasher = state.hasher();
+        database.context = Some(state.copied().mapErr(authMemory)?);
+        let clock = state.web.get().clock.get();
+        if (clock.isFrozen()) {
+            database.frozenAt = Some(clock.now());
+        }
+        return Ok(UserTable<U> { database: database, hasher: state.hasher(), encrypter: encrypter });
+    }
+
+    async fn find(borrow this, id: u64) -> Result<U?, AuthError> {
+        let key = checkedTruncate<i64>(id) ?? { return Ok(null); };
+        var db = (await this.database.defaultConnection()).mapErr(authDb)?;
+        let found = await ModelQuery<U>.create().filter(col("id").eq(key)).first(mut db);
+        let _ = await db.close();
+        return found.mapErr(authDb);
+    }
+
+    async fn findByColumn(borrow this, column: StringView, value: StringView) -> Result<U?, AuthError> {
+        var db = (await this.database.defaultConnection()).mapErr(authDb)?;
+        let found = await ModelQuery<U>.create().filter(col(column).eq(value)).first(mut db);
+        let _ = await db.close();
+        return found.mapErr(authDb);
+    }
+
+    async fn updateColumn(borrow this, id: u64, column: StringView, value: StringView) -> Result<void, AuthError> {
+        let key = checkedTruncate<i64>(id) ?? { return Ok(); };
+        var db = (await this.database.defaultConnection()).mapErr(authDb)?;
+        let updated = await ModelQuery<U>.create()
+            .filter(col("id").eq(key))
+            .updateValues(mut db, Values.create().set(column, value));
+        let _ = await db.close();
+        let _ = updated.mapErr(authDb)?;
+        return Ok();
+    }
+
+    /// Sets `email_verified_at` to `now`: Laravel for Rust's `mark_email_as_verified`.
+    async fn markEmailAsVerified(borrow this, id: u64, now: UnixTime) -> Result<void, AuthError> {
+        let key = checkedTruncate<i64>(id) ?? { return Ok(); };
+        var db = (await this.database.defaultConnection()).mapErr(authDb)?;
+        let updated = await ModelQuery<U>.create()
+            .filter(col("id").eq(key))
+            .updateValues(mut db, Values.create().set("email_verified_at", now));
+        let _ = await db.close();
+        let _ = updated.mapErr(authDb)?;
+        return Ok();
+    }
+}

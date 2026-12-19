@@ -1,0 +1,483 @@
+// Authentication around routes: route middleware, `Authenticate`, `RedirectIfAuthenticated`, `RequireVerifiedEmail`,
+// `ValidateSignature`, `Redirect.intended`, signed route URLs, and the session guard an application registers with
+// `withAuth<User>()`. Laravel for Rust's `laravel::auth` middleware, `auth::page` marks and `url::signed_route`.
+// A page that authentication sends users to is a named route here, as PHP Laravel's are: `login`, `home`,
+// `verification.notice`, `verification.verify` and `password.reset`.
+import web_http;
+import json;
+import httpserver.Context;
+import httpserver.Flow;
+import httpserver.Reply;
+
+/// The session key of the page a guest asked for before logging in, for `Redirect.intended`.
+const INTENDED: StringView = "url.intended";
+
+/// The route `Authenticate` sends guests to: Laravel for Rust's `#[auth::page(login)]`.
+const LOGIN_PAGE: StringView = "login";
+
+/// The route `RedirectIfAuthenticated` sends users to: `#[auth::page(home)]`.
+const HOME_PAGE: StringView = "home";
+
+/// The route `RequireVerifiedEmail` sends unverified users to: `#[auth::page(verification_notice)]`.
+const NOTICE_PAGE: StringView = "verification.notice";
+
+/// Middleware of a route or a group, which runs before the route's handler, after its session and CSRF protection:
+/// Laravel for Rust's `Middleware`. `Flow.Continue` goes on to the handler; `Flow.Responded` means the middleware
+/// answered. A failure is answered with the error page, as a handler's is.
+public interface RouteMiddleware {
+    /// What `route:list` shows for it: `laravel::auth::Authenticate`.
+    @effects() fn name(borrow this) -> StringView;
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError>;
+}
+
+/// The session guard of the application's users, as `withAuth<User>()` registers it, for the middleware, which
+/// don't know the user type: Laravel for Rust's `Registry`.
+interface UserGuard {
+    /// Whether a user is logged in.
+    async fn check(borrow this, state: borrow AppState) -> Result<bool, AuthError>;
+
+    /// Whether the logged-in user has verified their email address; null for a guest.
+    async fn verified(borrow this, state: borrow AppState) -> Result<bool?, AuthError>;
+}
+
+/// The session guard for users of type `U`.
+struct SessionUsers<U: Authenticatable + Send> {}
+
+impl<U: Authenticatable + Send> UserGuard for SessionUsers<U> {
+    async fn check(borrow this, state: borrow AppState) -> Result<bool, AuthError> {
+        var auth = Auth<U>.current(state)?;
+        return await auth.check();
+    }
+
+    async fn verified(borrow this, state: borrow AppState) -> Result<bool?, AuthError> {
+        var auth = Auth<U>.current(state)?;
+        let user = await auth.user()? ?? { return Ok(null); };
+        return Ok(Some(user.hasVerifiedEmail()));
+    }
+}
+
+/// Where the application's session guard is kept.
+struct GuardSlot {
+    guard: Box<dyn UserGuard + Send + Share>?;
+}
+
+impl ApplicationBuilder {
+    /// Registers the session guard for users of type `U`, which the authentication middleware check: Laravel for
+    /// Rust's `.with_auth(|auth, _| { auth.session::<model::Users<User>>(); })`.
+    public fn withAuth<U: Authenticatable + Send + Share>(this) -> ApplicationBuilder {
+        var builder = this;
+        match (Box.create(SessionUsers<U> {})) {
+            Ok(b) => {
+                let guard: Box<dyn UserGuard + Send + Share> = b;
+                builder.guard = Some(guard);
+            }
+            Err(_) => { builder.outOfMemory = true; }
+        }
+        return builder;
+    }
+}
+
+async fn noGuard() -> HandlerError {
+    await report("authentication middleware needs a session guard", "register the user type with `.withAuth<User>()`");
+    return HandlerError.Internal;
+}
+
+/// Whether the application's session guard has a user logged in; false without a session.
+async fn loggedIn(state: borrow AppState) -> Result<bool, HandlerError> {
+    let found = match (borrow state.guard.get().guard) {
+        Some(g) => await g.check(state),
+        null => { return Err(await noGuard()); },
+    };
+    match (found) {
+        Ok(b) => { return Ok(b); }
+        Err(AuthError.NoSession) => { return Ok(false); }
+        Err(e) => { return Err(await authRefused(e)); }
+    }
+}
+
+/// Whether the logged-in user has verified their email address; null for a guest.
+async fn verifiedUser(state: borrow AppState) -> Result<bool?, HandlerError> {
+    let found = match (borrow state.guard.get().guard) {
+        Some(g) => await g.verified(state),
+        null => { return Err(await noGuard()); },
+    };
+    match (found) {
+        Ok(v) => { return Ok(v); }
+        Err(AuthError.NoSession) => { return Ok(null); }
+        Err(e) => { return Err(await authRefused(e)); }
+    }
+}
+
+/// The request's page, for `Redirect.intended`, when it is a `GET` with a session.
+fn rememberIntended(request: borrow Request) -> Result<void, HandlerError> {
+    if (request.method() != Method.Get) {
+        return Ok();
+    }
+    let session = Session.current() ?? { return Ok(); };
+    var full = Vector<u8>.create();
+    fullUrl(request, mut full).mapErr((e) => HandlerError.Internal)?;
+    let text = StringView.fromUtf8(full.view()) ?? { return Ok(); };
+    session.put(INTENDED, text);
+    return Ok();
+}
+
+/// What a guest gets where a user is needed: a redirect to the `login` route, remembering a `GET`'s page for
+/// `Redirect.intended`; a `401` "Unauthenticated." for a client that expects JSON, a route without a session (an `api`
+/// one) or an application without a `login` route.
+async fn rejectGuest(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<Flow, HandlerError> {
+    // A route without a session, as an `api` one, answers JSON, as its errors do.
+    if (!expectsJson(request) && Session.current().isSome() && Url.hasRoute(ctx.state(), LOGIN_PAGE)) {
+        rememberIntended(request)?;
+        await Redirect.route(ctx.state(), LOGIN_PAGE, RouteParams.create()).send(exchange)?;
+        return Ok(Flow.Responded);
+    }
+    let status = StatusCode.of(401) ?? { return Err(HandlerError.Internal); };
+    await ErrorPage.send(ctx, request, exchange, status, "Unauthenticated.", false)?;
+    return Ok(Flow.Responded);
+}
+
+async fn authRefused(e: AuthError) -> HandlerError {
+    await report("authentication failed", e.message());
+    return e.httpError();
+}
+
+/// Lets through only users the session guard logged in: Laravel for Rust's `Authenticate`. A guest goes to the route
+/// named `login` (`#[auth::page(login)]`), and a `GET`'s page is remembered for `Redirect.intended`; a client that
+/// expects JSON, or an application without a `login` route, gets a `401`. `route.middleware(Authenticate.create())
+/// .get("/dashboard", Dashboard {})?`.
+public struct Authenticate {
+    /// The middleware.
+    public fn create() -> Authenticate => Authenticate {};
+}
+
+impl RouteMiddleware for Authenticate {
+    @effects() fn name(borrow this) -> StringView => "laravel::auth::Authenticate";
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        if (await loggedIn(ctx.state())?) {
+            return Ok(Flow.Continue);
+        }
+        return await rejectGuest(ctx, request, exchange);
+    }
+}
+
+/// Sends users the session guard logged in to the route named `home` (`#[auth::page(home)]`), or `/` without one,
+/// and lets guests through: Laravel for Rust's `RedirectIfAuthenticated`, for pages only guests need, such as the
+/// login page.
+public struct RedirectIfAuthenticated {
+    /// The middleware.
+    public fn create() -> RedirectIfAuthenticated => RedirectIfAuthenticated {};
+}
+
+impl RouteMiddleware for RedirectIfAuthenticated {
+    @effects() fn name(borrow this) -> StringView => "laravel::auth::RedirectIfAuthenticated";
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        if (!await loggedIn(ctx.state())?) {
+            return Ok(Flow.Continue);
+        }
+        if (Url.hasRoute(ctx.state(), HOME_PAGE)) {
+            await Redirect.route(ctx.state(), HOME_PAGE, RouteParams.create()).send(exchange)?;
+        } else {
+            let home = Url.to(request, "/").mapErr((e) => HandlerError.Internal)?;
+            await Redirect.to(home.view()).send(exchange)?;
+        }
+        return Ok(Flow.Responded);
+    }
+}
+
+/// Lets through only users who have verified their email address: Laravel for Rust's `RequireVerifiedEmail`. A user
+/// type whose `hasVerifiedEmail` isn't its own always gets through. An unverified user goes to the route named
+/// `verification.notice` (`#[auth::page(verification_notice)]`), and a `GET`'s page is remembered for
+/// `Redirect.intended`; a client that expects JSON, or an application without that route, gets a `403` "Your email
+/// address is not verified.". A guest gets what `Authenticate` gives one.
+public struct RequireVerifiedEmail {
+    /// The middleware.
+    public fn create() -> RequireVerifiedEmail => RequireVerifiedEmail {};
+}
+
+impl RouteMiddleware for RequireVerifiedEmail {
+    @effects() fn name(borrow this) -> StringView => "laravel::auth::RequireVerifiedEmail";
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        match (await verifiedUser(ctx.state())?) {
+            Some(true) => { return Ok(Flow.Continue); }
+            null => { return await rejectGuest(ctx, request, exchange); }
+            Some(false) => {}
+        }
+        if (expectsJson(request) || !Url.hasRoute(ctx.state(), NOTICE_PAGE)) {
+            let status = StatusCode.of(403) ?? { return Err(HandlerError.Internal); };
+            await ErrorPage.send(ctx, request, exchange, status, "Your email address is not verified.", false)?;
+            return Ok(Flow.Responded);
+        }
+        rememberIntended(request)?;
+        await Redirect.route(ctx.state(), NOTICE_PAGE, RouteParams.create()).send(exchange)?;
+        return Ok(Flow.Responded);
+    }
+}
+
+/// Lets through only requests whose URL carries a valid signature from `Url.signedRoute` or
+/// `Url.temporarySignedRoute`, that hasn't expired: Laravel for Rust's `ValidateSignature`. Anything else gets a
+/// `403` "Invalid signature.".
+public struct ValidateSignature {
+    /// The middleware.
+    public fn create() -> ValidateSignature => ValidateSignature {};
+}
+
+impl RouteMiddleware for ValidateSignature {
+    @effects() fn name(borrow this) -> StringView => "laravel::routing::ValidateSignature";
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        if (Url.hasValidSignature(ctx.state(), request).mapErr((e) => HandlerError.Internal)?) {
+            return Ok(Flow.Continue);
+        }
+        let status = StatusCode.of(403) ?? { return Err(HandlerError.Internal); };
+        await ErrorPage.send(ctx, request, exchange, status, "Invalid signature.", false)?;
+        return Ok(Flow.Responded);
+    }
+}
+
+impl Redirect {
+    /// A redirect to the page the session remembered when `Authenticate` or `RequireVerifiedEmail` turned the user
+    /// away, else to the route named `name`: Laravel for Rust's `Redirect::intended`. The session forgets the page.
+    public fn intended(state: borrow AppState, name: StringView, params: RouteParams) -> Redirect {
+        match (Session.current()) {
+            Some(session) => {
+                match (session.pull<String>(INTENDED)) {
+                    Some(url) => { return Redirect.to(url.view()); }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        return Redirect.route(state, name, params);
+    }
+}
+
+impl Url {
+    /// The signed absolute URL of the route named `name`: `Url.route`'s, with a `signature` query parameter that
+    /// covers its scheme, host, path and query, made with `APP_KEY`. Laravel for Rust's `url::signed_route`.
+    /// `ValidateSignature` checks it. A parameter named `signature` or `expires` is refused.
+    public fn signedRoute(state: borrow AppState, name: StringView, params: RouteParams) -> Result<String, UrlError> =>
+        signRoute(state, name, params, null);
+
+    /// A signed URL, as `signedRoute` builds it, that stops working at `expires`, a time the URL carries in an
+    /// `expires` query parameter that the signature covers. Laravel for Rust's `url::temporary_signed_route`.
+    public fn temporarySignedRoute(
+        state: borrow AppState,
+        name: StringView,
+        params: RouteParams,
+        expires: UnixTime,
+    ) -> Result<String, UrlError> =>
+        signRoute(state, name, params, Some(expires.seconds));
+
+    /// Whether `request`'s URL carries a valid signature, under the current or a previous `APP_KEY`, against the
+    /// scheme and host it came with, and an expiry that hasn't passed: Laravel for Rust's `has_valid_signature`.
+    public fn hasValidSignature(state: borrow AppState, request: borrow Request) -> Result<bool, AllocError> {
+        let parameters = storageParameters(request.query() ?? "")?;
+        let origin = requestOrigin(request)?;
+        return signatureValidAt(
+            borrow state.settings.get().app,
+            origin.view(),
+            request.path(),
+            borrow parameters,
+            state.now().seconds,
+        );
+    }
+}
+
+fn signRoute(
+    state: borrow AppState,
+    name: StringView,
+    params: RouteParams,
+    expires: i64?,
+) -> Result<String, UrlError> {
+    for (reserved in ["signature", "expires"][..]) {
+        if (params.names(reserved)) {
+            let why = String.format($"`{reserved}` is reserved in signed URLs: give the parameter another name")
+                .mapErr(urlMemory)?;
+            return Err(UrlError.CannotSign(why));
+        }
+    }
+    let key = match (borrow state.settings.get().app.key) {
+        Some(k) => k.view(),
+        null => "",
+    };
+    if (key.length == 0) {
+        return Err(UrlError.CannotSign(
+            String.from("URLs can't be signed without an `APP_KEY`: run `key:generate`").mapErr(urlMemory)?,
+        ));
+    }
+    var path = state.routeTable.get().path(name, params)?;
+    match (expires) {
+        Some(at) => {
+            path.append(if (path.view().contains("?")) "&" else "?").mapErr(urlMemory)?;
+            path.append(String.format($"expires={at}").mapErr(urlMemory)?.view()).mapErr(urlMemory)?;
+        }
+        null => {}
+    }
+    let origin = currentOrigin(state).mapErr(urlMemory)?;
+    let whole = path.view();
+    let place = match (whole.indexOf("?")) {
+        Some(q) => whole[..q],
+        null => whole,
+    };
+    let query = match (whole.indexOf("?")) {
+        Some(q) => whole[q + 1..],
+        null => "",
+    };
+    let payload = signedPayload(origin.view(), place, query).mapErr(urlMemory)?;
+    let signature = signedWith(key.bytes(), payload.view().bytes()).mapErr(urlMemory)?;
+    var url = joinedUrl(origin.view(), place).mapErr(urlMemory)?;
+    url.append("?").mapErr(urlMemory)?;
+    if (query.length > 0) {
+        url.append(query).mapErr(urlMemory)?;
+        url.append("&").mapErr(urlMemory)?;
+    }
+    url.append("signature=").mapErr(urlMemory)?;
+    url.append(signature.view()).mapErr(urlMemory)?;
+    return Ok(url);
+}
+
+// ---- Authorization
+
+/// The outcome of an authorization check: allowed, or denied with a message or a status. Laravel for Rust's
+/// `Access`. A `bool` becomes one with `Access.of(allowed)`, whose denial says "This action is unauthorized.".
+public struct Access {
+    denied: bool;
+    code: u16;
+    reason: String?;
+
+    /// Allows the action.
+    public fn allow() -> Access => Access { denied: false, code: 200, reason: null };
+
+    /// Denies the action with a `403` and `message`.
+    public fn deny(message: StringView) -> Access =>
+        Access { denied: true, code: 403, reason: String.from(message).ok() };
+
+    /// Denies the action with `code`'s error page, such as a `404` that hides the resource.
+    public fn denyWithStatus(code: u16) -> Access => Access { denied: true, code: code, reason: null };
+
+    /// Denies the action as if the resource weren't there: a `404`.
+    public fn denyAsNotFound() -> Access => Access.denyWithStatus(404);
+
+    /// `allowed` as an outcome; a denial says "This action is unauthorized.".
+    public fn of(allowed: bool) -> Access =>
+        if (allowed) Access.allow() else Access.deny("This action is unauthorized.");
+
+    /// Whether the action is allowed.
+    public fn allowed(borrow this) -> bool => !this.denied;
+
+    /// The denial's status, 200 when allowed.
+    public fn status(borrow this) -> u16 => this.code;
+
+    /// The denial's message, if it has one.
+    public fn message(borrow this) -> StringView? => labelOf(borrow this.reason);
+
+    /// Answers a denied action with its error page and gives false, or gives true: `if (!await
+    /// access.authorize(ctx, request, exchange)?) { return Ok(); }`. Laravel for Rust's `authorize()?`.
+    public async fn authorize(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<bool, HandlerError> {
+        if (!this.denied) {
+            return Ok(true);
+        }
+        let status = StatusCode.of(this.code) ?? { return Err(HandlerError.Internal); };
+        let message = labelOf(borrow this.reason) ?? "This action is unauthorized.";
+        await ErrorPage.send(ctx, request, exchange, status, message, false)?;
+        return Ok(false);
+    }
+}
+
+/// A policy: the abilities that decide what users of type `U` may do, as methods of its own that return an `Access`
+/// or a `bool`, checked through `Gate`. Laravel for Rust's `#[policy]` impl. `before` runs first for a logged-in
+/// user: true allows every ability, false denies it, and null lets the ability decide.
+public interface Policy<U> {
+    fn before(borrow this, user: borrow U, ability: StringView) -> bool? => null;
+}
+
+/// Checks a policy's ability for a user: Laravel for Rust's `Authorizable::can` and `authorize`. An ability that
+/// needs a user denies a guest without running: `Gate.check(borrow policy, borrow user, "update", (p, u) =>
+/// p.update(u, borrow post))`. `checkGuest` runs the ability for a guest too.
+public struct Gate {
+    /// Whether `user` may do `ability`: the policy's `before`, then `decide`. A guest (null) is denied.
+    public fn check<U, P: Policy<U>>(
+        policy: borrow P,
+        user: borrow U?,
+        ability: StringView,
+        decide: borrow @effects(alloc) fn(borrow P, borrow U) -> Access,
+    ) -> Access {
+        match (user) {
+            Some(u) => {
+                match (policy.before(u, ability)) {
+                    Some(b) => { return Access.of(b); }
+                    null => {}
+                }
+                return decide(policy, u);
+            }
+            null => { return Access.of(false); }
+        }
+    }
+
+    /// As `check`, for an ability that decides for guests too: `guest` decides for a guest (null), `decide` for a
+    /// user, after the policy's `before`. Laravel for Rust's ability that takes `Option<&User>`.
+    public fn checkGuest<U, P: Policy<U>>(
+        policy: borrow P,
+        user: borrow U?,
+        ability: StringView,
+        decide: borrow @effects(alloc) fn(borrow P, borrow U) -> Access,
+        guest: borrow @effects(alloc) fn(borrow P) -> Access,
+    ) -> Access {
+        match (user) {
+            Some(u) => {
+                match (policy.before(u, ability)) {
+                    Some(b) => { return Access.of(b); }
+                    null => {}
+                }
+                return decide(policy, u);
+            }
+            null => { return guest(policy); }
+        }
+    }
+
+    /// Whether `check` allows the ability.
+    public fn allows<U, P: Policy<U>>(
+        policy: borrow P,
+        user: borrow U?,
+        ability: StringView,
+        decide: borrow @effects(alloc) fn(borrow P, borrow U) -> Access,
+    ) -> bool => Gate.check(policy, user, ability, decide).allowed();
+}

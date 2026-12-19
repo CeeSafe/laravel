@@ -15,6 +15,8 @@ struct PendingRoute {
     name: String?;
     /// The URI pattern as declared, with its groups' prefixes, for building its URL: `/users/{user:slug}`.
     uri: String;
+    /// The names of its middleware, for `route:list`.
+    middleware: Vector<String>;
 }
 
 /// What a group of routes shares: a prefix of their URIs and of their names. `route.group(RouteGroup.prefix("/admin")
@@ -22,11 +24,31 @@ struct PendingRoute {
 public struct RouteGroup {
     pathPrefix: String;
     namePrefix: String;
+    middlewareList: Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>;
     failed: bool;
 
     /// A group with nothing in common yet.
-    public fn create() -> RouteGroup =>
-        RouteGroup { pathPrefix: String.create(), namePrefix: String.create(), failed: false };
+    public fn create() -> RouteGroup => RouteGroup {
+        pathPrefix: String.create(),
+        namePrefix: String.create(),
+        middlewareList: Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>.create(),
+        failed: false,
+    };
+
+    /// A group whose routes run `middleware` before their handlers, after the enclosing groups' middleware:
+    /// `RouteGroup.prefix("/account").middleware(Authenticate.create())`.
+    public fn middleware<M: RouteMiddleware + Send + Share>(this, middleware: M) -> RouteGroup {
+        var group = this;
+        match (sharedMiddleware(middleware)) {
+            Ok(m) => {
+                if (group.middlewareList.push(m).isErr()) {
+                    group.failed = true;
+                }
+            }
+            Err(_) => { group.failed = true; }
+        }
+        return group;
+    }
 
     /// A group whose URIs start with `prefix`.
     public fn prefix(prefix: StringView) -> RouteGroup => RouteGroup.create().withPrefix(prefix);
@@ -52,6 +74,14 @@ public struct RouteGroup {
         }
         return group;
     }
+}
+
+/// `middleware`, shared by the routes it runs for.
+fn sharedMiddleware<M: RouteMiddleware + Send + Share>(
+    middleware: M,
+) -> Result<Arc<Box<dyn RouteMiddleware + Send + Share>>, AllocError> {
+    let boxed: Box<dyn RouteMiddleware + Send + Share> = Box.create(middleware)?;
+    return Arc<Box<dyn RouteMiddleware + Send + Share>>.create(boxed);
 }
 
 /// `uri` under `prefix`, without trailing slashes, so `/admin` and `/` make `/admin`. Laravel for Rust's `join`.
@@ -97,10 +127,15 @@ public struct Router {
     failed: bool;
     /// The fallbacks, `route.fallback(..)`.
     fallbacks: Vector<PendingFallback>;
+    /// The middleware of the next route, from `middleware(..)`, and of the enclosing groups.
+    nextMiddleware: Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>;
+    groupMiddleware: Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>;
 
     fn create(web: bool) -> Router => Router {
         routes: Vector<PendingRoute>.create(),
         fallbacks: Vector<PendingFallback>.create(),
+        nextMiddleware: Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>.create(),
+        groupMiddleware: Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>.create(),
         web: web,
         nextName: null,
         pathPrefix: String.create(),
@@ -118,6 +153,33 @@ public struct Router {
             Err(_) => { this.failed = true; }
         }
         return this;
+    }
+
+    /// Runs `middleware` before the next route's handler, after its groups' middleware and the `web` group's session
+    /// and CSRF protection: `route.middleware(Authenticate.create()).get("/dashboard", Dashboard {})?`. Laravel for
+    /// Rust's `route.get(..).middleware(..)`.
+    public fn middleware<M: RouteMiddleware + Send + Share>(borrow mut this, middleware: M) -> borrow mut Router {
+        match (sharedMiddleware(middleware)) {
+            Ok(m) => {
+                if (this.nextMiddleware.push(m).isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+        return this;
+    }
+
+    /// The middleware a route declared now runs, its groups' first; the next route's are taken.
+    fn takeMiddleware(borrow mut this) -> Result<Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>, AllocError> {
+        var all = Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>.create();
+        for (i in 0..this.groupMiddleware.length) {
+            all.push(this.groupMiddleware[i].clone())?;
+        }
+        for (m in this.nextMiddleware.drain()) {
+            all.push(m)?;
+        }
+        return Ok(all);
     }
 
     /// Declares `routes` with the group's URI prefix and name prefix added to the enclosing ones: Laravel for Rust's
@@ -139,7 +201,14 @@ public struct Router {
             ).mapErr((e) => RouteError.OutOfMemory)?;
         }
         this.namePrefix.append(group.namePrefix.view()).mapErr((e) => RouteError.OutOfMemory)?;
+        let outerMiddleware = this.groupMiddleware.length;
+        for (i in 0..group.middlewareList.length) {
+            this.groupMiddleware.push(group.middlewareList[i].clone()).mapErr((e) => RouteError.OutOfMemory)?;
+        }
         let declared = routes(mut this);
+        while (this.groupMiddleware.length > outerMiddleware) {
+            let _ = this.groupMiddleware.pop();
+        }
         this.pathPrefix = outerPath;
         this.namePrefix = outerName;
         this.nextName = null;
@@ -227,11 +296,21 @@ public struct Router {
             },
             null => null,
         };
+        let middleware = this.takeMiddleware().mapErr((e) => RouteError.OutOfMemory)?;
+        var names = Vector<String>.create();
+        for (i in 0..middleware.length) {
+            names.push(String.from(middleware[i].get().name()).mapErr((e) => RouteError.OutOfMemory)?)
+                .mapErr((e) => RouteError.OutOfMemory)?;
+        }
         var fields = Vector<BoundField>.create();
         let text = boundPattern(declared.view(), mut fields).mapErr((e) => RouteError.OutOfMemory)?;
         var route = String.from(if (this.web) "" else "/api").mapErr((e) => RouteError.OutOfMemory)?;
         route.append(declared.view()).mapErr((e) => RouteError.OutOfMemory)?;
-        let wrapped = traced(WebRoute { inner: handler, web: this.web, fields: fields }, Some(route.view()), false)
+        let wrapped = traced(
+            WebRoute { inner: handler, web: this.web, fields: fields, middleware: middleware },
+            Some(route.view()),
+            false,
+        )
             .mapErr((e) => RouteError.OutOfMemory)?;
         let boxed: Box<dyn Handler<AppState> + Send + Share> = match (Box.create(wrapped)) {
             Ok(b) => b,
@@ -244,6 +323,7 @@ public struct Router {
             label: null,
             name: name,
             uri: declared,
+            middleware: names,
         };
         match (this.routes.push(entry)) {
             Ok() => { return Ok(); }
