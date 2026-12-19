@@ -36,6 +36,10 @@ Status 2026-12-18, later: the AWS clients exist now too, CeeSafe/AwsClient (799e
 SigV4 signing, and this package uses it for file storage on S3, the `sqs` queue driver and the `ses` mailer. What it
 lacks is in its section below.
 
+Status 2026-12-19: logging and OpenTelemetry's traces are ported with a logger, a tracer and an OTLP protobuf encoder
+of this package's own, as there are no such libraries yet; the gaps met are in the language table and under
+"Libraries that don't exist yet".
+
 Kinds: **blocker** (a Laravel feature can't be ported until it's fixed), **workaround** (ported another way, worse
 than it should be), **papercut** (small friction), **docs** (the repo says something that isn't so).
 
@@ -116,6 +120,9 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 | `ceesafec test` writes its harness into the package's namespace, with a type `TestRun` (`begin`, `passed`, `failed`, `unknown`): a library with a public `TestRun` of its own can't build its tests (N0200 in `out/ceesafe-test/harness.cee`). | papercut | `laravel::testing::TestRun`, what `app.workflow(job)` returns. | Named `WorkflowTestRun`. |
 | An interface can't require `Send` of the types that implement it (`interface Indexed: Row + Send` is N0204, "'Send' is not an interface"), so a method of the interface can't name a generic type whose parameter must be `Send`, such as `ModelQuery<Self>` (N0334). | workaround | A searchable model's `indexed(query)`, which narrows the rows that are indexed with the model's own typed query. | `indexed` takes and returns the untyped `Builder` of the model's table. |
 | `as` won't turn an integer wider than 16 bits into a float, as it may round (N0208), and there is no conversion that rounds: `saturatingTruncate<f32>` and `truncate<f32>` take integer targets only (N0207). | papercut | A test embedder whose vector holds a text's length (`usize`) as an `f32`. | `truncate<u16>(n) as f32` (or a `u16` counter). |
+| `TaskLocal.scope` with an async closure is refused (N0343, "calls itself with that closure") where the work it binds may reach the same call again, even through `dyn`: a job on the `sync` connection can dispatch another, and a workflow's advance can start another run inline. | workaround | A job's and a workflow's span around their work (`tracing`'s `instrument`). | `enterSpan` in `src/log.cee`: the span is pushed on the running span's list of entered spans (or a process-wide list where no span is bound) and taken off after, without a scope. Lines of operations that run at once in an `Async.scope` may then carry one another's span. |
+| A generic function can't take an async closure and run it under `TaskLocal.scope` (N0342, "an async closure is a task"), so there's no `span.run(async () => ...)` or `instrument(future)`. | workaround | Running an application's own code in a span. | `LOG_SPAN` is public: the application binds a span with `await LOG_SPAN.scope(span, async () => ...)` and calls `span.get().end()` itself. |
+| No async drop, so a value can't export what it holds as it goes out of scope. | workaround | `LogGuard`, which flushes the log writers and exports the waiting spans when it drops. | `guard.shutdown()` from a task, `guard.finish()` from `main`; `Application.run` calls it once the command ends. |
 
 ## httpserver (CeeSafe/httpserver)
 
@@ -241,6 +248,9 @@ Each is a blocker for the Laravel feature named.
 | Fake data | model factories. `src/faker.cee` has its own generator and short lists of names, words and places, where Laravel for Rust uses the crate `fake`; a CeeSafeLibs package could hold them. |
 | Pluralizer | `Str::plural`, table names from model names |
 | IDNA (UTS 46) | email addresses with international domains: `Address` encodes a domain beyond ASCII with Punycode itself, folding only ASCII letters to lower case, without UTS 46's mapping and checks. |
+| Protobuf | OpenTelemetry's OTLP export (`opentelemetry-otlp` with `http-proto`). `src/otlp.cee` writes the trace export request's messages by hand (`ExportTraceServiceRequest` down to `AnyValue`), and the tests read them back with a small decoder of their own. |
+| OpenTelemetry SDK | traces: a tracer, samplers, a batch span processor, the W3C Trace Context propagator and the OTLP exporter. `src/telemetry.cee` has the parts Laravel uses; with no background task, the batch is exported when a request, a job or a command ends and finds it due, and when the logger is flushed. There are no metrics or OpenTelemetry logs, as in Laravel for Rust. |
+| Structured logging (`tracing`, `tracing-subscriber`, `tracing-appender`) | the logger, its channels and its formats. `src/log.cee` is a small one of its own: lines are values (`Log.info(..)`), spans are task-local values, and there are no other libraries' events to collect, no `log` bridge and no layers but the tests' captures and the span exporter. |
 
 ## Environment
 
@@ -249,3 +259,4 @@ Each is a blocker for the Laravel feature named.
 | There is no MySQL server here, only MariaDB 10.11.14. | papercut | The live tests ran on MariaDB, started as the `mysql` user under `/tmp` on 127.0.0.1, with LARAVEL_TEST_MYSQL_URL (a `mysql://` URL is read as `mariadb://` when the server says it is MariaDB). MySQL's own statements (`as excluded` upserts, `drop check`, `for share`, `char(36)` UUIDs) are checked as compiled SQL against Laravel for Rust's tests, not run. |
 | PostgreSQL won't run as root, and the environment runs as root. | papercut | The throwaway PostgreSQL 16 for the tests ran as the existing `postgres` user (`runuser -u postgres`), in a temporary directory on port 54329. |
 | The installer at ceesafe.github.io couldn't be reached from the cloud environment this was built in. | papercut | ceesafec was taken from the GitHub release assets instead, and its SHA-256 checked against `SHA256SUMS`. |
+| The process here has a `TRACEPARENT` variable (an unsampled W3C trace), which a command continues as Laravel for Rust's does, so its span isn't exported. | papercut | The telemetry tests remove `TRACEPARENT` and `TRACESTATE` from their process first (`Environment.removeVariable`). |

@@ -16,8 +16,10 @@ the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` co
 (`laravel::redis`, with the `redis` cache store, session driver and queue driver), MySQL and MariaDB for the database
 layer, and the AWS drivers through CeeSafe/AwsClient: file storage (`local` and `s3` disks, with Laravel Cloud's
 buckets), the `sqs` queue driver and the `ses` mailer, and full-text search (Laravel Scout's counterpart), with
-the `database` engine and the Meilisearch, Typesense and turbopuffer engines. The plan for the rest is in the porting
-plan doc.
+the `database` engine and the Meilisearch, Typesense and turbopuffer engines, and then logging and tracing: the
+`logging` section's channels and formats, request IDs, the spans of requests, commands, jobs, scheduled tasks and
+workflows, and OpenTelemetry's traces exported over OTLP/HTTP in protobuf, with W3C trace context carried through
+requests, queued jobs and outgoing requests. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -238,7 +240,7 @@ plan doc.
     `ses` (`AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL_SESV2`, the AWS keys and `SES_CONFIGURATION_SET`) sends the email
     as raw MIME through SES v2's `SendEmail`, so attachments, inline images and headers arrive, with its tags as SES
     message tags;
-    `failover` tries its mailers in order; `log` writes the text body to the standard error. `app.fakeMail()` records
+    `failover` tries its mailers in order; `log` logs the email, text body included, at `info` on `laravel::mail`. `app.fakeMail()` records
     sent and queued email instead, with `sent<M>()`, `queued<M>()` (with each one's connection, queue and delay),
     `sentMailables` and `queuedMailables`, and Laravel for Rust's assertions and messages (`assertSent`, `assertSentTo`,
     `assertSentWhere`, `assertSentTimes`, the same four for queued email, `assertNotSent` and `assertNothingSent`).
@@ -283,8 +285,8 @@ plan doc.
     message that isn't an event. Channel names, event names, socket IDs (`X-Socket-ID`) and payloads are checked as
     Laravel for Rust checks them. A queued broadcast is the `laravel.broadcast.deliver.v1` job (`BROADCAST_QUEUE_CONNECTION`,
     `BROADCAST_QUEUE`); the `reverb` connection posts to Reverb's Pusher-compatible API, signed with HMAC-SHA256 and the
-    body's MD5, a hundred channels at a time, and a 4xx but 408, 409 and 429 fails the job for good; `log` writes the
-    broadcast to the standard error; `discard` drops it. `config.broadcasting` reads `BROADCAST_CONNECTION` and
+    body's MD5, a hundred channels at a time, and a 4xx but 408, 409 and 429 fails the job for good; `log` logs the
+    broadcast at `info` on `laravel::broadcast`; `discard` drops it. `config.broadcasting` reads `BROADCAST_CONNECTION` and
     `REVERB_*`, and the application won't start with an unusable default connection. `app.fakeBroadcasts()` records
     broadcasts instead (`broadcasted<E>()`, `broadcastNamed(name)`, `assertBroadcasted`, `assertBroadcastedWhere`,
     `assertBroadcastedTimes`, `assertNotBroadcasted`, `assertNothingBroadcasted`), while the listeners still run.
@@ -392,10 +394,46 @@ plan doc.
     aggregations). A write of a model (`create`, `update`, `increment`, `delete`, `destroy`; not an update of
     many rows by a query) on a connection from `app.database()` or `ctx.state().database()` syncs the rows it touched once the
     outermost transaction commits, and not after a rollback; with `SEARCH_QUEUE=true` it queues the job
-    `laravel.search.sync`, which takes a cache lock per row and tries ten times. A failed sync is written to the
-    standard error and doesn't undo the write. `db.withoutSyncing()` pauses this, and `Search.sync(db, models)` and
+    `laravel.search.sync`, which takes a cache lock per row and tries ten times. A failed sync is logged at `error`
+    and doesn't undo the write. `db.withoutSyncing()` pauses this, and `Search.sync(db, models)` and
     `Search.syncQuery(db, query)` sync by hand. `search:import {model} [--fresh]`, `search:flush {model}`,
     `search:index [model]` and `search:delete-index {name}` manage the indexes.
+  - Logging (`laravel::log`, Laravel for Rust's `logging`): `await Log.info("order shipped").number("order_id", 7)
+    .write();` (`trace`, `debug`, `info`, `warn`, `error`, `at(level, ..)`, a `target`, and `text`, `number`,
+    `unsigned`, `decimal`, `flag` and `field` for JSON values; `writeNow()` from code that isn't a task). The
+    `logging` section reads `RUST_LOG`, else `LOG_LEVEL` (a level, with syslog's names, or a filter such as
+    `info,my_app=debug`, checked when it is read), `LOG_FORMAT` (`text`, `tracing`'s full format, or `json`, Laravel for
+    Rust's JSON lines), `LOG_CHANNEL` (`stderr`, the default, `stdout` and `daily`, each once), their levels
+    (`LOG_STDERR_LEVEL`, `LOG_STDOUT_LEVEL`, `LOG_DAILY_LEVEL`) and `LOG_DAILY_DAYS`; the `daily` channel writes
+    `storage/logs/laravel.2026-12-18.log` and keeps that many days. Text lines are colored on a terminal (`NO_COLOR`,
+    `FORCE_COLOR`), and with `APP_ENV=local` a console shows a finished request in short (`GET     200  /users  1.2ms`).
+    `app.initLogging()` installs the logger and gives a `LogGuard` (`flush`, `shutdown`, `finish`); `run` installs it for
+    every command. Lines carry the spans of the work they belong to: `request` (`id`, `method`, `path`, `route`),
+    `command`, `job` (`id`, `job`, `connection`, `queue`, `attempt`), `scheduled_task`, and a workflow's run and `step`
+    (`workflow.name`, `workflow.run`, `workflow.step`, `workflow.attempt`), each an object of its own in a JSON line,
+    and the application's own spans (`Log.span("checkout").start()`, bound with `LOG_SPAN.scope`). Every response has
+    an `X-Request-Id`, a reasonable one from the request kept (`currentRequestId()`), and every request is logged with
+    its status and duration on `laravel::request`, at `info` locally and `debug` otherwise, health checks at `debug`.
+    Commands log `Command finished`, the worker `Job processed`. What wrote to the standard error before (the skeleton's
+    listener, the queue worker's and the requests' failures, search syncs, the `log` mailer and broadcast connection,
+    stale feature values) logs now. `Log.capture()` keeps every line as JSON for a test.
+  - OpenTelemetry (Laravel for Rust's `opentelemetry` feature): the `opentelemetry` section reads
+    `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` and
+    `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (percent-decoded), `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`,
+    `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` (the six samplers), `OTEL_SDK_DISABLED` and
+    `OTEL_TRACES_EXPORTER=none`, and the timeout from the process's `OTEL_EXPORTER_OTLP_(TRACES_)TIMEOUT`. Once an
+    endpoint is set, spans are batched (2,048 at most, 512 an export) and posted as OTLP/HTTP protobuf
+    (`ExportTraceServiceRequest`, encoded by hand). Requests are server spans (`POST /orders/{order}`, with
+    `http.request.method`, `http.route`, `url.path`, `url.scheme`, `http.response.status_code`, a `5xx` failing them)
+    that continue a valid `traceparent` and `tracestate` unless `withLogging((logging) =>
+    logging.continueIncomingTraces(false))`; requests sent through `httpclient` (Resend, the search engines, Reverb's
+    API) are client spans that send their own `traceparent` (`url.full` redacted, `server.address`, `server.port`);
+    a queued job's payload carries its dispatcher's trace (`"trace": {"traceparent": ..}`), which each attempt's
+    consumer span continues (`messaging.*`); commands (but `serve`, `queue:work`, `schedule:work` and `reverb:start`)
+    continue `TRACEPARENT` from the process and record `process.exit.code`; scheduled tasks, workflow runs (`workflow
+    orders.ship`) and steps (`step charge`) are spans too. Log lines become their span's events (the framework's with
+    only its exported fields) and JSON lines carry `trace_id` and `span_id`. `logging.exportSpansTo(exporter)` sends
+    spans to an `impl SpanExporter` instead, such as `MemorySpanExporter` in a test.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` macro does. For each model file in
   `src/models/` it writes a `.gen.cee` file beside it, which is committed. `--check` writes nothing and fails when
   one is out of date. It runs `ceesafec`, which must be in `PATH`.
@@ -497,8 +535,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - The health route always reports the application up.
 - Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits or background dispatch
   (`dispatch_background`), and listeners aren't discovered: each is registered with `withEvents`, and
-  a type listens for one event. `event:list` has no `-v` columns. A listener writes to the standard error where Laravel
-  for Rust's would log, as logging isn't ported.
+  a type listens for one event. `event:list` has no `-v` columns.
 - The cache has no `failover` store: it is configured, and fails each operation saying so. There is no `flexible` (stale-while-revalidate), `memo` or `remember_forever`, and
   `remember` and a lock's `get` take a callback that isn't async (CEESAFE_GAPS.md). The `database` store prunes during
   a write, not in a background task, and doesn't join a transaction on its connection. Values that are text go in as
@@ -509,8 +546,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
   A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its
-  hold lapses. The worker writes its failures to the standard error where Laravel for Rust's would log and report
-  them, and failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
+  hold lapses. The worker logs its failures at `error` on `laravel::errors`, as there are no error reporters, and
+  failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
   a copy read back from its JSON.
 - The `ses` mailer signs with the AWS keys alone, as the `sqs` driver does, and can't send an attachment given by
   URL, as it takes the contents. There is no SMTP driver, as in Laravel for Rust. There is no built-in layout or components
@@ -541,8 +578,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   props, and the payload is written when the event is dispatched, not when it is delivered. Channel callbacks are
   structs that read `ChannelParams` (`get`, `number`), not closures with extractors, so a parameter isn't bound to a
   model and there is no guest check before a callback runs. Encrypted channels (`private-encrypted-`) are refused, as
-  in Laravel for Rust. `GET /broadcasting/auth` is a `404`, not a `405` (see "No `route.fallback`" above). The log
-  connection writes a line to the standard error, as logging isn't ported. The types are `ChannelRoutes` and
+  in Laravel for Rust. `GET /broadcasting/auth` is a `404`, not a `405` (see "No `route.fallback`" above). The types are `ChannelRoutes` and
   `PresenceMember`, as `Channels` and `Member` are taken in the package's one namespace.
 - The Reverb server keeps an application's channels behind one lock, where Laravel for Rust shards them and locks
   each channel on its own. Keep-alive is WebSocket pings from `web_ws` every `REVERB_APP_PING_INTERVAL`, not
@@ -557,8 +593,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `HasFeatures` for users: a user type implements it, as `ScopeKey.of("User", id)`. `all` checks the store once for
   the flags it hasn't read, but an `all` of many scopes isn't one read. Methods by name and `all` take the scope's
   type (`activeNamed<User>(..)`) (CEESAFE_GAPS.md). `RequireFeature` wraps a route's handler, as routes have no
-  middleware of their own. The `database` store opens a connection for each operation, and a value that no longer
-  decodes is reported on the standard error, as logging isn't ported.
+  middleware of their own. The `database` store opens a connection for each operation.
 - Workflows are structs registered with `withWorkflows`, not `#[workflow]` impls, and `handle` takes the
   `AppState` where Laravel for Rust injects services; a step's work is an async closure given to `run(..)`. Steps
   have no `timeout`, as an async closure that is a parameter can't be run under `Async.timeout` (CEESAFE_GAPS.md). A
@@ -583,7 +618,23 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   sync. A custom engine is one registered instance, not a factory with settings of its own. The embedder is the
   application's `impl SearchEmbedder`, as there is no AI service to call. A connection syncs only when it was opened
   through the application (it carries a copy of the `AppState`), where Laravel for Rust finds the application from
-  the task's context, which the application doesn't set yet. A failed sync is written to the standard error, as logging isn't ported.
+  the task's context, which the application doesn't set yet.
+- Logging has no Laravel Cloud socket channel (`laravel-cloud-socket`), as there is no `cloud` section, no extra
+  `tracing` layers (`logging.layer(..)`, such as Sentry's), no `log` crate bridge, and no context values
+  (`laravel::context::add`, a JSON line's `context`), as there is no context. Lines are values built and written by
+  the caller, not macros, so a line's fields are always built, and a filter's span directives (`[span{..}]`) aren't
+  read. Text fields are quoted as JSON strings, where `tracing` writes a `%` value bare; a command's failure isn't left
+  out of the console channels, and a request whose client leaves isn't logged as `499`. Writes are made by the task
+  that logs, a channel's file through `Async.blocking`, not by a background writer. Spans a job on the `sync` connection,
+  a workflow run or a step opens are entered on the running span rather than bound with a scope (CEESAFE_GAPS.md), so
+  a line of operations running at once in an `Async.scope` may carry another's span.
+- OpenTelemetry has no spans for database queries, cache operations, Redis commands, mail renders and sends, SMS,
+  ticks or background tasks yet, and no error summaries by type (`error.type` is a status code, an exit code or
+  `_OTHER` with the error's message). There is no background exporter: the batch is exported when a request, a job or
+  a command ends and finds it due (full, or five seconds old), and when the logger is flushed; a long idle worker
+  holds its spans until then. Sampling, the resource and the exporter are this package's own (CEESAFE_GAPS.md); the
+  resource's `telemetry.sdk.*` name this port. A scheduled command runs in-process, so its span is the task's child
+  without `TRACEPARENT`. `OTEL_BSP_*` variables aren't read.
 - Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
   per-IP keys: a handler calls the limiter with a key of its own.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key
