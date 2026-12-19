@@ -16,8 +16,8 @@ sessions, CSRF protection, logging in, validation, redirects, route model bindin
   - `Router` (`get`, `post`, `put`, `patch`, `delete`) and `Routing` (`web`, `api`, `health`). A route's handler
     is a struct with an `impl Handler<AppState>`, or an async function: `Route.of(welcome)` for a named `async fn`
     or an `async (ctx, request, exchange) => …` literal, and `Route.owning(Box.create(async move (ctx, request,
-    exchange) => …)!)` for a closure that keeps what it captures. Web routes of either kind have the session and
-    encrypted cookies.
+    exchange) => …))?` for a closure that keeps what it captures (`RouteError.OutOfMemory` when it can't be boxed).
+    Web routes of either kind have the session and encrypted cookies.
   - `Application.run()`: `serve [--port N]`, on 127.0.0.1:8000 by default.
   - `app.get(path)` and `TestResponse`, with `assertOk`, `assertStatus`, `assertNotFound`, `assertSee`,
     `assertHeader`, `assertJson` (Laravel's "contains" match) and `assertExactJson`; `app.getWith(path, headers)`;
@@ -32,9 +32,10 @@ sessions, CSRF protection, logging in, validation, redirects, route model bindin
     frequencies (`everyMinute` to `yearlyOn`, `weekdays`, `mondays`, `cron(...)`, the sub-minute `everySecond` to
     `everyThirtySeconds`), `between`, `unlessBetween`, `environments`, `when`, `skip`, `name`, `args`,
     `sendOutputTo`, `schedule.call(f)` for a function, and for an async one `schedule.callAsync(f)` (a named
-    `async fn` or a literal) or `schedule.callOwning(Box.create(async move (app, out) => …)!)` (a closure that keeps
-    what it captures), which write to a `TaskOutput`; the `schedule:list [--json]`, `schedule:run` and
-    `schedule:work` commands; `app.travelTo(timestamp("..."))` to test them at a given time.
+    `async fn` or a literal) or `schedule.callOwning(Box.create(async move (app, out) => …))` (a closure that keeps
+    what it captures; one that can't be boxed fails `create` with `RouteError.OutOfMemory`), which write to a
+    `TaskOutput`; the `schedule:list [--json]`, `schedule:run` and `schedule:work` commands;
+    `app.travelTo(timestamp("..."))` to test them at a given time.
   - The `database` section of the configuration (`DatabaseConfig`: `DB_CONNECTION`, `DATABASE_URL`,
     `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`), `.withDatabase(f)` for
     an application's own connections, and `app.database()`, a `DatabaseManager` that opens a `Connection` by name:
