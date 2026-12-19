@@ -22,7 +22,8 @@ workflows, and OpenTelemetry's traces exported over OTLP/HTTP in protobuf, with 
 requests, queued jobs and outgoing requests. Phase 7 so far: models' relationships (belongs-to, has-one,
 has-many, many-to-many with join rows, through and polymorphic relations), eager and lazy loading, filtering by
 related rows, counts and aggregates, writes through relations, factories with relations, scoped route model binding
-and loading relations into search results, and then the rest of the web stack: named routes and their URLs. The plan for the rest is in the porting plan doc.
+and loading relations into search results, and then the rest of the web stack: named routes and their URLs, and
+fallback routes with Laravel's `405`s. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -170,6 +171,13 @@ and loading relations into search results, and then the rest of the web stack: n
     its parent through a relation, as `/users/{user}/posts/{post:slug}` is in Laravel for Rust:
     `RouteModel.findIn(ctx, borrow user, User.postsRelation(), "post")` finds only the user's post, and
     `RouteModel.findOwned(ctx, borrow user, Post.userRelation(), "post")` uses a belongs-to relation instead.
+  - Fallback routes, Laravel for Rust's `route.fallback(handler)`: the `GET` and `HEAD` requests under the group's
+    prefix (`/api` for the `api` routes) that no route or file under `public/` answers, the longest prefix first, a
+    later fallback for the same prefix replacing an earlier one, in its group (a `web` fallback has the session).
+    `Abort.status(404)` is a handler that answers with an error page, `laravel::abort(404)`. A path whose routes take
+    other methods gets a `405` with their methods in `Allow` (alphabetical, JSON for an `api` route), and an
+    `OPTIONS` request a `200` with that `Allow`. Another method on a path no route has is a `404`, without the
+    fallback, so a form posted to a missing page isn't refused for its CSRF token. `route:list` lists the fallbacks.
   - Error pages, as Laravel for Rust's error handler renders them: a route's handler that fails with
     `HandlerError.Status(..)` or `Internal`, and a path that no route or file under `public/` matches, gets
     `{"message": "Not Found"}` when the client wants JSON or the route is an `api` one, else a page: the Inertia
@@ -570,10 +578,12 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   session by Redis's clock, so `travelTo` doesn't move it.
 - Handlers are structs with an `impl Handler<AppState>`, not closures, and take httpserver's `(ctx, request,
   exchange)`, not extractors. See `CEESAFE_GAPS.md`.
-- No `route.fallback`: an unknown path is a file under `public/` or the `404` error page, for GET and HEAD; another
-  method gets httpserver's own answer. That page is an error view or the built-in page, never the Inertia
-  `errorPage()` component, as what no route matches has no session. There are no routes outside the `web` and `api`
-  groups (`routing.routes`).
+- What no route matches is answered by catch-all routes, as httpserver has no fallback route (CEESAFE_GAPS.md): a
+  path whose routes take other methods gets the `405` and `Allow`, and the `404` page and fallbacks come after the
+  files under `public/`, as in Laravel for Rust. There are no domain routes (`route.domain(..)`), so a fallback has
+  no domain, and a fallback takes no middleware of its own. Without a fallback, the `404` page is an error view or
+  the built-in page, never the Inertia `errorPage()` component, as what no route matches has no session. There are no
+  routes outside the `web` and `api` groups (`routing.routes`).
 - The health route always reports the application up.
 - Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits or background dispatch
   (`dispatch_background`), and listeners aren't discovered: each is registered with `withEvents`, and
@@ -605,8 +615,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   copy or move between disks reads and writes it. S3 disks have no profile, SSO or role credentials, and make a client
   for each operation. Signed URLs are checked against `APP_URL`, not the request's
   origin. A download's file name falls back to `_` for each character beyond ASCII, where Laravel for Rust
-  transliterates. There are no `If-Range` or `ETag` checks, and other methods at a mount get httpserver's answer, not
-  a `405`. A Laravel Cloud bucket without a URL gets its endpoint's path-style one. A fake's temporary directory is
+  transliterates. There are no `If-Range` or `ETag` checks, and other methods at a mount get the `404`, not a `405`.
+  A Laravel Cloud bucket without a URL gets its endpoint's path-style one. A fake's temporary directory is
   removed when it drops, which does I/O, so a test that fakes a disk is a sync test that runs its async part with
   `Async.run` (CEESAFE_GAPS.md). There is no `storage:link`, as in Laravel for Rust.
 - Notifications have no `slack` or `sms` (Telnyx) channels yet, and no database channel (Laravel for Rust has none).
@@ -620,7 +630,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   props, and the payload is written when the event is dispatched, not when it is delivered. Channel callbacks are
   structs that read `ChannelParams` (`get`, `number`), not closures with extractors, so a parameter isn't bound to a
   model and there is no guest check before a callback runs. Encrypted channels (`private-encrypted-`) are refused, as
-  in Laravel for Rust. `GET /broadcasting/auth` is a `404`, not a `405` (see "No `route.fallback`" above). The types are `ChannelRoutes` and
+  in Laravel for Rust. The types are `ChannelRoutes` and
   `PresenceMember`, as `Channels` and `Member` are taken in the package's one namespace.
 - The Reverb server keeps an application's channels behind one lock, where Laravel for Rust shards them and locks
   each channel on its own. Keep-alive is WebSocket pings from `web_ws` every `REVERB_APP_PING_INTERVAL`, not
