@@ -24,7 +24,7 @@ has-many, many-to-many with join rows, through and polymorphic relations), eager
 related rows, counts and aggregates, writes through relations, factories with relations, scoped route model binding
 and loading relations into search results, and then the rest of the web stack: named routes and their URLs,
 fallback routes with Laravel's `405`s, route middleware, the authentication middleware, signed URLs, email
-verification, password resets, and gates and policies. The plan for the rest is in the porting plan doc.
+verification, password resets, gates and policies, and uploads. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -225,6 +225,14 @@ verification, password resets, and gates and policies. The plan for the rest is 
   - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
     `get`, `text`, `has`, `all` and `bytes`. CSRF protection may read a form or JSON body first, so a web route's handler
     reads it this way, not from the exchange.
+  - Uploads, Laravel for Rust's `UploadedFile`: a multipart form's files are `input.file("avatar")` (`hasFile`,
+    `files()`), with `clientName` (after the last `/` or `\`), `clientExtension`, `clientContentType`, `contentType`
+    and `extension` detected from the first bytes (PNG, JPEG, GIF, WebP, AVIF, ICO, PDF, ZIP, gzip, MP3, WAV, MP4,
+    WebM), `size` and `bytes`. `await file.store(borrow disk, "avatars")` and `disk.putFile("avatars", borrow file)`
+    store it under 40 random letters and digits with the detected extension, `storeAs` and `putFileAs` under a name
+    of the caller's; each gives the path. `UploadedFile.fake(field, name, bytes)` makes one for a test. A form may
+    hold 16 MB (`LimitUploads`' default), its text fields 2 MB (`LimitBody`'s) and its files
+    `SERVER_MAX_FILE_UPLOADS` (20); more is a `413`. A file input left empty sends no file.
   - Factories: a model's file with `impl UserFactory { public fn definition(fake: borrow mut Faker) -> UserRow … }` gets
     `User.factory()` from `laravel-gen`, with `state`, `with(User.row().name("Taylor"))` for Laravel for Rust's
     `create!(User::factory() { .. })`, `count(3)`, `sequence`, `create` and `insert`. `Post.factory().forModel(
@@ -647,8 +655,13 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   there are no background tasks (CEESAFE_GAPS.md), and queued mail isn't held until a transaction commits. A custom
   driver is one registered instance, not a factory per mailer, and reads its mailer's settings as JSON. The `resend`
   mailer opens a client for each send. A domain beyond ASCII is encoded without IDNA's mapping (CEESAFE_GAPS.md).
-- File storage has no uploads (`put_file`, `UploadedFile`), as `RequestInput` keeps a multipart form's fields but not
-  its files (httpserver's `Upload` could read them as they arrive), and no temporary upload URLs or PUTs at a mount. Reads and writes hold the whole file in memory, with no streams, and a
+- Uploads are kept in memory with the request's body, which is read whole (up to 16 MB), where Laravel for Rust
+  writes each file to a temporary file as it arrives (httpserver's `Upload` could read them so), so there is no
+  `path()` and the limits aren't per route (`LimitUploads`, `LimitBody`). A file is a part with a file name; there is
+  no `name[]` grouping beyond `field()`. Validation has no file rules (`file`, `image`, `mimes`, `max_kilobytes`), as
+  it reads the input's fields, not its files, and there are no typed form requests to hold an `UploadedFile`. The
+  formats are detected by a short list of signatures of this package's own, not the `infer` crate's. There are no
+  temporary upload URLs or PUTs at a mount. Reads and writes hold the whole file in memory, with no streams, and a
   copy or move between disks reads and writes it. S3 disks have no profile, SSO or role credentials, and make a client
   for each operation. Signed URLs are checked against `APP_URL`, not the request's
   origin. A download's file name falls back to `_` for each character beyond ASCII, where Laravel for Rust

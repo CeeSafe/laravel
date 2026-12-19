@@ -261,6 +261,7 @@ Each is a blocker for the Laravel feature named.
 | Protobuf | OpenTelemetry's OTLP export (`opentelemetry-otlp` with `http-proto`). `src/otlp.cee` writes the trace export request's messages by hand (`ExportTraceServiceRequest` down to `AnyValue`), and the tests read them back with a small decoder of their own. |
 | OpenTelemetry SDK | traces: a tracer, samplers, a batch span processor, the W3C Trace Context propagator and the OTLP exporter. `src/telemetry.cee` has the parts Laravel uses; with no background task, the batch is exported when a request, a job or a command ends and finds it due, and when the logger is flushed. There are no metrics or OpenTelemetry logs, as in Laravel for Rust. |
 | Structured logging (`tracing`, `tracing-subscriber`, `tracing-appender`) | the logger, its channels and its formats. `src/log.cee` is a small one of its own: lines are values (`Log.info(..)`), spans are task-local values, and there are no other libraries' events to collect, no `log` bridge and no layers but the tests' captures and the span exporter. |
+| File type detection from contents (Rust's `infer`) | `UploadedFile::content_type` and `extension`: `src/uploads.cee` detects a short list of formats by their first bytes. |
 
 ## Environment
 

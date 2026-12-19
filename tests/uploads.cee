@@ -1,0 +1,146 @@
+// Uploads, against Laravel for Rust's tests/uploads.rs: a multipart form's files, what they say about themselves,
+// storing them on a disk, and the limits on a form.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+
+/// Stores the form's `avatar` on the `public` disk, as `avatars/<random>` or, with a `name` field, under it, and
+/// answers `path|content type|client name|client extension|client type|size|files`.
+struct StoreAvatar {}
+
+impl Handler<AppState> for StoreAvatar {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let input = await RequestInput.load(request, exchange)?;
+        let avatar = input.file("avatar") ?? { return await Reply.text(exchange, Status.ok(), "no avatar"); };
+        let disk = ctx.state().disk("public").mapErr((e) => HandlerError.Internal)?;
+        let path = match (input.text("name")) {
+            Some(name) => await avatar.storeAs(borrow disk, "avatars", name),
+            null => await avatar.store(borrow disk, "avatars"),
+        };
+        let stored = match (path) {
+            Ok(p) => p,
+            Err(e) => {
+                let why = String.from(e.message()).mapErr((m) => HandlerError.Internal)?;
+                let status = StatusCode.of(422) ?? { return Err(HandlerError.Internal); };
+                return await Reply.text(exchange, status, why.view());
+            },
+        };
+        let p = stored.view();
+        let kind = avatar.contentType() ?? "-";
+        let client = avatar.clientName();
+        let extension = avatar.clientExtension() ?? "-";
+        let clientType = avatar.clientContentType() ?? "-";
+        let size = avatar.size();
+        let count = input.files().length;
+        let text = String.format($"{p}|{kind}|{client}|{extension}|{clientType}|{size}|{count}")
+            .mapErr((e) => HandlerError.Internal)?;
+        return await Reply.text(exchange, Status.ok(), text.view());
+    }
+}
+
+fn uploadRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.post("/avatars", StoreAvatar {})?;
+    return Ok();
+}
+
+fn uploadApp(root: StringView) -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withConfig((config) => { storageDisks(mut config, root); })
+        .withRouting((routing) => { routing.api(uploadRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+
+/// A multipart body with an `avatar` file named `file` of `contents`, typed `kind`, and the text fields `extra`.
+fn avatarForm(file: StringView, kind: StringView, contents: Slice<u8>, extra: StringView) -> Result<Vector<u8>, TestFailure> {
+    var body = Vector<u8>.create();
+    let head = String.format(
+        $"{extra}--XyZ\r\ncontent-disposition: form-data; name=\"avatar\"; filename=\"{file}\"\r\ncontent-type: {kind}\r\n\r\n",
+    ).mapErr((e) => testFailure("out of memory"))?;
+    body.extend(head.view().bytes()).mapErr((e) => testFailure("out of memory"))?;
+    body.extend(contents).mapErr((e) => testFailure("out of memory"))?;
+    body.extend("\r\n--XyZ--\r\n".bytes()).mapErr((e) => testFailure("out of memory"))?;
+    return Ok(body);
+}
+
+const UPLOAD_FORM: StringView = "content-type: multipart/form-data; boundary=XyZ";
+
+/// Laravel for Rust's `uploaded_files_are_stored_under_a_random_name_with_their_detected_extension`: the extension
+/// comes from the bytes, not the client's name, which keeps only its last segment.
+@test
+fn uploadsAreStoredWithTheExtensionTheirBytesShow() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = uploadApp(temp.root.view())?;
+    let fake = app.fakeStorage("public").mapErr(storageFailed)?;
+    var png = Vector<u8>.create();
+    png.extend([0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3][..]).mapErr((e) => testFailure("out of memory"))?;
+    let body = avatarForm("C:\\photos\\me.jpeg", "image/jpeg", png.view(), "")?;
+    let response = Async.run(app.callWith("POST", "/api/avatars", UPLOAD_FORM, body.view()))?;
+    response.assertOk()?;
+    let text = StringView.fromUtf8(response.body()) ?? "";
+    let bar = text.indexOf("|") ?? { return Check.fail(text); };
+    let path = text[..bar];
+    Check.isTrue(path.startsWith("avatars/") && path.endsWith(".png") && path.length == 8 + 40 + 4, path)?;
+    Check.equalText("image/png|me.jpeg|jpeg|image/jpeg|11|1", text[path.length + 1..])?;
+    return Async.run(fake.assertContents(path, png.view()));
+}
+
+/// `storeAs` keeps the name given, and a name that is a path is refused.
+@test
+fn uploadsAreStoredUnderAGivenName() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = uploadApp(temp.root.view())?;
+    let fake = app.fakeStorage("public").mapErr(storageFailed)?;
+    let named = "--XyZ\r\ncontent-disposition: form-data; name=\"name\"\r\n\r\nme.txt\r\n";
+    let body = avatarForm("notes.txt", "text/plain", "hello".bytes(), named)?;
+    let response = Async.run(app.callWith("POST", "/api/avatars", UPLOAD_FORM, body.view()))?;
+    response.assertSee("avatars/me.txt|-|notes.txt|txt|text/plain|5|1")?;
+    Async.run(fake.assertContents("avatars/me.txt", "hello".bytes()))?;
+    let escaping = "--XyZ\r\ncontent-disposition: form-data; name=\"name\"\r\n\r\n../me.txt\r\n";
+    let refused = avatarForm("notes.txt", "text/plain", "hello".bytes(), escaping)?;
+    return Async.run(app.callWith("POST", "/api/avatars", UPLOAD_FORM, refused.view()))?.assertStatus(422);
+}
+
+/// An empty file input sends no file, and a form over its limits is a `413`: more files than
+/// `SERVER_MAX_FILE_UPLOADS`, or more text than 2 MB.
+@test
+fn uploadFormsOverTheirLimitsAreRefused() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = uploadApp(temp.root.view())?;
+    let empty = avatarForm("", "application/octet-stream", "".bytes(), "")?;
+    Async.run(app.callWith("POST", "/api/avatars", UPLOAD_FORM, empty.view()))?.assertSee("no avatar")?;
+    var many = Vector<u8>.create();
+    for (i in 0..21usize) {
+        let part = String.format($"--XyZ\r\ncontent-disposition: form-data; name=\"avatar\"; filename=\"f{i}.txt\"\r\n\r\nx\r\n")
+            .mapErr((e) => testFailure("out of memory"))?;
+        many.extend(part.view().bytes()).mapErr((e) => testFailure("out of memory"))?;
+    }
+    many.extend("--XyZ--\r\n".bytes()).mapErr((e) => testFailure("out of memory"))?;
+    Async.run(app.callWith("POST", "/api/avatars", UPLOAD_FORM, many.view()))?.assertStatus(413)?;
+    var text = Vector<u8>.create();
+    text.extend("--XyZ\r\ncontent-disposition: form-data; name=\"notes\"\r\n\r\n".bytes()).mapErr((e) => testFailure("out of memory"))?;
+    for (i in 0..2097153usize) {
+        text.push('a').mapErr((e) => testFailure("out of memory"))?;
+    }
+    text.extend("\r\n--XyZ--\r\n".bytes()).mapErr((e) => testFailure("out of memory"))?;
+    return Async.run(app.callWith("POST", "/api/avatars", UPLOAD_FORM, text.view()))?.assertStatus(413);
+}
+
+/// What an `UploadedFile` says of itself, from `UploadedFile.fake`.
+@test
+fn uploadedFilesDetectTheirFormat() -> Result<void, TestFailure> {
+    let pdf = UploadedFile.fake("doc", "report", "%PDF-1.7".bytes()).mapErr((e) => testFailure("out of memory"))?;
+    Check.equalText("application/pdf", pdf.contentType() ?? "")?;
+    Check.equalText("pdf", pdf.extension() ?? "")?;
+    Check.isTrue(pdf.clientExtension().isNull(), "no client extension")?;
+    let text = UploadedFile.fake("doc", "notes.txt", "plain words".bytes()).mapErr((e) => testFailure("out of memory"))?;
+    Check.isTrue(text.contentType().isNull(), "plain text isn't a recognized format")?;
+    return Check.equalU64(11, text.size());
+}
