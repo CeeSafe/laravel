@@ -4,7 +4,7 @@ Gaps met while porting Laravel for Rust (laravel/rust and laravel/rust-framework
 to fix later. Each says where it is, what Laravel needs it for, and how it was worked around here, if it was.
 
 First checked against: ceesafec 0.95.100 (CeeSafe/CeeSafe f709f87), httpserver c101425, CeeSafe.Web 63dbf26,
-CeeSafeLibs json 01b4db6. Now checked against ceesafec 0.95.110 and the commits in the 2026-12-18 status.
+CeeSafeLibs json 01b4db6. Now checked against ceesafec 0.95.111 and the commits in the 2026-12-18 status.
 
 Status 2026-12-16: the gaps marked **Fixed** are fixed in ceesafec 0.95.102 (CeeSafe main a5b3d2e) and regex is in
 CeeSafeLibs main (b4bd46d). This package still builds with 0.95.100 until it moves to 0.95.102.
@@ -17,6 +17,13 @@ CeeSafeLibs 4cb2fed) and CeeSafe/CeeSafeLibs 4cb2fed. `laravel` has no `[patch]`
 Status 2026-12-19: this package and the skeleton, gen, gen/fixture and posts differential packages now need ceesafec
 0.95.110 (`ceesafec = ">=0.95.110"`), on the same dependency commits. 0.95.110 (CeeSafe PR #24) fixes the boxed
 closure gap: `Route.owning` and `schedule.callOwning` take `Box.create`'s `Result`, and no closure is boxed with `!`.
+
+Later on 2026-12-19 they moved to ceesafec 0.95.111 (`ceesafec = ">=0.95.111"`), on the same dependency commits;
+0.95.111 adds ADR 0418's `PdfDocument` and an Android keyboard fix, and nothing this package uses changed. Known false
+error: `ceesafec check --all` in this package shows one N0267 from httpserver_static's tests (`static/tests/files.cee`,
+`FixedHeaders` as a `Middleware<httpserver_static.St>`). It is fixed in CeeSafe main by PR #27 (cb5f70ad) and will be in
+0.95.112. Plain `ceesafec check` and `ceesafec test` are unaffected.
+
 The rows below say, for each gap, where it was fixed and what this package does now. What those fixes settled, and
 whether this package uses them:
 
