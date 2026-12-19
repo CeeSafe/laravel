@@ -11,6 +11,72 @@ struct PendingRoute {
     handler: Box<dyn Handler<AppState> + Send + Share>;
     /// What `route:list` shows as the handler, when it is known: `inertia About`.
     label: String?;
+    /// The route's name, with its groups' name prefixes: `admin.users.show`.
+    name: String?;
+    /// The URI pattern as declared, with its groups' prefixes, for building its URL: `/users/{user:slug}`.
+    uri: String;
+}
+
+/// What a group of routes shares: a prefix of their URIs and of their names. `route.group(RouteGroup.prefix("/admin")
+/// .name("admin."), (route) => { .. })?`. Laravel for Rust's `RouteGroup`, with PHP Laravel's name prefix.
+public struct RouteGroup {
+    pathPrefix: String;
+    namePrefix: String;
+    failed: bool;
+
+    /// A group with nothing in common yet.
+    public fn create() -> RouteGroup =>
+        RouteGroup { pathPrefix: String.create(), namePrefix: String.create(), failed: false };
+
+    /// A group whose URIs start with `prefix`.
+    public fn prefix(prefix: StringView) -> RouteGroup => RouteGroup.create().withPrefix(prefix);
+
+    /// A group whose route names start with `name`, such as `admin.`.
+    public fn named(name: StringView) -> RouteGroup => RouteGroup.create().name(name);
+
+    /// Adds `prefix` to the group's URIs: `/admin` and `/users` make `/admin/users`.
+    public fn withPrefix(this, prefix: StringView) -> RouteGroup {
+        var group = this;
+        match (joinedUri(group.pathPrefix.view(), prefix)) {
+            Ok(joined) => { group.pathPrefix = joined; }
+            Err(_) => { group.failed = true; }
+        }
+        return group;
+    }
+
+    /// Adds `name` to the start of the group's route names: `admin.` and `users.` make `admin.users.`.
+    public fn name(this, name: StringView) -> RouteGroup {
+        var group = this;
+        if (group.namePrefix.append(name).isErr()) {
+            group.failed = true;
+        }
+        return group;
+    }
+}
+
+/// `uri` under `prefix`, without trailing slashes, so `/admin` and `/` make `/admin`. Laravel for Rust's `join`.
+fn joinedUri(prefix: StringView, uri: StringView) -> Result<String, AllocError> {
+    var p = prefix;
+    while (p.endsWith("/")) {
+        p = p[..p.length - 1];
+    }
+    var u = uri;
+    while (u.startsWith("/")) {
+        u = u[1..];
+    }
+    var joined = String.from(p)?;
+    joined.append("/")?;
+    joined.append(u)?;
+    var text = joined.view();
+    while (text.endsWith("/")) {
+        text = text[..text.length - 1];
+    }
+    while (text.startsWith("/")) {
+        text = text[1..];
+    }
+    var out = String.from("/")?;
+    out.append(text)?;
+    return Ok(out);
 }
 
 /// What a route file is given: `route.get("/", Welcome {})?;`. Laravel for Rust's `Router`.
@@ -22,8 +88,60 @@ public struct Router {
     routes: Vector<PendingRoute>;
     /// Whether these are the `web` group's, which have sessions and encrypted cookies.
     web: bool;
+    /// The name the next route takes, from `name(..)`.
+    nextName: String?;
+    /// The enclosing groups' URI prefix and name prefix.
+    pathPrefix: String;
+    namePrefix: String;
+    /// A name or group that couldn't be kept, for lack of memory: the next route fails.
+    failed: bool;
 
-    fn create(web: bool) -> Router => Router { routes: Vector<PendingRoute>.create(), web: web };
+    fn create(web: bool) -> Router => Router {
+        routes: Vector<PendingRoute>.create(),
+        web: web,
+        nextName: null,
+        pathPrefix: String.create(),
+        namePrefix: String.create(),
+        failed: false,
+    };
+
+    /// Names the next route this router declares: `route.name("users.show").get("/users/{user}", ShowUser {})?`. A
+    /// group's name prefix goes before it. `Url.route(state, "users.show", ..)` builds its URL, and `route:list`
+    /// shows it. Laravel for Rust identifies a route by its handler's path; PHP Laravel's `->name(..)` is the
+    /// counterpart here, as a handler here has no path.
+    public fn name(borrow mut this, name: StringView) -> borrow mut Router {
+        match (String.from(name)) {
+            Ok(n) => { this.nextName = Some(n); }
+            Err(_) => { this.failed = true; }
+        }
+        return this;
+    }
+
+    /// Declares `routes` with the group's URI prefix and name prefix added to the enclosing ones: Laravel for Rust's
+    /// `route.prefix("/admin").group(|route| ..)`.
+    public fn group(
+        borrow mut this,
+        group: RouteGroup,
+        routes: @effects(alloc) fn(borrow mut Router) -> Result<void, RouteError>,
+    ) -> Result<void, RouteError> {
+        if (group.failed || this.failed) {
+            return Err(RouteError.OutOfMemory);
+        }
+        let outerPath = String.from(this.pathPrefix.view()).mapErr((e) => RouteError.OutOfMemory)?;
+        let outerName = String.from(this.namePrefix.view()).mapErr((e) => RouteError.OutOfMemory)?;
+        if (group.pathPrefix.length > 0) {
+            this.pathPrefix = joinedUri(
+                outerPath.view(),
+                group.pathPrefix.view(),
+            ).mapErr((e) => RouteError.OutOfMemory)?;
+        }
+        this.namePrefix.append(group.namePrefix.view()).mapErr((e) => RouteError.OutOfMemory)?;
+        let declared = routes(mut this);
+        this.pathPrefix = outerPath;
+        this.namePrefix = outerName;
+        this.nextName = null;
+        return declared;
+    }
 
     /// Routes GET (and HEAD) requests for `pattern` to `handler`.
     public fn get<H: Handler<AppState> + Send + Share>(
@@ -91,17 +209,40 @@ public struct Router {
         pattern: StringView,
         handler: H,
     ) -> Result<void, RouteError> {
+        let named = copiedText(borrow this.nextName).mapErr((e) => RouteError.OutOfMemory)?;
+        this.nextName = null;
+        if (this.failed) {
+            return Err(RouteError.OutOfMemory);
+        }
+        let uri = if (this.pathPrefix.length > 0) joinedUri(this.pathPrefix.view(), pattern) else String.from(pattern);
+        let declared = uri.mapErr((e) => RouteError.OutOfMemory)?;
+        let name = match (named) {
+            Some(n) => {
+                var full = String.from(this.namePrefix.view()).mapErr((e) => RouteError.OutOfMemory)?;
+                full.append(n.view()).mapErr((e) => RouteError.OutOfMemory)?;
+                Some(full)
+            },
+            null => null,
+        };
         var fields = Vector<BoundField>.create();
-        let text = boundPattern(pattern, mut fields).mapErr((e) => RouteError.OutOfMemory)?;
+        let text = boundPattern(declared.view(), mut fields).mapErr((e) => RouteError.OutOfMemory)?;
         var route = String.from(if (this.web) "" else "/api").mapErr((e) => RouteError.OutOfMemory)?;
-        route.append(pattern).mapErr((e) => RouteError.OutOfMemory)?;
+        route.append(declared.view()).mapErr((e) => RouteError.OutOfMemory)?;
         let wrapped = traced(WebRoute { inner: handler, web: this.web, fields: fields }, Some(route.view()), false)
             .mapErr((e) => RouteError.OutOfMemory)?;
         let boxed: Box<dyn Handler<AppState> + Send + Share> = match (Box.create(wrapped)) {
             Ok(b) => b,
             Err(_) => { return Err(RouteError.OutOfMemory); },
         };
-        match (this.routes.push(PendingRoute { method: method, pattern: text, handler: boxed, label: null })) {
+        let entry = PendingRoute {
+            method: method,
+            pattern: text,
+            handler: boxed,
+            label: null,
+            name: name,
+            uri: declared,
+        };
+        match (this.routes.push(entry)) {
             Ok() => { return Ok(); }
             Err(_) => { return Err(RouteError.OutOfMemory); }
         }

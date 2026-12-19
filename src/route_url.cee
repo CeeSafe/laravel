@@ -1,0 +1,435 @@
+// Named routes' URLs: the table of the routes that have names, `RouteParams`, and `Url.route`, which builds a route's
+// URL from its name. Laravel for Rust's `laravel::url::route` and its `RouteTable`, which find a route by its
+// handler; here a route has a name instead, `route.name("users.show").get(..)`, as PHP Laravel's do.
+import web_http;
+import httpserver.RouteError;
+
+/// A value for one of a route's parameters, by its name or, without one, by its place.
+struct RouteParam {
+    name: String?;
+    value: String;
+}
+
+/// The values of a route's parameters: `RouteParams.create().with("user", "1")`, or by place,
+/// `RouteParams.of("1").and("2")`. A named value that isn't one of the route's parameters goes into the query string.
+/// Laravel for Rust's `RouteParams`.
+public struct RouteParams {
+    values: Vector<RouteParam>;
+    failed: bool;
+
+    /// No values.
+    public fn create() -> RouteParams => RouteParams { values: Vector<RouteParam>.create(), failed: false };
+
+    /// One value, for the route's first parameter.
+    public fn of(value: StringView) -> RouteParams => RouteParams.create().and(value);
+
+    /// One number, for the route's first parameter.
+    public fn ofNumber(value: i64) -> RouteParams => RouteParams.create().andNumber(value);
+
+    /// A value for the next parameter that no name fills.
+    public fn and(this, value: StringView) -> RouteParams => this.push(null, value);
+
+    /// A number for the next parameter that no name fills.
+    public fn andNumber(this, value: i64) -> RouteParams {
+        var text = String.create();
+        if (text.appendNumber(value).isErr()) {
+            var failed = this;
+            failed.failed = true;
+            return failed;
+        }
+        return this.push(null, text.view());
+    }
+
+    /// The value of the parameter `name`, or of the query parameter `name` when the route has no such parameter.
+    public fn with(this, name: StringView, value: StringView) -> RouteParams => this.push(Some(name), value);
+
+    /// A number for the parameter `name`.
+    public fn withNumber(this, name: StringView, value: i64) -> RouteParams {
+        var text = String.create();
+        if (text.appendNumber(value).isErr()) {
+            var failed = this;
+            failed.failed = true;
+            return failed;
+        }
+        return this.push(Some(name), text.view());
+    }
+
+    fn push(this, name: StringView?, value: StringView) -> RouteParams {
+        var params = this;
+        let owned = match (name) {
+            Some(n) => match (String.from(n)) {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    params.failed = true;
+                    return params;
+                },
+            },
+            null => null,
+        };
+        let text = String.from(value).ok() ?? {
+            params.failed = true;
+            return params;
+        };
+        if (params.values.push(RouteParam { name: owned, value: text }).isErr()) {
+            params.failed = true;
+        }
+        return params;
+    }
+
+    /// Takes the value of the parameter `name`: its named value, else the next value by place.
+    fn take(borrow mut this, name: StringView) -> String? {
+        for (i in 0..this.values.length) {
+            match (borrow this.values[i].name) {
+                Some(n) => {
+                    if (n.view() == name) {
+                        return Some(this.values.remove(i).value);
+                    }
+                }
+                null => {}
+            }
+        }
+        for (i in 0..this.values.length) {
+            if (this.values[i].name.isNull()) {
+                return Some(this.values.remove(i).value);
+            }
+        }
+        return null;
+    }
+
+    /// Whether a name was given to `name`.
+    fn names(borrow this, name: StringView) -> bool {
+        for (i in 0..this.values.length) {
+            match (borrow this.values[i].name) {
+                Some(n) => {
+                    if (n.view() == name) {
+                        return true;
+                    }
+                }
+                null => {}
+            }
+        }
+        return false;
+    }
+}
+
+/// Why a route's URL couldn't be built. Laravel for Rust fails `url::route` with a `500` for the same reasons.
+public enum UrlError {
+    /// No route has this name.
+    NoRoute(String),
+    /// A required parameter has no value.
+    MissingParameter(String),
+    /// An optional parameter has a value while one before it is left out.
+    AfterOmitted(String),
+    /// A value by place that no parameter takes.
+    UnusedParameter(String),
+    /// A signed URL needs `APP_KEY`, or a parameter is named `signature` or `expires`.
+    CannotSign(String),
+    OutOfMemory,
+}
+
+impl UrlError {
+    /// What went wrong, in a sentence: "no route is named `users.show`".
+    public fn describe(borrow this) -> Result<String, AllocError> => match (this) {
+        UrlError.NoRoute(name) => {
+            let n = name.view();
+            String.format($"no route is named `{n}`: `route:list` lists the routes' names")
+        },
+        UrlError.MissingParameter(name) => {
+            let n = name.view();
+            String.format($"missing parameter `{n}`")
+        },
+        UrlError.AfterOmitted(name) => {
+            let n = name.view();
+            String.format($"parameter `{n}` can't be filled while an optional parameter before it is left out")
+        },
+        UrlError.UnusedParameter(value) => {
+            let v = value.view();
+            String.format($"unused parameter `{v}`")
+        },
+        UrlError.CannotSign(why) => String.from(why.view()),
+        UrlError.OutOfMemory => String.from("out of memory"),
+    };
+
+    /// The HTTP error a handler answers with: always `500`, as the URL is the application's mistake.
+    public fn httpError(borrow this) -> HandlerError => HandlerError.Internal;
+}
+
+fn urlMemory(e: AllocError) -> UrlError => UrlError.OutOfMemory;
+
+/// A route that has a name: its name and its URI pattern as declared, with its group's prefix (`/api/users/{user}`).
+struct NamedRoute {
+    name: String;
+    uri: String;
+}
+
+/// The application's named routes, which `Url.route` builds URLs from. Laravel for Rust's `RouteTable`.
+struct RouteTable {
+    routes: Vector<NamedRoute>;
+
+    fn create() -> RouteTable => RouteTable { routes: Vector<NamedRoute>.create() };
+
+    /// Adds a route. Two routes with one name are refused (`RouteError.Conflict`).
+    fn add(borrow mut this, name: StringView, uri: StringView) -> Result<void, RouteError> {
+        if (this.uriOf(name).isSome()) {
+            return Err(RouteError.Conflict);
+        }
+        let entry = NamedRoute {
+            name: String.from(name).mapErr((e) => RouteError.OutOfMemory)?,
+            uri: String.from(uri).mapErr((e) => RouteError.OutOfMemory)?,
+        };
+        this.routes.push(entry).mapErr((e) => RouteError.OutOfMemory)?;
+        return Ok();
+    }
+
+    /// The URI pattern of the route `name`.
+    fn uriOf(borrow this, name: StringView) -> StringView? {
+        for (i in 0..this.routes.length) {
+            if (this.routes[i].name.view() == name) {
+                return Some(this.routes[i].uri.view());
+            }
+        }
+        return null;
+    }
+
+    /// The path of the route `name` with `params` filled in, and the named values it has no parameter for as its
+    /// query string.
+    fn path(borrow this, name: StringView, params: RouteParams) -> Result<String, UrlError> {
+        if (params.failed) {
+            return Err(UrlError.OutOfMemory);
+        }
+        let uri = this.uriOf(name) ?? { return Err(UrlError.NoRoute(String.from(name).mapErr(urlMemory)?)); };
+        return fillRoute(uri, params);
+    }
+}
+
+/// `uri` with its placeholders filled from `params`, by name, then in order: Laravel for Rust's `fill`. Each value is
+/// percent-encoded for its segment; a `{*rest}` value keeps its slashes. A placeholder `{post:slug}` takes the
+/// parameter `post`. Trailing `{name?}` placeholders may be left out.
+fn fillRoute(uri: StringView, given: RouteParams) -> Result<String, UrlError> {
+    var params = given;
+    var path = String.create();
+    var omitted: String? = null;
+    for (segment in uri.split("/")) {
+        if (segment.length == 0) {
+            continue;
+        }
+        let open = placeholderStart(segment) ?? {
+            path.append("/").mapErr(urlMemory)?;
+            appendRouteText(mut path, segment).mapErr(urlMemory)?;
+            continue;
+        };
+        let close = segment[open..].indexOf("}") ?? segment.length - open;
+        var inside = segment[open + 1..open + close];
+        let wildcard = inside.startsWith("*");
+        if (wildcard) {
+            inside = inside[1..];
+        }
+        let optional = inside.endsWith("?");
+        if (optional) {
+            inside = inside[..inside.length - 1];
+        }
+        let name = match (inside.splitOnce(":")) {
+            Some(halves) => halves.left,
+            null => inside,
+        };
+        let value = params.take(name);
+        let filled = match (value) {
+            Some(v) => if (v.length > 0) Some(v) else null,
+            null => null,
+        };
+        match (filled) {
+            Some(v) => {
+                if (omitted.isSome()) {
+                    return Err(UrlError.AfterOmitted(String.from(name).mapErr(urlMemory)?));
+                }
+                path.append("/").mapErr(urlMemory)?;
+                appendRouteText(mut path, segment[..open]).mapErr(urlMemory)?;
+                if (wildcard) {
+                    var first = true;
+                    for (part in v.view().split("/")) {
+                        if (!first) {
+                            path.append("/").mapErr(urlMemory)?;
+                        }
+                        first = false;
+                        appendSegment(mut path, part).mapErr(urlMemory)?;
+                    }
+                } else {
+                    appendSegment(mut path, v.view()).mapErr(urlMemory)?;
+                }
+            }
+            null => {
+                if (!optional) {
+                    return Err(UrlError.MissingParameter(String.from(name).mapErr(urlMemory)?));
+                }
+                if (omitted.isNull()) {
+                    omitted = Some(String.from(name).mapErr(urlMemory)?);
+                }
+            }
+        }
+    }
+    if (path.length == 0) {
+        path.append("/").mapErr(urlMemory)?;
+    }
+    var first = true;
+    for (i in 0..params.values.length) {
+        match (borrow params.values[i].name) {
+            Some(n) => {
+                path.append(if (first) "?" else "&").mapErr(urlMemory)?;
+                first = false;
+                appendFormValue(mut path, n.view()).mapErr(urlMemory)?;
+                path.append("=").mapErr(urlMemory)?;
+                appendFormValue(mut path, params.values[i].value.view()).mapErr(urlMemory)?;
+            }
+            null => {
+                return Err(UrlError.UnusedParameter(String.from(params.values[i].value.view()).mapErr(urlMemory)?));
+            }
+        }
+    }
+    return Ok(path);
+}
+
+/// Where the placeholder of `segment` starts: a `{` that isn't `{{`.
+fn placeholderStart(segment: StringView) -> usize? {
+    let bytes = segment.bytes();
+    var i: usize = 0;
+    while (i < bytes.length) {
+        if (bytes[i] == '{') {
+            if (i + 1 < bytes.length && bytes[i + 1] == '{') {
+                i += 2;
+                continue;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    return null;
+}
+
+const HEX_DIGITS: StringView = "0123456789ABCDEF";
+
+fn appendEncoded(out: borrow mut String, b: u8) -> Result<void, AllocError> {
+    let hex = HEX_DIGITS.bytes();
+    out.appendChar('%' as u32)?;
+    out.appendChar(hex[(b >> 4) as usize] as u32)?;
+    out.appendChar(hex[(b & 15) as usize] as u32)?;
+    return Ok();
+}
+
+/// A route's own text, encoded as browsers encode a path: Laravel for Rust's `encode_text`. `{{` and `}}` are braces.
+fn appendRouteText(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    let bytes = text.bytes();
+    var i: usize = 0;
+    while (i < bytes.length) {
+        let b = bytes[i];
+        if ((b == '{' || b == '}') && i + 1 < bytes.length && bytes[i + 1] == b) {
+            appendEncoded(out, b)?;
+            i += 2;
+            continue;
+        }
+        let encode = b <= ' ' || b >= 0x7F || b == '"' || b == '#' || b == '<' || b == '>' || b == '?' || b == '^' ||
+            b == '`' || b == '{' || b == '}';
+        if (encode) {
+            appendEncoded(out, b)?;
+        } else {
+            out.appendChar(b as u32)?;
+        }
+        i += 1;
+    }
+    return Ok();
+}
+
+/// A parameter's value as one path segment: all but ASCII letters, digits and `-._~` percent-encoded, and `.` and
+/// `..` encoded whole, as clients would resolve them away. Laravel for Rust's `encode_segment`.
+fn appendSegment(out: borrow mut String, segment: StringView) -> Result<void, AllocError> {
+    if (segment == ".") {
+        return out.append("%2E");
+    }
+    if (segment == "..") {
+        return out.append("%2E%2E");
+    }
+    for (b in segment.bytes()) {
+        let keep = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' ||
+            b == '.' || b == '_' || b == '~';
+        if (keep) {
+            out.appendChar(b as u32)?;
+        } else {
+            appendEncoded(out, b)?;
+        }
+    }
+    return Ok();
+}
+
+/// A query string's name or value as a form encodes it: spaces as `+`, all but ASCII letters, digits and `*-._`
+/// percent-encoded.
+fn appendFormValue(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    for (b in text.bytes()) {
+        let keep = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '*' ||
+            b == '-' || b == '.' || b == '_';
+        if (keep) {
+            out.appendChar(b as u32)?;
+        } else if (b == ' ') {
+            out.appendChar('+' as u32)?;
+        } else {
+            appendEncoded(out, b)?;
+        }
+    }
+    return Ok();
+}
+
+/// The origin URLs start with: the current request's scheme and host, else `APP_URL`.
+fn currentOrigin(state: borrow AppState) -> Result<String, AllocError> {
+    match (WEB_REQUEST.with((web) => String.from(web.origin.view()))) {
+        Some(copied) => { return copied; }
+        null => {}
+    }
+    var origin = state.settings.get().app.url.view();
+    while (origin.endsWith("/")) {
+        origin = origin[..origin.length - 1];
+    }
+    return String.from(origin);
+}
+
+/// `origin` and `path` as one URL; the root path `/` alone adds nothing, as Laravel for Rust's `Destination::url`.
+fn joinedUrl(origin: StringView, path: StringView) -> Result<String, AllocError> {
+    var url = String.from(origin)?;
+    if (path == "/") {
+        return Ok(url);
+    }
+    if (path.startsWith("/?")) {
+        url.append(path[1..])?;
+        return Ok(url);
+    }
+    url.append(path)?;
+    return Ok(url);
+}
+
+impl Url {
+    /// The absolute URL of the route named `name`, with `params` filled in: `Url.route(ctx.state(), "users.show",
+    /// RouteParams.of("1"))` is `http://localhost/users/1`. The scheme and host are the current request's, or
+    /// `APP_URL`'s outside a request. Laravel for Rust's `url::route`. Named values that aren't the route's
+    /// parameters become the query string.
+    public fn route(state: borrow AppState, name: StringView, params: RouteParams) -> Result<String, UrlError> {
+        let path = state.routeTable.get().path(name, params)?;
+        let origin = currentOrigin(state).mapErr(urlMemory)?;
+        return joinedUrl(origin.view(), path.view()).mapErr(urlMemory);
+    }
+
+    /// The path of the route named `name`, without the scheme and host: `/users/1`.
+    public fn routePath(state: borrow AppState, name: StringView, params: RouteParams) -> Result<String, UrlError> =>
+        state.routeTable.get().path(name, params);
+
+    /// Whether a route is named `name`.
+    public fn hasRoute(state: borrow AppState, name: StringView) -> bool =>
+        state.routeTable.get().uriOf(name).isSome();
+}
+
+impl Redirect {
+    /// A redirect to the route named `name`, with `params` as `Url.route` takes them: Laravel for Rust's
+    /// `Redirect::route`. When the URL can't be built, `send` logs why and answers `500`.
+    public fn route(state: borrow AppState, name: StringView, params: RouteParams) -> Redirect {
+        match (Url.route(state, name, params)) {
+            Ok(url) => { return Redirect.to(url.view()); }
+            Err(e) => { return Redirect.to("/").failingWith(borrow e); }
+        }
+    }
+}

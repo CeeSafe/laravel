@@ -22,7 +22,7 @@ workflows, and OpenTelemetry's traces exported over OTLP/HTTP in protobuf, with 
 requests, queued jobs and outgoing requests. Phase 7 so far: models' relationships (belongs-to, has-one,
 has-many, many-to-many with join rows, through and polymorphic relations), eager and lazy loading, filtering by
 related rows, counts and aggregates, writes through relations, factories with relations, scoped route model binding
-and loading relations into search results. The plan for the rest is in the porting plan doc.
+and loading relations into search results, and then the rest of the web stack: named routes and their URLs. The plan for the rest is in the porting plan doc.
 
 ## What's here
 
@@ -151,6 +151,18 @@ and loading relations into search results. The plan for the rest is in the porti
     {*page}", "/manual/{*page}")` and `route.permanentRedirect(..)`, with `{name}`, a last `{name?}` and `{*rest}`, a
     destination's query and fragment, `{{` for a brace, and wildcard destinations kept on the site. A destination
     that names a parameter its route hasn't fails when the application is created.
+  - Named routes: `route.name("users.show").get("/users/{user}", ShowUser {})?` and groups,
+    `route.group(RouteGroup.prefix("/admin").name("admin."), (admin) => { .. })?`, whose URI prefix and name prefix
+    go before their routes'. `Url.route(ctx.state(), "users.show", RouteParams.of("1"))` is the route's absolute URL
+    (the request's scheme and host, else `APP_URL`), Laravel for Rust's `url::route`: values by name or by place,
+    each percent-encoded for its segment, `{*rest}` keeping its slashes, trailing `{name?}` left out, and the named
+    values the route has no parameter for in the query string. A missing value, a value left over or an unknown name
+    is a `UrlError`. `Url.routePath` gives the path alone and `Url.hasRoute` checks a name. `Redirect.route(state,
+    name, params)` is Laravel for Rust's `Redirect::route`, a `500` when the URL can't be built, and a view's
+    `route("users.show", "1")` its template function. Two routes with one name are refused when the application is
+    created (`RouteError.Conflict`). `route:list` shows the names, and `--name` filters by them. Laravel for Rust
+    finds a route by its handler's path; a handler here has no path, so a route has a name instead, as in PHP
+    Laravel.
   - Route model binding: `let post = await RouteModel.find<Post>(ctx, "post")?;` finds the model that `{post}` names
     by its route key (`id`, or what `impl Model`'s `routeKey()` says, Laravel for Rust's `route_key`), or by the column
     the route names, `/blog/{post:slug}`. No row, or a key that can't be one, is `BindingError.NotFound`, whose
@@ -382,8 +394,8 @@ and loading relations into search results. The plan for the rest is in the porti
     (a `RunInfo`, with its steps), `waitingFor(token)`, `runs()` (by `workflow`, `status`, `attribute`, `limit`,
     newest first), `retry` (from the failed step, reusing completed ones), `cancel(id).reason(..)`, and
     `resumeUrl(token, value)` and `webhookUrl(token)`: signed URLs (`APP_KEY`, `APP_URL`, `expires`) served at
-    `/_workflow/resume`, which resume the wait on any request, or with a webhook's JSON body; `respondAt(path)` points
-    one at a route of the application whose handler calls `Resume<T>.load(ctx, request, exchange)` and answers. One
+    `/_workflow/resume`, which resume the wait on any request, or with a webhook's JSON body; `respond(name, params)`
+    (or `respondAt(path)`) points one at a named route of the application whose handler calls `Resume<T>.load(ctx, request, exchange)` and answers. One
     unfinished run owns a token at a time, and a value given before its run waits is kept only for a run that
     claimed the token. Runs advance on the queue as the job `laravel.workflow.advance.v1`, which the worker shows as
     `workflow <name>`; an advance holds a 60-second lease that it renews, so two workers never advance one run, and a
@@ -538,8 +550,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `ErrorPage.send` for a message), and a failure's message is always "Server Error". Route model binding is a call, not a handler argument, and a scoped binding is a
   call too (`findIn`, `findOwned`), not read from the route: `RouteModel.find` on `/users/{user}/blog/{post:slug}` finds
   the post by its slug alone. A key column other than `id` is compared as text. There are
-  no named routes, so no `Redirect::route` or
-  `Redirect::intended`; a redirect route answers GET and HEAD, not every method, and a parameter in its destination
+  no `Redirect::intended`; a redirect route answers GET and HEAD, not every method, and a parameter in its destination
   that isn't UTF-8 is a `404`. There
   is no `Authenticate` or `RedirectIfAuthenticated` middleware, no auth pages (`#[auth::page(login)]`) or
   `Redirect::intended`, no request guards, policies, email verification or password resets, and user IDs are
@@ -635,8 +646,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   future pending; a sleep or wait first waits for the operations beside it to finish. Runs keep no context values
   (`laravel::context`), as there are none, and a start or resume isn't held until a database transaction commits.
   Tokens are text, not typed `Token<T>`. One store serves the application (`WORKFLOW_STORE`), and the `database`
-  store opens a connection for each operation. The resume route isn't listed by `route:list`, and `respondAt` takes
-  the handler's path, as there are no named routes. Leases run on the system's clock, so `travelTo` doesn't end
+  store opens a connection for each operation. The resume route isn't listed by `route:list`, and `respond` takes a route's name, where Laravel for Rust's
+  takes its handler. Leases run on the system's clock, so `travelTo` doesn't end
   them. The test type is `WorkflowTestRun`, as the test harness takes the name `TestRun` (CEESAFE_GAPS.md).
 - Search models are registered with `withSearch`, and their marks are a text that `laravel-gen` reads, not
   `#[searchable(..)]`; a model has no `document = ..` (a document built by a function of its own), and the kinds of a
