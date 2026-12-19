@@ -1,5 +1,6 @@
 // Model factories, which make a model's default rows for tests and seeders. Laravel for Rust's
-// crates/database/src/model/factory.rs, without what needs relations (`has`, `for_`, `recycle`) and `after_creating`.
+// crates/database/src/model/factory.rs, with `has` and `for_` (as `forModel` and `forFactory`), without `recycle`
+// and `after_creating`.
 
 /// What the factories of a connection share. Laravel for Rust keeps it for the application.
 struct FactoryState {
@@ -27,7 +28,12 @@ public struct Factory<M: ModelRow + Send, R: ModelRowValues + Send> {
     definition: @effects(alloc) fn(borrow mut Faker) -> R;
     steps: Vector<FactoryStep<R>>;
     overrides: ModelValues;
+    /// The parents that a create makes first, whose keys the rows' foreign keys hold.
+    parents: Vector<PendingParent>;
+    /// The related models that a create makes after each row.
+    children: Vector<PendingChildren>;
     failed: bool;
+    problem: DbError?;
     marker: M?;
 
     /// A factory of the rows that `definition` gives.
@@ -36,7 +42,10 @@ public struct Factory<M: ModelRow + Send, R: ModelRowValues + Send> {
             definition: definition,
             steps: Vector<FactoryStep<R>>.create(),
             overrides: ModelValues.create(),
+            parents: Vector<PendingParent>.create(),
+            children: Vector<PendingChildren>.create(),
             failed: false,
+            problem: null,
             marker: null,
         };
 
@@ -58,6 +67,135 @@ public struct Factory<M: ModelRow + Send, R: ModelRowValues + Send> {
         return me;
     }
 
+    fn failing(this, error: DbError) -> Factory<M, R> {
+        var me = this;
+        if (me.problem.isNull()) {
+            me.problem = Some(error);
+        }
+        return me;
+    }
+
+    /// Gives each row `parent` through `relation`, a belongs-to relation: the row's foreign key holds the parent's
+    /// key. Laravel for Rust's `for_` with a model.
+    public fn forModel<P: ModelRow + Send>(this, relation: Relation<M, P>, parent: borrow P) -> Factory<M, R> {
+        match (relation.belongsToFor()) {
+            Ok() => {}
+            Err(e) => { return this.failing(e); }
+        }
+        let key = match (ModelField.keyOf<P>(parent, relation.spec.relatedColumn.view())) {
+            Ok(k) => k,
+            Err(e) => { return this.failing(e); },
+        };
+        var me = this;
+        match (me.overrides.putMissing(relation.spec.parentColumn.view(), key)) {
+            Ok() => {}
+            Err(e) => { return me.failing(e); }
+        }
+        return me;
+    }
+
+    /// Gives each row a parent that `parent`, a factory, creates through `relation`, a belongs-to relation. A create
+    /// makes one parent for all its rows. Laravel for Rust's `for_` with a factory.
+    public fn forFactory<P: ModelRow + Send, F: FactoryParent>(
+        this,
+        relation: Relation<M, P>,
+        parent: F,
+    ) -> Factory<M, R> {
+        match (relation.belongsToFor()) {
+            Ok() => {}
+            Err(e) => { return this.failing(e); }
+        }
+        let maker = match (parent.intoParentMaker()) {
+            Ok(m) => m,
+            Err(e) => { return this.failing(e); },
+        };
+        var failed = false;
+        let pending = PendingParent {
+            column: relationText(relation.spec.parentColumn.view(), mut failed),
+            owner: relationText(relation.spec.relatedColumn.view(), mut failed),
+            maker: maker,
+        };
+        var me = this;
+        if (failed || me.parents.push(pending).isErr()) {
+            return me.failing(DbError.outOfMemory());
+        }
+        return me;
+    }
+
+    /// Creates `children`, `Post.factory().count(3)`, with each row, through `relation`: a has-one or has-many
+    /// relation, whose foreign key holds the row's key, or a many-to-many one, whose join rows link them. Laravel for
+    /// Rust's `has`.
+    public fn has<N: ModelRow + Send, C: FactoryChildren>(
+        this,
+        relation: Relation<M, N>,
+        children: C,
+    ) -> Factory<M, R> {
+        match (relation.spec.check()) {
+            Ok() => {}
+            Err(e) => { return this.failing(e); }
+        }
+        let kind = relation.spec.kind;
+        if (kind == RelationKind.BelongsTo || kind == RelationKind.Through) {
+            let name = relation.spec.name.view();
+            return this.failing(
+                errorOf(
+                    String.format(
+                        $"`has` creates the models of a has-one, has-many or many-to-many relation, and `{name}` isn't one; give a belongs-to parent with `forModel` or `forFactory`",
+                    ),
+                ),
+            );
+        }
+        let maker = match (children.intoChildMaker()) {
+            Ok(m) => m,
+            Err(e) => { return this.failing(e); },
+        };
+        var me = this;
+        var spec = relation.spec;
+        if (me.children.push(PendingChildren { spec: spec, maker: maker }).isErr()) {
+            return me.failing(DbError.outOfMemory());
+        }
+        return me;
+    }
+
+    /// The parents' keys, in the foreign key columns of the rows: each parent is made now.
+    async fn makeParents(borrow this, db: borrow mut Connection) -> Result<ModelValues, DbError> {
+        var keys = ModelValues.create();
+        for (i in 0..this.parents.length) {
+            let made = await this.parents[i].maker.make(db)?;
+            let owner = this.parents[i].owner.view();
+            let key = made.find(owner) ?? {
+                return Err(errorOf(String.format($"the parent has no `{owner}`, which the row's foreign key holds")));
+            };
+            keys.put(this.parents[i].column.view(), copyOfValue(key).mapErr(allocFailed)?)?;
+        }
+        return Ok(keys);
+    }
+
+    /// Makes the related models of `model`, which was just created.
+    async fn makeChildren(borrow this, db: borrow mut Connection, model: borrow M) -> Result<void, DbError> {
+        for (i in 0..this.children.length) {
+            let spec = borrow this.children[i].spec;
+            let parentKey = ModelField.keyOf<M>(model, spec.parentColumn.view())?;
+            if (spec.kind == RelationKind.BelongsToMany) {
+                let made = await this.children[i].maker.make(db, borrow ModelValues.create())?;
+                var keys = Vector<Value>.create();
+                for (row in made.view()) {
+                    let key = row.find(spec.relatedColumn.view()) ?? { continue; };
+                    keys.push(copyOfValue(key).mapErr(allocFailed)?).mapErr(allocFailed)?;
+                }
+                await insertJoinRows(spec, db, parentKey, keys, null)?;
+            } else {
+                var overrides = ModelValues.create();
+                overrides.put(spec.relatedColumn.view(), parentKey)?;
+                if (spec.morphColumn.view().length > 0) {
+                    overrides.put(spec.morphColumn.view(), Value.text(spec.morphValue.view()).mapErr(allocFailed)?)?;
+                }
+                let _ = await this.children[i].maker.make(db, borrow overrides)?;
+            }
+        }
+        return Ok();
+    }
+
     fn then(this, step: FactoryStep<R>) -> Factory<M, R> {
         var me = this;
         if (me.steps.push(step).isErr()) {
@@ -69,18 +207,55 @@ public struct Factory<M: ModelRow + Send, R: ModelRowValues + Send> {
     /// `count` rows, which are made together.
     public fn count(this, count: usize) -> FactoryRows<M, R> => FactoryRows<M, R> { factory: this, count: count };
 
-    /// Creates one row and returns its model.
-    public async fn create(this, db: borrow mut Connection) -> Result<M, DbError> => await this.createAt(db, 0);
+    /// Creates one row, with its parents and related models, and returns its model.
+    public async fn create(this, db: borrow mut Connection) -> Result<M, DbError> {
+        let together = this.parents.length > 0 || this.children.length > 0;
+        if (together) {
+            await db.beginTransaction()?;
+        }
+        let created = await this.createWithParents(db);
+        if (together) {
+            match (borrow created) {
+                Ok(_) => { await db.commit()?; }
+                Err(_) => { let _ = await db.rollBack(); }
+            }
+        }
+        return created;
+    }
 
-    async fn createAt(borrow this, db: borrow mut Connection, index: usize) -> Result<M, DbError> {
+    async fn createWithParents(borrow this, db: borrow mut Connection) -> Result<M, DbError> {
+        let parents = await this.makeParents(db)?;
+        return await this.createAt(db, 0, borrow parents);
+    }
+
+    async fn createAt(
+        borrow this,
+        db: borrow mut Connection,
+        index: usize,
+        parents: borrow ModelValues,
+    ) -> Result<M, DbError> {
         let row = await this.rowAt(db, index)?;
-        return await ModelWriter.insertOne<M>(db, row);
+        let model = await ModelWriter.insertOne<M>(db, this.withParents(row, parents)?)?;
+        await this.makeChildren(db, borrow model)?;
+        return Ok(model);
+    }
+
+    /// `row` with the parents' keys, which the factory's own `with` overrides.
+    fn withParents(borrow this, row: ModelValues, parents: borrow ModelValues) -> Result<ModelValues, DbError> {
+        if (parents.cells.length == 0) {
+            return Ok(row);
+        }
+        return merge(merge(row, parents.copied()?)?, this.overrides.copied()?);
     }
 
     /// The columns of the row at `index`, with its passwords hashed.
     async fn rowAt(borrow this, db: borrow mut Connection, index: usize) -> Result<ModelValues, DbError> {
         if (this.failed) {
             return Err(DbError.outOfMemory());
+        }
+        match (borrow this.problem) {
+            Some(e) => { return Err(copyOfError(e)); }
+            null => {}
         }
         db.factories.faker.time = db.now();
         var row = checkedValues(this.build(mut db.factories.faker, index)?)?;
@@ -147,10 +322,28 @@ public struct FactoryRows<M: ModelRow + Send, R: ModelRowValues + Send> {
 
     async fn createAll(borrow this, db: borrow mut Connection) -> Result<Vector<M>, DbError> {
         var models = Vector<M>.create();
+        let parents = await this.factory.makeParents(db)?;
         for (i in 0..this.count) {
-            models.push(await this.factory.createAt(db, i)?).mapErr(allocFailed)?;
+            models.push(await this.factory.createAt(db, i, borrow parents)?).mapErr(allocFailed)?;
         }
         return Ok(models);
+    }
+
+    /// Creates the rows with `overrides` on each, and returns their columns: the related models of a factory's
+    /// `has`.
+    async fn createFor(
+        borrow this,
+        db: borrow mut Connection,
+        overrides: borrow ModelValues,
+    ) -> Result<Vector<ModelValues>, DbError> {
+        var made = Vector<ModelValues>.create();
+        var parents = await this.factory.makeParents(db)?;
+        parents = merge(parents, overrides.copied()?)?;
+        for (i in 0..this.count) {
+            let model = await this.factory.createAt(db, i, borrow parents)?;
+            made.push(model.values()?).mapErr(allocFailed)?;
+        }
+        return Ok(made);
     }
 
     /// Inserts the rows without reading them back, all or none, in as few statements as the databases' limit on
@@ -171,11 +364,15 @@ public struct FactoryRows<M: ModelRow + Send, R: ModelRowValues + Send> {
     }
 
     async fn insertChunks(borrow this, db: borrow mut Connection) -> Result<u64, DbError> {
+        if (this.factory.children.length > 0) {
+            return Err(DbError.create("`insert` doesn't create related models; use `create` with `has`"));
+        }
+        let parents = await this.factory.makeParents(db)?;
         var inserted: u64 = 0;
         var rows = Vector<ModelValues>.create();
         var bound: usize = 0;
         for (i in 0..this.count) {
-            let row = await this.factory.rowAt(db, i)?;
+            let row = this.factory.withParents(await this.factory.rowAt(db, i)?, borrow parents)?;
             // Both timestamps may be added.
             let more = row.cells.length + 2;
             if (bound + more > MOST_PARAMETERS) {
@@ -195,3 +392,81 @@ public struct FactoryRows<M: ModelRow + Send, R: ModelRowValues + Send> {
 
 /// The most values one insert binds: SQLite allows 32,766 and PostgreSQL 65,535.
 const MOST_PARAMETERS: usize = 30000;
+
+/// A parent that a factory makes first, and the row's column that holds its key.
+struct PendingParent {
+    column: String;
+    /// The parent's column that the row's foreign key holds.
+    owner: String;
+    maker: Box<dyn ParentMaker>;
+}
+
+/// The related models that a factory makes after each row, through the relation `spec`.
+struct PendingChildren {
+    spec: RelationSpec;
+    maker: Box<dyn ChildMaker>;
+}
+
+/// What `forFactory` takes: a factory, which makes one parent. `laravel-gen`'s factories implement it.
+public interface FactoryParent {
+    /// What makes the parent.
+    @effects(alloc) fn intoParentMaker(this) -> Result<Box<dyn ParentMaker>, DbError>;
+}
+
+/// Makes one parent and gives its columns.
+public interface ParentMaker {
+    async fn make(borrow this, db: borrow mut Connection) -> Result<ModelValues, DbError>;
+}
+
+/// What `has` takes: several rows of a factory, `Post.factory().count(3)`.
+public interface FactoryChildren {
+    /// What makes the related models.
+    @effects(alloc) fn intoChildMaker(this) -> Result<Box<dyn ChildMaker>, DbError>;
+}
+
+/// Makes related models with `overrides`, and gives their columns.
+public interface ChildMaker {
+    async fn make(
+        borrow this,
+        db: borrow mut Connection,
+        overrides: borrow ModelValues,
+    ) -> Result<Vector<ModelValues>, DbError>;
+}
+
+struct FactoryParentOf<M: ModelRow + Send, R: ModelRowValues + Send> {
+    factory: Factory<M, R>;
+}
+
+impl<M: ModelRow + Send, R: ModelRowValues + Send> ParentMaker for FactoryParentOf<M, R> {
+    async fn make(borrow this, db: borrow mut Connection) -> Result<ModelValues, DbError> {
+        let parents = await this.factory.makeParents(db)?;
+        let model = await this.factory.createAt(db, 0, borrow parents)?;
+        return model.values();
+    }
+}
+
+impl<M: ModelRow + Send, R: ModelRowValues + Send> FactoryParent for Factory<M, R> {
+    @effects(alloc) fn intoParentMaker(this) -> Result<Box<dyn ParentMaker>, DbError> {
+        let maker: Box<dyn ParentMaker> = Box.create(FactoryParentOf<M, R> { factory: this }).mapErr(allocFailed)?;
+        return Ok(maker);
+    }
+}
+
+struct FactoryChildrenOf<M: ModelRow + Send, R: ModelRowValues + Send> {
+    rows: FactoryRows<M, R>;
+}
+
+impl<M: ModelRow + Send, R: ModelRowValues + Send> ChildMaker for FactoryChildrenOf<M, R> {
+    async fn make(
+        borrow this,
+        db: borrow mut Connection,
+        overrides: borrow ModelValues,
+    ) -> Result<Vector<ModelValues>, DbError> => await this.rows.createFor(db, overrides);
+}
+
+impl<M: ModelRow + Send, R: ModelRowValues + Send> FactoryChildren for FactoryRows<M, R> {
+    @effects(alloc) fn intoChildMaker(this) -> Result<Box<dyn ChildMaker>, DbError> {
+        let maker: Box<dyn ChildMaker> = Box.create(FactoryChildrenOf<M, R> { rows: this }).mapErr(allocFailed)?;
+        return Ok(maker);
+    }
+}

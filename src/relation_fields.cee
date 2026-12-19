@@ -1,0 +1,583 @@
+// Relation fields, which hold the related models that a query loaded into a model, and the values a query computed
+// from the related rows without loading them, such as their count. Laravel for Rust's
+// crates/database/src/model/loaded.rs and the readers of aggregate.rs.
+import json;
+
+/// What `withSum`, `withMax`, `withMin` and `withAvg` compute over a column of the related rows. Laravel for Rust's
+/// `Function`.
+@derive(Equal)
+public enum RelationFunction {
+    Sum,
+    Max,
+    Min,
+    Avg,
+}
+
+impl RelationFunction {
+    /// The function's name in SQL and in the JSON keys: `sum`, `max`, `min` or `avg`.
+    public fn name(this) -> StringView => match (this) {
+        RelationFunction.Sum => "sum",
+        RelationFunction.Max => "max",
+        RelationFunction.Min => "min",
+        RelationFunction.Avg => "avg",
+    };
+
+    /// The query's method that computes it.
+    fn method(this) -> StringView => match (this) {
+        RelationFunction.Sum => "withSum",
+        RelationFunction.Max => "withMax",
+        RelationFunction.Min => "withMin",
+        RelationFunction.Avg => "withAvg",
+    };
+}
+
+/// One function's value over one column.
+struct AggregateValue {
+    function: RelationFunction;
+    column: String;
+    value: Value;
+}
+
+/// The values that `withCount`, `withExists`, `withSum`, `withMax`, `withMin` and `withAvg` computed from one model's
+/// related rows. Laravel for Rust's `Aggregates`.
+public struct RelationAggregates {
+    count: u64?;
+    exists: bool?;
+    values: Vector<AggregateValue>;
+
+    fn none() -> RelationAggregates =>
+        RelationAggregates { count: null, exists: null, values: Vector<AggregateValue>.create() };
+
+    fn value(borrow this, function: RelationFunction, column: StringView) -> borrow(this) Value? {
+        for (i in 0..this.values.length) {
+            if (this.values[i].function == function && this.values[i].column.view() == column) {
+                return Some(borrow this.values[i].value);
+            }
+        }
+        return null;
+    }
+
+    fn setValue(
+        borrow mut this,
+        function: RelationFunction,
+        column: StringView,
+        value: Value,
+    ) -> Result<void, DbError> {
+        for (i in 0..this.values.length) {
+            if (this.values[i].function == function && this.values[i].column.view() == column) {
+                this.values[i].value = value;
+                return Ok();
+            }
+        }
+        let name = String.from(column).mapErr(allocFailed)?;
+        return this.values.push(AggregateValue { function: function, column: name, value: value }).mapErr(allocFailed);
+    }
+
+    fn copied(borrow this) -> Result<RelationAggregates, DbError> {
+        var copy = RelationAggregates {
+            count: this.count,
+            exists: this.exists,
+            values: Vector<AggregateValue>.create(),
+        };
+        for (i in 0..this.values.length) {
+            copy.setValue(
+                this.values[i].function,
+                this.values[i].column.view(),
+                copyOfValue(borrow this.values[i].value).mapErr(allocFailed)?,
+            )?;
+        }
+        return Ok(copy);
+    }
+}
+
+/// A sum that `withSum` computed, as the field reads it: 0 when no related row has a value. Laravel for Rust's
+/// `Numeric`.
+public interface RelationSum {
+    /// The sum in `value`, which is null when there were no rows.
+    @effects(alloc) fn fromSum(value: borrow Value) -> Result<Self, DbError>;
+}
+
+impl RelationSum for i64 {
+    @effects(alloc) fn fromSum(value: borrow Value) -> Result<i64, DbError> => match (value) {
+        Value.Null => Ok(0),
+        Value.Real(x) => Ok(saturatingTruncate<i64>(x)),
+        Value.Text(t) => match (t.view().parseInt<i64>()) {
+            Some(n) => Ok(n),
+            null => Err(errorOf(String.format($"a sum of `{t}` isn't an integer"))),
+        },
+        _ => storedInteger(value),
+    };
+}
+
+impl RelationSum for f64 {
+    @effects(alloc) fn fromSum(value: borrow Value) -> Result<f64, DbError> => match (value) {
+        Value.Null => Ok(0.0),
+        Value.Integer(n) => floatOf(n),
+        Value.Text(t) => match (t.view().parseFloat<f64>()) {
+            Some(x) => Ok(x),
+            null => Err(errorOf(String.format($"a sum of `{t}` isn't a number"))),
+        },
+        _ => Err(errorOf(String.from("a sum isn't a number"))),
+    };
+}
+
+/// `n` as a float.
+@effects(alloc)
+fn floatOf(n: i64) -> Result<f64, DbError> {
+    match (checkedTruncate<i32>(n)) {
+        Some(small) => { return Ok(small as f64); }
+        null => {}
+    }
+    let text = String.format($"{n}").mapErr(allocFailed)?;
+    return Ok(text.view().parseFloat<f64>() ?? 0.0);
+}
+
+/// A row of a many-to-many relation's join table, with the columns that the relation reads. Laravel for Rust's
+/// `#[join_row]` values, read by name: `user.roles.joinRow(0).read<String>("level")`.
+public struct JoinRow {
+    cells: ModelValues;
+
+    fn empty() -> JoinRow => JoinRow { cells: ModelValues.create() };
+
+    /// The column's value; null when the relation doesn't read the column.
+    public fn value(borrow this, column: StringView) -> borrow(this) Value? => this.cells.find(column);
+
+    /// The column's value as a `T`, which can't be null.
+    @effects(alloc)
+    public fn read<T: ColumnValue>(borrow this, column: StringView) -> Result<T, DbError> {
+        let value = this.cells.find(column) ?? { return Err(unreadPivot(column)); };
+        if (value.isNull()) {
+            return Err(errorOf(String.format($"the join row's `{column}` is null")));
+        }
+        return T.fromValue(value).mapErr((e) => inColumn(e, column));
+    }
+
+    /// The column's value as a `T`; null when it is.
+    @effects(alloc)
+    public fn readOptional<T: ColumnValue>(borrow this, column: StringView) -> Result<T?, DbError> {
+        let value = this.cells.find(column) ?? { return Err(unreadPivot(column)); };
+        if (value.isNull()) {
+            return Ok(null);
+        }
+        return Ok(Some(T.fromValue(value).mapErr((e) => inColumn(e, column))?));
+    }
+
+    fn copied(borrow this) -> Result<JoinRow, DbError> => Ok(JoinRow { cells: this.cells.copied()? });
+
+    fn writeJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        for (i in 0..this.cells.cells.length) {
+            w.key(this.cells.cells[i].column.view())?;
+            writeValueJson(w, borrow this.cells.cells[i].value)?;
+        }
+        return w.endObject();
+    }
+}
+
+@effects(alloc)
+fn unreadPivot(column: StringView) -> DbError =>
+    errorOf(String.format($"the relation doesn't read the join row's `{column}`; name it in the relation's `pivot`"));
+
+/// A value as JSON, for join rows and aggregates.
+fn writeValueJson(w: borrow mut JsonWriter, value: borrow Value) -> Result<void, JsonWriteError> => match (value) {
+    Value.Null => w.nullValue(),
+    Value.Integer(n) => w.i64(n),
+    Value.Real(x) => w.f64(x),
+    Value.Text(t) => w.string(t.view()),
+    Value.Blob(_) => w.nullValue(),
+    Value.Boolean(b) => w.bool(b),
+    Value.Timestamp(at) => at.writeColumn(w),
+};
+
+/// What a relation field holds: the related models a query loaded, their join rows for a many-to-many relation, and
+/// the values computed from the related rows. Each relation field wraps one, and the relation reaches it through the
+/// function that `laravel-gen` writes. Laravel for Rust's `Slot`.
+public struct RelationState<N: ModelRow + Send> {
+    loaded: Vector<N>?;
+    joins: Vector<JoinRow>;
+    aggregates: RelationAggregates;
+
+    /// Nothing loaded or computed.
+    public fn empty() -> RelationState<N> =>
+        RelationState<N> { loaded: null, joins: Vector<JoinRow>.create(), aggregates: RelationAggregates.none() };
+
+    /// Whether the relation is loaded.
+    public fn isLoaded(borrow this) -> bool => this.loaded.isSome();
+
+    fn fill(borrow mut this, related: Vector<N>, joins: Vector<JoinRow>) {
+        this.loaded = Some(related);
+        this.joins = joins;
+    }
+
+    fn items(borrow this) -> borrow(this) Vector<N> => match (borrow this.loaded) {
+        Some(v) => v,
+        null => { panic("the relation isn't loaded; add `.with(..)` for it to the query, or load it"); },
+    };
+
+    fn joinAt(borrow this, i: usize) -> borrow(this) JoinRow {
+        let _ = this.items();
+        return borrow this.joins[i];
+    }
+
+    fn count(borrow this) -> u64 => match (this.aggregates.count) {
+        Some(n) => n,
+        null => match (borrow this.loaded) {
+            Some(v) => v.length as u64,
+            null => { panic("the relation isn't counted; add `.withCount(..)` for it to the query"); },
+        },
+    };
+
+    fn exists(borrow this) -> bool {
+        match (this.aggregates.exists) {
+            Some(b) => { return b; }
+            null => {}
+        }
+        match (this.aggregates.count) {
+            Some(n) => { return n > 0; }
+            null => {}
+        }
+        return match (borrow this.loaded) {
+            Some(v) => v.length > 0,
+            null => { panic("the relation holds no `exists`; add `.withExists(..)` for it to the query"); },
+        };
+    }
+
+    fn computed(borrow this, function: RelationFunction, column: StringView) -> borrow(this) Value {
+        let value = this.aggregates.value(function, column) ?? {
+            panic(
+                "the relation holds no value for this column; add `.withSum(..)`, `.withMax(..)`, `.withMin(..)` or `.withAvg(..)` for it to the query",
+            );
+        };
+        return value;
+    }
+
+    fn sum<T: RelationSum>(borrow this, column: StringView) -> Result<T, DbError> =>
+        T.fromSum(this.computed(RelationFunction.Sum, column));
+
+    fn extreme<T: ColumnValue>(borrow this, function: RelationFunction, column: StringView) -> Result<T?, DbError> {
+        let value = this.computed(function, column);
+        if (value.isNull()) {
+            return Ok(null);
+        }
+        return Ok(Some(T.fromValue(value)?));
+    }
+
+    fn avg(borrow this, column: StringView) -> Result<f64?, DbError> {
+        let value = this.computed(RelationFunction.Avg, column);
+        return match (value) {
+            Value.Null => Ok(null),
+            Value.Real(x) => Ok(Some(x)),
+            Value.Integer(n) => Ok(Some(floatOf(n)?)),
+            Value.Text(t) => Ok(t.view().parseFloat<f64>()),
+            _ => Err(DbError.create("an average isn't a number")),
+        };
+    }
+
+    /// A copy, with copies of the loaded models.
+    public fn copied(borrow this) -> Result<RelationState<N>, DbError> {
+        var copy = RelationState<N>.empty();
+        match (borrow this.loaded) {
+            Some(models) => {
+                var all = Vector<N>.create();
+                for (i in 0..models.length) {
+                    all.push(models[i].copied()?).mapErr(allocFailed)?;
+                }
+                copy.loaded = Some(all);
+            }
+            null => {}
+        }
+        for (i in 0..this.joins.length) {
+            copy.joins.push(this.joins[i].copied()?).mapErr(allocFailed)?;
+        }
+        copy.aggregates = this.aggregates.copied()?;
+        return Ok(copy);
+    }
+}
+
+/// A `HasMany<Post>` field: the related models of a has-many relation, or of a has-many-through one. Laravel for Rust's
+/// `HasMany`. `all()` reads them once a query loaded them.
+public struct HasMany<N: ModelRow + Send> {
+    held: RelationState<N>;
+
+    /// Nothing loaded.
+    public fn empty() -> HasMany<N> => HasMany<N> { held: RelationState<N>.empty() };
+
+    /// What the field holds, which loading changes.
+    public fn state(borrow mut this) -> borrow mut RelationState<N> => borrow mut this.held;
+
+    /// What the field holds.
+    public fn view(borrow this) -> borrow(this) RelationState<N> => borrow this.held;
+
+    /// Whether the relation is loaded.
+    public fn isLoaded(borrow this) -> bool => this.held.isLoaded();
+
+    /// The loaded models. Panics when the relation isn't loaded.
+    public fn all(borrow this) -> borrow(this) Vector<N> => this.held.items();
+
+    /// How many models are loaded. Panics when the relation isn't loaded.
+    public fn length(borrow this) -> usize => this.held.items().length;
+
+    /// Whether no model was loaded. Panics when the relation isn't loaded.
+    public fn isEmpty(borrow this) -> bool => this.held.items().length == 0;
+
+    /// The loaded model at `i`.
+    public fn at(borrow this, i: usize) -> borrow(this) N {
+        let items = this.held.items();
+        return borrow items[i];
+    }
+
+    /// The number of related rows that `withCount` counted, or else of the loaded models.
+    public fn count(borrow this) -> u64 => this.held.count();
+
+    /// Whether a related row exists, from `withExists`, `withCount` or the loaded models.
+    public fn exists(borrow this) -> bool => this.held.exists();
+
+    /// The sum of `column` from `withSum`; 0 when there are no related rows.
+    public fn sum<T: RelationSum>(borrow this, column: StringView) -> Result<T, DbError> => this.held.sum<T>(column);
+
+    /// The largest `column` from `withMax`; null when no related row has a value.
+    public fn max<T: ColumnValue>(borrow this, column: StringView) -> Result<T?, DbError> =>
+        this.held.extreme<T>(RelationFunction.Max, column);
+
+    /// The smallest `column` from `withMin`; null when no related row has a value.
+    public fn min<T: ColumnValue>(borrow this, column: StringView) -> Result<T?, DbError> =>
+        this.held.extreme<T>(RelationFunction.Min, column);
+
+    /// The average of `column` from `withAvg`; null when no related row has a value.
+    public fn avg(borrow this, column: StringView) -> Result<f64?, DbError> => this.held.avg(column);
+
+    /// A copy, with copies of the loaded models.
+    public fn copied(borrow this) -> Result<HasMany<N>, DbError> => Ok(HasMany<N> { held: this.held.copied()? });
+}
+
+/// A `BelongsToMany<Role>` field: the related models of a many-to-many relation, each with its join row. Laravel for
+/// Rust's `BelongsToMany`.
+public struct BelongsToMany<N: ModelRow + Send> {
+    held: RelationState<N>;
+
+    /// Nothing loaded.
+    public fn empty() -> BelongsToMany<N> => BelongsToMany<N> { held: RelationState<N>.empty() };
+
+    /// What the field holds, which loading changes.
+    public fn state(borrow mut this) -> borrow mut RelationState<N> => borrow mut this.held;
+
+    /// What the field holds.
+    public fn view(borrow this) -> borrow(this) RelationState<N> => borrow this.held;
+
+    /// Whether the relation is loaded.
+    public fn isLoaded(borrow this) -> bool => this.held.isLoaded();
+
+    /// The loaded models. Panics when the relation isn't loaded.
+    public fn all(borrow this) -> borrow(this) Vector<N> => this.held.items();
+
+    /// How many models are loaded. Panics when the relation isn't loaded.
+    public fn length(borrow this) -> usize => this.held.items().length;
+
+    /// Whether no model was loaded. Panics when the relation isn't loaded.
+    public fn isEmpty(borrow this) -> bool => this.held.items().length == 0;
+
+    /// The loaded model at `i`.
+    public fn at(borrow this, i: usize) -> borrow(this) N {
+        let items = this.held.items();
+        return borrow items[i];
+    }
+
+    /// The join row of the loaded model at `i`, with the columns that the relation's `pivot` names.
+    public fn joinRow(borrow this, i: usize) -> borrow(this) JoinRow => this.held.joinAt(i);
+
+    /// The number of related rows that `withCount` counted, or else of the loaded models.
+    public fn count(borrow this) -> u64 => this.held.count();
+
+    /// Whether a related row exists, from `withExists`, `withCount` or the loaded models.
+    public fn exists(borrow this) -> bool => this.held.exists();
+
+    /// The sum of `column` from `withSum`; 0 when there are no related rows.
+    public fn sum<T: RelationSum>(borrow this, column: StringView) -> Result<T, DbError> => this.held.sum<T>(column);
+
+    /// The largest `column` from `withMax`; null when no related row has a value.
+    public fn max<T: ColumnValue>(borrow this, column: StringView) -> Result<T?, DbError> =>
+        this.held.extreme<T>(RelationFunction.Max, column);
+
+    /// The smallest `column` from `withMin`; null when no related row has a value.
+    public fn min<T: ColumnValue>(borrow this, column: StringView) -> Result<T?, DbError> =>
+        this.held.extreme<T>(RelationFunction.Min, column);
+
+    /// The average of `column` from `withAvg`; null when no related row has a value.
+    public fn avg(borrow this, column: StringView) -> Result<f64?, DbError> => this.held.avg(column);
+
+    /// A copy, with copies of the loaded models.
+    public fn copied(borrow this) -> Result<BelongsToMany<N>, DbError> =>
+        Ok(BelongsToMany<N> { held: this.held.copied()? });
+}
+
+/// A `HasOne<Profile>` field: the one related model of a has-one relation, or of a has-one-through one, which may be
+/// missing. Laravel for Rust's `HasOne<Option<Profile>>`.
+public struct HasOne<N: ModelRow + Send> {
+    held: RelationState<N>;
+
+    /// Nothing loaded.
+    public fn empty() -> HasOne<N> => HasOne<N> { held: RelationState<N>.empty() };
+
+    /// What the field holds, which loading changes.
+    public fn state(borrow mut this) -> borrow mut RelationState<N> => borrow mut this.held;
+
+    /// What the field holds.
+    public fn view(borrow this) -> borrow(this) RelationState<N> => borrow this.held;
+
+    /// Whether the relation is loaded.
+    public fn isLoaded(borrow this) -> bool => this.held.isLoaded();
+
+    /// The related model. Panics when the relation isn't loaded or found none.
+    public fn get(borrow this) -> borrow(this) N {
+        let items = this.held.items();
+        if (items.length == 0) {
+            panic("the relation found no model; read it with `tryGet()` when it may have none");
+        }
+        return borrow items[0];
+    }
+
+    /// The related model; null when the relation isn't loaded or found none.
+    public fn tryGet(borrow this) -> borrow(this) N? => match (borrow this.held.loaded) {
+        Some(items) => if (items.length == 0) null else Some(borrow items[0]),
+        null => null,
+    };
+
+    /// Whether the relation found a model. Panics when the relation isn't loaded.
+    public fn isSome(borrow this) -> bool => this.held.items().length > 0;
+
+    /// The number of related rows that `withCount` counted, 0 or 1, or else whether one is loaded.
+    public fn count(borrow this) -> u64 => this.held.count();
+
+    /// Whether a related row exists, from `withExists`, `withCount` or the loaded model.
+    public fn exists(borrow this) -> bool => this.held.exists();
+
+    /// A copy, with a copy of the loaded model.
+    public fn copied(borrow this) -> Result<HasOne<N>, DbError> => Ok(HasOne<N> { held: this.held.copied()? });
+}
+
+/// A `BelongsTo<User>` field: the model that a foreign key of this model refers to. When the foreign key is optional,
+/// the relation may find none. Laravel for Rust's `BelongsTo<User>` and `BelongsTo<Option<User>>`.
+public struct BelongsTo<N: ModelRow + Send> {
+    held: RelationState<N>;
+
+    /// Nothing loaded.
+    public fn empty() -> BelongsTo<N> => BelongsTo<N> { held: RelationState<N>.empty() };
+
+    /// What the field holds, which loading changes.
+    public fn state(borrow mut this) -> borrow mut RelationState<N> => borrow mut this.held;
+
+    /// What the field holds.
+    public fn view(borrow this) -> borrow(this) RelationState<N> => borrow this.held;
+
+    /// Whether the relation is loaded.
+    public fn isLoaded(borrow this) -> bool => this.held.isLoaded();
+
+    /// The related model. Panics when the relation isn't loaded or found none.
+    public fn get(borrow this) -> borrow(this) N {
+        let items = this.held.items();
+        if (items.length == 0) {
+            panic("the relation found no model; read it with `tryGet()` when its foreign key may be null");
+        }
+        return borrow items[0];
+    }
+
+    /// The related model; null when the relation isn't loaded or found none.
+    public fn tryGet(borrow this) -> borrow(this) N? => match (borrow this.held.loaded) {
+        Some(items) => if (items.length == 0) null else Some(borrow items[0]),
+        null => null,
+    };
+
+    /// Whether the relation found a model. Panics when the relation isn't loaded.
+    public fn isSome(borrow this) -> bool => this.held.items().length > 0;
+
+    /// The number of related rows that `withCount` counted, 0 or 1, or else whether one is loaded.
+    public fn count(borrow this) -> u64 => this.held.count();
+
+    /// Whether a related row exists, from `withExists`, `withCount` or the loaded model.
+    public fn exists(borrow this) -> bool => this.held.exists();
+
+    /// A copy, with a copy of the loaded model.
+    public fn copied(borrow this) -> Result<BelongsTo<N>, DbError> =>
+        Ok(BelongsTo<N> { held: this.held.copied()? });
+}
+
+/// What `laravel-gen`'s code calls to write a relation field into its model's JSON.
+public struct RelationJson {
+    /// Writes the relation under `key` when it is loaded, as a list or, when it holds one model, as that model or null;
+    /// then each value a query computed, under `posts_count`, `posts_exists` and keys such as `posts_sum_votes`.
+    /// Laravel for Rust's `serialize_entries`.
+    public fn write<N: ModelRow + ToJson + Send>(
+        w: borrow mut JsonWriter,
+        key: StringView,
+        state: borrow RelationState<N>,
+        holdsOne: bool,
+    ) -> Result<void, JsonWriteError> {
+        match (borrow state.loaded) {
+            Some(models) => {
+                w.key(key)?;
+                if (holdsOne) {
+                    if (models.length == 0) {
+                        w.nullValue()?;
+                    } else {
+                        models[0].toJson(w)?;
+                    }
+                } else {
+                    w.beginArray()?;
+                    for (i in 0..models.length) {
+                        if (i < state.joins.length && state.joins[i].cells.cells.length > 0) {
+                            writeJoined<N>(w, borrow models[i], borrow state.joins[i])?;
+                        } else {
+                            models[i].toJson(w)?;
+                        }
+                    }
+                    w.endArray()?;
+                }
+            }
+            null => {}
+        }
+        let aggregates = borrow state.aggregates;
+        match (aggregates.count) {
+            Some(n) => {
+                let name = String.format($"{key}_count").mapErr((e) => JsonWriteError.OutOfMemory)?;
+                w.key(name.view())?;
+                w.u64(n)?;
+            }
+            null => {}
+        }
+        match (aggregates.exists) {
+            Some(b) => {
+                let name = String.format($"{key}_exists").mapErr((e) => JsonWriteError.OutOfMemory)?;
+                w.key(name.view())?;
+                w.bool(b)?;
+            }
+            null => {}
+        }
+        for (i in 0..aggregates.values.length) {
+            let function = aggregates.values[i].function.name();
+            let column = aggregates.values[i].column.view();
+            let name = String.format($"{key}_{function}_{column}").mapErr((e) => JsonWriteError.OutOfMemory)?;
+            w.key(name.view())?;
+            writeValueJson(w, borrow aggregates.values[i].value)?;
+        }
+        return Ok();
+    }
+}
+
+/// A related model with its join row under `join`, as Laravel for Rust writes a `Joined`: the model's keys, then
+/// `join`. The model's JSON is read back as a tree, so that `join` goes inside its object.
+fn writeJoined<N: ModelRow + ToJson + Send>(
+    w: borrow mut JsonWriter,
+    model: borrow N,
+    join: borrow JoinRow,
+) -> Result<void, JsonWriteError> {
+    var inner = JsonWriter.compact();
+    model.toJson(mut inner)?;
+    let modelText = inner.finish()?;
+    var row = JsonWriter.compact();
+    join.writeJson(mut row)?;
+    let rowText = row.finish()?;
+    var tree = Json.parse(modelText.view()).mapErr((e) => JsonWriteError.OutOfMemory)?;
+    let joined = Json.parse(rowText.view()).mapErr((e) => JsonWriteError.OutOfMemory)?;
+    tree.insert("join", joined).mapErr((e) => JsonWriteError.OutOfMemory)?;
+    return w.json(borrow tree);
+}

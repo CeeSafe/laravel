@@ -1,0 +1,1334 @@
+// Relations between models: what `laravel-gen` declares for each relation field, loading relations eagerly into the
+// models of a query, filtering a query by its related rows, and computing values from them. Laravel for Rust's
+// crates/database/src/model/relation.rs and aggregate.rs.
+//
+// A relation is a value, `User.postsRelation()`, of type `Relation<User, Post>`, which `laravel-gen` writes for the
+// field `posts: HasMany<Post>` (a method can't share the field's name). Where Laravel for Rust keeps each relation
+// in a registry found by the type of its method, the value here carries its tables, its columns and the function
+// that reaches its field.
+
+/// The column that holds each related row's parent key when a relation loads.
+const THROUGH: StringView = "laravel_through_key";
+/// The name of the subquery that numbers each parent's related rows, for a limit on each parent.
+const RANKED: StringView = "laravel_ranked";
+const ROW: StringView = "laravel_row";
+/// The prefix of a join row's columns, as a load reads them.
+const PIVOT_PREFIX: StringView = "laravel_pivot_";
+/// The most keys that one eager-loading query binds. Laravel for Rust's `CHUNK`.
+const CHUNK: usize = 1000;
+
+/// How a relation's parent and related rows share a key. Laravel for Rust's `Kind`.
+@derive(Equal)
+enum RelationKind {
+    /// The related table's column holds the parent's key.
+    HasOne,
+    HasMany,
+    /// The parent's column holds the related row's key.
+    BelongsTo,
+    /// A join table's rows hold both keys.
+    BelongsToMany,
+    /// An intermediate table's column holds the parent's key, and the related rows hold the intermediate rows' keys.
+    Through,
+}
+
+/// A relation's tables and columns, which every query of it is built from. Laravel for Rust's `Plan`.
+struct RelationSpec {
+    kind: RelationKind;
+    /// `User.posts`, as messages name it.
+    name: String;
+    /// The parent's column that holds the shared key.
+    parentColumn: String;
+    /// The related table's column that holds it, or for a many-to-many relation the related model's key, which the
+    /// join table refers to, or for a through relation the related table's column that holds the intermediate key.
+    relatedColumn: String;
+    holdsOne: bool;
+    /// Whether a parent with a key must find a related row: a belongs-to relation whose foreign key isn't optional.
+    required: bool;
+    joinTable: String;
+    /// The join table's column that holds the parent's key, or the intermediate table's for a through relation.
+    joinParentColumn: String;
+    /// The join table's column that holds the related model's key.
+    joinRelatedColumn: String;
+    /// The join table's columns that a load reads into each join row.
+    pivots: Vector<String>;
+    /// Whether the join table has `created_at` and `updated_at`, which attaching sets.
+    pivotTimestamps: bool;
+    /// The type column of a polymorphic relation, empty for any other: the related table's for a morph-one or
+    /// morph-many relation, the join table's for a morph-to-many one, the intermediate table's for a through one.
+    morphColumn: String;
+    /// The morph name that the type column holds for this relation's rows.
+    morphValue: String;
+    /// The intermediate table of a through relation, and its column that the related rows' column holds.
+    throughTable: String;
+    throughKey: String;
+    /// What went wrong while the relation was built, which a query that uses it reports.
+    problem: DbError?;
+
+    fn create(
+        kind: RelationKind,
+        name: StringView,
+        parentColumn: StringView,
+        relatedColumn: StringView,
+    ) -> RelationSpec {
+        var failed = false;
+        var spec = RelationSpec {
+            kind: kind,
+            name: relationText(name, mut failed),
+            parentColumn: relationText(parentColumn, mut failed),
+            relatedColumn: relationText(relatedColumn, mut failed),
+            holdsOne: kind == RelationKind.HasOne,
+            required: false,
+            joinTable: String.create(),
+            joinParentColumn: String.create(),
+            joinRelatedColumn: String.create(),
+            pivots: Vector<String>.create(),
+            pivotTimestamps: false,
+            morphColumn: String.create(),
+            morphValue: String.create(),
+            throughTable: String.create(),
+            throughKey: String.create(),
+            problem: null,
+        };
+        if (failed) {
+            spec.problem = Some(DbError.outOfMemory());
+        }
+        return spec;
+    }
+
+    fn fail(borrow mut this, error: DbError) {
+        if (this.problem.isNull()) {
+            this.problem = Some(error);
+        }
+    }
+
+    /// Records that memory ran out when `failed` says so.
+    fn failedWhen(borrow mut this, failed: bool) {
+        if (failed) {
+            this.fail(DbError.outOfMemory());
+        }
+    }
+
+    /// What went wrong while it was built, as an error.
+    fn check(borrow this) -> Result<void, DbError> => match (borrow this.problem) {
+        Some(e) => Err(copyOfError(e)),
+        null => Ok(),
+    };
+
+    fn copied(borrow this) -> Result<RelationSpec, DbError> {
+        var pivots = Vector<String>.create();
+        for (i in 0..this.pivots.length) {
+            pivots.push(copyOfText(borrow this.pivots[i]).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        }
+        return Ok(
+            RelationSpec {
+                kind: this.kind,
+                name: copyOfText(borrow this.name).mapErr(allocFailed)?,
+                parentColumn: copyOfText(borrow this.parentColumn).mapErr(allocFailed)?,
+                relatedColumn: copyOfText(borrow this.relatedColumn).mapErr(allocFailed)?,
+                holdsOne: this.holdsOne,
+                required: this.required,
+                joinTable: copyOfText(borrow this.joinTable).mapErr(allocFailed)?,
+                joinParentColumn: copyOfText(borrow this.joinParentColumn).mapErr(allocFailed)?,
+                joinRelatedColumn: copyOfText(borrow this.joinRelatedColumn).mapErr(allocFailed)?,
+                pivots: pivots,
+                pivotTimestamps: this.pivotTimestamps,
+                morphColumn: copyOfText(borrow this.morphColumn).mapErr(allocFailed)?,
+                morphValue: copyOfText(borrow this.morphValue).mapErr(allocFailed)?,
+                throughTable: copyOfText(borrow this.throughTable).mapErr(allocFailed)?,
+                throughKey: copyOfText(borrow this.throughKey).mapErr(allocFailed)?,
+                problem: match (borrow this.problem) {
+                    Some(e) => Some(copyOfError(e)),
+                    null => null,
+                },
+            },
+        );
+    }
+
+    /// The column on the related side that holds the parent's key, with the related table named `related`.
+    /// Laravel for Rust's `through_column`.
+    fn throughText(borrow this, related: StringView) -> Result<String, AllocError> => match (this.kind) {
+        RelationKind.BelongsToMany => qualifiedText(this.joinTable.view(), this.joinParentColumn.view()),
+        RelationKind.Through => qualifiedText(this.throughTable.view(), this.joinParentColumn.view()),
+        _ => qualifiedText(related, this.relatedColumn.view()),
+    };
+
+    fn through(borrow this, related: StringView) -> Expr => columnOf(this.throughText(related));
+
+    /// `query`, a query of the related table named `related`, with the joins and conditions that reach the parent's
+    /// key. Laravel for Rust's `joined`.
+    fn joined(borrow this, query: Builder, related: StringView) -> Builder {
+        let morphed = this.morphColumn.view().length > 0;
+        return match (this.kind) {
+            RelationKind.BelongsTo => query,
+            RelationKind.BelongsToMany => {
+                let on = columnOf(qualifiedText(this.joinTable.view(), this.joinRelatedColumn.view())).eq(
+                    columnOf(qualifiedText(related, this.relatedColumn.view())),
+                );
+                let joined = query.join(this.joinTable.view(), on);
+                if (morphed) joined.filter(
+                    columnOf(qualifiedText(this.joinTable.view(), this.morphColumn.view())).eq(this.morphValue.view()),
+                )
+                    else joined
+            },
+            RelationKind.Through => {
+                let on = columnOf(qualifiedText(this.throughTable.view(), this.throughKey.view())).eq(
+                    columnOf(qualifiedText(related, this.relatedColumn.view())),
+                );
+                let joined = query.join(this.throughTable.view(), on);
+                if (morphed) joined.filter(
+                    columnOf(qualifiedText(this.throughTable.view(), this.morphColumn.view())).eq(
+                        this.morphValue.view(),
+                    ),
+                )
+                    else joined
+            },
+            _ => if (morphed) query.filter(
+                columnOf(qualifiedText(related, this.morphColumn.view())).eq(this.morphValue.view()),
+            )
+                else query,
+        };
+    }
+
+    /// The join table's columns that a load selects, under the names it reads them by.
+    fn pivotSelections(borrow this, query: Builder, from: StringView) -> Builder {
+        var me = query;
+        for (i in 0..this.pivots.length) {
+            let name = this.pivots[i].view();
+            let alias = String.format($"{PIVOT_PREFIX}{name}");
+            me = match (alias) {
+                Ok(a) => me.addSelect(columnOf(qualifiedText(from, name)).alias(a.view())),
+                Err(_) => {
+                    me.query.isFailed = true;
+                    me
+                },
+            };
+        }
+        return me;
+    }
+
+    /// The join row that row `row` of `rows` holds.
+    fn joinRowOf(borrow this, rows: borrow Rows, row: usize) -> Result<JoinRow, DbError> {
+        var cells = ModelValues.create();
+        for (i in 0..this.pivots.length) {
+            let name = this.pivots[i].view();
+            let alias = String.format($"{PIVOT_PREFIX}{name}").mapErr(allocFailed)?;
+            let value = rows.get(row, alias.view()) ?? { continue; };
+            cells.put(name, copyOfValue(value).mapErr(allocFailed)?)?;
+        }
+        return Ok(JoinRow { cells: cells });
+    }
+}
+
+fn copyOfError(e: borrow DbError) -> DbError {
+    var copy = DbError.create(e.message());
+    copy.kind = e.kind;
+    return copy;
+}
+
+/// A copy of `text`, or an empty text and `failed` set when memory ran out.
+fn relationText(text: StringView, failed: borrow mut bool) -> String => match (String.from(text)) {
+    Ok(s) => s,
+    Err(_) => {
+        failed = true;
+        String.create()
+    },
+};
+
+/// `table.column`.
+fn qualifiedText(table: StringView, column: StringView) -> Result<String, AllocError> =>
+    String.format($"{table}.{column}");
+
+/// The column named by `text`, which memory may have run out for.
+fn columnOf(text: Result<String, AllocError>) -> Expr => match (text) {
+    Ok(t) => col(t.view()),
+    Err(_) => Expr.failed(),
+};
+
+/// The names of a list such as `"level, expires_at"`, split at commas and spaces.
+fn namesOf(list: StringView) -> Result<Vector<String>, AllocError> {
+    var names = Vector<String>.create();
+    for (part in list.split(",")) {
+        for (word in part.split(" ")) {
+            let name = word.trim();
+            if (name.length > 0) {
+                names.push(String.from(name)?)?;
+            }
+        }
+    }
+    return Ok(names);
+}
+
+/// The name under which a subquery reads a table again when the outer query reads it too, so that their columns
+/// don't clash: a relation of a model to itself. Laravel for Rust numbers its names; one name serves here, so such a
+/// relation's condition can't nest inside another one's.
+const RESERVED: StringView = "laravel_reserved_0";
+
+/// The column `column` of `model`; null when it is null. Laravel for Rust's `parent_key`.
+@effects(alloc)
+fn columnValue<M: ModelRow + Send>(model: borrow M, column: StringView) -> Result<Value?, DbError> {
+    let values = model.values()?;
+    let value = values.find(column) ?? { return Err(unknownColumn<M>(column)); };
+    if (value.isNull()) {
+        return Ok(null);
+    }
+    return Ok(Some(copyOfValue(value).mapErr(allocFailed)?));
+}
+
+/// Whether two keys are the same, an integer whichever way a driver gave it.
+fn sameKey(a: borrow Value, b: borrow Value) -> bool {
+    match (a.integer()) {
+        Some(x) => {
+            match (b.integer()) {
+                Some(y) => { return x == y; }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return sameValue(a, b);
+}
+
+/// The condition that `column` holds one of `keys`.
+fn keysIn(column: StringView, keys: Slice<Value>) -> Result<Condition, DbError> {
+    var any = Vector<Expr>.create();
+    for (k in keys) {
+        any.push(copyOfValue(k).mapErr(allocFailed)?.intoExpr()).mapErr(allocFailed)?;
+    }
+    return Ok(Condition.of(ConditionKind.In(col(column), any)));
+}
+
+/// Something that loads into the models of a query after it read them: a relation, or a value computed from one.
+/// Laravel for Rust's `Loader`.
+interface Loader<M> {
+    /// Loads into `models`; with `missing`, only into those that don't hold it yet.
+    async fn load(
+        borrow this,
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        missing: bool,
+    ) -> Result<void, DbError>;
+}
+
+/// Runs each loader over `models`.
+async fn loadAll<M: ModelRow + Send>(
+    db: borrow mut Connection,
+    loaders: borrow Vector<Box<dyn Loader<M>>>,
+    models: borrow mut Vector<M>,
+    missing: bool,
+) -> Result<void, DbError> {
+    if (models.length == 0) {
+        return Ok();
+    }
+    for (i in 0..loaders.length) {
+        await loaders[i].load(db, models, missing)?;
+    }
+    return Ok();
+}
+
+/// A relation that loads inside another one's related models: what `Relation.with` takes.
+public interface NestedRelation {
+    /// The relation's load, for the models of the relation that it goes inside.
+    @effects(alloc) fn intoNested(this) -> NestedLoad;
+}
+
+/// A relation's load whose parent model's type is checked when the relation it goes inside loads, as a relation
+/// can't name the type of another relation's parent here (CEESAFE_GAPS.md).
+public struct NestedLoad {
+    /// The type of the `LoaderBox` that `value` holds.
+    id: TypeId;
+    /// The parent model's name, for the message when it is the wrong one.
+    parent: String;
+    value: Box<dyn Any>?;
+    problem: DbError?;
+
+    /// The loader for models of type `P`; null when it loads into another type.
+    ///
+    /// Safety: `id` is the type of the value, which only `of` sets, so a value whose `id` is `LoaderBox<P>`'s is one.
+    fn loader<P>(borrow this) -> borrow(this) LoaderBox<P>? {
+        if (this.id != typeId<LoaderBox<P>>()) {
+            return null;
+        }
+        let boxed = match (borrow this.value) {
+            Some(b) => b,
+            null => { return null; },
+        };
+        let any: borrow dyn Any = boxed;
+        return unsafe { Ptr.toBorrow(any as *void as *LoaderBox<P>) };
+    }
+
+    fn of<P>(parent: StringView, loader: Result<Box<dyn Loader<P>>, DbError>) -> NestedLoad {
+        var failed = false;
+        let name = relationText(parent, mut failed);
+        let made = match (loader) {
+            Ok(l) => l,
+            Err(e) => {
+                return NestedLoad { id: typeId<LoaderBox<P>>(), parent: name, value: null, problem: Some(e) };
+            },
+        };
+        let value: Result<Box<dyn Any>, AllocError> = match (Box.create(LoaderBox<P> { loader: made })) {
+            Ok(b) => {
+                let any: Box<dyn Any> = b;
+                Ok(any)
+            },
+            Err(e) => Err(e),
+        };
+        return match (value) {
+            Ok(v) => NestedLoad {
+                id: typeId<LoaderBox<P>>(),
+                parent: name,
+                value: Some(v),
+                problem: if (failed) Some(DbError.outOfMemory()) else null,
+            },
+            Err(_) => NestedLoad {
+                id: typeId<LoaderBox<P>>(),
+                parent: name,
+                value: null,
+                problem: Some(DbError.outOfMemory()),
+            },
+        };
+    }
+}
+
+/// A loader of models of type `P`, behind `Any`.
+struct LoaderBox<P> {
+    loader: Box<dyn Loader<P>>;
+}
+
+/// Runs the nested loads of a relation over its related models, of type `N`.
+async fn loadNested<N: ModelRow + Send>(
+    db: borrow mut Connection,
+    nested: borrow Vector<NestedLoad>,
+    models: borrow mut Vector<N>,
+    relation: StringView,
+) -> Result<void, DbError> {
+    for (i in 0..nested.length) {
+        match (borrow nested[i].problem) {
+            Some(e) => { return Err(copyOfError(e)); }
+            null => {}
+        }
+        let held = nested[i].loader<N>() ?? {
+            let parent = nested[i].parent.view();
+            let related = N.modelName();
+            return Err(
+                errorOf(
+                    String.format(
+                        $"`{relation}` loads `{related}` models, and a relation of `{parent}` can't load into them; nest a relation of `{related}`",
+                    ),
+                ),
+            );
+        };
+        if (models.length > 0) {
+            await held.loader.load(db, models, false)?;
+        }
+    }
+    return Ok();
+}
+
+/// A relation of `M` to `N`, as `laravel-gen` declares it for a relation field: `User.postsRelation()`. It names the
+/// relation in `with`, `has`, `withCount` and the rest, and takes clauses for its related rows. Laravel for Rust's
+/// relation methods, such as `User::posts`, with `Eager`.
+public struct Relation<M: ModelRow + Send, N: ModelRow + Send> {
+    spec: RelationSpec;
+    /// Reaches the relation's field in a parent.
+    state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>;
+    /// The clauses for the related rows, as a query of the related table.
+    related: Builder;
+    /// The relations that load into each related model.
+    nested: Vector<NestedLoad>;
+
+    fn of(spec: RelationSpec, state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>) -> Relation<M, N> =>
+        Relation<M, N> { spec: spec, state: state, related: DB.table(N.table()), nested: Vector<NestedLoad>.create() };
+
+    /// A has-many relation, where the related table's `foreignKey` holds the parent's `localKey`. Laravel for Rust's
+    /// `#[has_many]`.
+    public fn hasMany(
+        name: StringView,
+        localKey: StringView,
+        foreignKey: StringView,
+        state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>,
+    ) -> Relation<M, N> =>
+        Relation<M, N>.of(RelationSpec.create(RelationKind.HasMany, name, localKey, foreignKey), state);
+
+    /// A has-one relation, which holds the first related row. Laravel for Rust's `#[has_one]`.
+    public fn hasOne(
+        name: StringView,
+        localKey: StringView,
+        foreignKey: StringView,
+        state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>,
+    ) -> Relation<M, N> =>
+        Relation<M, N>.of(RelationSpec.create(RelationKind.HasOne, name, localKey, foreignKey), state);
+
+    /// A belongs-to relation, where the parent's `foreignKey` holds the related row's `ownerKey`. When `required`, a
+    /// parent whose foreign key finds no row is an error when the relation loads. Laravel for Rust's `#[belongs_to]`.
+    public fn belongsTo(
+        name: StringView,
+        foreignKey: StringView,
+        ownerKey: StringView,
+        required: bool,
+        state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>,
+    ) -> Relation<M, N> {
+        var spec = RelationSpec.create(RelationKind.BelongsTo, name, foreignKey, ownerKey);
+        spec.holdsOne = true;
+        spec.required = required;
+        return Relation<M, N>.of(spec, state);
+    }
+
+    /// A many-to-many relation, whose join table `table` links the parent's key, in `foreignJoinKey`, to the related
+    /// model's key, in `relatedJoinKey`. Laravel for Rust's `#[belongs_to_many]`.
+    public fn belongsToMany(
+        name: StringView,
+        table: StringView,
+        foreignJoinKey: StringView,
+        relatedJoinKey: StringView,
+        state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>,
+    ) -> Relation<M, N> {
+        var spec = RelationSpec.create(RelationKind.BelongsToMany, name, "id", "id");
+        var failed = false;
+        spec.joinTable = relationText(table, mut failed);
+        spec.joinParentColumn = relationText(foreignJoinKey, mut failed);
+        spec.joinRelatedColumn = relationText(relatedJoinKey, mut failed);
+        spec.failedWhen(failed);
+        return Relation<M, N>.of(spec, state);
+    }
+
+    /// The relation, polymorphic: its rows hold `value`, the parent's morph name, in the type column `column`. For a
+    /// has-one or has-many relation the column is the related table's (Laravel for Rust's `#[morph_one]` and
+    /// `#[morph_many]`), and for a many-to-many relation the join table's (`#[morph_to_many]` and
+    /// `#[morphed_by_many]`).
+    public fn morph(this, column: StringView, value: StringView) -> Relation<M, N> {
+        var me = this;
+        var failed = false;
+        me.spec.morphColumn = relationText(column, mut failed);
+        me.spec.morphValue = relationText(value, mut failed);
+        me.spec.failedWhen(failed);
+        return me;
+    }
+
+    /// The relation, reading the join table's `columns` into each join row: `"level, expires_at"`.
+    public fn pivot(this, columns: StringView) -> Relation<M, N> {
+        var me = this;
+        match (namesOf(columns)) {
+            Ok(names) => {
+                for (n in names.view()) {
+                    var copy = match (String.from(n.view())) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            me.spec.fail(DbError.outOfMemory());
+                            return me;
+                        },
+                    };
+                    if (me.spec.pivots.push(copy).isErr()) {
+                        me.spec.fail(DbError.outOfMemory());
+                    }
+                }
+            }
+            Err(_) => { me.spec.fail(DbError.outOfMemory()); }
+        }
+        return me;
+    }
+
+    /// The relation, whose join table has `created_at` and `updated_at`, which attaching sets and loads read. Laravel's
+    /// `withTimestamps`.
+    public fn withTimestamps(this) -> Relation<M, N> {
+        var me = this.pivot("created_at, updated_at");
+        me.spec.pivotTimestamps = true;
+        return me;
+    }
+
+    /// The relation's name, such as `User.posts`.
+    public fn name(borrow this) -> StringView => this.spec.name.view();
+
+    /// Also loads `nested`, a relation of the related model, into each related model:
+    /// `User.postsRelation().with(Post.commentsRelation())`. A relation of another model is an error when the query
+    /// runs. Laravel for Rust's `Relation::with`.
+    public fn with<R: NestedRelation>(this, nested: R) -> Relation<M, N> {
+        var me = this;
+        if (me.nested.push(nested.intoNested()).isErr()) {
+            me.spec.fail(DbError.outOfMemory());
+        }
+        return me;
+    }
+
+    /// Loads only the related rows that meet `condition`.
+    public fn filter<C: IntoCondition>(this, condition: C) -> Relation<M, N> {
+        var me = this;
+        me.related = replace(mut me.related, DB.table("")).filter(condition);
+        return me;
+    }
+
+    /// Orders the related rows by `order`.
+    public fn orderBy<O: IntoOrder>(this, order: O) -> Relation<M, N> {
+        var me = this;
+        me.related = replace(mut me.related, DB.table("")).orderBy(order);
+        return me;
+    }
+
+    /// The newest related rows first, by `column`.
+    public fn latest<C: IntoColumn>(this, column: C) -> Relation<M, N> => this.orderBy(column.intoColumn().desc());
+
+    /// The oldest related rows first, by `column`.
+    public fn oldest<C: IntoColumn>(this, column: C) -> Relation<M, N> => this.orderBy(column.intoColumn().asc());
+
+    /// At most `count` related rows for each parent, in the relation's order or by key. Each parent's rows are
+    /// numbered with `row_number()`, which needs SQLite 3.25, MySQL 8.0 or MariaDB 10.2.
+    public fn limit(this, count: u64) -> Relation<M, N> {
+        var me = this;
+        me.related = replace(mut me.related, DB.table("")).limit(count);
+        return me;
+    }
+
+    /// Without each parent's first `count` related rows.
+    public fn offset(this, count: u64) -> Relation<M, N> {
+        var me = this;
+        me.related = replace(mut me.related, DB.table("")).offset(count);
+        return me;
+    }
+
+    /// Adds the query builder's clauses that `clauses` does to the related rows' query. Laravel for Rust's
+    /// `Relation::query`.
+    public fn query(this, clauses: fn(Builder) -> Builder) -> Relation<M, N> {
+        var me = this;
+        me.related = clauses(replace(mut me.related, DB.table("")));
+        return me;
+    }
+
+    /// The condition that a parent has a related row, as a correlated `exists` subquery: combine it with `or`, or
+    /// nest it in another relation's condition. Laravel for Rust's `Relation::exists`.
+    public fn exists(this) -> Condition => Condition.exists(this.correlated(null, false));
+
+    /// The condition that a parent has a related row that meets `condition`. Laravel for Rust's `exists_where`.
+    public fn existsWhere<C: IntoCondition>(this, condition: C) -> Condition =>
+        Condition.exists(this.correlated(Some(condition.intoCondition()), false));
+
+    /// The number of a parent's related rows, as a correlated subquery: compare it, `count().ge(3)`, or order by it.
+    /// Laravel for Rust's `Relation::count`.
+    public fn count(this) -> Expr => this.correlated(null, true).intoExpr();
+
+    /// The number of a parent's related rows that meet `condition`. Laravel for Rust's `count_where`.
+    public fn countWhere<C: IntoCondition>(this, condition: C) -> Expr =>
+        this.correlated(Some(condition.intoCondition()), true).intoExpr();
+
+    /// The related rows of the outer query's row, a row of `M`'s table, as a subquery: Laravel for Rust's
+    /// `correlate`. A relation of a model to itself reads its table under another name.
+    fn correlated(this, condition: Condition?, counting: bool) -> Builder {
+        var me = this;
+        let table = N.table();
+        let selfRelated = table == M.table() && me.spec.kind != RelationKind.BelongsToMany;
+        var query = replace(mut me.related, DB.table(""));
+        if (selfRelated) {
+            match (String.format($"{table} as {RESERVED}")) {
+                Ok(source) => { query.query.source = source.view().intoSource(); }
+                Err(_) => { query.query.isFailed = true; }
+            }
+        }
+        let related = if (selfRelated) RESERVED else table;
+        query = me.spec.joined(query, related);
+        query = query.filterSome(condition);
+        let parent = columnOf(qualifiedText(M.table(), me.spec.parentColumn.view()));
+        query = query.filter(me.spec.through(related).eq(parent));
+        if (me.spec.problem.isSome()) {
+            query.query.isFailed = true;
+        }
+        if (counting) {
+            query.query.columns.clear();
+            query.query.orders.clear();
+            query = query.addSelect(col("*").count());
+        }
+        return query;
+    }
+
+    /// Whether a factory may give a row a parent through it: a belongs-to relation.
+    fn belongsToFor(borrow this) -> Result<void, DbError> {
+        this.spec.check()?;
+        if (this.spec.kind != RelationKind.BelongsTo) {
+            let name = this.spec.name.view();
+            return Err(
+                errorOf(
+                    String.format(
+                        $"a factory gives a row a parent through a belongs-to relation, and `{name}` isn't one; create related models with `has`",
+                    ),
+                ),
+            );
+        }
+        return Ok();
+    }
+
+    /// A copy, without the relations nested in it.
+    fn copiedAlone(borrow this) -> Result<Relation<M, N>, DbError> =>
+        Ok(
+            Relation<M, N> {
+                spec: this.spec.copied()?,
+                state: this.state,
+                related: this.related.copied()?,
+                nested: Vector<NestedLoad>.create(),
+            },
+        );
+}
+
+impl<M: ModelRow + Send, N: ModelRow + Send> NestedRelation for Relation<M, N> {
+    @effects(alloc) fn intoNested(this) -> NestedLoad => NestedLoad.of<M>(M.modelName(), EagerLoad<M, N>.boxed(this));
+}
+
+/// A relation prepared to load: its query of the related rows, with the parent key and the join row columns it
+/// reads. Laravel for Rust's `Eager`.
+struct EagerLoad<M: ModelRow + Send, N: ModelRow + Send> {
+    spec: RelationSpec;
+    state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>;
+    rows: Builder;
+    /// Whether the query numbers each parent's rows, for a limit on each, and reads them from `laravel_ranked`.
+    ranked: bool;
+    /// The column that holds the parent key, which each chunk of keys filters.
+    keyColumn: String;
+    nested: Vector<NestedLoad>;
+
+    @effects(alloc)
+    fn boxed(relation: Relation<M, N>) -> Result<Box<dyn Loader<M>>, DbError> {
+        let loader: Box<dyn Loader<M>> = Box.create(EagerLoad<M, N>.prepare(relation)).mapErr(allocFailed)?;
+        return Ok(loader);
+    }
+
+    @effects(alloc)
+    fn prepare(relation: Relation<M, N>) -> EagerLoad<M, N> {
+        var me = relation;
+        var spec = me.spec;
+        let table = N.table();
+        var rows = spec.joined(replace(mut me.related, DB.table("")), table);
+        let ranked = rows.query.maxRows.isSome() || rows.query.skipRows.isSome();
+        var failed = false;
+        var keyColumn = String.create();
+        if (!ranked) {
+            rows = rows.addSelect(spec.through(table).alias(THROUGH));
+            rows = spec.pivotSelections(rows, spec.joinTable.view());
+            keyColumn = match (spec.throughText(table)) {
+                Ok(t) => t,
+                Err(_) => {
+                    failed = true;
+                    String.create()
+                },
+            };
+        } else {
+            rows = rankedRows<N>(borrow spec, rows);
+            keyColumn = match (qualifiedText(RANKED, THROUGH)) {
+                Ok(t) => t,
+                Err(_) => {
+                    failed = true;
+                    String.create()
+                },
+            };
+        }
+        spec.failedWhen(failed);
+        return EagerLoad<M, N> {
+            spec: spec,
+            state: me.state,
+            rows: rows,
+            ranked: ranked,
+            keyColumn: keyColumn,
+            nested: me.nested,
+        };
+    }
+}
+
+/// `rows`, a query of a relation's rows with a limit or an offset, as one that applies them to each parent's rows:
+/// it numbers each parent's rows in the query's order, or by key, then keeps the rows whose numbers are in range.
+/// Laravel for Rust's `ranked`.
+@effects(alloc)
+fn rankedRows<N: ModelRow + Send>(spec: borrow RelationSpec, rows: Builder) -> Builder {
+    let table = N.table();
+    var inner = rows;
+    let limit = replace(mut inner.query.maxRows, null);
+    let offset = replace(mut inner.query.skipRows, null) ?? 0;
+    var orders = replace(mut inner.query.orders, Vector<Order>.create());
+    if (orders.length == 0) {
+        let _ = orders.push(columnOf(qualifiedText(table, "id")).asc());
+    }
+    for (c in N.columns()) {
+        inner = inner.addSelect(columnOf(qualifiedText(table, c)));
+    }
+    inner = inner.addSelect(spec.through(table).alias(THROUGH));
+    inner = spec.pivotSelections(inner, spec.joinTable.view());
+    var window = raw("row_number() over (partition by ").value(spec.through(table)).sql(" order by ");
+    var first = true;
+    for (order in orders.drain()) {
+        if (!first) {
+            window = window.sql(", ");
+        }
+        first = false;
+        let direction = if (order.direction == Direction.Asc) " asc" else " desc";
+        window = window.value(order.expr).sql(direction);
+    }
+    inner = inner.addSelect(window.sql(")").alias(ROW));
+    var outer = DB.table(DB.sub(inner, RANKED)).addSelect(columnOf(qualifiedText(RANKED, THROUGH)).alias(THROUGH));
+    for (i in 0..spec.pivots.length) {
+        let name = spec.pivots[i].view();
+        match (String.format($"{PIVOT_PREFIX}{name}")) {
+            Ok(alias) => {
+                outer = outer.addSelect(columnOf(qualifiedText(RANKED, alias.view())).alias(alias.view()));
+            }
+            Err(_) => { outer.query.isFailed = true; }
+        }
+    }
+    let row = qualifiedText(RANKED, ROW);
+    outer = outer.filter(columnOf(qualifiedText(RANKED, ROW)).gt(saturatingTruncate<i64>(offset)));
+    match (limit) {
+        Some(n) => {
+            let last = saturatingTruncate<i64>(offset.saturatingAdd(n));
+            outer = outer.filter(columnOf(qualifiedText(RANKED, ROW)).le(last));
+        }
+        null => {}
+    }
+    return outer.orderBy(columnOf(row).asc());
+}
+
+/// The distinct keys of the parents that a load reads into, and each one's key.
+struct ParentKeys {
+    /// The places of the parents to load into.
+    places: Vector<usize>;
+    /// Each one's key, in the same order; null when it has none.
+    keys: Vector<Value?>;
+    /// The distinct keys, in order.
+    distinct: Vector<Value>;
+}
+
+/// What a parent must hold already for a load of missing values to pass it by.
+enum Held {
+    Loaded,
+    Count,
+    Exists,
+    Value(RelationFunction, String),
+}
+
+/// Whether `state` holds what `held` names.
+fn stateHolds<N: ModelRow + Send>(state: borrow RelationState<N>, held: borrow Held) -> bool => match (held) {
+    Held.Loaded => state.isLoaded(),
+    Held.Count => state.aggregates.count.isSome(),
+    Held.Exists => state.aggregates.exists.isSome(),
+    Held.Value(function, column) => state.aggregates.value(function, column.view()).isSome(),
+};
+
+/// The keys of `models`, in `column`; with `missing`, only of those whose relation field doesn't hold what `held`
+/// names.
+@effects(alloc)
+fn parentKeys<M: ModelRow + Send, N: ModelRow + Send>(
+    models: borrow mut Vector<M>,
+    column: StringView,
+    state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>,
+    held: borrow Held,
+    missing: bool,
+) -> Result<ParentKeys, DbError> {
+    var found = ParentKeys {
+        places: Vector<usize>.create(),
+        keys: Vector<Value?>.create(),
+        distinct: Vector<Value>.create(),
+    };
+    for (i in 0..models.length) {
+        if (missing && stateHolds<N>(state(mut models[i]), held)) {
+            continue;
+        }
+        let key = columnValue<M>(borrow models[i], column)?;
+        match (borrow key) {
+            Some(k) => {
+                var seen = false;
+                for (d in found.distinct.view()) {
+                    seen = seen || sameKey(d, k);
+                }
+                if (!seen) {
+                    found.distinct.push(copyOfValue(k).mapErr(allocFailed)?).mapErr(allocFailed)?;
+                }
+            }
+            null => {}
+        }
+        found.places.push(i).mapErr(allocFailed)?;
+        found.keys.push(key).mapErr(allocFailed)?;
+    }
+    return Ok(found);
+}
+
+/// One key's related models, with their join rows, and how many parents still take them.
+struct Bucket<N> {
+    key: Value;
+    models: Vector<N>;
+    joins: Vector<JoinRow>;
+    takers: usize;
+}
+
+fn bucketOf<N>(buckets: borrow Vector<Bucket<N>>, key: borrow Value) -> usize? {
+    for (i in 0..buckets.length) {
+        if (sameKey(borrow buckets[i].key, key)) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+impl<M: ModelRow + Send, N: ModelRow + Send> Loader<M> for EagerLoad<M, N> {
+    async fn load(
+        borrow this,
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        missing: bool,
+    ) -> Result<void, DbError> {
+        this.spec.check()?;
+        let parents = parentKeys<M, N>(models, this.spec.parentColumn.view(), this.state, borrow Held.Loaded, missing)?;
+        if (parents.places.length == 0) {
+            return Ok();
+        }
+        // The related rows of each chunk of keys.
+        var related = Vector<N>.create();
+        var relatedKeys = Vector<Value>.create();
+        var joins = Vector<JoinRow>.create();
+        var at: usize = 0;
+        while (at < parents.distinct.length) {
+            let end = (at + CHUNK).min(parents.distinct.length);
+            let condition = keysIn(this.keyColumn.view(), parents.distinct.view()[at..end])?;
+            var compiler = Compiler.create(db.driver());
+            compiler.readModel(if (this.ranked) RANKED else N.table(), N.columns())?;
+            compiler.select(borrow this.rows.query, Shape.Filtered(borrow condition))?;
+            let sql = compiler.finish();
+            let rows = await db.selectCompiled(borrow sql)?;
+            for (r in 0..rows.count()) {
+                related.push(N.fromRow(borrow rows, r)?).mapErr(allocFailed)?;
+                let key = rows.get(r, THROUGH) ?? {
+                    return Err(errorOf(String.format($"the query returned no column `{THROUGH}`")));
+                };
+                relatedKeys.push(copyOfValue(key).mapErr(allocFailed)?).mapErr(allocFailed)?;
+                joins.push(this.spec.joinRowOf(borrow rows, r)?).mapErr(allocFailed)?;
+            }
+            at = end;
+        }
+        await loadNested<N>(db, borrow this.nested, mut related, this.spec.name.view())?;
+        // Each key's models, in the order the query returned them.
+        var buckets = Vector<Bucket<N>>.create();
+        var i: usize = 0;
+        for (model in related.drain()) {
+            let join = replace(mut joins[i], JoinRow.empty());
+            let place = match (bucketOf<N>(borrow buckets, borrow relatedKeys[i])) {
+                Some(b) => b,
+                null => {
+                    let key = copyOfValue(borrow relatedKeys[i]).mapErr(allocFailed)?;
+                    buckets.push(
+                        Bucket<N> { key: key, models: Vector<N>.create(), joins: Vector<JoinRow>.create(), takers: 0 },
+                    ).mapErr(allocFailed)?;
+                    buckets.length - 1
+                },
+            };
+            buckets[place].models.push(model).mapErr(allocFailed)?;
+            buckets[place].joins.push(join).mapErr(allocFailed)?;
+            i += 1;
+        }
+        for (k in 0..parents.keys.length) {
+            match (borrow parents.keys[k]) {
+                Some(key) => {
+                    match (bucketOf<N>(borrow buckets, key)) {
+                        Some(b) => { buckets[b].takers += 1; }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        // The last parent of a key takes its models, and the others get copies.
+        for (k in 0..parents.places.length) {
+            var mine = Vector<N>.create();
+            var myJoins = Vector<JoinRow>.create();
+            match (borrow parents.keys[k]) {
+                Some(key) => {
+                    match (bucketOf<N>(borrow buckets, key)) {
+                        Some(b) => {
+                            buckets[b].takers -= 1;
+                            if (buckets[b].takers == 0) {
+                                mine = replace(mut buckets[b].models, Vector<N>.create());
+                                myJoins = replace(mut buckets[b].joins, Vector<JoinRow>.create());
+                            } else {
+                                for (j in 0..buckets[b].models.length) {
+                                    mine.push(buckets[b].models[j].copied()?).mapErr(allocFailed)?;
+                                    myJoins.push(buckets[b].joins[j].copied()?).mapErr(allocFailed)?;
+                                }
+                            }
+                        }
+                        null => {
+                            if (this.spec.required) {
+                                let name = this.spec.name.view();
+                                let relatedName = N.modelName();
+                                return Err(
+                                    errorOf(
+                                        String.format(
+                                            $"`{name}` found no `{relatedName}` for its key; make the relation's foreign key optional if it may have none",
+                                        ),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                null => {}
+            }
+            if (this.spec.holdsOne) {
+                while (mine.length > 1) {
+                    let _ = mine.pop();
+                    let _ = myJoins.pop();
+                }
+            }
+            let place = parents.places[k];
+            let state = this.state;
+            state(mut models[place]).fill(mine, myJoins);
+        }
+        return Ok();
+    }
+}
+
+/// What a query computes from each parent's related rows without loading them.
+enum AggregateKind {
+    Count,
+    Exists,
+    /// A function over a column of the related rows, as it was named.
+    Function(RelationFunction, String),
+}
+
+/// A relation prepared to compute a value from each parent's related rows, with one grouped query for each chunk of
+/// parents. Laravel for Rust's `Aggregated`.
+struct AggregateLoad<M: ModelRow + Send, N: ModelRow + Send> {
+    spec: RelationSpec;
+    state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>;
+    grouped: Builder;
+    keyColumn: String;
+    kind: AggregateKind;
+
+    @effects(alloc)
+    fn boxed(relation: Relation<M, N>, kind: AggregateKind) -> Result<Box<dyn Loader<M>>, DbError> {
+        let loader: Box<dyn Loader<M>> = Box.create(AggregateLoad<M, N>.prepare(relation, kind)).mapErr(allocFailed)?;
+        return Ok(loader);
+    }
+
+    @effects(alloc)
+    fn prepare(relation: Relation<M, N>, kind: AggregateKind) -> AggregateLoad<M, N> {
+        var me = relation;
+        var spec = me.spec;
+        let table = N.table();
+        var grouped = spec.joined(replace(mut me.related, DB.table("")), table);
+        grouped.query.columns.clear();
+        grouped.query.orders.clear();
+        grouped.query.maxRows = null;
+        grouped.query.skipRows = null;
+        let value = match (borrow kind) {
+            AggregateKind.Function(function, column) => {
+                let target = if (column.view().contains(".")) col(column.view())
+                    else columnOf(qualifiedText(table, column.view()));
+                match (function) {
+                    RelationFunction.Sum => target.sum(),
+                    RelationFunction.Max => target.max(),
+                    RelationFunction.Min => target.min(),
+                    RelationFunction.Avg => target.avg(),
+                }
+            },
+            _ => col("*").count(),
+        };
+        grouped = grouped.addSelect(spec.through(table).alias(THROUGH)).addSelect(value.alias("aggregate"));
+        grouped = grouped.groupByExpr(spec.through(table));
+        var failed = false;
+        let keyColumn = match (spec.throughText(table)) {
+            Ok(t) => t,
+            Err(_) => {
+                failed = true;
+                String.create()
+            },
+        };
+        spec.failedWhen(failed);
+        return AggregateLoad<M, N> { spec: spec, state: me.state, grouped: grouped, keyColumn: keyColumn, kind: kind };
+    }
+}
+
+impl<M: ModelRow + Send, N: ModelRow + Send> Loader<M> for AggregateLoad<M, N> {
+    async fn load(
+        borrow this,
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        missing: bool,
+    ) -> Result<void, DbError> {
+        this.spec.check()?;
+        let held = match (borrow this.kind) {
+            AggregateKind.Count => Held.Count,
+            AggregateKind.Exists => Held.Exists,
+            AggregateKind.Function(function, column) => Held.Value(
+                function,
+                copyOfText(column).mapErr(allocFailed)?,
+            ),
+        };
+        let parents = parentKeys<M, N>(models, this.spec.parentColumn.view(), this.state, borrow held, missing)?;
+        if (parents.places.length == 0) {
+            return Ok();
+        }
+        var keys = Vector<Value>.create();
+        var values = Vector<Value>.create();
+        var at: usize = 0;
+        while (at < parents.distinct.length) {
+            let end = (at + CHUNK).min(parents.distinct.length);
+            let condition = keysIn(this.keyColumn.view(), parents.distinct.view()[at..end])?;
+            var compiler = Compiler.create(db.driver());
+            compiler.select(borrow this.grouped.query, Shape.Filtered(borrow condition))?;
+            let sql = compiler.finish();
+            let rows = await db.selectCompiled(borrow sql)?;
+            for (r in 0..rows.count()) {
+                let key = rows.get(r, THROUGH) ?? { continue; };
+                keys.push(copyOfValue(key).mapErr(allocFailed)?).mapErr(allocFailed)?;
+                let value = rows.get(r, "aggregate") ?? { continue; };
+                values.push(copyOfValue(value).mapErr(allocFailed)?).mapErr(allocFailed)?;
+            }
+            at = end;
+        }
+        for (k in 0..parents.places.length) {
+            var found: usize? = null;
+            match (borrow parents.keys[k]) {
+                Some(key) => {
+                    for (i in 0..keys.length) {
+                        if (found.isNull() && sameKey(borrow keys[i], key)) {
+                            found = Some(i);
+                        }
+                    }
+                }
+                null => {}
+            }
+            let state = this.state;
+            let aggregates = borrow mut state(mut models[parents.places[k]]).aggregates;
+            match (borrow this.kind) {
+                AggregateKind.Count => {
+                    let n = match (found) {
+                        Some(i) => values[i].integer() ?? 0,
+                        null => 0,
+                    };
+                    aggregates.count = Some(saturatingTruncate<u64>(n));
+                }
+                AggregateKind.Exists => {
+                    let n = match (found) {
+                        Some(i) => values[i].integer() ?? 0,
+                        null => 0,
+                    };
+                    aggregates.exists = Some(n > 0);
+                }
+                AggregateKind.Function(function, column) => {
+                    let value = match (found) {
+                        Some(i) => aggregateValue(function, borrow values[i])?,
+                        null => Value.Null,
+                    };
+                    aggregates.setValue(function, column.view(), value)?;
+                }
+            }
+        }
+        return Ok();
+    }
+}
+
+/// The value that `function` computed, as Laravel for Rust decodes it: PostgreSQL's sum of integers and its average
+/// are `numeric`, read as text, so a sum that is a whole number becomes an integer and an average a float.
+fn aggregateValue(function: RelationFunction, value: borrow Value) -> Result<Value, DbError> {
+    match (value) {
+        Value.Text(text) => {
+            if (function == RelationFunction.Sum) {
+                match (text.view().parseInt<i64>()) {
+                    Some(n) => { return Ok(Value.Integer(n)); }
+                    null => {}
+                }
+            }
+            if (function == RelationFunction.Avg) {
+                match (text.view().parseFloat<f64>()) {
+                    Some(x) => { return Ok(Value.Real(x)); }
+                    null => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return copyOfValue(value).mapErr(allocFailed);
+}
+
+/// Loading relations, and the values computed from them, into models a program already has: a list, or one model.
+/// Laravel for Rust's `ModelList`, and `load` on a model.
+public struct ModelList {
+    /// Loads `relation` into each of `models`, with one query for each level of it. Laravel for Rust's `load`.
+    public async fn load<M: ModelRow + Send, N: ModelRow + Send>(
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        relation: Relation<M, N>,
+    ) -> Result<void, DbError> {
+        let loader = EagerLoad<M, N>.prepare(relation);
+        return await loader.load(db, models, false);
+    }
+
+    /// Loads only the related rows that meet `condition`. Laravel for Rust's `load_where`.
+    public async fn loadWhere<M: ModelRow + Send, N: ModelRow + Send, C: IntoCondition>(
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        relation: Relation<M, N>,
+        condition: C,
+    ) -> Result<void, DbError> => await ModelList.load<M, N>(db, models, relation.filter(condition));
+
+    /// Loads `relation` into the models that don't hold it yet. Laravel for Rust's `load_missing`.
+    public async fn loadMissing<M: ModelRow + Send, N: ModelRow + Send>(
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        relation: Relation<M, N>,
+    ) -> Result<void, DbError> {
+        let loader = EagerLoad<M, N>.prepare(relation);
+        return await loader.load(db, models, true);
+    }
+
+    /// Counts each model's related rows. Laravel for Rust's `load_count`.
+    public async fn loadCount<M: ModelRow + Send, N: ModelRow + Send>(
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        relation: Relation<M, N>,
+    ) -> Result<void, DbError> {
+        let loader = AggregateLoad<M, N>.prepare(relation, AggregateKind.Count);
+        return await loader.load(db, models, false);
+    }
+
+    /// Checks whether each model has related rows. Laravel for Rust's `load_exists`.
+    public async fn loadExists<M: ModelRow + Send, N: ModelRow + Send>(
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        relation: Relation<M, N>,
+    ) -> Result<void, DbError> {
+        let loader = AggregateLoad<M, N>.prepare(relation, AggregateKind.Exists);
+        return await loader.load(db, models, false);
+    }
+
+    /// Computes `function` over `column` of each model's related rows. Laravel for Rust's `load_sum`, `load_max`,
+    /// `load_min` and `load_avg`.
+    public async fn loadAggregate<M: ModelRow + Send, N: ModelRow + Send>(
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        relation: Relation<M, N>,
+        function: RelationFunction,
+        column: StringView,
+    ) -> Result<void, DbError> {
+        let name = String.from(column).mapErr(allocFailed)?;
+        let loader = AggregateLoad<M, N>.prepare(relation, AggregateKind.Function(function, name));
+        return await loader.load(db, models, false);
+    }
+
+    /// Loads `relation` into one model. Laravel for Rust's `load` on a model.
+    public async fn loadInto<M: ModelRow + Send, N: ModelRow + Send>(
+        db: borrow mut Connection,
+        model: borrow mut M,
+        relation: Relation<M, N>,
+    ) -> Result<void, DbError> {
+        var one = Vector<M>.create();
+        one.push(model.copied()?).mapErr(allocFailed)?;
+        await ModelList.load<M, N>(db, mut one, relation)?;
+        swap(mut model, mut one[0]);
+        return Ok();
+    }
+
+    /// Loads `relation` into one model unless it holds it already.
+    public async fn loadMissingInto<M: ModelRow + Send, N: ModelRow + Send>(
+        db: borrow mut Connection,
+        model: borrow mut M,
+        relation: Relation<M, N>,
+    ) -> Result<void, DbError> {
+        let state = relation.state;
+        if (state(model).isLoaded()) {
+            return Ok();
+        }
+        return await ModelList.loadInto<M, N>(db, model, relation);
+    }
+
+    /// Counts one model's related rows.
+    public async fn loadCountInto<M: ModelRow + Send, N: ModelRow + Send>(
+        db: borrow mut Connection,
+        model: borrow mut M,
+        relation: Relation<M, N>,
+    ) -> Result<void, DbError> {
+        var one = Vector<M>.create();
+        one.push(model.copied()?).mapErr(allocFailed)?;
+        await ModelList.loadCount<M, N>(db, mut one, relation)?;
+        swap(mut model, mut one[0]);
+        return Ok();
+    }
+
+    /// Each model's key, in the list's order. Laravel for Rust's `keys`.
+    @effects(alloc)
+    public fn keys<M: ModelRow + Send>(models: borrow Vector<M>) -> Result<Vector<Value>, DbError> {
+        var keys = Vector<Value>.create();
+        for (i in 0..models.length) {
+            let key = columnValue<M>(borrow models[i], "id")? ?? Value.Null;
+            keys.push(key).mapErr(allocFailed)?;
+        }
+        return Ok(keys);
+    }
+}
+
+/// The related rows of one parent, as a query of the related model: what `laravel-gen`'s `user.postsQuery()` returns.
+/// Laravel for Rust's `user.posts()`.
+public struct RelationQuery {
+    /// `relation`'s rows of `parent`, with the relation's own clauses.
+    public fn of<M: ModelRow + Send, N: ModelRow + Send>(relation: Relation<M, N>, parent: borrow M) -> ModelQuery<N> {
+        var me = relation;
+        match (me.spec.check()) {
+            Ok() => {}
+            Err(e) => { return ModelQuery<N>.failing(e); }
+        }
+        let table = N.table();
+        var query = me.spec.joined(replace(mut me.related, DB.table("")), table);
+        match (columnValue<M>(parent, me.spec.parentColumn.view())) {
+            Ok(key) => {
+                query = match (key) {
+                    Some(k) => query.filter(me.spec.through(table).eq(k)),
+                    null => query.filter(Condition.never()),
+                };
+            }
+            Err(e) => { return ModelQuery<N>.failing(e); }
+        }
+        return ModelQuery<N>.ofBuilder(query);
+    }
+}
+
+/// Has-one-through and has-many-through relations, which reach their rows through an intermediate model. Laravel for
+/// Rust's `#[has_one_through]` and `#[has_many_through]`.
+public struct RelationThrough {
+    /// The relation that reaches `second`'s rows from each row of `first`, both has-one or has-many relations (or
+    /// polymorphic ones): `Project.deployments` through `Project.environments` and `Environment.deployments`.
+    public fn of<M: ModelRow + Send, I: ModelRow + Send, N: ModelRow + Send>(
+        name: StringView,
+        first: Relation<M, I>,
+        second: Relation<I, N>,
+        holdsOne: bool,
+        state: @effects() fn(borrow mut M) -> borrow mut RelationState<N>,
+    ) -> Relation<M, N> {
+        var spec = RelationSpec.create(
+            RelationKind.Through,
+            name,
+            first.spec.parentColumn.view(),
+            second.spec.relatedColumn.view(),
+        );
+        spec.holdsOne = holdsOne;
+        var failed = false;
+        spec.joinParentColumn = relationText(first.spec.relatedColumn.view(), mut failed);
+        spec.throughTable = relationText(I.table(), mut failed);
+        spec.throughKey = relationText(second.spec.parentColumn.view(), mut failed);
+        spec.morphColumn = relationText(first.spec.morphColumn.view(), mut failed);
+        spec.morphValue = relationText(first.spec.morphValue.view(), mut failed);
+        spec.failedWhen(failed);
+        checkHop(mut spec, borrow first.spec);
+        checkHop(mut spec, borrow second.spec);
+        return Relation<M, N>.of(spec, state);
+    }
+}
+
+/// Records in `spec`, a through relation's, what is wrong with `hop`, one of the two relations it goes through.
+fn checkHop(spec: borrow mut RelationSpec, hop: borrow RelationSpec) {
+    match (borrow hop.problem) {
+        Some(e) => { spec.fail(copyOfError(e)); }
+        null => {}
+    }
+    if (hop.kind == RelationKind.HasMany || hop.kind == RelationKind.HasOne) {
+        return;
+    }
+    let through = spec.name.view();
+    let name = hop.name.view();
+    spec.fail(
+        errorOf(
+            String.format(
+                $"`{through}` reaches its rows through `{name}`, which must be a has-one or has-many relation",
+            ),
+        ),
+    );
+}

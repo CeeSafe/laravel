@@ -35,6 +35,9 @@ public struct SearchQuery<M: SearchIndexed + Send> {
     textWeight: f64;
     semanticWeight: f64;
     outOfMemory: bool;
+    /// The relations that load into the results.
+    loaders: Vector<Box<dyn Loader<M>>>;
+    loadProblem: DbError?;
 
     /// A search of `M` for `terms`, which `laravel-gen`'s `Post.search(terms)` starts.
     public fn create(terms: StringView) -> SearchQuery<M> {
@@ -55,6 +58,8 @@ public struct SearchQuery<M: SearchIndexed + Send> {
             textWeight: 1.0,
             semanticWeight: 1.0,
             outOfMemory: failed,
+            loaders: Vector<Box<dyn Loader<M>>>.create(),
+            loadProblem: null,
         };
     }
 
@@ -154,15 +159,42 @@ public struct SearchQuery<M: SearchIndexed + Send> {
         return search;
     }
 
+    /// Loads `relation` into the results, as a model query's `with` does. Laravel for Rust's `with` on a search.
+    public fn with<N: ModelRow + Send>(this, relation: Relation<M, N>) -> SearchQuery<M> =>
+        this.loading(EagerLoad<M, N>.boxed(relation));
+
+    /// Counts each result's related rows of `relation`, as a model query's `withCount` does.
+    public fn withCount<N: ModelRow + Send>(this, relation: Relation<M, N>) -> SearchQuery<M> =>
+        this.loading(AggregateLoad<M, N>.boxed(relation, AggregateKind.Count));
+
+    fn loading(this, loader: Result<Box<dyn Loader<M>>, DbError>) -> SearchQuery<M> {
+        var me = this;
+        match (loader) {
+            Ok(l) => {
+                if (me.loaders.push(l).isErr()) {
+                    me.outOfMemory = true;
+                }
+            }
+            Err(e) => {
+                if (me.loadProblem.isNull()) {
+                    me.loadProblem = Some(e);
+                }
+            }
+        }
+        return me;
+    }
+
     /// The results, in the engine's order. A key whose row is gone, or that `indexed` no longer returns, has no model.
     public async fn get(this, db: borrow mut Connection) -> Result<Vector<M>, SearchError> {
-        let limit = this.most;
-        match (await this.prepare(db, 0, limit, false)?) {
-            PreparedSearch.Database(query) => {
-                return (await searchLimited<M>(query, limit).get(db)).mapErr(searchDb);
-            }
-            PreparedSearch.Engine(hits, kind) => { return await loadModels<M>(db, hits.keys.view(), kind); }
-        }
+        var me = this;
+        let loaders = replace(mut me.loaders, Vector<Box<dyn Loader<M>>>.create());
+        let limit = me.most;
+        var items = match (await me.prepare(db, 0, limit, false)?) {
+            PreparedSearch.Database(query) => (await searchLimited<M>(query, limit).get(db)).mapErr(searchDb)?,
+            PreparedSearch.Engine(hits, kind) => await loadModels<M>(db, hits.keys.view(), kind)?,
+        };
+        (await loadAll<M>(db, borrow loaders, mut items, false)).mapErr(searchDb)?;
+        return Ok(items);
     }
 
     /// The first result, or null when nothing matches.
@@ -216,6 +248,20 @@ public struct SearchQuery<M: SearchIndexed + Send> {
         perPage: u64,
     ) -> Result<SearchPage<M>, SearchError> {
         let offset = (if (page == 0) 0 else page - 1).saturatingMul(perPage);
+        var me = this;
+        let loaders = replace(mut me.loaders, Vector<Box<dyn Loader<M>>>.create());
+        var found = await me.paginated(db, page, perPage, offset)?;
+        (await loadAll<M>(db, borrow loaders, mut found.items, false)).mapErr(searchDb)?;
+        return Ok(found);
+    }
+
+    async fn paginated(
+        this,
+        db: borrow mut Connection,
+        page: u64,
+        perPage: u64,
+        offset: u64,
+    ) -> Result<SearchPage<M>, SearchError> {
         match (await this.prepare(db, offset, Some(perPage), true)?) {
             PreparedSearch.Database(query) => {
                 let total = (await query.count(db)).mapErr(searchDb)?;
@@ -256,6 +302,20 @@ public struct SearchQuery<M: SearchIndexed + Send> {
         perPage: u64,
     ) -> Result<SearchPage<M>, SearchError> {
         let offset = (if (page == 0) 0 else page - 1).saturatingMul(perPage);
+        var me = this;
+        let loaders = replace(mut me.loaders, Vector<Box<dyn Loader<M>>>.create());
+        var found = await me.simplePaginated(db, page, perPage, offset)?;
+        (await loadAll<M>(db, borrow loaders, mut found.items, false)).mapErr(searchDb)?;
+        return Ok(found);
+    }
+
+    async fn simplePaginated(
+        this,
+        db: borrow mut Connection,
+        page: u64,
+        perPage: u64,
+        offset: u64,
+    ) -> Result<SearchPage<M>, SearchError> {
         match (await this.prepare(db, offset, Some(perPage + 1), false)?) {
             PreparedSearch.Database(query) => {
                 var items = (await query.offset(offset).limit(perPage + 1).get(db)).mapErr(searchDb)?;
@@ -287,6 +347,10 @@ public struct SearchQuery<M: SearchIndexed + Send> {
     ) -> Result<PreparedSearch<M>, SearchError> {
         if (this.outOfMemory) {
             return Err(SearchError.outOfMemory());
+        }
+        match (borrow this.loadProblem) {
+            Some(e) => { return Err(searchDb(copyOfError(e))); }
+            null => {}
         }
         let model = M.modelName();
         let what = this.mode.name();

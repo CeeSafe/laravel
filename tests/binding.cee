@@ -1,4 +1,5 @@
-// Route model binding, against Laravel for Rust's models guide ("Route model binding", "Customizing the key").
+// Route model binding, against Laravel for Rust's models guide ("Route model binding", "Customizing the key"), and
+// scoped bindings, against tests/routing.rs (`scoped_custom_key_ancestors`).
 import web_http;
 import httpserver.Handler;
 import httpserver.Context;
@@ -78,6 +79,118 @@ impl ModelRow for Page {
     @effects() fn isRequired(column: StringView) -> bool => column == "slug" || column == "title";
 }
 
+/// A shelf with books, written by hand as `laravel-gen` would write it, for scoped bindings.
+struct Shelf {
+    id: i64;
+    name: String;
+    books: HasMany<Book>;
+}
+
+impl Model for Shelf {
+    @effects() fn table() -> StringView => "shelves";
+}
+
+static SHELF_COLUMNS: [StringView; 2] = ["id", "name"];
+
+impl ModelRow for Shelf {
+    @effects() fn columns() -> Slice<static, StringView> => SHELF_COLUMNS[..];
+
+    @effects(alloc) fn fromRow(rows: borrow Rows, row: usize) -> Result<Shelf, DbError> =>
+        Ok(
+            Shelf {
+                id: ModelField.read<i64>(rows, row, "id")?,
+                name: ModelField.read<String>(rows, row, "name")?,
+                books: HasMany<Book>.empty(),
+            },
+        );
+
+    @effects(alloc) fn values(borrow this) -> Result<ModelValues, DbError> =>
+        Ok(ModelValues.create().with("id", this.id.toValue()).with("name", this.name.toValue()));
+
+    @effects() fn modelName() -> StringView => "Shelf";
+
+    @effects() fn isRequired(column: StringView) -> bool => column == "name";
+}
+
+@effects() fn booksOfShelf(shelf: borrow mut Shelf) -> borrow mut RelationState<Book> => shelf.books.state();
+
+impl Shelf {
+    fn booksRelation() -> Relation<Shelf, Book> =>
+        Relation<Shelf, Book>.hasMany("Shelf.books", "id", "shelf_id", booksOfShelf);
+}
+
+struct Book {
+    id: i64;
+    shelfId: i64;
+    slug: String;
+    shelf: BelongsTo<Shelf>;
+}
+
+impl Model for Book {
+    @effects() fn table() -> StringView => "books";
+
+    @effects() fn routeKey() -> StringView => "slug";
+}
+
+static BOOK_COLUMNS: [StringView; 3] = ["id", "shelf_id", "slug"];
+
+impl ModelRow for Book {
+    @effects() fn columns() -> Slice<static, StringView> => BOOK_COLUMNS[..];
+
+    @effects(alloc) fn fromRow(rows: borrow Rows, row: usize) -> Result<Book, DbError> =>
+        Ok(
+            Book {
+                id: ModelField.read<i64>(rows, row, "id")?,
+                shelfId: ModelField.read<i64>(rows, row, "shelf_id")?,
+                slug: ModelField.read<String>(rows, row, "slug")?,
+                shelf: BelongsTo<Shelf>.empty(),
+            },
+        );
+
+    @effects(alloc) fn values(borrow this) -> Result<ModelValues, DbError> =>
+        Ok(
+            ModelValues.create()
+                .with("id", this.id.toValue())
+                .with("shelf_id", this.shelfId.toValue())
+                .with("slug", this.slug.toValue()),
+        );
+
+    @effects() fn modelName() -> StringView => "Book";
+
+    @effects() fn isRequired(column: StringView) -> bool => column == "shelf_id" || column == "slug";
+}
+
+@effects() fn shelfOfBook(book: borrow mut Book) -> borrow mut RelationState<Shelf> => book.shelf.state();
+
+impl Searchable for Book {
+    @effects() fn searchMarks() -> StringView => "slug";
+}
+
+impl SearchIndexed for Book {
+    @effects(alloc) fn searchFields() -> Result<Vector<SearchField>, AllocError> {
+        var fields = Vector<SearchField>.create();
+        fields.push(SearchField.of("slug", SearchKind.Text, false, Some(SearchText.Contains), 1, false, false)?)?;
+        return Ok(fields);
+    }
+
+    @effects() fn searchKeyKind() -> SearchKind => SearchKind.Integer;
+
+    @effects(alloc) fn searchKey(borrow this) -> Result<JsonValue, AllocError> => SearchValue.of<i64>(borrow this.id);
+
+    @effects(alloc) fn searchValues(borrow this) -> Result<JsonObject, AllocError> {
+        var values = JsonObject.create();
+        let _ = values.insert("slug", SearchValue.of<String>(borrow this.slug)?)?;
+        return Ok(values);
+    }
+}
+
+impl Book {
+    fn search(terms: StringView) -> SearchQuery<Book> => SearchQuery<Book>.create(terms);
+
+    fn shelfRelation() -> Relation<Book, Shelf> =>
+        Relation<Book, Shelf>.belongsTo("Book.shelf", "shelf_id", "id", true, shelfOfBook);
+}
+
 struct CreateArticles {}
 
 impl Migration for CreateArticles {
@@ -125,7 +238,32 @@ impl Handler<AppState> for Shows {
     }
 }
 
+/// Answers `{shelf}`'s name and the slug of the `{book}` it holds, found from the shelf's side or the book's.
+struct ShowsBook {
+    owned: bool;
+}
+
+impl Handler<AppState> for ShowsBook {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let shelf = (await RouteModel.find<Shelf>(ctx, "shelf")).mapErr(boundFailed)?;
+        let book = if (this.owned) await RouteModel.findOwned(ctx, borrow shelf, Book.shelfRelation(), "book")
+            else await RouteModel.findIn(ctx, borrow shelf, Shelf.booksRelation(), "book");
+        let found = book.mapErr(boundFailed)?;
+        let name = shelf.name.view();
+        let slug = found.slug.view();
+        let text = String.format($"{name}:{slug}").mapErr((e) => HandlerError.Internal)?;
+        return await Reply.text(exchange, Status.ok(), text.view());
+    }
+}
+
 fn bindingRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/shelves/{shelf}/books/{book}", ShowsBook { owned: false })?;
+    route.get("/owned/{shelf}/books/{book:slug}", ShowsBook { owned: true })?;
     route.get("/articles/{article}", Shows { does: Showing.Article })?;
     route.get("/blog/{article:slug}", Shows { does: Showing.Article })?;
     route.get("/by-title/{article:title}", Shows { does: Showing.Article })?;
@@ -144,6 +282,7 @@ fn articles(url: StringView) -> Result<Application, TestFailure> {
     let app = Application.configure()
         .withEnv(env)
         .withMigrations((migrations) => { migrations.add(CreateArticles {}); })
+        .withSearch((search) => { search.model<Book>(); })
         .withRouting((routing) => {
             routing.web(bindingRoutes);
             routing.api(bindingRoutes);
@@ -159,9 +298,14 @@ fn articles(url: StringView) -> Result<Application, TestFailure> {
 async fn addArticle(app: borrow Application) -> Result<void, DbError> {
     let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
     var db = await manager.defaultConnection()?;
-    let result = await db.statement(
-        "insert into articles (slug, title) values ('hello-world', 'Hello, World'), ('a b', 'Spaced')",
-        Vector<Value>.create().view(),
+    let result = await db.unprepared(
+        """
+        insert into articles (slug, title) values ('hello-world', 'Hello, World'), ('a b', 'Spaced');
+        create table shelves (id integer primary key autoincrement, name varchar(255) not null);
+        create table books (id integer primary key autoincrement, shelf_id integer not null, slug varchar(255) not null);
+        insert into shelves (name) values ('Fiction'), ('Poetry');
+        insert into books (shelf_id, slug) values (1, 'dune'), (2, 'odes'), (2, 'dune')
+        """,
     );
     let _ = await db.close();
     let _ = result?;
@@ -231,4 +375,50 @@ async fn seesTitle(app: borrow Application, path: StringView, title: StringView)
     let response = await app.get(path)?;
     response.assertOk()?;
     return Check.equalText(title, bodyText(response));
+}
+
+/// A nested parameter finds its model among the rows of the one before it, from the parent's has-many side or from
+/// the child's belongs-to side; another parent's row is a `404`.
+@test
+fn nestedParametersAreScopedToTheirParent() -> Result<void, TestFailure> =>
+    onArticles((app) => Async.run(findsScoped(app)));
+
+async fn findsScoped(app: borrow Application) -> Result<void, TestFailure> {
+    await seesTitle(app, "/shelves/1/books/dune", "Fiction:dune")?;
+    await seesTitle(app, "/shelves/2/books/dune", "Poetry:dune")?;
+    (await app.get("/shelves/1/books/odes")?).assertNotFound()?;
+    await seesTitle(app, "/owned/2/books/odes", "Poetry:odes")?;
+    (await app.get("/owned/1/books/odes")?).assertNotFound()?;
+    return (await app.get("/owned/9/books/dune")?).assertNotFound();
+}
+
+/// A search's results load relations, as a model query's `with` does: Laravel for Rust's `SearchBuilder::with`.
+@test
+fn searchResultsLoadTheirRelations() -> Result<void, TestFailure> => onArticles((app) => Async.run(searchesBooks(app)));
+
+async fn searchesBooks(app: borrow Application) -> Result<void, TestFailure> {
+    let manager = app.database().mapErr(noMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let found = (await Book.search("dune").with(Book.shelfRelation()).get(mut db)).mapErr(
+        (e) => TestFailure.create(e.message()),
+    );
+    let page = (await Book.search("o").with(Book.shelfRelation()).paginate(mut db, 1, 10)).mapErr(
+        (e) => TestFailure.create(e.message()),
+    );
+    let plain = (await Book.search("odes").get(mut db)).mapErr((e) => TestFailure.create(e.message()));
+    let _ = await db.close();
+    let books = found?;
+    Check.equalU64(2, books.length as u64)?;
+    var shelves = String.create();
+    for (book in books.view()) {
+        shelves.append(book.shelf.get().name.view()).mapErr(noMemory)?;
+        shelves.append(";").mapErr(noMemory)?;
+    }
+    // Newest key first.
+    Check.equalText("Poetry;Fiction;", shelves.view())?;
+    let pageOf = page?;
+    Check.equalU64(1, pageOf.items.length as u64)?;
+    Check.equalText("Poetry", pageOf.items[0].shelf.get().name.view())?;
+    let unloaded = plain?;
+    return Check.isTrue(unloaded.length == 1 && !unloaded[0].shelf.isLoaded(), "a search without `with` loads nothing");
 }
