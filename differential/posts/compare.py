@@ -34,10 +34,7 @@ FORM = {"content-type": "application/x-www-form-urlencoded"}
 INERTIA = {"x-inertia": "true"}
 JSON = {"accept": "application/json"}
 # Answers known to differ, with why; they are shown but don't fail the run.
-KNOWN = {
-    "wrong method": "httpserver answers a method a path has no route for itself, 405 with an empty body and an Allow"
-    " that lists OPTIONS, and has no hook for the error page (CEESAFE_GAPS.md)",
-}
+KNOWN = {}
 
 
 def scenario():

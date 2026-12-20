@@ -2,8 +2,7 @@
 // `schedule:work` commands. Laravel for Rust's `laravel::schedule` (crates/schedule/src/schedule).
 //
 // A task's frequency is a five-field cron expression, read with httpserver's `Cron`. As in Laravel for Rust, when
-// both day fields are restricted a day that fits either runs the task, and the day-of-month field may be `L`, the
-// last day of the month.
+// both day fields are restricted a day that fits either runs the task, and the day fields take `L`, `W` and `#`.
 //
 // Tasks run one after another in the program's process. Not ported: scheduled jobs (queues), `exec` and `shell`
 // tasks (the process module), the `before`, `after`, `onSuccess` and `onFailure` hooks and the scheduler's events,
@@ -11,82 +10,12 @@
 // locks, which the scheduler doesn't take yet, so a task that asks for them stops the application from starting.
 import json;
 import httpserver.Cron;
-import httpserver.Zone;
+import httpserver.CronSyntax;
+import httpserver.DayRule;
+import time.TimeError;
+import time.TzZone;
 
 // ---- Time
-
-/// The parts of a civil time: the date and the time of day, in the proleptic Gregorian calendar.
-struct CivilTime {
-    year: i64;
-    month: u32;
-    day: u32;
-    weekday: u32;
-    hour: u32;
-    minute: u32;
-    second: u32;
-}
-
-/// The civil time `local` seconds after 1970-01-01T00:00 (Howard Hinnant's days-to-civil).
-fn civilOf(local: i64) -> CivilTime {
-    var days = local / 86400;
-    var second = local % 86400;
-    if (second < 0) {
-        second += 86400;
-        days -= 1;
-    }
-    let z = days + 719468;
-    let era = (if (z >= 0) z else z - 146096) / 146097;
-    let dayOfEra = z - era * 146097;
-    let yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365;
-    let dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
-    let marchMonth = (5 * dayOfYear + 2) / 153;
-    let day = dayOfYear - (153 * marchMonth + 2) / 5 + 1;
-    let month = if (marchMonth < 10) marchMonth + 3 else marchMonth - 9;
-    let year = yearOfEra + era * 400 + (if (month <= 2) 1 else 0);
-    var weekday = (days + 4) % 7; // 1970-01-01 was a Thursday
-    if (weekday < 0) {
-        weekday += 7;
-    }
-    return CivilTime {
-        year: year,
-        month: truncate<u32>(month),
-        day: truncate<u32>(day),
-        weekday: truncate<u32>(weekday),
-        hour: truncate<u32>(second / 3600),
-        minute: truncate<u32>(second % 3600 / 60),
-        second: truncate<u32>(second % 60),
-    };
-}
-
-/// The days from 1970-01-01 to `year`-`month`-`day` (Howard Hinnant's days-from-civil).
-fn daysFromCivil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if (month <= 2) year - 1 else year;
-    let era = (if (y >= 0) y else y - 399) / 400;
-    let yearOfEra = y - era * 400;
-    let m = month as i64;
-    let dayOfYear = (153 * (if (m > 2) m - 3 else m + 9) + 2) / 5 + (day as i64) - 1;
-    let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
-    return era * 146097 + dayOfEra - 719468;
-}
-
-fn isLeapYear(year: i64) -> bool => year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-
-fn daysInMonth(year: i64, month: u32) -> u32 {
-    if (month == 2) {
-        return if (isLeapYear(year)) 29 else 28;
-    }
-    if (month == 4 || month == 6 || month == 9 || month == 11) {
-        return 30;
-    }
-    return 31;
-}
-
-/// The seconds to add to UTC at `t` in `zone`, as httpserver's `Cron` reads it.
-fn offsetOf(zone: Zone, t: i64) -> i64 => match (zone) {
-    Zone.Utc => 0,
-    Zone.Local => Clock.localOffset(UnixTime { seconds: t, nanoseconds: 0 }) as i64,
-    Zone.Fixed(seconds) => seconds as i64,
-};
 
 /// The digits of `text` as a number, or null if it is empty, has anything else, or is over `max`.
 fn digitsOf(text: StringView, max: u32) -> u32? {
@@ -108,78 +37,20 @@ fn digitsOf(text: StringView, max: u32) -> u32? {
 
 /// The time an RFC 3339 timestamp names: `2026-10-05T09:05:47Z`, with optional fractions of a second and a `Z` or
 /// `+HH:MM` offset. Null if `text` is not one. Laravel for Rust's `"...".parse::<Timestamp>()`, for
-/// `app.travelTo(...)`.
-public fn timestamp(text: StringView) -> UnixTime? {
-    let b = text.bytes();
-    if (b.length < 20 || b[4] != 45 || b[7] != 45 || (b[10] != 84 && b[10] != 116 && b[10] != 32)) {
-        return null;
-    }
-    if (b[13] != 58 || b[16] != 58) {
-        return null;
-    }
-    let year = digitsOf(text[0..4], 9999) ?? { return null; };
-    let month = digitsOf(text[5..7], 12) ?? { return null; };
-    let day = digitsOf(text[8..10], 31) ?? { return null; };
-    let hour = digitsOf(text[11..13], 23) ?? { return null; };
-    let minute = digitsOf(text[14..16], 59) ?? { return null; };
-    let second = digitsOf(text[17..19], 59) ?? { return null; };
-    if (month == 0 || day == 0 || day > daysInMonth(year as i64, month)) {
-        return null;
-    }
-    var at: usize = 19;
-    var nanos: u32 = 0;
-    if (b[at] == 46) {
-        at += 1;
-        var digits: u32 = 0;
-        while (at < b.length && b[at] >= 48 && b[at] <= 57) {
-            if (digits < 9) {
-                nanos = nanos * 10 + (b[at] - 48) as u32;
-                digits += 1;
-            }
-            at += 1;
-        }
-        if (digits == 0) {
-            return null;
-        }
-        while (digits < 9) {
-            nanos *= 10;
-            digits += 1;
-        }
-    }
-    var offset: i64 = 0;
-    if (at < b.length && (b[at] == 90 || b[at] == 122)) {
-        at += 1;
-    } else if (at + 6 == b.length && (b[at] == 43 || b[at] == 45) && b[at + 3] == 58) {
-        let hours = digitsOf(text[at + 1..at + 3], 23) ?? { return null; };
-        let minutes = digitsOf(text[at + 4..at + 6], 59) ?? { return null; };
-        offset = (hours as i64) * 3600 + (minutes as i64) * 60;
-        if (b[at] == 45) {
-            offset = -offset;
-        }
-        at += 6;
-    } else {
-        return null;
-    }
-    if (at != b.length) {
-        return null;
-    }
-    let days = daysFromCivil(year as i64, month, day);
-    let seconds = days * 86400 + (hour as i64) * 3600 + (minute as i64) * 60 + (second as i64) - offset;
-    return Some(UnixTime { seconds: seconds, nanoseconds: nanos });
-}
+/// `app.travelTo(...)`: lib/std's `UnixTime.parseRfc3339`.
+public fn timestamp(text: StringView) -> UnixTime? => UnixTime.parseRfc3339(text);
 
 /// `t` in UTC as `2026-10-05 08:01:00`, as `schedule:list` shows it.
 fn dateTimeText(text: borrow mut String, t: i64) -> Result<void, AllocError> {
-    let c = civilOf(t);
-    let year = c.year;
-    let month = c.month;
-    let day = c.day;
-    let hour = c.hour;
-    let minute = c.minute;
-    let second = c.second;
-    text.append(String.format($"{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")?.view())?;
-    return Ok();
+    let at = UnixTime { seconds: t, nanoseconds: 0 }.utc() ?? { return Ok(); };
+    return dateFormatted(at.appendFormatted(text, "%F %T"));
 }
+
+/// A date's formatting with a known pattern, which fails only out of memory.
+fn dateFormatted(result: Result<void, DateFormatError>) -> Result<void, AllocError> => match (result) {
+    Ok() => Ok(),
+    Err(_) => Err(AllocError.OutOfMemory),
+};
 
 /// How long `nanos` took, as Laravel for Rust's console shows it: `0.4ms`, `1.25s`, `2m 5s`.
 fn elapsedText(text: borrow mut String, nanos: u64) -> Result<void, AllocError> {
@@ -220,116 +91,26 @@ fn elapsedText(text: borrow mut String, nanos: u64) -> Result<void, AllocError> 
 
 // ---- Cron expressions
 
-/// One cron expression, and whether its day of the month is `L`.
-struct CronPart {
-    cron: Cron;
-    lastDay: bool;
-}
-
-/// A task's five fields as one or two cron expressions: two when both day fields are restricted, so that a day
-/// that fits either runs the task, as Laravel for Rust reads them. httpserver's `Cron` takes the union only when
-/// neither field starts with `*` (`*/2` and `MON` would need both), and has no `L`.
-struct Expression {
-    first: CronPart;
-    second: CronPart?;
-}
-
-fn cronPart(fields: Slice<String>, dayOfMonth: StringView, dayOfWeek: StringView) -> Result<CronPart?, AllocError> {
-    let lastDay = dayOfMonth == "L";
+/// The task's five fields as a `Cron`, or null if they are not an expression: each field one word, with no `@`
+/// aliases, which Laravel for Rust refuses. When both day fields are restricted (neither is exactly `*`), a day that
+/// fits either runs the task, as Laravel for Rust's `cronexpr` reads them (`DayRule.WholeField`).
+fn expressionOf(fields: Slice<String>) -> Result<Cron?, AllocError> {
     var text = String.create();
-    text.append(fields[0].view())?;
-    text.append(" ")?;
-    text.append(fields[1].view())?;
-    text.append(" ")?;
-    text.append(if (lastDay) "28-31" else dayOfMonth)?;
-    text.append(" ")?;
-    text.append(fields[3].view())?;
-    text.append(" ")?;
-    text.append(dayOfWeek)?;
-    let cron = Cron.parse(text.view()) ?? { return Ok(null); };
-    return Ok(Some(CronPart { cron: cron, lastDay: lastDay }));
-}
-
-/// The expression `fields` are, or null if they are not one: each field one word, with no `@` aliases.
-fn expressionOf(fields: Slice<String>) -> Result<Expression?, AllocError> {
     for (f in fields) {
         let v = f.view();
         if (v.length == 0 || v.contains(" ") || v.contains("\t") || v.startsWith("@")) {
             return Ok(null);
         }
+        if (text.length > 0) {
+            text.append(" ")?;
+        }
+        text.append(v)?;
     }
-    let dayOfMonth = fields[2].view();
-    let dayOfWeek = fields[4].view();
-    if (dayOfMonth != "*" && dayOfWeek != "*") {
-        let first = cronPart(fields, dayOfMonth, "*")? ?? { return Ok(null); };
-        let second = cronPart(fields, "*", dayOfWeek)? ?? { return Ok(null); };
-        return Ok(Some(Expression { first: first, second: Some(second) }));
-    }
-    let only = cronPart(fields, dayOfMonth, dayOfWeek)? ?? { return Ok(null); };
-    return Ok(Some(Expression { first: only, second: null }));
+    return Ok(Cron.parseWith(text.view(), CronSyntax { days: DayRule.WholeField }));
 }
 
-/// Whether `t`'s day on `zone`'s clock is the last of its month.
-fn onLastDay(t: i64, zone: Zone) -> bool {
-    let c = civilOf(t + offsetOf(zone, t));
-    return c.day == daysInMonth(c.year, c.month);
-}
-
-/// Whether `part` is due in the minute of `t`.
-fn partDue(part: borrow CronPart, t: i64, zone: Zone) -> bool =>
-    part.cron.due(t, zone) && (!part.lastDay || onLastDay(t, zone));
-
-/// The first minute after `after` in which `part` is due, within four years.
-fn partNext(part: borrow CronPart, after: i64, zone: Zone) -> i64? {
-    let limit = after + 4 * 366 * 86400;
-    var from = after;
-    loop {
-        let t = part.cron.next(from, zone) ?? { return null; };
-        if (t > limit) {
-            return null;
-        }
-        if (!part.lastDay || onLastDay(t, zone)) {
-            return Some(t);
-        }
-        // The rest of that day: the next minute it allows is on a later day.
-        let local = t + offsetOf(zone, t);
-        var second = local % 86400;
-        if (second < 0) {
-            second += 86400;
-        }
-        from = t - second + 86400 - 60;
-    }
-}
-
-impl Expression {
-    fn due(borrow this, t: i64, zone: Zone) -> bool {
-        if (partDue(borrow this.first, t, zone)) {
-            return true;
-        }
-        match (borrow this.second) {
-            Some(p) => { return partDue(p, t, zone); }
-            null => { return false; }
-        }
-    }
-
-    fn next(borrow this, after: i64, zone: Zone) -> i64? {
-        let first = partNext(borrow this.first, after, zone);
-        match (borrow this.second) {
-            Some(p) => {
-                match (partNext(p, after, zone)) {
-                    Some(s) => {
-                        match (first) {
-                            Some(f) => { return Some(if (f < s) f else s); }
-                            null => { return Some(s); }
-                        }
-                    }
-                    null => { return first; }
-                }
-            }
-            null => { return first; }
-        }
-    }
-}
+/// The longest a task's next run is looked for: four years, as `schedule:list` says.
+const FOUR_YEARS: i64 = 4 * 366 * 86400;
 
 // ---- Tasks
 
@@ -372,7 +153,95 @@ enum Action {
     /// A registered command, by its name; its arguments are the task's.
     Command(String),
     /// A function of the application.
-    Call(fn(borrow Application, borrow mut Output) -> Result<void, TaskError>),
+    Call(Callback),
+}
+
+/// A function that `schedule.call`, `callAsync` or `callOwning` schedules.
+enum Callback {
+    /// One that runs to the end.
+    Sync(fn(borrow Application, borrow mut Output) -> Result<void, TaskError>),
+    /// A named async fn, or an async literal that captures nothing.
+    Async(async fn(borrow Application, borrow mut TaskOutput) -> Result<void, TaskError>),
+    /// An async closure that owns what it captures.
+    Owning(Box<dyn async fn(borrow Application, borrow mut TaskOutput) -> Result<void, TaskError> + Send + Share>),
+}
+
+/// Runs an async callback to the end: `schedule:run` runs its tasks one after another. `attempt` calls a sync one
+/// itself, outside a task, as it may block.
+async fn runCallback(
+    callback: borrow Callback,
+    app: borrow Application,
+    out: borrow mut TaskOutput,
+) -> Result<void, TaskError> {
+    match (callback) {
+        Callback.Sync(_) => { return Err(TaskError.create("a sync callback runs outside a task")); }
+        Callback.Async(f) => {
+            let run = *f;
+            return await run(app, out);
+        }
+        Callback.Owning(closure) => { return await closure(app, out); }
+    }
+}
+
+/// What an async task writes: `schedule:run` writes it to its own output, in order, when the task ends. A task may
+/// not write to the console itself while it runs, as that would block its thread.
+public struct TaskOutput {
+    lines: Vector<TaskLine>;
+    /// Whether a line was lost for want of memory.
+    lost: bool;
+
+    fn create() -> TaskOutput => TaskOutput { lines: Vector<TaskLine>.create(), lost: false };
+
+    /// A line for stdout, as given.
+    public fn line(borrow mut this, text: StringView) => this.add(LineKind.Plain, text);
+
+    /// An informational message for stderr.
+    public fn info(borrow mut this, text: StringView) => this.add(LineKind.Info, text);
+
+    /// A warning for stderr.
+    public fn warn(borrow mut this, text: StringView) => this.add(LineKind.Warning, text);
+
+    /// An error for stderr. Writing one doesn't fail the task: returning an error does.
+    public fn error(borrow mut this, text: StringView) => this.add(LineKind.Error, text);
+
+    fn add(borrow mut this, kind: LineKind, text: StringView) {
+        match (String.from(text)) {
+            Ok(t) => {
+                if (this.lines.push(TaskLine { kind: kind, text: t }).isErr()) {
+                    this.lost = true;
+                }
+            }
+            Err(_) => { this.lost = true; }
+        }
+    }
+
+    /// Writes the lines to `out`.
+    fn writeTo(borrow this, out: borrow mut Output) {
+        for (i in 0..this.lines.length) {
+            let text = this.lines[i].text.view();
+            match (this.lines[i].kind) {
+                LineKind.Plain => { out.line(text); }
+                LineKind.Info => { out.info(text); }
+                LineKind.Warning => { out.warn(text); }
+                LineKind.Error => { out.error(text); }
+            }
+        }
+        if (this.lost) {
+            out.warn("some of the task's output was lost: out of memory");
+        }
+    }
+}
+
+enum LineKind {
+    Plain,
+    Info,
+    Warning,
+    Error,
+}
+
+struct TaskLine {
+    kind: LineKind;
+    text: String;
 }
 
 /// A time window for `between` and `unlessBetween`: minutes after midnight, both ends included.
@@ -412,7 +281,9 @@ public struct Task {
     windows: Vector<Window>;
     filters: Vector<fn(borrow Application) -> bool>;
     skips: Vector<fn(borrow Application) -> bool>;
-    zone: Zone;
+    /// The zone its fields are read in, as `timezone` named it; null for UTC. It is looked up when the schedule is
+    /// read, as declaring a schedule may not block on the tz database's files.
+    zone: String?;
     output: OutputFile?;
     outOfMemory: bool;
 
@@ -433,7 +304,7 @@ public struct Task {
             windows: Vector<Window>.create(),
             filters: Vector<fn(borrow Application) -> bool>.create(),
             skips: Vector<fn(borrow Application) -> bool>.create(),
-            zone: Zone.Utc,
+            zone: null,
             output: null,
             outOfMemory: false,
         });
@@ -461,7 +332,7 @@ public struct Task {
     /// its environments, and its `between`, `when` and `skip` constraints.
     public fn isDue(borrow this, at: UnixTime) -> bool {
         match (expressionOf(this.fields.view())) {
-            Ok(Some(e)) => { return e.due(at.seconds, this.zone); }
+            Ok(Some(e)) => { return this.dueBy(borrow e, at.seconds); }
             _ => { return false; }
         }
     }
@@ -474,7 +345,7 @@ public struct Task {
             Ok(Some(x)) => x,
             _ => { return null; },
         };
-        if (this.repeat > 0 && e.due(at.seconds, this.zone)) {
+        if (this.repeat > 0 && this.dueBy(borrow e, at.seconds)) {
             let seconds = this.repeat as i64;
             var whole = at.seconds / seconds;
             if (at.seconds % seconds < 0) {
@@ -482,8 +353,30 @@ public struct Task {
             }
             return Some(UnixTime { seconds: (whole + 1) * seconds, nanoseconds: 0 });
         }
-        let next = e.next(at.seconds, this.zone) ?? { return null; };
+        let next = match (borrow this.zone) {
+            Some(_) => match (this.clock()) {
+                Ok(Some(z)) => e.nextIn(at.seconds, borrow z),
+                _ => null,
+            },
+            null => e.nextIn(at.seconds, borrow FixedZone.utc()),
+        } ?? { return null; };
+        if (next > at.seconds + FOUR_YEARS) {
+            return null;
+        }
         return Some(UnixTime { seconds: next, nanoseconds: 0 });
+    }
+
+    /// Whether `cron` is due in the minute of `t` on the task's clock.
+    fn dueBy(borrow this, cron: borrow Cron, t: i64) -> bool => match (this.clock()) {
+        Ok(Some(z)) => cron.dueIn(t, borrow z),
+        Ok(null) => cron.dueIn(t, borrow FixedZone.utc()),
+        Err(_) => false,
+    };
+
+    /// The task's zone, or null for UTC.
+    fn clock(borrow this) -> Result<TzZone?, TimeError> {
+        let name = (borrow this.zone) ?? { return Ok(null); };
+        return Ok(Some(zoneNamed(name.view())?));
     }
 
     /// Name the task for `schedule:list` and `schedule:run`.
@@ -536,11 +429,15 @@ public struct Task {
         return this;
     }
 
-    /// Read the task's fields and times on `zone`'s clock instead of UTC's. Laravel for Rust reads every task in
-    /// UTC and has no such method; it stands for Laravel's `timezone(...)`, with httpserver's zones (UTC, the
-    /// system's, or a fixed offset), as there is no time zone database yet.
-    public fn timezone(borrow mut this, zone: Zone) -> borrow mut(this) Task {
-        this.zone = zone;
+    /// Read the task's fields and times on the clock of the zone `name`: a zone of the tz database
+    /// (`America/New_York`, from the system's or the `tzdata` package's), `UTC`, or a fixed offset (`+03:00`).
+    /// Laravel for Rust reads every task in UTC and has no such method; it is Laravel's `timezone(...)`. A name that
+    /// is no zone stops the application from starting.
+    public fn timezone(borrow mut this, name: StringView) -> borrow mut(this) Task {
+        match (String.from(name)) {
+            Ok(n) => { this.zone = Some(n); }
+            Err(_) => { this.outOfMemory = true; }
+        }
         return this;
     }
 
@@ -629,7 +526,8 @@ public struct Task {
 
     /// Replace the task's schedule with a five-field cron expression. When both the day-of-month and day-of-week
     /// fields are restricted, a day that fits either runs the task. Fields take lists, ranges, steps, month and
-    /// weekday names, and `L` (alone) for the day of the month, but not `W`, `#` or aliases such as `@daily`.
+    /// weekday names, and alone in their field `L`, `LW` and `15W` for the day of the month and `5L` and `MON#2` for
+    /// the day of the week, but not aliases such as `@daily`.
     public fn cron(borrow mut this, expression: StringView) -> borrow mut(this) Task {
         var words = Vector<StringView>.create();
         var at: usize = 0;
@@ -804,7 +702,7 @@ public struct Task {
             if (i > 0 && text.append(",").isErr()) {
                 this.outOfMemory = true;
             }
-            match (String.format($"{n}")) {
+            match (n.toString()) {
                 Ok(t) => {
                     if (text.append(t.view()).isErr()) {
                         this.outOfMemory = true;
@@ -835,7 +733,7 @@ public struct Task {
             if (i > 0 && text.append(",").isErr()) {
                 this.outOfMemory = true;
             }
-            match (String.format($"{n}")) {
+            match (n.toString()) {
                 Ok(t) => {
                     if (text.append(t.view()).isErr()) {
                         this.outOfMemory = true;
@@ -886,7 +784,7 @@ public struct Task {
     }
 
     fn numberField(borrow mut this, index: usize, value: u32) {
-        match (String.format($"{value}")) {
+        match (value.toString()) {
             Ok(v) => { this.fields[index] = v; }
             Err(_) => { this.outOfMemory = true; }
         }
@@ -909,9 +807,13 @@ public struct Task {
 
     /// Whether the task's windows and filters let it run in the minute of `minute`.
     fn filtersPass(borrow this, app: borrow Application, minute: i64) -> bool {
-        let local = minute + offsetOf(this.zone, minute);
-        let c = civilOf(local);
-        let time = c.hour * 60 + c.minute;
+        let at = UnixTime { seconds: minute, nanoseconds: 0 };
+        let clock = match (this.clock()) {
+            Ok(Some(z)) => at.inZone(borrow z),
+            Ok(null) => at.utc(),
+            Err(_) => null,
+        } ?? { return false; };
+        let time = clock.time().hour() * 60 + clock.time().minute();
         for (i in 0..this.windows.length) {
             let w = borrow this.windows[i];
             let within = if (w.start <= w.end) w.start <= time && time <= w.end else time >= w.start || time <= w.end;
@@ -1173,15 +1075,18 @@ public struct Schedule {
     }
 
     /// Schedule a function of the application. It writes to `schedule:run`'s output, and returns an error to fail
-    /// the task. `schedule:list` shows it as `Closure`, so name it: `schedule.call(prune).name("prune").daily()`.
+    /// the task. `schedule:list` shows it by where it was scheduled, `Closure at: src/console.cee:12`, unless it is
+    /// named: `schedule.call(prune).name("prune").daily()`.
     ///
-    /// Laravel for Rust's `call` takes an async closure that may take injected services; this takes a function
-    /// that runs to the end (a named function or a closure that captures nothing).
+    /// This takes a function that runs to the end (a named function or a closure that captures nothing);
+    /// `callAsync` takes an async one, and `callOwning` an async closure that captures. Laravel for Rust's `call`
+    /// also injects services and shows a named function by its path; a function value has no name to show.
+    @tracksCaller
     public fn call(
         borrow mut this,
         callback: fn(borrow Application, borrow mut Output) -> Result<void, TaskError>,
     ) -> borrow mut(this) Task {
-        match (this.addingCall(callback)) {
+        match (this.addingCall(Callback.Sync(callback), Location.caller())) {
             Ok(i) => { return borrow mut this.list[i]; }
             Err(_) => {
                 this.failed = true;
@@ -1190,11 +1095,52 @@ public struct Schedule {
         }
     }
 
-    fn addingCall(
+    /// Schedule an async function of the application, a named `async fn` or an `async (app, out) => …` literal that
+    /// captures nothing: `schedule.callAsync(pruneStaleRecords).daily()`. It may await the database; what it writes
+    /// to its `TaskOutput` is shown when it ends. It is shown and fails as `call`'s does.
+    @tracksCaller
+    public fn callAsync(
         borrow mut this,
-        callback: fn(borrow Application, borrow mut Output) -> Result<void, TaskError>,
-    ) -> Result<usize, AllocError> {
-        this.list.push(Task.create(String.from("Closure")?, Action.Call(callback))?)?;
+        callback: async fn(borrow Application, borrow mut TaskOutput) -> Result<void, TaskError>,
+    ) -> borrow mut(this) Task {
+        match (this.addingCall(Callback.Async(callback), Location.caller())) {
+            Ok(i) => { return borrow mut this.list[i]; }
+            Err(_) => {
+                this.failed = true;
+                return borrow mut this.spare;
+            }
+        }
+    }
+
+    /// Schedule an async closure that owns what it captures, Laravel for Rust's `schedule.call(move || async move
+    /// { … })`: `schedule.callOwning(Box.create(async move (app, out) => { … })).hourly()`. It runs again at each
+    /// due minute with its captures, which it only reads (one that changes them is a `dyn async mut fn`). It is shown
+    /// and fails as `call`'s does. It takes what `Box.create` returns: when the closure couldn't be boxed,
+    /// `create` fails with `RouteError.OutOfMemory`, as when a task can't be added.
+    @tracksCaller
+    public fn callOwning(
+        borrow mut this,
+        callback: Result<Box<dyn async fn(borrow Application, borrow mut TaskOutput) -> Result<void, TaskError> + Send + Share>, AllocError>,
+    ) -> borrow mut(this) Task {
+        let boxed = callback.ok() ?? {
+            this.failed = true;
+            return borrow mut this.spare;
+        };
+        match (this.addingCall(Callback.Owning(boxed), Location.caller())) {
+            Ok(i) => { return borrow mut this.list[i]; }
+            Err(_) => {
+                this.failed = true;
+                return borrow mut this.spare;
+            }
+        }
+    }
+
+    fn addingCall(borrow mut this, callback: Callback, at: Location) -> Result<usize, AllocError> {
+        var name = String.from("Closure at: ")?;
+        name.append(at.file())?;
+        name.append(":")?;
+        name.append(at.line().toString()?.view())?;
+        this.list.push(Task.create(name, Action.Call(callback))?)?;
         return Ok(this.list.length - 1);
     }
 
@@ -1240,8 +1186,32 @@ fn refusedSchedule(app: borrow Application, out: borrow mut Output) -> bool {
             out.error(m);
             return true;
         }
-        null => { return false; }
+        null => {}
     }
+    // A task's zone is looked up here, where the program may wait for the tz database's files.
+    let tasks = app.schedule().tasks();
+    for (i in 0..tasks.length) {
+        let name = (borrow tasks[i].zone) ?? { continue; };
+        match (tasks[i].clock()) {
+            Ok(_) => {}
+            Err(TimeError.OutOfMemory) => {
+                out.error("out of memory");
+                return true;
+            }
+            Err(_) => {
+                let d = tasks[i].label.view();
+                let n = name.view();
+                match (String.format(
+                    $"the application's schedule is invalid: scheduled task `{d}`: `{n}` isn't a time zone",
+                )) {
+                    Ok(m) => { out.error(m.view()); }
+                    Err(_) => { out.error("out of memory"); }
+                }
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 struct ScheduleRunCommand {}
@@ -1400,8 +1370,19 @@ fn attemptInSpan(
     var error: String? = null;
     match (borrow task.action) {
         Action.Call(callback) => {
-            let f = *callback;
-            match (f(app, out)) {
+            let result = match (callback) {
+                Callback.Sync(f) => {
+                    let run = *f;
+                    run(app, out)
+                }
+                _ => {
+                    var written = TaskOutput.create();
+                    let r = Async.run(runCallback(callback, app, mut written));
+                    written.writeTo(out);
+                    r
+                }
+            };
+            match (result) {
                 Ok() => {}
                 Err(e) => { error = Some(String.from(e.message())?); }
             }
@@ -1598,18 +1579,14 @@ fn listSchedule(app: borrow Application, json: bool, out: borrow mut Output) -> 
 
 /// `x minutes from now`, as Laravel for Rust's `schedule:list --json` says it.
 fn fromNow(text: borrow mut String, now: UnixTime, next: i64) -> Result<void, AllocError> {
-    let current = civilOf(now.seconds);
-    let later = civilOf(next);
+    let current = now.utc() ?? { return Ok(); };
+    let later = UnixTime { seconds: next, nanoseconds: 0 }.utc() ?? { return Ok(); };
     // The next time has no fraction of a second, so only the current one's counts.
-    let earlierInMonth = later.day < current.day ||
-        later.day == current.day &&
-            (later.hour < current.hour ||
-                later.hour == current.hour &&
-                    (later.minute < current.minute ||
-                        later.minute == current.minute &&
-                            (later.second < current.second || later.second == current.second && now.nanoseconds > 0)));
-    let months = (later.year - current.year) * 12 + (later.month as i64) - (current.month as i64) -
-        (if (earlierInMonth) 1 else 0);
+    let laterInMonth = (later.date().day() as i64) * 86400 + (later.time().secondsOfDay() as i64);
+    let currentInMonth = (current.date().day() as i64) * 86400 + (current.time().secondsOfDay() as i64);
+    let earlierInMonth = laterInMonth < currentInMonth || laterInMonth == currentInMonth && now.nanoseconds > 0;
+    let months = ((later.date().year() - current.date().year()) as i64) * 12 + (later.date().month() as i64) -
+        (current.date().month() as i64) - (if (earlierInMonth) 1 else 0);
     var seconds = next - now.seconds;
     if (now.nanoseconds > 0) {
         seconds -= 1;
@@ -1630,18 +1607,16 @@ fn fromNow(text: borrow mut String, now: UnixTime, next: i64) -> Result<void, Al
     return Ok();
 }
 
-fn zoneName(zone: Zone) -> Result<String, AllocError> {
-    match (zone) {
-        Zone.Utc => { return String.from("UTC"); }
-        Zone.Local => { return String.from("Local"); }
-        Zone.Fixed(seconds) => {
-            let sign = if (seconds < 0) "-" else "+";
-            let total = if (seconds < 0) -(seconds as i64) else seconds as i64;
-            let hours = total / 3600;
-            let minutes = total % 3600 / 60;
-            return String.format($"{sign}{hours:02}:{minutes:02}");
-        }
+/// The zone `name` names: `+03:00` and `-05:30` are fixed offsets, anything else a zone of the tz database.
+fn zoneNamed(name: StringView) -> Result<TzZone, TimeError> {
+    let b = name.bytes();
+    if (b.length == 6 && (b[0] == '+' || b[0] == '-') && b[3] == ':') {
+        let hours = digitsOf(name[1..3], 23) ?? { return Err(TimeError.BadZoneName); };
+        let minutes = digitsOf(name[4..6], 59) ?? { return Err(TimeError.BadZoneName); };
+        let seconds = truncate<i32>(hours * 3600 + minutes * 60);
+        return TzZone.fixed(if (b[0] == '-') 0 - seconds else seconds);
     }
+    return TzZone.named(name);
 }
 
 /// `schedule:list --json`: the tasks, or the message for one with no occurrence within four years.
@@ -1698,8 +1673,10 @@ fn writingTasks(
         w.key("next_due_date_human")?;
         w.string(human.view())?;
         w.key("timezone")?;
-        let zone = zoneName(t.zone).ok() ?? String.create();
-        w.string(zone.view())?;
+        w.string(match (borrow t.zone) {
+            Some(z) => z.view(),
+            null => "UTC",
+        })?;
         w.key("has_mutex")?;
         w.bool(false)?;
         w.key("repeat_seconds")?;

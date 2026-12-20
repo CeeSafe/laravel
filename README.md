@@ -28,14 +28,19 @@ verification, password resets, gates and policies, and uploads, and then the res
 pattern, password, file, conditional and database rules, `bail` and messages of the application's own, form arrays
 (`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`, and request guards with `acting_as`
 for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, transactions
-with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`. The plan for the rest is in the porting
-plan doc.
+with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`. Routes and
+scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`, `schedule.callAsync`,
+`schedule.callOwning`). The plan for the rest is in the porting plan doc.
 
 ## What's here
 
 - `src/`: the `laravel` package.
   - `Application.configure().withRouting(...).create()`, as in Laravel for Rust.
-  - `Router` (`get`, `post`, `put`, `patch`, `delete`) and `Routing` (`web`, `api`, `health`).
+  - `Router` (`get`, `post`, `put`, `patch`, `delete`) and `Routing` (`web`, `api`, `health`). A route's handler
+    is a struct with an `impl Handler<AppState>`, or an async function: `Route.of(welcome)` for a named `async fn`
+    or an `async (ctx, request, exchange) => …` literal, and `Route.owning(Box.create(async move (ctx, request,
+    exchange) => …))?` for a closure that keeps what it captures (`RouteError.OutOfMemory` when it can't be boxed).
+    Web routes of either kind have the session and encrypted cookies.
   - `Application.run()`: `serve [--port N]`, on 127.0.0.1:8000 by default.
   - `app.get(path)` and `TestResponse`, with `assertOk`, `assertStatus`, `assertNotFound`, `assertSee`,
     `assertHeader`, `assertJson` (Laravel's "contains" match) and `assertExactJson`; `app.getWith(path, headers)`;
@@ -49,8 +54,11 @@ plan doc.
   - `Schedule`: `.withSchedule((schedule) => { schedule.command("inspire").hourly(); })`, Laravel for Rust's
     frequencies (`everyMinute` to `yearlyOn`, `weekdays`, `mondays`, `cron(...)`, the sub-minute `everySecond` to
     `everyThirtySeconds`), `between`, `unlessBetween`, `environments`, `when`, `skip`, `name`, `args`,
-    `sendOutputTo`, and `schedule.call(f)` for a function; the `schedule:list [--json]`, `schedule:run` and
-    `schedule:work` commands; `app.travelTo(timestamp("..."))` to test them at a given time.
+    `sendOutputTo`, `schedule.call(f)` for a function, and for an async one `schedule.callAsync(f)` (a named
+    `async fn` or a literal) or `schedule.callOwning(Box.create(async move (app, out) => …))` (a closure that keeps
+    what it captures; one that can't be boxed fails `create` with `RouteError.OutOfMemory`), which write to a
+    `TaskOutput`; the `schedule:list [--json]`, `schedule:run` and `schedule:work` commands;
+    `app.travelTo(timestamp("..."))` to test them at a given time.
   - The `database` section of the configuration (`DatabaseConfig`: `DB_CONNECTION`, `DATABASE_URL`,
     `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`), `.withDatabase(f)` for
     an application's own connections, and `app.database()`, a `DatabaseManager` that opens a `Connection` by name:
@@ -58,7 +66,7 @@ plan doc.
     PostgreSQL through `PostgresClient` (`postgres://...`), and MySQL and MariaDB through `MySqlClient` (`mysql://...`
     and `mariadb://...`, set to UTC). A connection runs `statement`, `select`, `scalar` and `unprepared` with `?`
     parameters, and transactions.
-  - `Schema` (`create`, `alter`, `dropTable`, `dropIfExists`, `rename`, `hasTable`, `hasColumn`, `hasColumns`,
+  - `Schema` (`create`, `alter`, `drop`, `dropIfExists`, `rename`, `hasTable`, `hasColumn`, `hasColumns`,
     `columnNames`) and `Blueprint`, with Laravel's column types, modifiers, indexes, foreign keys and checks,
     compiled to the SQL Laravel for Rust's SQLite, PostgreSQL and MySQL grammars write. On MySQL and MariaDB a column
     also takes `charset`, `after`, `first` and `invisible`, and a table `engine`, `charset` and `collation`; MariaDB
@@ -628,7 +636,7 @@ plan doc.
 
 ## Use it
 
-Needs ceesafec 0.95.102 or later.
+Needs ceesafec 0.95.112 or later.
 
 ```sh
 ceesafec test                          # the package's tests
@@ -650,7 +658,10 @@ A route file:
 
 ```ceesafe
 fn api(route: borrow mut Router) -> Result<void, RouteError> {
-    route.get("/version", Version {})?;
+    route.get("/version", Route.of(async (ctx, request, exchange) => {
+        let body = versionJson().ok() ?? { return Err(HandlerError.Internal); };
+        return await Reply.json(exchange, Status.ok(), body.view());
+    }))?;
     return Ok();
 }
 ```
@@ -709,23 +720,23 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   read the system's clock unless `at` gives a time, not the application's (`travelTo`). A password's symbols are
   what isn't a letter, a number or a control character, where Laravel for Rust's regex counts Unicode's punctuation,
   symbols and spaces. The file rules see the files uploaded as the field's name or with brackets after it, not
-  items reached by a dotted path. `email`
-  takes a domain beyond ASCII without mapping it as IDNA does (its labels' Punycode length is checked), `alpha` counts
-  Unicode's Alphabetic characters as letters, and `url` is a hand-written check of what the WHATWG parser takes,
-  not the parser. Old input leaves out passwords found by the field's rules only when `InvalidInput.respond`
+  items reached by a dotted path. `email` and `url` are CeeSafeLibs' `validate` and `url` (the WHATWG parser), as
+  Laravel for Rust's are the crates', and `alpha` counts Unicode's Alphabetic characters as letters. Old input leaves out passwords found by the field's rules only when `InvalidInput.respond`
   flashes it after validation, not in `Redirect.withInput`.
   `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
 - A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. The `database` session
   driver opens a connection for each operation, as database connections aren't pooled. The `redis` driver expires a
   session by Redis's clock, so `travelTo` doesn't move it.
-- Handlers are structs with an `impl Handler<AppState>`, not closures, and take httpserver's `(ctx, request,
-  exchange)`, not extractors. See `CEESAFE_GAPS.md`.
-- What no route matches is answered by catch-all routes, as httpserver has no fallback route (CEESAFE_GAPS.md): a
-  path whose routes take other methods gets the `405` and `Allow`, and the `404` page and fallbacks come after the
-  files under `public/`, as in Laravel for Rust. There are no domain routes (`route.domain(..)`), so a fallback has
-  no domain, and a fallback takes no middleware of its own. Without a fallback, the `404` page is an error view or
-  the built-in page, never the Inertia `errorPage()` component, as what no route matches has no session. There are no
-  routes outside the `web` and `api` groups (`routing.routes`).
+- Handlers, structs or async functions and closures (`Route`), take httpserver's `(ctx, request, exchange)`, not
+  extractors, so Laravel's `async || Json(…)` is `async (ctx, request, exchange) => …`, and a closure that captures is
+  `Route.owning(Box.create(async move (ctx, request, exchange) => …))?`. Scheduled callbacks get `(app, out)`, not
+  injected services. See `CEESAFE_GAPS.md`.
+- What no route matches is httpserver's fallback, for `GET` and `HEAD`: the storage disks' mounts, the files under
+  `public/`, then the fallbacks, as in Laravel for Rust. Another method on a path no route has gets the `404` page,
+  and a path whose routes take other methods the `405` page with `Allow`, or `200` to `OPTIONS`. There are no domain
+  routes (`route.domain(..)`), so a fallback has no domain, and a fallback takes no middleware of its own. Without a
+  fallback, the `404` page is an error view or the built-in page, never the Inertia `errorPage()` component, as what
+  no route matches has no session. There are no routes outside the `web` and `api` groups (`routing.routes`).
 - The health route always reports the application up.
 - Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits (models' events
   have it, through `db.afterCommit`) or background dispatch (`dispatch_background`), and listeners aren't discovered: each is registered with `withEvents`, and
@@ -844,7 +855,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - The scheduler runs its tasks one after another in the program's process, and has no scheduled jobs, `exec` or
   `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (the scheduler doesn't take cache locks yet: a task
   that asks for them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
-  offset or the system's (`timezone(...)`); there is no time zone database.
+  offset, the system's or a named zone of the tz database (`timezone("America/New_York")`).
 - Relationships have no inverse polymorphic relation (`morph_to`, a relation to one of several models), no
   `latest_of_many`, `oldest_of_many` or `of_many`, and no `filter = ..` option in a relation's declaration (a
   relation's rows are filtered where it is used). A many-to-many's join row is a `JoinRow` read by column, not a
@@ -866,8 +877,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   a model says its table's name, where Laravel for Rust makes the plural of the struct's. There is no `Password` type for a form's
   field. `laravel-gen` writes models and form requests' decoding, not handlers' adapters or registries.
 - Factories have no `recycle` or `after_creating`, as CeeSafe can't store an async closure, and `has` takes a
-  has-one, has-many or many-to-many relation (no join row values, Laravel for Rust's `has_attached`); their closures capture nothing, so a value from outside goes in with `with`. `Faker` has lists of its
-  own, so a seed gives other values than Laravel for Rust's, and no decimals, dates or ULIDs. Seeders' lines are
+  has-one, has-many or many-to-many relation (no join row values, Laravel for Rust's `has_attached`); their closures capture nothing, so a value from outside goes in with `with`. `Faker` wraps CeeSafeLibs'
+  `fake`, so a seed gives Laravel for Rust's values; it has no decimals, dates or ULIDs. Seeders' lines are
   written when the run ends, not as each finishes. Tests have no `seed`, `seed_once` or `refresh_database`.
 - Redis has no clusters, Sentinel, subscriptions (`laravel::redis`'s pub/sub) or typed command helpers: a lease is
   the `redis` package's connection, which runs any command. Connections can't be added or removed while the
@@ -881,9 +892,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   work gets the connection, not a `Transaction` value: there is no `begin()` handle that rolls back when dropped,
   no `scope`, no observers (`TransactionObserver`), and queries on another handle of the same connection don't join
   it, as a connection here is one handle. After-commit work is a value with `impl AfterCommit`, not an async closure
-  (CEESAFE_GAPS.md). Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, and
-  `sqlite::memory:` lasts one connection. SQLite changes that rebuild a table (changing a column, dropping a primary
-  key or foreign key) aren't ported. `migrate` doesn't create a missing PostgreSQL, MySQL or MariaDB database. On MySQL
+  (CEESAFE_GAPS.md). Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, but for
+  `sqlite::memory:`, one database that a configuration's connections share through a pool. SQLite changes that rebuild a table (changing a column, dropping a primary
+  key or foreign key) aren't ported. `migrate` creates a missing PostgreSQL database, but not a missing MySQL or MariaDB one. On MySQL
   and MariaDB, a change to a table's definition commits as it runs, so a failed migration keeps the tables it made
   (not its record); there is no `algorithm=instant` or `lock=` option on a change (`instant`, `lock`), and the
   tests ran on MariaDB 10.11 only, so MySQL's own statements (`as excluded`, `drop check`, `for share`) are checked

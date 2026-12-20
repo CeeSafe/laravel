@@ -1,18 +1,18 @@
-// What no route matches: the `405` with `Allow` for a path whose routes take other methods, the files under
-// `public/` and the storage disks' mounts, and the fallback routes, `route.fallback(handler)`. Laravel for Rust's
-// `routing::dispatch` and `Router::fallback`. httpserver has no fallback route (CEESAFE_GAPS.md), so a catch-all
-// route `/{*path}` for every method answers here, and finds the methods of the path's routes with a matcher of its
-// own that follows httpserver's patterns.
+// What no route matches: httpserver's fallback, for the `GET` and `HEAD` requests whose path no route has, serves the
+// storage disks' mounts, the files under `public/` and the fallback routes, `route.fallback(handler)`, else the `404`
+// that `AppErrorPages` renders. Laravel for Rust's `routing::dispatch` and `Router::fallback`. A path whose routes take
+// other methods is httpserver's `405`, which `AppErrorPages` renders too, and its `OPTIONS` gets a `200` with the
+// routes' methods (`OptionsAnswer`).
 import web_http;
+import httpserver.App;
 import httpserver.Handler;
 import httpserver.Context;
 import httpserver.Reply;
 import httpserver.RouteError;
-import httpserver.percentDecode;
 import httpserver_static.Files;
 
 /// A fallback route's handler, wrapped as its group's routes are. A fallback isn't kept as a `Box<dyn Handler>`, as
-/// the catch-all route that calls it is one (N0343).
+/// `Unrouted`, httpserver's fallback that calls it, is one (N0343).
 interface RouteFallback {
     async fn answer(
         borrow this,
@@ -40,14 +40,6 @@ struct PendingFallback {
     prefix: String;
     web: bool;
     handler: Box<dyn RouteFallback + Send + Share>;
-}
-
-/// A route as the catch-all routes match a path against it: its method and its pattern as httpserver takes it, with
-/// `/api` for an API route.
-struct KnownRoute {
-    method: Method;
-    pattern: String;
-    api: bool;
 }
 
 impl Router {
@@ -89,11 +81,11 @@ impl Router {
     }
 }
 
-/// The handler of the catch-all routes: what no route of the application's matches.
+/// httpserver's fallback: the `GET` and `HEAD` requests whose path no route has. It serves the storage disks' mounts and
+/// the files under `public/` (the Vite build, favicon.ico, robots.txt), then the fallback route whose prefix holds the
+/// path, else answers `404`, which `AppErrorPages` renders.
 struct Unrouted {
     files: Files<AppState>;
-    root: String;
-    routes: Vector<KnownRoute>;
     fallbacks: Vector<PendingFallback>;
 }
 
@@ -104,73 +96,19 @@ impl Handler<AppState> for Unrouted {
         request: borrow Request,
         exchange: borrow mut Exchange,
     ) -> Result<void, HandlerError> {
-        let method = request.method();
-        let path = request.path();
-        // A path whose routes take other methods: `405` with their methods, or `200` for `OPTIONS`.
-        var allowed: u32 = 0;
-        var api = false;
-        for (i in 0..this.routes.length) {
-            let route = borrow this.routes[i];
-            if (patternMatches(route.pattern.view().bytes(), path.bytes())) {
-                allowed = allowed | methodBit(route.method);
-                if (Methods.same(route.method, Method.Get)) {
-                    allowed = allowed | methodBit(Method.Head);
-                }
-                api = api || route.api;
-            }
-        }
-        if (allowed != 0) {
-            let text = allowText(allowed).mapErr((e) => HandlerError.Internal)?;
-            exchange.header("allow", text.view().bytes())?;
-            if (Methods.same(method, Method.Options)) {
-                return await exchange.send(Status.ok(), "".bytes());
-            }
-            let refused = StatusCode.of(405) ?? { return Err(HandlerError.Internal); };
-            return await ErrorPage.send(ctx, request, exchange, refused, "Method Not Allowed", api);
-        }
-        let fallback = this.fallbackFor(path);
-        let json = match (fallback) {
-            Some(f) => !this.fallbacks[f].web,
-            null => false,
-        };
-        if (method != Method.Get && method != Method.Head) {
-            let notFound = StatusCode.of(404) ?? { return Err(HandlerError.Internal); };
-            return await ErrorPage.send(ctx, request, exchange, notFound, "Not Found", json);
-        }
         if (await serveStorage(ctx, request, exchange)?) {
             return Ok();
         }
-        var decoded = Vector<u8>.create();
-        let raw = ctx.param("path") ?? "";
-        var file = String.from(this.root.view()).mapErr((e) => HandlerError.Internal)?;
-        let named = percentDecode(raw.bytes(), false, mut decoded) && isPlainPath(decoded.view()) &&
-            file.append("/").isOk() && file.append(StringView.fromUtf8(decoded.view()) ?? "").isOk();
-        let place = file.view();
-        let found = named && await Async.blocking(() => isServable(place));
-        if (found) {
-            return await this.files.handle(ctx, request, exchange);
+        if (await this.files.serve(ctx, request, exchange)?) {
+            return Ok();
         }
-        match (fallback) {
+        match (this.fallbackFor(request.path())) {
             Some(f) => { return await this.fallbacks[f].handler.answer(ctx, request, exchange); }
             null => {}
         }
         let notFound = StatusCode.of(404) ?? { return Err(HandlerError.Internal); };
-        return await ErrorPage.send(ctx, request, exchange, notFound, "Not Found", false);
+        return Err(HandlerError.Status(notFound));
     }
-}
-
-/// The catch-all routes' handler, one `Unrouted` shared by the routes of every method.
-struct SharedUnrouted {
-    inner: Arc<Unrouted>;
-}
-
-impl Handler<AppState> for SharedUnrouted {
-    async fn handle(
-        borrow this,
-        ctx: borrow mut Context<AppState>,
-        request: borrow Request,
-        exchange: borrow mut Exchange,
-    ) -> Result<void, HandlerError> => await this.inner.get().handle(ctx, request, exchange);
 }
 
 impl Unrouted {
@@ -192,146 +130,71 @@ impl Unrouted {
     }
 }
 
-/// The bit of `method` in an `Allow` mask.
-fn methodBit(method: Method) -> u32 => 1u32 << Methods.index(method);
-
-/// The methods of `mask` as an `Allow` value, in alphabetical order as Laravel for Rust sorts them: "GET, HEAD, POST".
-fn allowText(mask: u32) -> Result<String, AllocError> {
-    var text = String.create();
-    for (method in [
-        Method.Connect,
-        Method.Delete,
-        Method.Get,
-        Method.Head,
-        Method.Options,
-        Method.Patch,
-        Method.Post,
-        Method.Put,
-        Method.Trace,
-    ][..]) {
-        if ((mask & methodBit(method)) != 0) {
-            if (text.length > 0) {
-                text.append(", ")?;
-            }
-            text.append(Methods.text(method))?;
-        }
-    }
-    return Ok(text);
+/// The methods of the routes of one pattern, for its `OPTIONS` answer.
+struct PatternMethods {
+    pattern: String;
+    api: bool;
+    mask: u32;
 }
 
-/// Whether httpserver's `pattern` matches `path`, as sent: literal segments compared after percent-decoding,
-/// `{name}` a nonempty segment, `{name:kind}` one of its kind, and a last `{*name}` the rest of the path.
-fn patternMatches(pattern: Slice<u8>, path: Slice<u8>) -> bool {
-    if (path.length == 0 || path[0] != '/' || pattern.length == 0) {
-        return false;
+/// Adds `method`, and `HEAD` with `GET`, to the methods of `pattern`.
+fn addPatternMethod(
+    patterns: borrow mut Vector<PatternMethods>,
+    pattern: StringView,
+    api: bool,
+    method: Method,
+) -> Result<void, AllocError> {
+    var bits = 1u32 << Methods.index(method);
+    if (Methods.same(method, Method.Get)) {
+        bits = bits | (1u32 << Methods.index(Method.Head));
     }
-    if (pattern.length == 1) {
-        return path.length == 1;
+    for (i in 0..patterns.length) {
+        if (patterns[i].api == api && patterns[i].pattern.view() == pattern) {
+            patterns[i].mask = patterns[i].mask | bits;
+            return Ok();
+        }
     }
-    var p: usize = 1;
-    var at: usize = 1;
-    loop {
-        var pEnd = p;
-        while (pEnd < pattern.length && pattern[pEnd] != '/') {
-            pEnd += 1;
-        }
-        let part = pattern[p..pEnd];
-        if (part.length > 0 && (part[0] == '*' || (part.length > 1 && part[0] == '{' && part[1] == '*'))) {
-            // The rest of the path, possibly empty.
-            return true;
-        }
-        var end = at;
-        while (end < path.length && path[end] != '/') {
-            end += 1;
-        }
-        let seg = path[at..end];
-        if (part.length > 0 && (part[0] == '{' || part[0] == ':')) {
-            if (seg.length == 0 || !segmentOfKind(seg, kindIn(part))) {
-                return false;
-            }
-        } else if (!sameDecoded(seg, part)) {
-            return false;
-        }
-        let lastSeg = end >= path.length;
-        if (pEnd >= pattern.length) {
-            return lastSeg;
-        }
-        if (lastSeg) {
-            return false;
-        }
-        p = pEnd + 1;
-        at = end + 1;
+    return patterns.push(PatternMethods { pattern: String.from(pattern)?, api: api, mask: bits });
+}
+
+/// The answer to an `OPTIONS` request for a path that has routes: `200` with their methods in `Allow`, as Laravel for
+/// Rust answers it (httpserver's own answer is `204`, with `OPTIONS` in `Allow`).
+struct OptionsAnswer {
+    allow: Vector<u8>;
+}
+
+impl Handler<AppState> for OptionsAnswer {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        exchange.header("allow", this.allow.view())?;
+        return await exchange.send(Status.ok(), "".bytes());
     }
 }
 
-/// The kind after the colon of a placeholder, `int` in `{id:int}`; empty for none.
-fn kindIn(part: Slice<u8>) -> Slice<u8> {
-    let inner = if (part[0] == '{' && part.length > 1) part[1..part.length - 1] else part[1..];
-    for (i in 0..inner.length) {
-        if (inner[i] == ':') {
-            return inner[i + 1..];
+/// Routes `OPTIONS` for each pattern of `patterns` whose `api` is `api`, in `group`.
+fn routeOptions(
+    app: borrow mut App<AppState>,
+    group: u32,
+    api: bool,
+    patterns: Slice<PatternMethods>,
+) -> Result<void, RouteError> {
+    for (i in 0..patterns.length) {
+        let p = borrow patterns[i];
+        if (p.api != api) {
+            continue;
         }
+        var allow = Vector<u8>.create();
+        allowValue(p.mask, mut allow).mapErr((e) => RouteError.OutOfMemory)?;
+        let h: Box<dyn Handler<AppState> + Send + Share> = Box.create(
+            traced(OptionsAnswer { allow: allow }, null, false).mapErr((e) => RouteError.OutOfMemory)?,
+        ).mapErr((e) => RouteError.OutOfMemory)?;
+        app.routeIn(group, Method.Options, p.pattern.view(), h)?;
     }
-    return inner[inner.length..];
-}
-
-/// Whether `seg` is of httpserver's `kind`: `int` and `long` whole numbers that fit, `alpha` letters, `bool` `true`
-/// or `false`, `guid` 8-4-4-4-12 hexadecimal digits; any other kind is a model's column, which any segment is.
-fn segmentOfKind(seg: Slice<u8>, kind: Slice<u8>) -> bool {
-    if (kind == "int".bytes() || kind == "long".bytes()) {
-        let negative = seg[0] == '-';
-        let digits = if (negative) seg[1..] else seg;
-        if (digits.length == 0 || digits.length > 19) {
-            return false;
-        }
-        var v: u64 = 0;
-        for (b in digits) {
-            if (b < '0' || b > '9') {
-                return false;
-            }
-            v = v * 10 + (b - '0') as u64;
-        }
-        let most: u64 = if (kind == "int".bytes()) 2147483647 else 9223372036854775807;
-        return v <= most || (negative && v == most + 1);
-    }
-    if (kind == "alpha".bytes()) {
-        for (b in seg) {
-            let lower = if (b >= 'A' && b <= 'Z') b + 32 else b;
-            if (lower < 'a' || lower > 'z') {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (kind == "bool".bytes()) {
-        return seg.equalsIgnoreAsciiCase("true".bytes()) || seg.equalsIgnoreAsciiCase("false".bytes());
-    }
-    if (kind == "guid".bytes()) {
-        if (seg.length != 36) {
-            return false;
-        }
-        for (i in 0..36usize) {
-            let b = seg[i];
-            if (i == 8 || i == 13 || i == 18 || i == 23) {
-                if (b != '-') {
-                    return false;
-                }
-            } else if (!((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F'))) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return true;
-}
-
-/// Whether the path segment `seg`, percent-decoded, is `literal`.
-fn sameDecoded(seg: Slice<u8>, literal: Slice<u8>) -> bool {
-    var decoded = Vector<u8>.create();
-    if (!percentDecode(seg, false, mut decoded)) {
-        return seg == literal;
-    }
-    return decoded.view() == literal;
+    return Ok();
 }
 
 /// A handler that answers with an error status's page: `route.fallback(Abort.status(404))?`, as Laravel for Rust's
