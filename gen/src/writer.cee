@@ -19,8 +19,27 @@ fn generated(models: Slice<ModelInfo>) -> Result<String, AllocError> {
         out.append("import laravel.FactoryRows;\nimport laravel.Faker;\nimport laravel.ParentMaker;\n")?;
     }
     out.append(
-        "import laravel.FoundOrCreated;\nimport laravel.IntoCondition;\nimport laravel.ModelField;\nimport laravel.ModelQuery;\nimport laravel.ModelRow;\nimport laravel.ModelRowValues;\nimport laravel.ModelValues;\nimport laravel.ModelWriter;\n",
+        "import laravel.FoundOrCreated;\nimport laravel.IntoCondition;\nimport laravel.ModelChanges;\nimport laravel.ModelCreated;\nimport laravel.ModelDeleted;\nimport laravel.ModelEvents;\nimport laravel.ModelField;\n",
     )?;
+    var unhooked = false;
+    for (m in models) {
+        unhooked = unhooked || !m.hasHooks;
+    }
+    if (unhooked) {
+        out.append("import laravel.ModelHooks;\n")?;
+    }
+    out.append(
+        "import laravel.ModelQuery;\nimport laravel.ModelRow;\nimport laravel.ModelRowValues;\nimport laravel.ModelUpdated;\nimport laravel.ModelValues;\nimport laravel.ModelWriter;\n",
+    )?;
+    var casts = false;
+    for (m in models) {
+        for (c in m.columns) {
+            casts = casts || c.typeName.view().startsWith("JsonCast<");
+        }
+    }
+    if (casts) {
+        out.append("import laravel.JsonCast;\n")?;
+    }
     for (secret in "PasswordHash RememberToken".split(" ")) {
         if (uses(models, secret)) {
             out.append(String.format($"import laravel.{secret};\n")?.view())?;
@@ -149,7 +168,15 @@ fn writeModel(out: borrow mut String, m: borrow ModelInfo) -> Result<void, Alloc
     }
     out.append(if (isFirst) "false;\n" else ";\n")?;
     writeCopies(out, m)?;
+    out.append(
+        String.format(
+            $"\nasync fn dispatchCreated(this, db: borrow mut Connection) -> Result<void, DbError> =>\nawait ModelEvents.dispatch(db, ModelCreated<{name}> \{ model: this \});\n\nasync fn dispatchUpdated(this, changes: ModelChanges, db: borrow mut Connection) -> Result<void, DbError> =>\nawait ModelEvents.dispatch(db, ModelUpdated<{name}> \{ model: this, changes: changes \});\n\nasync fn dispatchDeleted(this, db: borrow mut Connection) -> Result<void, DbError> =>\nawait ModelEvents.dispatch(db, ModelDeleted<{name}> \{ model: this \});\n",
+        )?.view(),
+    )?;
     out.append("}\n\n")?;
+    if (!m.hasHooks) {
+        out.append(String.format($"impl ModelHooks for {name} \{\}\n\n")?.view())?;
+    }
     writeRowType(mut out, m)?;
     writeFunctions(mut out, m)?;
     writeRelations(out, m)?;
@@ -184,7 +211,43 @@ fn writeModel(out: borrow mut String, m: borrow ModelInfo) -> Result<void, Alloc
             String.format($"RelationJson.write<{related}>(w, \"{key}\", this.{field}.view(), {one})?;\n")?.view(),
         )?;
     }
-    return out.append("return w.endObject();\n}\n}\n");
+    out.append("return w.endObject();\n}\n}\n")?;
+    return writeFromJson(out, m);
+}
+
+/// `impl FromJson`, which reads what `toJson` writes, for a model whose JSON holds each column that isn't optional:
+/// one that derives `Deserialize` in Laravel for Rust. A column the JSON leaves out and a relation are empty.
+fn writeFromJson(out: borrow mut String, m: borrow ModelInfo) -> Result<void, AllocError> {
+    for (c in m.columns) {
+        if (c.isHidden && !c.isOptional) {
+            return Ok();
+        }
+    }
+    let name = m.name.view();
+    out.append(String.format($"\nimpl FromJson for {name} \{\n")?.view())?;
+    out.append(
+        String.format(
+            $"fn fromJson(value: borrow JsonValue) -> Result<{name}, DecodeError> =>\nOk({name} \{\n",
+        )?.view(),
+    )?;
+    for (c in m.columns) {
+        let field = c.field.view();
+        let column = c.column.view();
+        let typeName = c.typeName.view();
+        if (c.isHidden) {
+            out.append(String.format($"{field}: null,\n")?.view())?;
+            continue;
+        }
+        let read = if (c.isOptional) "readOptionalJson" else "readJson";
+        out.append(String.format($"{field}: ModelField.{read}<{typeName}>(value, \"{column}\")?,\n")?.view())?;
+    }
+    for (r in m.relations) {
+        let field = r.field.view();
+        let kind = r.kind.written();
+        let related = r.related.view();
+        out.append(String.format($"{field}: {kind}<{related}>.empty(),\n")?.view())?;
+    }
+    return out.append("});\n}\n");
 }
 
 /// Whether a create must set the column: it isn't optional, a timestamp, a key that the database gives, or one that
@@ -268,7 +331,45 @@ fn writeFunctions(out: borrow mut String, m: borrow ModelInfo) -> Result<void, A
             replicated.append(String.format($"\"{column}\",")?.view())?;
         }
     }
-    return writePieces(out, MODEL_FUNCTIONS, m.name.view(), keyType, replicated.view());
+    writePieces(out, MODEL_FUNCTIONS, m.name.view(), keyType, replicated.view())?;
+    if (m.hasHooks) {
+        // A `creating` hook may set the columns a create leaves out, so the create checks them as it runs.
+        return Ok();
+    }
+    return writeDraft(out, m);
+}
+
+/// `User.draft(..)`, which takes each column that a create must set, so that a create made from it can't lack one:
+/// Laravel for Rust's `create!`, which checks it as it compiles.
+fn writeDraft(out: borrow mut String, m: borrow ModelInfo) -> Result<void, AllocError> {
+    let name = m.name.view();
+    out.append(String.format($"\nimpl {name} \{\n")?.view())?;
+    out.append(
+        String.format(
+            $"/// Starts the columns of a row to write with each column that a create must set, so that a create can't lack one.\npublic fn draft(",
+        )?.view(),
+    )?;
+    var isFirst = true;
+    for (c in m.columns) {
+        if (!isRequired(c)) {
+            continue;
+        }
+        let field = c.field.view();
+        let typeName = c.typeName.view();
+        let taken = if (typeName == "String" || typeName == "PasswordHash") "StringView" else typeName;
+        out.append(if (isFirst) "" else ", ")?;
+        out.append(String.format($"{field}: {taken}")?.view())?;
+        isFirst = false;
+    }
+    out.append(String.format($") -> {name}Row =>\n{name}.row()")?.view())?;
+    for (c in m.columns) {
+        if (!isRequired(c)) {
+            continue;
+        }
+        let field = c.field.view();
+        out.append(String.format($".{field}({field})")?.view())?;
+    }
+    return out.append(";\n}\n");
 }
 
 /// Writes `text` with `model` for `@M`, its key's type for `@K` and the columns that `replicate` leaves out for `@R`.

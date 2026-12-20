@@ -27,8 +27,8 @@ fallback routes with Laravel's `405`s, route middleware, the authentication midd
 verification, password resets, gates and policies, and uploads, and then the rest of validation: the date, list,
 pattern, password, file, conditional and database rules, `bail` and messages of the application's own, form arrays
 (`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`, and request guards with `acting_as`
-for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, and transactions
-with savepoints, retries and after-commit work. The plan for the rest is in the porting
+for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, transactions
+with savepoints, retries and after-commit work, and models' hooks, events, casts and `FromJson`. The plan for the rest is in the porting
 plan doc.
 
 ## What's here
@@ -98,13 +98,27 @@ plan doc.
     which `laravel-gen` writes `User.columns()`, `User.fromRow(rows, row)`, `user.values()` and its JSON. A field is an
     `i32`, `i64`, `u64`, `f64`, `bool`, `String`, `UnixTime`, `PasswordHash` or `RememberToken`, or one of them with
     `?`; `emailVerifiedAt` holds `email_verified_at`. The two secret types are never in the JSON, nor are the columns
-    that the model's `hidden()` names. `defaults()` names the columns that the database fills in.
+    that the model's `hidden()` names. `defaults()` names the columns that the database fills in. A field of another
+    type is a cast: `JsonCast<Preferences>` keeps a value's JSON in the column (Laravel for Rust's `db::Json<T>`), and a
+    type of the application's own with `impl ColumnValue` and `impl JsonColumn`, such as an enum stored as its name,
+    is a custom cast (`#[derive(Enum)]`). A model whose JSON holds each column that isn't optional also gets `impl
+    FromJson`, which reads that JSON back.
+  - Hooks and events: `impl ModelHooks for Post` in the model's file, with `creating` (which changes the draft's
+    columns with `set`), `updating` (with the model and its `ModelChanges`) and `deleting`, each given the connection;
+    an error stops the write. After a create, an update that changed something, or a delete, the connection's
+    application dispatches `ModelCreated<Post>`, `ModelUpdated<Post>` (with `changes`: `has`, `old`, `new`, `all`) or
+    `ModelDeleted<Post>`, inside a transaction once it commits and not after a rollback; `db.withoutEvents()` mutes
+    them while the hooks still run. As in Laravel for Rust, `insert`, `upsert`, `updateValues` and writes through a
+    query run neither.
   - Finding and writing models, with the functions that `laravel-gen` writes on each: `User.find(mut db, 1)`,
     `findOrFail`, `findMany`, `firstWhere`, `all`, `create`, `insert`, `upsert`, `firstOrCreate`, `updateOrCreate` and
     `destroy`; `user.update(mut db, User.row().name("Taylor"))`, `updateValues`, `increment`, `decrement`, `delete`,
     `fresh`, `refresh`, `replicate` and `isSame`; and `User.query()`, the query builder's clauses with rows that are
     models. `User.row()` stands in for Laravel for Rust's `create!`, `row!` and `update!`: a function for each column.
-    An update writes only the columns that changed. Writes set `created_at` and `updated_at`.
+    `User.draft(name, email, password)` starts one with each column a create must set, so that a create made from it
+    can't lack one (`create!`'s check as it compiles; a model with hooks has none, as a hook may set them). An update
+    writes only the columns that changed. Writes set `created_at` and `updated_at`. `destroy` deletes each model it
+    finds, with its hook and event.
   - Relationships (Laravel for Rust's `#[has_many]`, `#[has_one]`, `#[belongs_to]` and `#[belongs_to_many]`): a field
     `posts: HasMany<Post>`, `profile: HasOne<Profile>`, `author: BelongsTo<User>` or `roles: BelongsToMany<Role>`,
     with the options a `relations()` text gives (`"posts(foreign_key = author_id), roles(table = role_user, pivot =
@@ -710,8 +724,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   the built-in page, never the Inertia `errorPage()` component, as what no route matches has no session. There are no
   routes outside the `web` and `api` groups (`routing.routes`).
 - The health route always reports the application up.
-- Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits or background dispatch
-  (`dispatch_background`), and listeners aren't discovered: each is registered with `withEvents`, and
+- Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits (models' events
+  have it, through `db.afterCommit`) or background dispatch (`dispatch_background`), and listeners aren't discovered: each is registered with `withEvents`, and
   a type listens for one event. `event:list` has no `-v` columns.
 - The cache has no `failover` store: it is configured, and fails each operation saying so. There is no `flexible` (stale-while-revalidate), `memo` or `remember_forever`, and
   `remember` and a lock's `get` take a callback that isn't async (CEESAFE_GAPS.md). The `database` store prunes during
@@ -837,8 +851,15 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   when the query runs, not when it compiles (CEESAFE_GAPS.md). Relations are declared in `relations()`, a text that
   `laravel-gen` reads, not by attributes, and their accessors are `postsRelation()` and `postsQuery()`, as a method
   can't share a field's name.
-- Models have no hooks, events, casts or `FromJson`; a create that lacks a required column is an error when
-  it runs, not when it compiles; their columns are named by text (`col("votes")`), not by typed constants; and
+- Models' hooks are a model's `impl ModelHooks`, which `laravel-gen` finds in its file, and get the connection; a
+  draft is the create's `ModelValues`, and `ModelChanges` holds the values the database stores, not typed columns
+  (`changes.old(User::email)`). Model events can't be queued (`#[listener(queued)]`), there is no `quietly()` on one
+  write (`db.withoutEvents()` holds for the connection) and no `at_dispatch` listeners: a listener runs after the
+  commit. A cast is a type with `impl ColumnValue`; there are no `Encrypted<T>` columns, as a column's type can't reach
+  the application's key, no `Decimal`, dates without times, UUIDs, IP addresses, bytes or vectors, and no values over
+  several columns (`#[embed]`). `FromJson` is written for every model whose JSON has its required columns, where
+  Laravel for Rust leaves `Deserialize` to the application. A create made with `row()` rather than `draft(..)` that
+  lacks a required column is an error when it runs. Their columns are named by text (`col("votes")`), not by typed constants; and
   a model says its table's name, where Laravel for Rust makes the plural of the struct's. There is no `Password` type for a form's
   field. `laravel-gen` writes models and form requests' decoding, not handlers' adapters or registries.
 - Factories have no `recycle` or `after_creating`, as CeeSafe can't store an async closure, and `has` takes a

@@ -1,0 +1,247 @@
+// Model hooks, events and casts, against Laravel for Rust's tests/model_lifecycle.rs and the models guide ("Hooks",
+// "Events", "Enum columns", "JSON columns", "Required columns"), and a model read back from its JSON.
+import json;
+import laravel.AppState;
+import laravel.Application;
+import laravel.Connection;
+import laravel.DB;
+import laravel.DbError;
+import laravel.Env;
+import laravel.EventError;
+import laravel.EventListener;
+import laravel.JsonCast;
+import laravel.ModelCreated;
+import laravel.ModelDeleted;
+import laravel.ModelUpdated;
+
+/// The lines' lock, taken.
+fn lockedLines<region r>(mutex: borrow(r) Mutex<Vector<String>>) -> MutexGuard<r, Vector<String>> {
+    loop {
+        match (mutex.tryRecover()) {
+            Some(guard) => { return guard; }
+            null => {}
+        }
+    }
+}
+
+/// What the listeners saw, in order.
+struct Seen {
+    lines: Arc<Mutex<Vector<String>>>;
+
+    fn create() -> Result<Seen, DbError> {
+        let lines = Mutex<Vector<String>>.create(Vector<String>.create()).mapErr((e) => DbError.outOfMemory())?;
+        return Ok(Seen { lines: Arc<Mutex<Vector<String>>>.create(lines).mapErr((e) => DbError.outOfMemory())? });
+    }
+
+    fn share(borrow this) -> Seen => Seen { lines: this.lines.clone() };
+
+    fn add(borrow this, line: Result<String, AllocError>) -> Result<void, EventError> {
+        let text = line.mapErr((e) => EventError.create("out of memory"))?;
+        var guard = lockedLines(this.lines.get());
+        guard.data().push(text).mapErr((e) => EventError.create("out of memory"))?;
+        return Ok();
+    }
+
+    /// The lines between commas, which it then forgets.
+    fn take(borrow this) -> Result<String, DbError> {
+        var guard = lockedLines(this.lines.get());
+        var text = String.create();
+        for (line in guard.data().drain()) {
+            if (text.length > 0) {
+                text.append(", ").mapErr((e) => DbError.outOfMemory())?;
+            }
+            text.append(line.view()).mapErr((e) => DbError.outOfMemory())?;
+        }
+        return Ok(text);
+    }
+}
+
+struct StoryCreated {
+    seen: Seen;
+}
+
+impl EventListener<ModelCreated<Story>> for StoryCreated {
+    async fn handle(borrow this, event: borrow ModelCreated<Story>, app: borrow AppState) -> Result<void, EventError> {
+        let slug = event.model.slug.view();
+        return this.seen.add(String.format($"created {slug}"));
+    }
+}
+
+struct OnUpdated {
+    seen: Seen;
+}
+
+impl EventListener<ModelUpdated<Story>> for OnUpdated {
+    async fn handle(borrow this, event: borrow ModelUpdated<Story>, app: borrow AppState) -> Result<void, EventError> {
+        var columns = String.create();
+        for (c in event.changes.all()) {
+            if (c.column.view() == "updated_at") {
+                continue;
+            }
+            columns.append(" ").mapErr((e) => EventError.create("out of memory"))?;
+            columns.append(c.column.view()).mapErr((e) => EventError.create("out of memory"))?;
+        }
+        let old = event.changes.old("title") ?? { return this.seen.add(String.format($"updated{columns}")); };
+        let before = old.textView() ?? "?";
+        return this.seen.add(String.format($"updated{columns} from {before}"));
+    }
+}
+
+struct OnDeleted {
+    seen: Seen;
+}
+
+impl EventListener<ModelDeleted<Story>> for OnDeleted {
+    async fn handle(borrow this, event: borrow ModelDeleted<Story>, app: borrow AppState) -> Result<void, EventError> {
+        let id = event.model.id;
+        return this.seen.add(String.format($"deleted {id}"));
+    }
+}
+
+fn lightTheme() -> Result<JsonCast<Preferences>, DbError> =>
+    Ok(
+        JsonCast<Preferences>.of(
+            Preferences { theme: String.from("light").mapErr((e) => DbError.outOfMemory())?, notifications: true },
+        ),
+    );
+
+async fn freshArticles(db: borrow mut Connection) -> Result<void, DbError> {
+    await run(db, "drop table if exists fixture_stories")?;
+    return await run(
+        db,
+        "create table fixture_stories (id integer primary key autoincrement, title varchar(255) not null, slug varchar(255) not null, locked boolean not null default 0, stage varchar(255) not null, preferences text not null, extra text, created_at datetime not null, updated_at datetime not null)",
+    );
+}
+
+async fn hooksAndEvents(db: borrow mut Connection, seen: borrow Seen) -> Result<void, DbError> {
+    await freshArticles(db)?;
+    // `creating` fills the slug, which the create needs, from the title.
+    var article = await Story.create(
+        db,
+        Story.row().title("Hello World").stage(Stage.Draft).preferences(lightTheme()?),
+    )?;
+    same("the slug a hook set", "hello-world", article.slug.view())?;
+    same("the created event", "created hello-world", seen.take()?.view())?;
+    // Casts: the enum is stored as its name, the JSON column as JSON.
+    let row = await DB.table("fixture_stories").select(["stage", "preferences"][..]).first(db)?;
+    same("an enum column", "draft", row.text(0, "stage") ?? "?")?;
+    same("a JSON column", "{\"theme\":\"light\",\"notifications\":true}", row.text(0, "preferences") ?? "?")?;
+    let found = await Story.findOrFail(db, article.id)?;
+    isSo("the enum's variant", found.stage == Stage.Draft)?;
+    same("the JSON read back", "light", found.preferences.value.theme.view())?;
+    isSo("an optional JSON column", found.extra.isNull())?;
+
+    // `updating` keeps the slug in step with the title.
+    await article.update(db, Story.row().title("Second Take"))?;
+    same("the slug the update hook set", "second-take", article.slug.view())?;
+    same("the updated event", "updated title slug from Hello World", seen.take()?.view())?;
+    let reread = await Story.findOrFail(db, article.id)?;
+    same("the slug written", "second-take", reread.slug.view())?;
+    // An update that changes nothing runs no hook and dispatches nothing.
+    await article.update(db, Story.row().title("Second Take"))?;
+    same("no change", "", seen.take()?.view())?;
+
+    // A hook's error stops the write, and the model keeps its values.
+    await article.update(db, Story.row().locked(true))?;
+    same("locking", "updated locked", seen.take()?.view())?;
+    let refused = await article.update(db, Story.row().title("Third"));
+    let _ = expectError("a locked title", "the article is locked", refused)?;
+    same("the title kept", "Second Take", article.title.view())?;
+    let copy = await Story.findOrFail(db, article.id)?;
+    let _ = expectError("a locked delete", "the article is locked", await copy.delete(db))?;
+    same("nothing dispatched", "", seen.take()?.view())?;
+    await article.update(db, Story.row().locked(false))?;
+    same("unlocking", "updated locked", seen.take()?.view())?;
+
+    // Inside a transaction, events wait for the commit, and a rollback drops them.
+    await db.beginTransaction()?;
+    let _ = await Story.create(db, Story.row().title("Rolled Back").stage(Stage.Draft).preferences(lightTheme()?))?;
+    same("before the rollback", "", seen.take()?.view())?;
+    await db.rollBack()?;
+    same("after the rollback", "", seen.take()?.view())?;
+    await db.beginTransaction()?;
+    let kept = await Story.create(db, Story.row().title("Kept One").stage(Stage.Published).preferences(lightTheme()?))?;
+    same("before the commit", "", seen.take()?.view())?;
+    await db.commit()?;
+    same("after the commit", "created kept-one", seen.take()?.view())?;
+
+    // `withoutEvents` mutes the events, and the hooks still run.
+    db.withoutEvents();
+    let quiet = await Story.create(
+        db,
+        Story.row().title("Quiet Please").stage(Stage.Draft).preferences(lightTheme()?),
+    )?;
+    same("a muted create's hook", "quiet-please", quiet.slug.view())?;
+    await quiet.delete(db)?;
+    db.withEvents();
+    same("muted", "", seen.take()?.view())?;
+
+    // `destroy` deletes each model, with its hook and event.
+    let ids = [article.id, kept.id];
+    sameNumber("destroyed", 2, checkedTruncate<i64>(await Story.destroy(db, ids[..])?) ?? -1)?;
+    let deleted = seen.take()?;
+    let expected = textOf(String.format($"deleted {article.id}, deleted {kept.id}"))?;
+    same("the deleted events", expected.view(), deleted.view())?;
+    return await run(db, "drop table if exists fixture_stories");
+}
+
+async fn onApplication(seen: borrow Seen) -> Result<void, DbError> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", "sqlite::memory:").isOk();
+    isSo("the environment", set)?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withEvents((events) => {
+            events.listen<ModelCreated<Story>, StoryCreated>(StoryCreated { seen: seen.share() });
+            events.listen<ModelUpdated<Story>, OnUpdated>(OnUpdated { seen: seen.share() });
+            events.listen<ModelDeleted<Story>, OnDeleted>(OnDeleted { seen: seen.share() });
+        })
+        .create()
+        .mapErr((e) => DbError.create("the application could not be created"))?;
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let result = await hooksAndEvents(mut db, seen);
+    let _ = await db.close();
+    return result;
+}
+
+@test
+fn hooksRunBeforeWritesAndEventsAfterThem() -> Result<void, TestFailure> {
+    let seen = Seen.create().mapErr(asFailure)?;
+    return Async.run(onApplication(borrow seen)).mapErr(asFailure);
+}
+
+async fn readsBack() -> Result<void, DbError> {
+    var db = await connect("sqlite::memory:")?;
+    await freshArticles(mut db)?;
+    let article = await Story.create(
+        mut db,
+        Story.row().title("From Json").stage(Stage.Published).preferences(lightTheme()?).extra(lightTheme()?),
+    )?;
+    let bytes = Json.encode(borrow article).mapErr((e) => DbError.create("the article didn't write as JSON"))?;
+    let decoded = Json.decode<Story>(bytes.view()).mapErr((e) => DbError.create("the article's JSON didn't decode"))?;
+    sameNumber("the key", article.id, decoded.id)?;
+    same("the title", "From Json", decoded.title.view())?;
+    isSo("the stage", decoded.stage == Stage.Published)?;
+    isSo("the optional JSON column", decoded.extra.isSome())?;
+    isSo("the times", decoded.createdAt.seconds == article.createdAt.seconds)?;
+    let again = Json.encode(borrow decoded).mapErr((e) => DbError.create("the decoded article didn't write as JSON"))?;
+    same(
+        "the same JSON",
+        StringView.fromUtf8(bytes.view()) ?? "?",
+        StringView.fromUtf8(again.view()) ?? "?",
+    )?;
+    let bad = Json.decode<Story>("{\"id\":1}".bytes());
+    isSo("a missing column", bad.isErr())?;
+    // `draft` takes each required column, so a create made from it has them.
+    await freshTables(mut db)?;
+    let member = await Member.create(mut db, Member.draft("Taylor", "taylor@laravel.com"))?;
+    same("a draft's create", "Taylor", member.name.view())?;
+    await dropTables(mut db)?;
+    await run(mut db, "drop table if exists fixture_stories")?;
+    return await db.close();
+}
+
+@test
+fn aModelReadsBackFromItsJsonAndADraftHasTheRequiredColumns() -> Result<void, TestFailure> =>
+    Async.run(readsBack()).mapErr(asFailure);

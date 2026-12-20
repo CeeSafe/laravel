@@ -31,8 +31,9 @@ public interface Model {
     @effects() fn routeKey() -> StringView => "id";
 }
 
-/// A model's columns, and how it is read from a row and written to one. `laravel-gen` implements it.
-public interface ModelRow: Model {
+/// A model's columns, and how it is read from a row and written to one. `laravel-gen` implements it, and
+/// `ModelHooks` too unless the model's file does.
+public interface ModelRow: Model + ModelHooks {
     /// The columns, in the order of the struct's fields.
     @effects() fn columns() -> Slice<static, StringView>;
 
@@ -58,6 +59,18 @@ public interface ModelRow: Model {
     /// Takes the relations that `other` loaded, which a write that replaces the model keeps. `laravel-gen` writes it
     /// for a model with relation fields.
     @effects() fn takeRelations(borrow mut this, other: borrow mut Self) {}
+
+    /// Dispatches `ModelCreated` for the model a create inserted. `laravel-gen` writes it, with
+    /// `ModelEvents.dispatch`; this one dispatches nothing.
+    async fn dispatchCreated(this, db: borrow mut Connection) -> Result<void, DbError> => Ok();
+
+    /// Dispatches `ModelUpdated` for the model an update changed. `laravel-gen` writes it; this one dispatches
+    /// nothing.
+    async fn dispatchUpdated(this, changes: ModelChanges, db: borrow mut Connection) -> Result<void, DbError> => Ok();
+
+    /// Dispatches `ModelDeleted` for the model whose row was deleted. `laravel-gen` writes it; this one dispatches
+    /// nothing.
+    async fn dispatchDeleted(this, db: borrow mut Connection) -> Result<void, DbError> => Ok();
 }
 
 /// A type that a model's column can have. Laravel for Rust's `Decode` and `IntoExpr`.
@@ -73,6 +86,9 @@ public interface ColumnValue {
 public interface JsonColumn {
     /// Writes this as JSON.
     fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError>;
+
+    /// The value that `writeColumn` wrote, for a model's `FromJson`.
+    fn readColumn(value: borrow JsonValue) -> Result<Self, DecodeError>;
 }
 
 /// What `laravel-gen`'s code calls for each field.
@@ -149,6 +165,23 @@ public struct ModelField {
     ) -> Result<void, JsonWriteError> {
         w.key(name)?;
         return field.writeColumn(w);
+    }
+
+    /// The field `name` of a model's JSON.
+    public fn readJson<T: JsonColumn>(value: borrow JsonValue, name: StringView) -> Result<T, DecodeError> {
+        Decode.expectObject(value, "a model")?;
+        let field = value.get(name) ?? { return Err(DecodeError.missingField(name)); };
+        return T.readColumn(field).mapErr((e) => e.atKey(name));
+    }
+
+    /// The optional field `name` of a model's JSON: null when it is missing or null.
+    public fn readOptionalJson<T: JsonColumn>(value: borrow JsonValue, name: StringView) -> Result<T?, DecodeError> {
+        Decode.expectObject(value, "a model")?;
+        let field = value.get(name) ?? { return Ok(null); };
+        if (field.isNull()) {
+            return Ok(null);
+        }
+        return Ok(Some(T.readColumn(field).mapErr((e) => e.atKey(name))?));
     }
 
     /// Writes the key `name` with an optional field's value, or null.
@@ -321,26 +354,38 @@ impl ColumnValue for RememberToken {
 
 impl JsonColumn for i64 {
     fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.i64(this);
+
+    fn readColumn(value: borrow JsonValue) -> Result<i64, DecodeError> => Decode.value<i64>(value);
 }
 
 impl JsonColumn for i32 {
     fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.i64(this as i64);
+
+    fn readColumn(value: borrow JsonValue) -> Result<i32, DecodeError> => Decode.value<i32>(value);
 }
 
 impl JsonColumn for u64 {
     fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.u64(this);
+
+    fn readColumn(value: borrow JsonValue) -> Result<u64, DecodeError> => Decode.value<u64>(value);
 }
 
 impl JsonColumn for f64 {
     fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.f64(this);
+
+    fn readColumn(value: borrow JsonValue) -> Result<f64, DecodeError> => Decode.value<f64>(value);
 }
 
 impl JsonColumn for bool {
     fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.bool(this);
+
+    fn readColumn(value: borrow JsonValue) -> Result<bool, DecodeError> => Decode.value<bool>(value);
 }
 
 impl JsonColumn for String {
     fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.string(this.view());
+
+    fn readColumn(value: borrow JsonValue) -> Result<String, DecodeError> => Decode.value<String>(value);
 }
 
 /// RFC 3339 in UTC: `2026-10-05T09:05:47Z`, with the fraction's digits when it has any.
@@ -349,6 +394,57 @@ impl JsonColumn for UnixTime {
         let text = jsonTimeText(this).mapErr((e) => JsonWriteError.OutOfMemory)?;
         return w.string(text.view());
     }
+
+    /// RFC 3339, with any offset.
+    fn readColumn(value: borrow JsonValue) -> Result<UnixTime, DecodeError> {
+        let text = value.asStr() ?? { return Err(DecodeError.wrongType("a time", value)); };
+        let at = storedTime(text) ?? { return Err(DecodeError.invalid("expected an RFC 3339 time")); };
+        return Ok(at);
+    }
+}
+
+// ---- Casts
+
+/// A column that holds `T` as JSON: Laravel for Rust's `db::Json<T>` (here `JsonCast`, as `Json` is the json
+/// package's). A model's field `preferences: JsonCast<Preferences>` stores `Preferences`' JSON in a `json` or `text`
+/// column, and the model's JSON holds it as an object. `T` writes and reads itself with `ToJson` and `FromJson`.
+///
+/// A column of a type of the application's own, such as an enum stored as text, is a field of that type with `impl
+/// ColumnValue` and `impl JsonColumn`: Laravel's custom casts, and Laravel for Rust's `#[derive(Enum)]`.
+public struct JsonCast<T> {
+    /// The value.
+    public value: T;
+
+    /// `value` as a JSON column.
+    public fn of(value: T) -> JsonCast<T> => JsonCast<T> { value: value };
+}
+
+impl<T: ToJson + FromJson> ColumnValue for JsonCast<T> {
+    /// JSON text, or on PostgreSQL a `json` column's text.
+    @effects(alloc) fn fromValue(value: borrow Value) -> Result<JsonCast<T>, DbError> {
+        let text = storedText(value)?;
+        return match (Json.decode<T>(text.view().bytes())) {
+            Ok(v) => Ok(JsonCast<T> { value: v }),
+            Err(e) => {
+                let detail = e.message().ok() ?? String.create();
+                let reason = detail.view();
+                Err(errorOf(String.format($"the column's JSON doesn't decode: {reason}")))
+            },
+        };
+    }
+
+    @effects(alloc) fn toValue(borrow this) -> Result<Value, DbError> {
+        let bytes = Json.encode(borrow this.value).mapErr((e) => DbError.create("the value didn't write as JSON"))?;
+        let text = StringView.fromUtf8(bytes.view()) ?? "";
+        return Value.text(text).mapErr(allocFailed);
+    }
+}
+
+impl<T: ToJson + FromJson> JsonColumn for JsonCast<T> {
+    fn writeColumn(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => this.value.toJson(w);
+
+    fn readColumn(value: borrow JsonValue) -> Result<JsonCast<T>, DecodeError> =>
+        Ok(JsonCast<T> { value: T.fromJson(value)? });
 }
 
 // ---- Times as text

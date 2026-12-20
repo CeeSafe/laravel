@@ -1,5 +1,6 @@
 // Finding and writing models: what the methods that `laravel-gen` writes on a model call. Laravel for Rust's
-// crates/database/src/model/query.rs, create.rs, update.rs and write.rs, without relations, hooks and events.
+// crates/database/src/model/query.rs, create.rs, update.rs and write.rs; the hooks and events they run are in
+// model_events.cee.
 
 struct ModelValue {
     column: String;
@@ -137,6 +138,17 @@ public struct ModelValues {
             }
         }
         return null;
+    }
+
+    /// Sets `column` to `value`, replacing the value it had, or fails with `value`'s error: how a `creating` hook
+    /// changes its draft. Laravel for Rust's `Draft::set`.
+    public fn set(borrow mut this, column: StringView, value: Result<Value, DbError>) -> Result<void, DbError> =>
+        this.put(column, value?);
+
+    /// The text in `column`; null when it isn't set or isn't text. With `find`, Laravel for Rust's `Draft::get`.
+    public fn text(borrow this, column: StringView) -> StringView? {
+        let v = this.find(column) ?? { return null; };
+        return v.textView();
     }
 
     /// The columns without `names`.
@@ -885,8 +897,11 @@ fn modelFrom<M: ModelRow + Send>(values: ModelValues) -> Result<M, DbError> {
 /// What the methods that `laravel-gen` writes call.
 public struct ModelWriter {
     /// Inserts `row` and returns the model as the database stored it. Laravel for Rust's `create!`.
+    /// It runs the model's `creating` hook first, and dispatches `ModelCreated` after.
     public async fn insertOne<M: ModelRow + Send>(db: borrow mut Connection, row: ModelValues) -> Result<M, DbError> {
-        var values = completed<M>(row, db.now())?;
+        var draft = checkedValues(row)?;
+        await M.creating(mut draft, db)?;
+        var values = completed<M>(draft, db.now())?;
         await values.hashPasswords(db.hasher)?;
         // MySQL can't return the inserted row, so it reads it back by the key the row gave or the database made.
         let readsBack = db.driver() == Driver.MySql;
@@ -912,15 +927,12 @@ public struct ModelWriter {
                 },
             };
             let created = await modelByKey<M>(db, key)?;
-            await searchWritten<M>(db, borrow created.values()?, null)?;
-            return Ok(created);
+            return await announceCreated<M>(db, created);
         }
         compiler.returningAll(M.columns())?;
         let sql = compiler.finish();
         let returned = await db.selectCompiled(borrow sql)?;
-        let created = M.fromRow(borrow returned, 0)?;
-        await searchWritten<M>(db, borrow created.values()?, null)?;
-        return Ok(created);
+        return await announceCreated<M>(db, M.fromRow(borrow returned, 0)?);
     }
 
     /// Inserts `rows` with one statement per run of rows that set the same columns, all in one transaction, and
@@ -984,8 +996,8 @@ public struct ModelWriter {
     }
 
     /// Writes the columns of `row` that differ from the model's, with a new `updated_at`, and sets them on the model.
-    /// When none differ it runs no query, and when the write fails the model keeps its values. Laravel for Rust's
-    /// `update`.
+    /// When none differ it runs no query, and when the write fails the model keeps its values. The model's `updating`
+    /// hook runs first and `ModelUpdated` is dispatched after. Laravel for Rust's `update`.
     public async fn update<M: ModelRow + Send>(
         model: borrow mut M,
         db: borrow mut Connection,
@@ -993,9 +1005,9 @@ public struct ModelWriter {
     ) -> Result<void, DbError> {
         var wanted = checkedValues(row)?;
         await wanted.hashPasswords(db.hasher)?;
-        var next = model.values()?;
-        let key = keyOf<M>(borrow next)?;
-        var changes = ModelValues.create();
+        let before = model.values()?;
+        var next = before.copied()?;
+        var changed = false;
         for (cell in wanted.cells.drain()) {
             let current = next.find(cell.column.view()) ?? {
                 return Err(unknownColumn<M>(cell.column.view()));
@@ -1003,16 +1015,17 @@ public struct ModelWriter {
             if (sameValue(current, borrow cell.value)) {
                 continue;
             }
-            changes.put(cell.column.view(), copyOfValue(borrow cell.value).mapErr(allocFailed)?)?;
             next.put(cell.column.view(), cell.value)?;
+            changed = true;
         }
-        if (changes.cells.length == 0) {
+        if (!changed) {
             return Ok();
         }
-        return await writeChanges<M>(model, db, key, next, changes.intoValues()?);
+        return await updateModel<M>(model, db, before, next, null);
     }
 
-    /// Adds `amount` to the integer column `column` in the database and on the model. Laravel for Rust's `increment`.
+    /// Adds `amount` to the integer column `column` in the database and on the model, as an update with its hook and
+    /// event. Laravel for Rust's `increment`.
     public async fn increment<M: ModelRow + Send>(
         model: borrow mut M,
         db: borrow mut Connection,
@@ -1020,7 +1033,6 @@ public struct ModelWriter {
         amount: i64,
     ) -> Result<void, DbError> {
         var next = model.values()?;
-        let key = keyOf<M>(borrow next)?;
         let current = next.find(column) ?? { return Err(unknownColumn<M>(column)); };
         let before = match (current) {
             Value.Integer(n) => n,
@@ -1036,8 +1048,9 @@ public struct ModelWriter {
         if (amount == 0) {
             return Ok();
         }
+        let previous = next.copied()?;
         next.put(column, Value.Integer(after))?;
-        return await writeChanges<M>(model, db, key, next, Values.create().set(column, col(column).plus(amount)));
+        return await updateModel<M>(model, db, previous, next, Some(Increment { column: column, amount: amount }));
     }
 
     /// Updates the model's row with the query builder's values, then reads the model again. Laravel for Rust's
@@ -1059,17 +1072,14 @@ public struct ModelWriter {
         return Ok();
     }
 
-    /// Deletes the model's row. Laravel for Rust's `delete`.
+    /// Deletes the model's row, after its `deleting` hook, and dispatches `ModelDeleted`. Laravel for Rust's `delete`.
     public async fn delete<M: ModelRow + Send>(model: M, db: borrow mut Connection) -> Result<void, DbError> {
-        let values = model.values()?;
-        let key = keyOf<M>(borrow values)?;
-        let _ = await ModelQuery<M>.create().filter(keyIs<M>(key)?).delete(db)?;
-        await searchWritten<M>(db, borrow values, null)?;
+        let _ = await deleteModel<M>(model, db)?;
         return Ok();
     }
 
-    /// Deletes the models whose keys are in `keys`, and returns how many there were. Laravel for Rust's `destroy`,
-    /// in one statement, as there are no hooks or events yet.
+    /// Finds the models whose keys are in `keys` and deletes each as `delete` does, and returns how many rows were
+    /// deleted. Laravel for Rust's `destroy`. An error stops it, and the rows deleted before stay deleted.
     public async fn destroy<M: ModelRow + Send, K: ModelKey + Copy>(
         db: borrow mut Connection,
         keys: Slice<K>,
@@ -1078,11 +1088,14 @@ public struct ModelWriter {
         for (k in keys) {
             any.push(k.keyValue()?.intoExpr()).mapErr(allocFailed)?;
         }
+        if (any.length == 0) {
+            return Ok(0);
+        }
         let condition = Condition.of(ConditionKind.In(col(keyName<M>()?.view()), any));
-        let deleted = await ModelQuery<M>.create().filter(condition).delete(db)?;
-        for (k in keys) {
-            let values = ModelValues.create().with("id", k.keyValue());
-            await searchWritten<M>(db, borrow values, null)?;
+        var models = await ModelQuery<M>.create().filter(condition).get(db)?;
+        var deleted: u64 = 0;
+        for (m in models.drain()) {
+            deleted += await deleteModel<M>(m, db)?;
         }
         return Ok(deleted);
     }
@@ -1175,6 +1188,88 @@ async fn writeChanges<M: ModelRow + Send>(
     await searchWritten<M>(db, borrow model.values()?, Some(columns.view()))?;
     return Ok();
 }
+
+/// An increment's column and amount, which an update writes as `column + amount` unless the `updating` hook set the
+/// column another way.
+struct Increment<region a> {
+    column: StringView<a>;
+    amount: i64;
+}
+
+/// Updates the model, whose columns are `before`, to `next`: runs its `updating` hook with the changes, writes what
+/// then differs with a new `updated_at`, and dispatches `ModelUpdated`. Nothing is written when the hook undoes every
+/// change. Laravel for Rust's `write_changes`.
+async fn updateModel<M: ModelRow + Send>(
+    model: borrow mut M,
+    db: borrow mut Connection,
+    before: ModelValues,
+    next: ModelValues,
+    arithmetic: Increment?,
+) -> Result<void, DbError> {
+    let key = keyOf<M>(borrow before)?;
+    var changed = modelFrom<M>(next)?;
+    let proposed = ModelChanges.between(borrow before, borrow changed.values()?)?;
+    await changed.updating(borrow proposed, db)?;
+    let after = changed.values()?;
+    let changes = ModelChanges.between(borrow before, borrow after)?;
+    if (changes.isEmpty()) {
+        return Ok();
+    }
+    var values = changes.values()?;
+    match (arithmetic) {
+        Some(a) => {
+            let unchanged = match (changes.new(a.column)) {
+                Some(v) => match (v) {
+                    Value.Integer(n) => match (before.find(a.column)) {
+                        Some(old) => match (old) {
+                            Value.Integer(o) => o.checkedAdd(a.amount) == Some(n),
+                            _ => false,
+                        },
+                        null => false,
+                    },
+                    _ => false,
+                },
+                null => false,
+            };
+            if (unchanged) {
+                values = values.set(a.column, col(a.column).plus(a.amount));
+            }
+        }
+        null => {}
+    }
+    await writeChanges<M>(model, db, key, after, values)?;
+    if (!eventsHeard(db)) {
+        return Ok();
+    }
+    let written = ModelChanges.between(borrow before, borrow model.values()?)?;
+    let copy = model.copied()?;
+    return await copy.dispatchUpdated(written, db);
+}
+
+/// Deletes the model's row after its `deleting` hook, dispatches `ModelDeleted`, and returns how many rows the delete
+/// removed.
+async fn deleteModel<M: ModelRow + Send>(model: M, db: borrow mut Connection) -> Result<u64, DbError> {
+    await model.deleting(db)?;
+    let values = model.values()?;
+    let key = keyOf<M>(borrow values)?;
+    let deleted = await ModelQuery<M>.create().filter(keyIs<M>(key)?).delete(db)?;
+    await searchWritten<M>(db, borrow values, null)?;
+    await model.dispatchDeleted(db)?;
+    return Ok(deleted);
+}
+
+/// Syncs a created model's index and dispatches `ModelCreated`, and returns the model.
+async fn announceCreated<M: ModelRow + Send>(db: borrow mut Connection, model: M) -> Result<M, DbError> {
+    await searchWritten<M>(db, borrow model.values()?, null)?;
+    if (eventsHeard(db)) {
+        let copy = model.copied()?;
+        await copy.dispatchCreated(db)?;
+    }
+    return Ok(model);
+}
+
+/// Whether model events on `db` reach an application, so that a write copies its model for one.
+fn eventsHeard(db: borrow Connection) -> bool => !db.eventsMuted && db.context.isSome();
 
 /// The columns that `values` sets.
 fn writtenColumns(values: borrow Values) -> Result<Vector<String>, DbError> {
