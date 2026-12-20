@@ -28,7 +28,7 @@ verification, password resets, gates and policies, and uploads, and then the res
 pattern, password, file, conditional and database rules, `bail` and messages of the application's own, form arrays
 (`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`, and request guards with `acting_as`
 for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, transactions
-with savepoints, retries and after-commit work, and models' hooks, events, casts and `FromJson`. The plan for the rest is in the porting
+with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`. The plan for the rest is in the porting
 plan doc.
 
 ## What's here
@@ -65,7 +65,10 @@ plan doc.
     has vector columns and indexes (11.7 or later). `SchemaChange.toSql(driver)` shows it without a database.
   - Migrations: the `Migration` interface (`name`, `up`, `down`), `.withMigrations((migrations) => { ... })`, the
     `migrations` table and its batches, and the `migrate`, `migrate:status`, `migrate:fresh`, `migrate:rollback
-    [--step=N]`, `migrate:reset` and `migrate:refresh` commands (`--database=`, and `--force` in production). Each
+    [--step=N]`, `migrate:reset` and `migrate:refresh` commands (`--database=`, and `--force` in production), and
+    `make:migration create_posts_table` (`--create=`, `--table=`), which writes
+    `src/database/migrations/<time>_create_posts_table.cee` with a `CreatePostsTable` struct that creates, changes or
+    does nothing to the table its name or option gives, for the application's `migrations` to add. Each
     migration runs in a transaction that records it, on SQLite with foreign key checks off and checked before it
     commits.
   - The query builder: `DB.table("users").filter(col("votes").gt(100)).orderBy(col("created_at").desc()).limit(10)`,
@@ -869,7 +872,12 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - Redis has no clusters, Sentinel, subscriptions (`laravel::redis`'s pub/sub) or typed command helpers: a lease is
   the `redis` package's connection, which runs any command. Connections can't be added or removed while the
   application runs (`add_connection`, `remove_connection`, `purge`).
-- The database layer has no schema dumps (`--schema-path`, `--schema-only`) or `make:migration`. A transaction's
+- The database layer has no schema dumps (`schema:dump`, `--schema-path`, `--schema-only`, `migrate:status`'s
+  squashed migrations): they run the databases' own clients (`sqlite3`, `pg_dump` and `psql`, `mysqldump` and
+  `mysql`) with the connection's credentials, which `Process.captureWith` could do, but the SQLite shell isn't
+  installed where this was built and Laravel for Rust's `schema!` embeds the dumps as it compiles, so they are left
+  for later. `make:migration` writes a struct to add by hand, as no directory is read as the application compiles,
+  and there are no other `make:*` commands, as Laravel for Rust has none. A transaction's
   work gets the connection, not a `Transaction` value: there is no `begin()` handle that rolls back when dropped,
   no `scope`, no observers (`TransactionObserver`), and queries on another handle of the same connection don't join
   it, as a connection here is one handle. After-commit work is a value with `impl AfterCommit`, not an async closure
