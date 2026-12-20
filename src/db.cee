@@ -175,6 +175,15 @@ public struct DbError {
 
     /// Whether a password was too long to hash, which is a 422. Laravel for Rust's `PasswordTooLong`.
     public fn isPasswordTooLong(borrow this) -> bool => this.kind == DbErrorKind.PasswordTooLong;
+
+    /// Whether the database cancelled the statement for a deadlock, a serialization failure or a lock it couldn't
+    /// get (SQLite's `SQLITE_BUSY`; MySQL's 1020, 1205 and 1213; PostgreSQL's `40P01` and `40001`), so that
+    /// `transactionWithAttempts` runs the transaction again. Laravel for Rust's `is_retryable`.
+    public fn isRetryable(borrow this) -> bool => this.kind == DbErrorKind.Retryable;
+
+    /// Whether a transaction committed and then its after-commit work failed, so it shouldn't run again. Laravel for
+    /// Rust's `AfterCommitError`.
+    public fn isAfterCommitError(borrow this) -> bool => this.kind == DbErrorKind.AfterCommit;
 }
 
 @derive(Equal)
@@ -183,6 +192,10 @@ enum DbErrorKind {
     UniqueViolation,
     NotFound,
     PasswordTooLong,
+    /// A deadlock, a serialization failure or a lock that couldn't be had, after which a transaction may run again.
+    Retryable,
+    /// A transaction committed, and then its after-commit work failed.
+    AfterCommit,
 }
 
 /// `reason`, with where it happened: ` (Connection: name, Driver: SQLite, SQL: sql)`.
@@ -202,6 +215,37 @@ fn failure(reason: StringView, connection: StringView, driver: Driver, sql: Stri
 }
 
 fn allocFailed(e: AllocError) -> DbError => DbError.outOfMemory();
+
+/// Work to run once a transaction commits: `db.afterCommit(SendReceipt { orderId: id })`. Laravel for Rust's
+/// `after_commit` callback, an async closure there.
+public interface AfterCommit {
+    /// Does the work, on the connection whose transaction committed.
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError>;
+}
+
+/// One open transaction level's after-commit work: what the savepoints released inside it handed up, and its own.
+struct CommitFrame {
+    nested: Vector<Box<dyn AfterCommit + Send>>;
+    added: Vector<Box<dyn AfterCommit + Send>>;
+
+    fn create() -> CommitFrame => CommitFrame {
+        nested: Vector<Box<dyn AfterCommit + Send>>.create(),
+        added: Vector<Box<dyn AfterCommit + Send>>.create(),
+    };
+}
+
+/// Runs one piece of after-commit work, its error an after-commit error.
+async fn runAfterCommit(db: borrow mut Connection, work: Box<dyn AfterCommit + Send>) -> Result<void, DbError> {
+    var running = work;
+    match (await running.afterCommit(db)) {
+        Ok() => { return Ok(); }
+        Err(e) => {
+            var failed = e.within("database transaction committed, but an after-commit callback failed");
+            failed.kind = DbErrorKind.AfterCommit;
+            return Err(failed);
+        }
+    }
+}
 
 /// The open database behind a connection.
 enum Link {
@@ -238,6 +282,8 @@ public struct Connection {
     syncMarks: Vector<usize>;
     /// Whether model writes skip syncing their indexes (`withoutSyncing`).
     syncPaused: bool;
+    /// The after-commit work of each open transaction level, outermost first.
+    commitFrames: Vector<CommitFrame>;
 
     /// Stops model writes on this connection from syncing searchable models' indexes until `withSyncing`, such as in a
     /// seeder that imports afterward: Laravel for Rust's `search::without_syncing`. A write made meanwhile stays
@@ -406,7 +452,8 @@ public struct Connection {
         }
     }
 
-    /// Starts a transaction, or inside one, a savepoint. Laravel for Rust's `begin`.
+    /// Starts a transaction, or inside one, a savepoint. Laravel for Rust's `begin`. Commit or roll back with `commit`
+    /// and `rollBack`, not with SQL, so that the connection knows how deep it is.
     public async fn beginTransaction(borrow mut this) -> Result<void, DbError> {
         if (this.transactions == 0) {
             await this.unprepared("BEGIN")?;
@@ -415,8 +462,13 @@ public struct Connection {
         }
         this.transactions += 1;
         this.syncMarks.push(this.pendingSyncs.length).mapErr(allocFailed)?;
+        this.commitFrames.push(CommitFrame.create()).mapErr(allocFailed)?;
         return Ok();
     }
+
+    /// How many transactions are open: 0 outside one, 1 in a transaction, 2 or more in savepoints. Laravel for
+    /// Rust's `Transaction::level`.
+    public fn transactionLevel(borrow this) -> u32 => this.transactions;
 
     /// `statement` with the name of the savepoint of depth `depth`.
     async fn savepoint(borrow mut this, statement: StringView, depth: u32) -> Result<void, DbError> {
@@ -424,7 +476,9 @@ public struct Connection {
         return await this.unprepared(sql.view());
     }
 
-    /// Commits the transaction or savepoint that the last `beginTransaction` started.
+    /// Commits the transaction or savepoint that the last `beginTransaction` started. A savepoint's after-commit work
+    /// waits for the transaction around it; the transaction's runs once it has committed, and an error from it is an
+    /// after-commit error (`isAfterCommitError`): the data is committed.
     public async fn commit(borrow mut this) -> Result<void, DbError> {
         if (this.transactions > 1) {
             await this.savepoint("RELEASE SAVEPOINT", this.transactions - 1)?;
@@ -433,25 +487,127 @@ public struct Connection {
         }
         this.transactions -= 1;
         let _ = this.syncMarks.pop();
-        if (this.transactions == 0) {
-            await syncCommitted(this);
+        var finished = this.commitFrames.pop() ?? CommitFrame.create();
+        if (this.transactions > 0) {
+            // Work of a released savepoint runs before the work of the level around it, in the order it was added.
+            let at = this.commitFrames.length - 1;
+            for (work in finished.nested.drain()) {
+                this.commitFrames[at].nested.push(work).mapErr(allocFailed)?;
+            }
+            for (work in finished.added.drain()) {
+                this.commitFrames[at].nested.push(work).mapErr(allocFailed)?;
+            }
+            return Ok();
+        }
+        await syncCommitted(this);
+        for (work in finished.nested.drain()) {
+            await runAfterCommit(this, work)?;
+        }
+        for (work in finished.added.drain()) {
+            await runAfterCommit(this, work)?;
         }
         return Ok();
     }
 
-    /// Rolls back the transaction or savepoint that the last `beginTransaction` started.
+    /// Rolls back the transaction or savepoint that the last `beginTransaction` started, and drops its after-commit
+    /// work.
     public async fn rollBack(borrow mut this) -> Result<void, DbError> {
         this.transactions -= 1;
         let kept = this.syncMarks.pop() ?? 0;
         while (this.pendingSyncs.length > kept) {
             let _ = this.pendingSyncs.pop();
         }
+        let _ = this.commitFrames.pop();
         if (this.transactions > 0) {
             let depth = this.transactions;
             await this.savepoint("ROLLBACK TO SAVEPOINT", depth)?;
             return await this.savepoint("RELEASE SAVEPOINT", depth);
         }
         await this.unprepared("ROLLBACK")?;
+        return Ok();
+    }
+
+    /// Runs `work` in a transaction, or in a savepoint inside one, and returns what it returns: the transaction
+    /// commits when `work` returns `Ok` and rolls back when it returns an error, which this then returns. Laravel for
+    /// Rust's `db::transaction` and `Connection::transaction`, whose closure gets the transaction; here it gets the
+    /// connection, whose queries are the transaction's.
+    ///
+    /// ```
+    /// let id = await db.transaction<i64>(async (tx) => {
+    ///     let id = await DB.table("orders").insertGetId(tx, Values.create().set("total", 30), "id")?;
+    ///     await DB.table("stock").filter(col("sku").eq("A1")).decrement(tx, "count", 1)?;
+    ///     return Ok(id);
+    /// })?;
+    /// ```
+    @effectsOf(work)
+    public async fn transaction<T: Send>(
+        borrow mut this,
+        work: borrow mut fn(borrow mut Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        await this.beginTransaction()?;
+        let result = work(this);
+        match (result) {
+            Ok(value) => {
+                match (await this.commit()) {
+                    Ok() => { return Ok(value); }
+                    Err(e) => {
+                        if (!e.isAfterCommitError() && this.transactions > 0) {
+                            let _ = await this.rollBack();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => {
+                await this.rollBack()?;
+                return Err(e);
+            }
+        }
+    }
+
+    /// `transaction`, run again from the start when the database cancels it for a deadlock, a serialization failure
+    /// or a lock it couldn't get (`DbError.isRetryable`), up to `attempts` times in all. Inside a transaction it runs
+    /// once, in a savepoint, as a deadlock ends the whole transaction. Each failed attempt rolls back and drops its
+    /// after-commit work. Laravel for Rust's `transaction_with_attempts`.
+    @effectsOf(work)
+    public async fn transactionWithAttempts<T: Send>(
+        borrow mut this,
+        attempts: u32,
+        work: borrow mut fn(borrow mut Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        if (attempts == 0) {
+            return Err(DbError.create("transaction attempts must be positive"));
+        }
+        let most = if (this.transactions > 0) 1 else attempts;
+        var attempt: u32 = 1;
+        while (attempt < most) {
+            let result = await this.transaction<T>(work);
+            match (borrow result) {
+                Err(e) => {
+                    if (e.isRetryable()) {
+                        attempt += 1;
+                        continue;
+                    }
+                }
+                Ok(_) => {}
+            }
+            return result;
+        }
+        return await this.transaction<T>(work);
+    }
+
+    /// Runs `work` once the outermost open transaction commits, or now when none is open. A rollback of the level it
+    /// was added in drops it. A transaction's work runs in the order it was added, after the work of the savepoints
+    /// that committed inside it; when one fails, the rest don't run and the commit returns an after-commit error.
+    /// Laravel for Rust's `db::after_commit`, which takes an async closure: CeeSafe can't keep one, so the work is a
+    /// value whose `AfterCommit` method runs, with the connection (CEESAFE_GAPS.md).
+    public async fn afterCommit<W: AfterCommit + Send>(borrow mut this, work: W) -> Result<void, DbError> {
+        let boxed: Box<dyn AfterCommit + Send> = Box.create(work).mapErr(allocFailed)?;
+        if (this.transactions == 0) {
+            return await runAfterCommit(this, boxed);
+        }
+        let at = this.commitFrames.length - 1;
+        this.commitFrames[at].added.push(boxed).mapErr(allocFailed)?;
         return Ok();
     }
 
@@ -544,6 +700,10 @@ fn sqliteFailure(e: borrow sqlite.SqliteError, connection: StringView, sql: Stri
     var error = failure(reason.view(), connection, Driver.Sqlite, sql);
     if (reason.view().startsWith("UNIQUE constraint failed")) {
         error.kind = DbErrorKind.UniqueViolation;
+    }
+    match (e) {
+        sqlite.SqliteError.Busy(_) => { error.kind = DbErrorKind.Retryable; }
+        _ => {}
     }
     return error;
 }
@@ -665,8 +825,11 @@ fn postgresFailure(
     match (e) {
         postgres.PgError.Server => {
             var error = failure(c.lastError().message(), connection, Driver.Postgres, sql);
-            if (c.lastError().code() == "23505") {
+            let code = c.lastError().code();
+            if (code == "23505") {
                 error.kind = DbErrorKind.UniqueViolation;
+            } else if (code == "40P01" || code == "40001") {
+                error.kind = DbErrorKind.Retryable;
             }
             return error;
         }
@@ -769,6 +932,10 @@ fn mysqlFailure(e: borrow mysql.MySqlError, driver: Driver, connection: StringVi
         mysql.MySqlError.Server(server) => {
             if (server.isDuplicateKey()) {
                 error.kind = DbErrorKind.UniqueViolation;
+            }
+            let code = mysql.MySqlErrors.code(e);
+            if (code == 1020 || code == 1205 || code == 1213) {
+                error.kind = DbErrorKind.Retryable;
             }
         }
         _ => {}
@@ -929,6 +1096,7 @@ public struct DatabaseManager {
             pendingSyncs: Vector<PendingSync>.create(),
             syncMarks: Vector<usize>.create(),
             syncPaused: false,
+            commitFrames: Vector<CommitFrame>.create(),
         };
         if (options.foreignKeys) {
             await connection.unprepared("PRAGMA foreign_keys = ON")?;
@@ -961,6 +1129,7 @@ async fn openPostgres(name: StringView, config: borrow ConnectionConfig) -> Resu
         pendingSyncs: Vector<PendingSync>.create(),
         syncMarks: Vector<usize>.create(),
         syncPaused: false,
+        commitFrames: Vector<CommitFrame>.create(),
     };
     // As Laravel for Rust does: a column without a time zone holds UTC, whatever zone the server is in.
     await connection.unprepared("SET TIME ZONE 'UTC'")?;
@@ -993,6 +1162,7 @@ async fn openMySql(name: StringView, config: borrow ConnectionConfig, driver: Dr
         pendingSyncs: Vector<PendingSync>.create(),
         syncMarks: Vector<usize>.create(),
         syncPaused: false,
+        commitFrames: Vector<CommitFrame>.create(),
     };
     await connection.unprepared("SET time_zone = '+00:00'")?;
     return Ok(connection);

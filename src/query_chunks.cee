@@ -1,0 +1,334 @@
+// Walking a query's rows a page at a time: `chunk`, `chunkById`, `lazyById` and `cursor`. Laravel for Rust's streams
+// of pages (`db/builder/execute.rs` and `model/query.rs`). CeeSafe has no streams, so each is a value whose `next`
+// reads the next page, or the next row, on the connection it is given:
+//
+//     var pages = DB.table("users").orderBy("id").chunk(100);
+//     while (true) {
+//         let rows = (await pages.next(mut db)?) ?? { break; };
+//         // ...
+//     }
+
+/// Which method made a walk, which its errors name.
+enum WalkMethod {
+    Chunk,
+    ChunkById,
+    LazyById,
+}
+
+impl WalkMethod {
+    fn name(this) -> StringView => match (this) {
+        WalkMethod.Chunk => "chunk",
+        WalkMethod.ChunkById => "chunk_by_id",
+        WalkMethod.LazyById => "lazy_by_id",
+    };
+}
+
+/// The key a walk by key orders by, and where the last page ended.
+struct WalkKey {
+    column: Expr;
+    name: String;
+    direction: Direction;
+    after: Value?;
+}
+
+/// Where a walk over a query's pages stands. The page's select comes from `nextSelect`, and `record` takes what it
+/// read.
+struct PageWalk {
+    query: Select;
+    size: u64;
+    /// The query's own limit, less the rows read so far.
+    remaining: u64?;
+    /// The offset of the next page; by key, the query's own offset, which only the first page skips.
+    offset: u64?;
+    key: WalkKey?;
+    done: bool;
+    /// What made the walk fail before it read anything, which the first `next` returns.
+    problem: DbError?;
+    /// The name of the method, for its errors.
+    method: WalkMethod;
+
+    /// Pages of `size` rows by limit and offset, in the query's order.
+    fn chunked(query: Select, size: u64) -> PageWalk {
+        var walk = PageWalk.create(query, size, WalkMethod.Chunk);
+        walk.offset = Some(walk.query.skipRows ?? 0);
+        if (walk.query.orders.length == 0) {
+            walk.fail(DbError.create("`chunk` needs an `order_by`, so pages don't overlap"));
+        }
+        return walk;
+    }
+
+    /// Pages of `size` rows, each after the last key of the one before, in `order`, which replaces the query's.
+    fn byKey(query: Select, size: u64, order: Order, method: WalkMethod) -> PageWalk {
+        var walk = PageWalk.create(query, size, method);
+        let methodName = method.name();
+        walk.offset = walk.query.skipRows;
+        walk.query.skipRows = null;
+        let name = match (borrow order.expr.kind) {
+            ExprKind.Column(c) => if (c.isStar() || c.isJson()) null else String.from(c.name.view()).ok(),
+            _ => null,
+        };
+        walk.query.orders.clear();
+        let column = copyOfExpr(borrow order.expr);
+        match (column) {
+            Ok(c) => {
+                if (walk.query.orders.push(c.order(order.direction)).isErr()) {
+                    walk.fail(DbError.outOfMemory());
+                }
+            }
+            Err(_) => { walk.fail(DbError.outOfMemory()); }
+        }
+        match (name) {
+            Some(n) => {
+                walk.key = Some(WalkKey { column: order.expr, name: n, direction: order.direction, after: null });
+            }
+            null => {
+                walk.fail(
+                    errorOf(String.format($"the `{methodName}` key must be a column name, such as `\"id\"`")),
+                );
+            }
+        }
+        return walk;
+    }
+
+    fn create(query: Select, size: u64, method: WalkMethod) -> PageWalk {
+        var walk = PageWalk {
+            query: query,
+            size: size,
+            remaining: null,
+            offset: null,
+            key: null,
+            done: false,
+            problem: null,
+            method: method,
+        };
+        walk.remaining = walk.query.maxRows;
+        if (walk.query.isFailed) {
+            walk.fail(DbError.outOfMemory());
+        }
+        if (size == 0) {
+            let methodName = method.name();
+            walk.fail(errorOf(String.format($"`{methodName}` needs a size of at least 1")));
+        }
+        return walk;
+    }
+
+    /// Makes the first `next` fail with `error`, unless an earlier problem does.
+    fn fail(borrow mut this, error: DbError) {
+        if (this.problem.isNull()) {
+            this.problem = Some(error);
+        }
+    }
+
+    /// How many rows the next page asks for: the size, or what is left of the query's limit.
+    fn pageSize(borrow this) -> u64 => match (this.remaining) {
+        Some(r) => r.min(this.size),
+        null => this.size,
+    };
+
+    /// The next page's select; null when the walk is over. An error when the walk failed before it began.
+    fn nextSelect(borrow mut this) -> Result<Select?, DbError> {
+        if (this.done) {
+            return Ok(null);
+        }
+        match (borrow this.problem) {
+            Some(e) => {
+                this.done = true;
+                return Err(copyOfError(e));
+            }
+            null => {}
+        }
+        let pageSize = this.pageSize();
+        if (pageSize == 0) {
+            this.done = true;
+            return Ok(null);
+        }
+        var page = copyOfSelect(borrow this.query).mapErr(allocFailed)?;
+        page.maxRows = Some(pageSize);
+        match (borrow this.key) {
+            Some(key) => {
+                // The query's offset skips rows before the first page only.
+                page.skipRows = this.offset;
+                this.offset = null;
+                match (borrow key.after) {
+                    Some(after) => {
+                        let column = copyOfExpr(borrow key.column).mapErr(allocFailed)?;
+                        let value = copyOfValue(after).mapErr(allocFailed)?;
+                        let past = match (key.direction) {
+                            Direction.Asc => column.gt(value),
+                            Direction.Desc => column.lt(value),
+                        };
+                        page.filters.push(past).mapErr(allocFailed)?;
+                    }
+                    null => {}
+                }
+            }
+            null => { page.skipRows = this.offset; }
+        }
+        return Ok(Some(page));
+    }
+
+    /// Takes the rows a page read: the walk ends after a page that wasn't full.
+    fn record(borrow mut this, rows: borrow Rows) -> Result<void, DbError> {
+        let read = rows.count() as u64;
+        let pageSize = this.pageSize();
+        if (read < pageSize) {
+            this.done = true;
+        }
+        this.remaining = match (this.remaining) {
+            Some(r) => Some(r - read.min(r)),
+            null => null,
+        };
+        match (this.offset) {
+            Some(o) => {
+                if (this.key.isNull()) {
+                    this.offset = Some(o + pageSize);
+                }
+            }
+            null => {}
+        }
+        if (read == 0) {
+            this.done = true;
+            return Ok();
+        }
+        let method = this.method.name();
+        match (borrow mut this.key) {
+            Some(key) => {
+                let name = key.name.view();
+                let last = rows.get(rows.count() - 1, name) ?? {
+                    this.done = true;
+                    return Err(errorOf(String.format($"`{method}` reads `{name}` from each row, so select it")));
+                };
+                if (last.isNull()) {
+                    this.done = true;
+                    return Err(
+                        errorOf(String.format($"`{method}` found NULL in `{name}`; use a non-null key column")),
+                    );
+                }
+                key.after = Some(copyOfValue(last).mapErr(allocFailed)?);
+            }
+            null => {}
+        }
+        return Ok();
+    }
+}
+
+/// Reads the rows of `select` on `db`.
+async fn pageRows(db: borrow mut Connection, select: borrow Select) -> Result<Rows, DbError> {
+    var compiler = Compiler.create(db.driver());
+    compiler.select(select, Shape.Plain)?;
+    let sql = compiler.finish();
+    return await db.selectCompiled(borrow sql);
+}
+
+/// A query's rows, a page at a time: what `chunk` and `chunkById` return. Laravel for Rust's stream of pages.
+public struct RowChunks {
+    walk: PageWalk;
+
+    /// The next page's rows, which are never empty; null when there are no more. An error for a query that can't be
+    /// walked (`chunk` without an order, a size of 0), a failed query, or a key that is NULL or missing; the walk ends
+    /// after one.
+    public async fn next(borrow mut this, db: borrow mut Connection) -> Result<Rows?, DbError> {
+        let page = this.walk.nextSelect()? ?? { return Ok(null); };
+        let rows = await pageRows(db, borrow page)?;
+        this.walk.record(borrow rows)?;
+        if (rows.isEmpty()) {
+            return Ok(null);
+        }
+        return Ok(Some(rows));
+    }
+}
+
+/// A query's rows one at a time, each a `Rows` of one row: what `lazyById` and `cursor` return.
+public struct RowsOneByOne {
+    /// The pages to read; null for a `cursor`, which reads its query once.
+    chunks: RowChunks?;
+    /// The query a `cursor` reads on its first `next`, until it does.
+    query: Vector<Select>;
+    page: Rows;
+    at: usize;
+
+    /// The next row; null when there are no more.
+    public async fn next(borrow mut this, db: borrow mut Connection) -> Result<Rows?, DbError> {
+        while (this.at >= this.page.count()) {
+            match (this.query.pop()) {
+                Some(q) => {
+                    if (q.isFailed) {
+                        return Err(DbError.outOfMemory());
+                    }
+                    this.page = await pageRows(db, borrow q)?;
+                    this.at = 0;
+                    if (this.page.count() == 0) {
+                        return Ok(null);
+                    }
+                    continue;
+                }
+                null => {}
+            }
+            match (borrow mut this.chunks) {
+                Some(c) => {
+                    let next = await c.next(db)?;
+                    this.page = next ?? { return Ok(null); };
+                    this.at = 0;
+                }
+                null => { return Ok(null); }
+            }
+        }
+        let row = takeRow(mut this.page, this.at)?;
+        this.at += 1;
+        return Ok(Some(row));
+    }
+}
+
+/// Row `at` of `rows`, as rows of its own; the row's values are taken out of `rows`.
+fn takeRow(rows: borrow mut Rows, at: usize) -> Result<Rows, DbError> {
+    var names = Vector<String>.create();
+    for (n in rows.names.view()) {
+        names.push(String.from(n.view()).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    }
+    var values = Vector<Vector<Value>>.create();
+    var row = Vector<Value>.create();
+    for (v in rows.values[at].drain()) {
+        row.push(v).mapErr(allocFailed)?;
+    }
+    values.push(row).mapErr(allocFailed)?;
+    return Ok(Rows { names: names, values: values });
+}
+
+impl Builder {
+    /// Pages of `size` rows, each fetched with a limit and an offset when `next` asks for it, so the loop's body runs
+    /// between the queries. Laravel for Rust's `chunk`. The query needs an `orderBy`, so that pages don't overlap; when
+    /// the body changes which rows the query matches, use `chunkById`.
+    public fn chunk(this, size: u64) -> RowChunks => RowChunks { walk: PageWalk.chunked(this.query, size) };
+
+    /// Pages of `size` rows ordered by a key column, such as `"id"`, or `col("id").desc()` for the largest first:
+    /// each page starts after the last key of the one before, so the pages stay right when the loop's body updates or
+    /// deletes rows. Laravel for Rust's `chunk_by_id`. The key replaces the query's order, and the query must select
+    /// it.
+    public fn chunkById<O: IntoOrder>(this, size: u64, key: O) -> RowChunks =>
+        RowChunks { walk: PageWalk.byKey(this.query, size, key.intoOrder(), WalkMethod.ChunkById) };
+
+    /// The rows one at a time, read in pages of `size` as `chunkById` reads them. Laravel for Rust's `lazy_by_id`.
+    public fn lazyById<O: IntoOrder>(this, size: u64, key: O) -> RowsOneByOne => RowsOneByOne {
+        chunks: Some(RowChunks { walk: PageWalk.byKey(this.query, size, key.intoOrder(), WalkMethod.LazyById) }),
+        query: Vector<Select>.create(),
+        page: emptyRows(),
+        at: 0,
+    };
+
+    /// The rows one at a time. Laravel for Rust's `cursor`, which streams them from one query; here the drivers read a
+    /// query's rows whole, so the first `next` reads them all, and `lazyById` is the one that holds a page at a time.
+    public fn cursor(this) -> RowsOneByOne {
+        var pending = Vector<Select>.create();
+        let failed = pending.push(this.query).isErr();
+        var rows = RowsOneByOne { chunks: null, query: pending, page: emptyRows(), at: 0 };
+        if (failed) {
+            rows.chunks = Some(
+                RowChunks { walk: PageWalk.chunked(Select.create(Source { kind: SourceKind.Failed }), 1) },
+            );
+        }
+        return rows;
+    }
+}
+
+/// Rows with no columns.
+fn emptyRows() -> Rows => Rows { names: Vector<String>.create(), values: Vector<Vector<Value>>.create() };

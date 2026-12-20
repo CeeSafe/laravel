@@ -748,6 +748,33 @@ public struct Builder {
         return Ok();
     }
 
+    /// Deletes every row of the table and resets its auto-increment counter. Laravel for Rust's `truncate`. On
+    /// PostgreSQL it truncates the tables whose foreign keys refer to this one too (`restart identity cascade`); on
+    /// SQLite, which has no truncate, it deletes the rows and resets the table's `sqlite_sequence` entry in a
+    /// transaction, or a savepoint inside one. A query that chooses rows (a filter, a join, `having`, an order, a limit
+    /// or an offset) is an error, and so is a source that isn't a table.
+    public async fn truncate(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        var compiler = Compiler.create(db.driver());
+        compiler.truncate(borrow this.query)?;
+        let sql = compiler.finish();
+        let table = match (borrow this.query.source.kind) {
+            SourceKind.Table(name, _) => name,
+            _ => { return Err(DbError.create("`truncate` needs a table, not a subquery, a union, or raw SQL")); },
+        };
+        if (db.driver() != Driver.Sqlite) {
+            let _ = await db.statementCompiled(borrow sql)?;
+            return Ok();
+        }
+        await db.beginTransaction()?;
+        match (await truncateSqlite(db, borrow sql, table)) {
+            Ok() => { return await db.commit(); }
+            Err(e) => {
+                let _ = await db.rollBack();
+                return Err(e);
+            }
+        }
+    }
+
     /// Deletes the rows the query matches, and returns how many. Laravel for Rust's `delete`.
     public async fn delete(borrow this, db: borrow mut Connection) -> Result<u64, DbError> {
         var compiler = Compiler.create(db.driver());
@@ -803,3 +830,48 @@ fn errorOf(text: Result<String, AllocError>) -> DbError => match (text) {
     Ok(s) => DbError.create(s.view()),
     Err(_) => DbError.outOfMemory(),
 };
+
+/// Runs a truncate's `delete from` on SQLite, then resets the table's counter in `sqlite_sequence` of the schema that
+/// holds the table: the one it names, or else `temp` when a temporary table has the name, as SQLite resolves it, or
+/// else `main`. Laravel for Rust resolves attached databases too, by their order.
+async fn truncateSqlite(db: borrow mut Connection, sql: borrow Sql, table: borrow TableName) -> Result<void, DbError> {
+    let _ = await db.statementCompiled(sql)?;
+    let name = table.name.view();
+    var schema = String.create();
+    match (borrow table.schema) {
+        Some(s) => { schema.append(s.view()).mapErr(allocFailed)?; }
+        null => {
+            var params = Vector<Value>.create();
+            params.push(Value.text(name).mapErr(allocFailed)?).mapErr(allocFailed)?;
+            let temporary = await db.scalar(
+                "select count(*) from temp.sqlite_master where type = 'table' and name = ? collate nocase",
+                params.view(),
+            )?;
+            let isTemporary = match (temporary) {
+                Some(v) => (v.integer() ?? 0) > 0,
+                null => false,
+            };
+            schema.append(if (isTemporary) "temp" else "main").mapErr(allocFailed)?;
+        }
+    }
+    var quoted = String.create();
+    quoteInto(Driver.Sqlite, schema.view(), mut quoted).mapErr(allocFailed)?;
+    let q = quoted.view();
+    let none = Vector<Value>.create();
+    let probe = String.format($"select count(*) from {q}.sqlite_master where name = 'sqlite_sequence'").mapErr(
+        allocFailed,
+    )?;
+    let sequences = await db.scalar(probe.view(), none.view())?;
+    let hasSequences = match (sequences) {
+        Some(v) => (v.integer() ?? 0) > 0,
+        null => false,
+    };
+    if (!hasSequences) {
+        return Ok();
+    }
+    let reset = String.format($"delete from {q}.sqlite_sequence where name = ? collate nocase").mapErr(allocFailed)?;
+    var params = Vector<Value>.create();
+    params.push(Value.text(name).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    let _ = await db.statement(reset.view(), params.view())?;
+    return Ok();
+}

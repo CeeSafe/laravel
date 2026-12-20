@@ -1,0 +1,412 @@
+// Truncating, walking a query a page at a time, and transactions, against Laravel for Rust's
+// tests/database_query_builder.rs (`truncate`, `chunk`, `chunk_by_id`, `lazy_by_id`, `cursor`) and tests/database.rs
+// (`transaction`, savepoints, `after_commit`, `transaction_with_attempts`).
+
+fn truncateSql(query: Builder, driver: Driver) -> Result<String, TestFailure> {
+    var compiler = Compiler.create(driver);
+    compiler.truncate(borrow query.query).mapErr(dbFailed)?;
+    let sql = compiler.finish();
+    return String.from(sql.text()).mapErr(checkRoom);
+}
+
+@test
+fn truncateCompilesForEachDatabase() -> Result<void, TestFailure> {
+    Check.equalText("delete from `visits`", truncateSql(DB.table("visits"), Driver.Sqlite)?.view())?;
+    Check.equalText(
+        "truncate \"visits\" restart identity cascade",
+        truncateSql(DB.table("visits"), Driver.Postgres)?.view(),
+    )?;
+    Check.equalText("truncate table `visits`", truncateSql(DB.table("visits"), Driver.MySql)?.view())?;
+    return Check.equalText("truncate table `visits`", truncateSql(DB.table("visits"), Driver.MariaDb)?.view());
+}
+
+fn booksTable() -> Builder => DB.table("books");
+
+async fn truncateFailure(db: borrow mut Connection, query: Builder) -> Result<String, TestFailure> =>
+    match (await query.truncate(db)) {
+        Ok() => Err(testFailure("the table was truncated, and shouldn't have been")),
+        Err(e) => String.from(e.message()).mapErr(checkRoom),
+    };
+
+@test
+async fn truncationRefusesAQueryThatChoosesRowsAndResetsTheCounter() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    let clauses = ["a filter", "a join", "`having`", "`order_by`", "`limit`", "`offset`"];
+    for (i in 0..6) {
+        let query = match (i) {
+            0 => booksTable().filter(col("title").eq("A")),
+            1 => booksTable().join("authors", col("authors.id").eq(col("books.author_id"))),
+            2 => booksTable().groupBy(["title"][..]).having(col("*").count().gt(1)),
+            3 => booksTable().orderBy("id"),
+            4 => booksTable().limit(1),
+            _ => booksTable().offset(1),
+        };
+        let clause = clauses[i];
+        let expected = String.format(
+            $"`truncate` deletes every row, so it can't use {clause}; use `delete` for the rows a query matches",
+        ).mapErr(checkRoom)?;
+        Check.equalText(expected.view(), (await truncateFailure(mut db, query))?.view())?;
+        Check.equalU64(7, (await booksTable().count(mut db)).mapErr(dbFailed)?)?;
+    }
+    (await booksTable().truncate(mut db)).mapErr(dbFailed)?;
+    Check.equalU64(0, (await booksTable().count(mut db)).mapErr(dbFailed)?)?;
+    let id = (await booksTable().insertGetId(mut db, Values.create().set("author_id", 1).set("title", "Fresh"), "id")
+        ).mapErr(dbFailed)?;
+    Check.equalI64(1, id)?;
+    let _ = await db.close();
+    return Ok();
+}
+
+/// The titles of `rows`, joined with spaces.
+fn rowTitles(rows: borrow Rows) -> Result<String, TestFailure> {
+    var text = String.create();
+    for (r in 0..rows.count()) {
+        if (text.length > 0) {
+            text.append(" ").mapErr(checkRoom)?;
+        }
+        text.append(rows.text(r, "title") ?? "?").mapErr(checkRoom)?;
+    }
+    return Ok(text);
+}
+
+/// Each page's titles, pages separated by `|`.
+async fn pagesOf(db: borrow mut Connection, chunks: RowChunks) -> Result<String, TestFailure> {
+    var pages = chunks;
+    var text = String.create();
+    while (true) {
+        let next = (await pages.next(db)).mapErr(dbFailed)?;
+        let rows = next ?? { break; };
+        if (text.length > 0) {
+            text.append("|").mapErr(checkRoom)?;
+        }
+        text.append(rowTitles(borrow rows)?.view()).mapErr(checkRoom)?;
+    }
+    return Ok(text);
+}
+
+async fn chunkFailure(db: borrow mut Connection, chunks: RowChunks) -> Result<String, TestFailure> {
+    var pages = chunks;
+    return match (await pages.next(db)) {
+        Ok(_) => Err(testFailure("a page was read, and shouldn't have been")),
+        Err(e) => String.from(e.message()).mapErr(checkRoom),
+    };
+}
+
+@test
+async fn chunksReadPagesByOffsetOrByKey() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    Check.equalText("A B|C D|E F|G", (await pagesOf(mut db, DB.table("books").orderBy("id").chunk(2)))?.view())?;
+    Check.equalText(
+        "B C|D E|F",
+        (await pagesOf(mut db, DB.table("books").orderBy("id").offset(1).limit(5).chunk(2)))?.view(),
+    )?;
+    Check.equalText(
+        "`chunk` needs an `order_by`, so pages don't overlap",
+        (await chunkFailure(mut db, DB.table("books").chunk(2)))?.view(),
+    )?;
+    Check.equalText(
+        "`chunk` needs a size of at least 1",
+        (await chunkFailure(mut db, DB.table("books").orderBy("id").chunk(0)))?.view(),
+    )?;
+    Check.equalText("G F E|D C B|A", (await pagesOf(mut db, DB.table("books").chunkById(3, col("id").desc())))?.view())?;
+    Check.equalText(
+        "C D|E F",
+        (await pagesOf(mut db, DB.table("books").orderBy("title").offset(2).limit(4).chunkById(2, "id")))?.view(),
+    )?;
+    Check.equalText(
+        "the `chunk_by_id` key must be a column name, such as `\"id\"`",
+        (await chunkFailure(mut db, DB.table("books").chunkById(2, Expr.random())))?.view(),
+    )?;
+    Check.equalText(
+        "`chunk_by_id` reads `id` from each row, so select it",
+        (await chunkFailure(mut db, DB.table("books").select(["title"][..]).chunkById(2, "id")))?.view(),
+    )?;
+    // Pages by key stay right when the loop's body deletes the rows it read.
+    var pages = DB.table("books").filter(col("author_id").eq(1)).chunkById(2, "id");
+    var read = String.create();
+    while (true) {
+        let next = (await pages.next(mut db)).mapErr(dbFailed)?;
+        let rows = next ?? { break; };
+        read.append(rowTitles(borrow rows)?.view()).mapErr(checkRoom)?;
+        for (r in 0..rows.count()) {
+            let id = rows.integer(r, "id") ?? 0;
+            let _ = (await DB.table("books").filter(col("id").eq(id)).delete(mut db)).mapErr(dbFailed)?;
+        }
+    }
+    Check.equalText("A CE G", read.view())?;
+    Check.equalU64(3, (await DB.table("books").count(mut db)).mapErr(dbFailed)?)?;
+    let _ = await db.close();
+    return Ok();
+}
+
+@test
+async fn rowsComeOneAtATimeByKeyOrFromOneQuery() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    var newestFirst = DB.table("books").lazyById(3, col("id").desc());
+    var read = String.create();
+    while (true) {
+        let next = (await newestFirst.next(mut db)).mapErr(dbFailed)?;
+        let row = next ?? { break; };
+        read.append(rowTitles(borrow row)?.view()).mapErr(checkRoom)?;
+    }
+    Check.equalText("GFEDCBA", read.view())?;
+    var all = DB.table("books").orderBy("title").cursor();
+    read = String.create();
+    while (true) {
+        let next = (await all.next(mut db)).mapErr(dbFailed)?;
+        let row = next ?? { break; };
+        read.append(rowTitles(borrow row)?.view()).mapErr(checkRoom)?;
+    }
+    Check.equalText("ABCDEFG", read.view())?;
+    let _ = await db.close();
+    return Ok();
+}
+
+@test
+async fn modelsComeAPageOrOneAtATime() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    var pages = ModelQuery<Volume>.create().filter(col("author_id").eq(1)).chunkById(3);
+    var read = String.create();
+    while (true) {
+        let next = (await pages.next(mut db)).mapErr(dbFailed)?;
+        let volumes = next ?? { break; };
+        read.append("[").mapErr(checkRoom)?;
+        for (v in volumes.view()) {
+            read.append(v.title.view()).mapErr(checkRoom)?;
+        }
+        read.append("]").mapErr(checkRoom)?;
+    }
+    Check.equalText("[ACE][G]", read.view())?;
+    var newest = ModelQuery<Volume>.create().lazyByIdDesc(2);
+    read = String.create();
+    while (true) {
+        let next = (await newest.next(mut db)).mapErr(dbFailed)?;
+        let v = next ?? { break; };
+        read.append(v.title.view()).mapErr(checkRoom)?;
+    }
+    Check.equalText("GFEDCBA", read.view())?;
+    var all = ModelQuery<Volume>.create().orderBy(col("title").desc()).cursor();
+    read = String.create();
+    while (true) {
+        let next = (await all.next(mut db)).mapErr(dbFailed)?;
+        let v = next ?? { break; };
+        read.append(v.title.view()).mapErr(checkRoom)?;
+    }
+    Check.equalText("GFEDCBA", read.view())?;
+    var chunked = ModelQuery<Volume>.create().orderBy("id").chunk(4);
+    read = String.create();
+    while (true) {
+        let next = (await chunked.next(mut db)).mapErr(dbFailed)?;
+        let volumes = next ?? { break; };
+        let n = volumes.length;
+        read.append(String.format($"{n};").mapErr(checkRoom)?.view()).mapErr(checkRoom)?;
+    }
+    Check.equalText("4;3;", read.view())?;
+    let _ = await db.close();
+    return Ok();
+}
+
+// ---- Transactions
+
+async fn ledgerDb() -> Result<Connection, DbError> {
+    var db = await pagesDb()?;
+    await db.unprepared(
+        """
+        create table ledger (id integer primary key autoincrement, note varchar(255) not null);
+        create table records (id integer primary key autoincrement, value integer not null)
+        """,
+    )?;
+    return Ok(db);
+}
+
+async fn notes(db: borrow mut Connection) -> Result<String, TestFailure> {
+    let rows = (await DB.table("ledger").orderBy("id").get(db)).mapErr(dbFailed)?;
+    var text = String.create();
+    for (r in 0..rows.count()) {
+        text.append(rows.text(r, "note") ?? "?").mapErr(checkRoom)?;
+    }
+    return Ok(text);
+}
+
+async fn recordedValues(db: borrow mut Connection) -> Result<String, TestFailure> {
+    let rows = (await DB.table("records").orderBy("id").get(db)).mapErr(dbFailed)?;
+    var text = String.create();
+    for (r in 0..rows.count()) {
+        if (text.length > 0) {
+            text.append(" ").mapErr(checkRoom)?;
+        }
+        let n = rows.integer(r, "value") ?? -1;
+        text.append(String.format($"{n}").mapErr(checkRoom)?.view()).mapErr(checkRoom)?;
+    }
+    return Ok(text);
+}
+
+async fn ledgerNote(db: borrow mut Connection, text: StringView) -> Result<u64, DbError> =>
+    await DB.table("ledger").insert(db, Values.create().set("note", text));
+
+@test
+async fn aTransactionCommitsWhatItsWorkReturnsAndRollsBackAnError() -> Result<void, TestFailure> {
+    var db = (await ledgerDb()).mapErr(dbFailed)?;
+    let id = (await db.transaction<i64>(async (tx) => {
+        let id = await DB.table("ledger").insertGetId(tx, Values.create().set("note", "a"), "id")?;
+        return Ok(id);
+    })).mapErr(dbFailed)?;
+    Check.equalI64(1, id)?;
+    let failed = await db.transaction<i64>(async (tx) => {
+        let _ = await ledgerNote(tx, "b")?;
+        return Err(DbError.create("roll back"));
+    });
+    Check.isTrue(failed.isErr(), "the work failed")?;
+    Check.equalText("a", (await notes(mut db))?.view())?;
+    // Inside a transaction, a transaction is a savepoint: its rollback keeps what the outer one wrote.
+    (await db.transaction<i64>(async (tx) => {
+        let _ = await ledgerNote(tx, "c")?;
+        let inner = await tx.transaction<i64>(async (inner) => {
+            let _ = await ledgerNote(inner, "d")?;
+            if (inner.transactionLevel() != 2) {
+                return Err(DbError.create("the savepoint isn't at level 2"));
+            }
+            return Err(DbError.create("roll back the savepoint"));
+        });
+        if (inner.isOk()) {
+            return Err(DbError.create("the savepoint committed"));
+        }
+        let _ = await tx.transaction<i64>(async (kept) => {
+            let _ = await ledgerNote(kept, "e")?;
+            return Ok(0);
+        })?;
+        return Ok(0);
+    })).mapErr(dbFailed)?;
+    Check.equalText("ace", (await notes(mut db))?.view())?;
+    Check.equalU64(0, db.transactionLevel() as u64)?;
+    let _ = await db.close();
+    return Ok();
+}
+
+/// After-commit work that records `value`.
+struct Record {
+    value: i64;
+}
+
+impl AfterCommit for Record {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        if (this.value < 0) {
+            return Err(DbError.create("the receipt didn't send"));
+        }
+        let _ = await DB.table("records").insert(db, Values.create().set("value", this.value))?;
+        return Ok();
+    }
+}
+
+@test
+async fn afterCommitWorkKeepsNestedOrderAndDropsRolledBackLevels() -> Result<void, TestFailure> {
+    var db = (await ledgerDb()).mapErr(dbFailed)?;
+    (await db.transaction<i64>(async (tx) => {
+        await tx.afterCommit(Record { value: 10 })?;
+        await tx.beginTransaction()?;
+        await tx.afterCommit(Record { value: 20 })?;
+        await tx.afterCommit(Record { value: 21 })?;
+        await tx.commit()?;
+
+        await tx.beginTransaction()?;
+        await tx.afterCommit(Record { value: 30 })?;
+        await tx.beginTransaction()?;
+        await tx.afterCommit(Record { value: 40 })?;
+        await tx.commit()?;
+        await tx.afterCommit(Record { value: 31 })?;
+        await tx.rollBack()?;
+
+        await tx.beginTransaction()?;
+        await tx.afterCommit(Record { value: 50 })?;
+        await tx.afterCommit(Record { value: 51 })?;
+        await tx.commit()?;
+        await tx.afterCommit(Record { value: 11 })?;
+        let none = await DB.table("records").count(tx)?;
+        if (none != 0) {
+            return Err(DbError.create("work ran before the commit"));
+        }
+        return Ok(0);
+    })).mapErr(dbFailed)?;
+    Check.equalText("20 21 50 51 10 11", (await recordedValues(mut db))?.view())?;
+
+    let failed = await db.transaction<i64>(async (tx) => {
+        await tx.beginTransaction()?;
+        await tx.afterCommit(Record { value: 60 })?;
+        await tx.commit()?;
+        return Err(DbError.create("roll back the outer transaction"));
+    });
+    Check.isTrue(failed.isErr(), "the outer transaction failed")?;
+    Check.equalText("20 21 50 51 10 11", (await recordedValues(mut db))?.view())?;
+    // Outside a transaction, the work runs at once.
+    (await db.afterCommit(Record { value: 99 })).mapErr(dbFailed)?;
+    Check.equalText("20 21 50 51 10 11 99", (await recordedValues(mut db))?.view())?;
+
+    // Work that fails after the commit is an after-commit error, and the data is committed.
+    let late = await db.transaction<i64>(async (tx) => {
+        let _ = await ledgerNote(tx, "kept")?;
+        await tx.afterCommit(Record { value: -1 })?;
+        return Ok(0);
+    });
+    match (late) {
+        Ok(_) => { return Err(testFailure("the failed after-commit work wasn't reported")); }
+        Err(e) => {
+            Check.isTrue(e.isAfterCommitError(), e.message())?;
+            Check.isTrue(
+                e.message().startsWith("database transaction committed, but an after-commit callback failed"),
+                e.message(),
+            )?;
+        }
+    }
+    Check.equalText("kept", (await notes(mut db))?.view())?;
+    let _ = await db.close();
+    return Ok();
+}
+
+@test
+async fn aTransactionRunsAgainWhenTheDatabaseCancelsItForADeadlock() -> Result<void, TestFailure> {
+    var db = (await ledgerDb()).mapErr(dbFailed)?;
+    var calls: u32 = 0;
+    let id = (await db.transactionWithAttempts<i64>(3, async (tx) => {
+        calls += 1;
+        let _ = await ledgerNote(tx, "try")?;
+        if (calls < 3) {
+            var deadlock = DbError.create("deadlock detected");
+            deadlock.kind = DbErrorKind.Retryable;
+            return Err(deadlock);
+        }
+        return Ok(calls as i64);
+    })).mapErr(dbFailed)?;
+    Check.equalI64(3, id)?;
+    // Each failed attempt rolled back what it wrote.
+    Check.equalText("try", (await notes(mut db))?.view())?;
+    calls = 0;
+    let other = await db.transactionWithAttempts<i64>(3, async (tx) => {
+        calls += 1;
+        return Err(DbError.create("not a deadlock"));
+    });
+    Check.isTrue(other.isErr(), "the error came back")?;
+    Check.equalU64(1, calls as u64)?;
+    calls = 0;
+    // Inside a transaction, a deadlock ends the whole transaction, so the work runs once.
+    let _ = (await db.transaction<i64>(async (tx) => {
+        let inner = await tx.transactionWithAttempts<i64>(3, async (inner) => {
+            calls += 1;
+            var deadlock = DbError.create("deadlock detected");
+            deadlock.kind = DbErrorKind.Retryable;
+            return Err(deadlock);
+        });
+        return Ok(if (inner.isErr()) 0 else 1);
+    })).mapErr(dbFailed)?;
+    Check.equalU64(1, calls as u64)?;
+    let none = await db.transactionWithAttempts<i64>(0, async (tx) => Ok(0));
+    match (none) {
+        Ok(_) => { return Err(testFailure("no attempts ran the work")); }
+        Err(e) => { Check.equalText("transaction attempts must be positive", e.message())?; }
+    }
+    let _ = await db.close();
+    return Ok();
+}

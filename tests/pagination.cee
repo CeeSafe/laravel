@@ -1,0 +1,646 @@
+// Pagination, against Laravel for Rust's tests/pagination.rs: pages counted and simple, their JSON and links, page
+// numbers from the request, cursor pages forward and back, and pages of models.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+import json;
+import encoding.Base64;
+
+/// A connection to a database of its own in memory.
+async fn pagesDb() -> Result<Connection, DbError> {
+    var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+    config.addConnection("pages", ConnectionConfig.create("sqlite::memory:").mapErr(allocFailed)?).mapErr(allocFailed)?;
+    let manager = DatabaseManager.create(borrow config, ".").mapErr(allocFailed)?;
+    return await manager.connection("pages");
+}
+
+/// Seven books by two authors, in title order A to G.
+async fn seedBooks(db: borrow mut Connection) -> Result<void, DbError> {
+    await db.unprepared(
+        """
+        create table authors (id integer primary key autoincrement, name varchar(255) not null);
+        create table books (id integer primary key autoincrement, author_id integer not null, title varchar(255) not null);
+        insert into authors (name) values ('Ursula'), ('Octavia');
+        insert into books (author_id, title) values (1, 'A'), (2, 'B'), (1, 'C'), (2, 'D'), (1, 'E'), (2, 'F'), (1, 'G')
+        """,
+    )?;
+    return Ok();
+}
+
+fn bookTitles() -> Builder => DB.table("books").select(["title"][..]).orderBy("id");
+
+fn requestOf(path: StringView, query: StringView) -> Result<PageRequest, TestFailure> =>
+    PageRequest.parsed(path, query).mapErr(dbFailed);
+
+fn pageJson<T: ToJson>(value: borrow T) -> Result<String, TestFailure> {
+    let bytes = Json.encode(value).mapErr((e) => testFailure("the page didn't write as JSON"))?;
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "").mapErr(checkRoom);
+}
+
+/// The `title` of each item under `data`, joined with spaces.
+fn pageTitles<T: ToJson>(page: borrow T) -> Result<String, TestFailure> {
+    let text = pageJson(page)?;
+    let json = Json.parse(text.view().bytes()).mapErr((e) => testFailure("not JSON"))?;
+    var titles = String.create();
+    let data = json.get("data") ?? { return Err(testFailure("no data")); };
+    let items = data.asArray() ?? { return Err(testFailure("data isn't a list")); };
+    for (item in items.view()) {
+        if (titles.length > 0) {
+            titles.append(" ").mapErr(checkRoom)?;
+        }
+        let title = item.get("title") ?? { return Err(testFailure("an item has no title")); };
+        titles.append(title.asStr() ?? "?").mapErr(checkRoom)?;
+    }
+    return Ok(titles);
+}
+
+/// The JSON's `key`, written as JSON.
+fn jsonField<T: ToJson>(page: borrow T, key: StringView) -> Result<String, TestFailure> {
+    let text = pageJson(page)?;
+    let json = Json.parse(text.view().bytes()).mapErr((e) => testFailure("not JSON"))?;
+    let value = json.get(key) ?? { return Err(testFailure("no such key")); };
+    let bytes = value.toBytes().mapErr((e) => testFailure("out of memory"))?;
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "").mapErr(checkRoom);
+}
+
+@test
+async fn aQueryReadsItsPageFromTheRequestAndLinksEveryPage() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    let request = requestOf("http://localhost/books", "page=2&sort=title")?;
+    let page = (await bookTitles().paginate(mut db, 3, borrow request)).mapErr(dbFailed)?;
+    let _ = await db.close();
+    return Check.equalText(
+        """
+        {"current_page":2,"data":[{"title":"D"},{"title":"E"},{"title":"F"}],"first_page_url":"http://localhost/books?page=1","from":4,"last_page":3,"last_page_url":"http://localhost/books?page=3","links":[{"url":"http://localhost/books?page=1","label":"&laquo; Previous","page":1,"active":false},{"url":"http://localhost/books?page=1","label":"1","page":1,"active":false},{"url":"http://localhost/books?page=2","label":"2","page":2,"active":true},{"url":"http://localhost/books?page=3","label":"3","page":3,"active":false},{"url":"http://localhost/books?page=3","label":"Next &raquo;","page":3,"active":false}],"next_page_url":"http://localhost/books?page=3","path":"http://localhost/books","per_page":3,"prev_page_url":"http://localhost/books?page=1","to":6,"total":7}
+        """,
+        pageJson(borrow page)?.view(),
+    );
+}
+
+@test
+async fn theLastPageHoldsTheRemainingRowsAndLinksNoNextPage() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    let page = (await bookTitles().paginate(mut db, 3, borrow requestOf("http://localhost/books", "page=3")?)
+        ).mapErr(dbFailed)?;
+    let _ = await db.close();
+    Check.equalText("G", pageTitles(borrow page)?.view())?;
+    Check.equalText("7", jsonField(borrow page, "from")?.view())?;
+    Check.equalText("7", jsonField(borrow page, "to")?.view())?;
+    Check.equalText("null", jsonField(borrow page, "next_page_url")?.view())?;
+    return Check.isTrue(
+        pageJson(borrow page)?.view().contains("{\"url\":null,\"label\":\"Next &raquo;\",\"page\":null,\"active\":false}]"),
+        "the next link has no URL",
+    );
+}
+
+@test
+async fn aPageThatIsntAWholeNumberOfAtLeastOneIsTheFirstPage() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    for (asked in ["page=0", "page=-2", "page=two", "page=2.5", "page="]) {
+        let request = requestOf("http://localhost/books", asked)?;
+        let page = (await bookTitles().paginate(mut db, 3, borrow request)).mapErr(dbFailed)?;
+        Check.equalU64(1, page.currentPage())?;
+        Check.equalText("A B C", pageTitles(borrow page)?.view())?;
+        Check.equalU64(1, request.currentPage())?;
+    }
+    let _ = await db.close();
+    let third = requestOf("http://localhost/books/manual", "page=3")?;
+    var items = Vector<u64>.create();
+    items.push(third.currentPage()).mapErr(checkRoom)?;
+    let manual = Paginator<u64>.create(items, 10, 3, third.currentPage(), borrow third).mapErr(dbFailed)?;
+    Check.equalText("[3]", jsonField(borrow manual, "data")?.view())?;
+    return Check.equalU64(3, manual.currentPage());
+}
+
+@test
+async fn aPagePastTheLastPageIsEmpty() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    let page = (await bookTitles().paginate(mut db, 3, borrow requestOf("http://localhost/books", "page=9")?)
+        ).mapErr(dbFailed)?;
+    Check.equalText("", pageTitles(borrow page)?.view())?;
+    Check.equalText("null", jsonField(borrow page, "from")?.view())?;
+    Check.equalText("null", jsonField(borrow page, "to")?.view())?;
+    Check.equalText("\"http://localhost/books?page=8\"", jsonField(borrow page, "prev_page_url")?.view())?;
+    // Pages stop at 4294967295, so a page past it is an empty page too.
+    let far = requestOf("http://localhost/books", "page=4000000000000000000")?;
+    let counted = (await bookTitles().paginate(mut db, 3, borrow far)).mapErr(dbFailed)?;
+    Check.equalText("", pageTitles(borrow counted)?.view())?;
+    let simple = (await bookTitles().simplePaginate(mut db, 3, borrow far)).mapErr(dbFailed)?;
+    Check.equalText("", pageTitles(borrow simple)?.view())?;
+    let _ = await db.close();
+    return Ok();
+}
+
+@test
+async fn theLargestPageSizePutsEveryRowOnTheFirstPage() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    let first = requestOf("http://localhost/books", "")?;
+    let second = requestOf("http://localhost/books", "page=2")?;
+    let all: u64 = 18446744073709551615;
+    let counted = (await bookTitles().paginate(mut db, all, borrow first)).mapErr(dbFailed)?;
+    Check.equalText("A B C D E F G", pageTitles(borrow counted)?.view())?;
+    let countedNext = (await bookTitles().paginate(mut db, all, borrow second)).mapErr(dbFailed)?;
+    Check.equalText("", pageTitles(borrow countedNext)?.view())?;
+    let simple = (await bookTitles().simplePaginate(mut db, all, borrow first)).mapErr(dbFailed)?;
+    Check.equalText("A B C D E F G", pageTitles(borrow simple)?.view())?;
+    let simpleNext = (await bookTitles().simplePaginate(mut db, all, borrow second)).mapErr(dbFailed)?;
+    Check.equalText("", pageTitles(borrow simpleNext)?.view())?;
+    let _ = await db.close();
+    return Ok();
+}
+
+@test
+fn aManualPaginatorHoldsTheLargestPageARequestCanAskFor() -> Result<void, TestFailure> {
+    for (asked in ["page=9223372036854775807", "page=18446744073709551615", "page=4294967296"]) {
+        let request = requestOf("http://localhost/books/manual", asked)?;
+        var items = Vector<u64>.create();
+        items.push(request.currentPage()).mapErr(checkRoom)?;
+        let manual = Paginator<u64>.create(items, 10, 3, request.currentPage(), borrow request).mapErr(dbFailed)?;
+        Check.equalU64(4294967295, manual.currentPage())?;
+        Check.equalText("12884901883", jsonField(borrow manual, "from")?.view())?;
+    }
+    return Ok();
+}
+
+@test
+async fn pageUrlsKeepTheQueryStringWhenAsked() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    let filtered = requestOf("http://localhost/books/filtered", "filter%5Bauthor%5D=Ursula%20K&page=2&view=table")?;
+    let page = ((await bookTitles().paginate(mut db, 3, borrow filtered)).mapErr(dbFailed)?).withQueryString().mapErr(
+        dbFailed,
+    )?.appends("view", "grid list").mapErr(dbFailed)?;
+    Check.equalText(
+        "http://localhost/books/filtered?filter%5Bauthor%5D=Ursula%20K&view=grid%20list&page=3",
+        (page.nextPageUrl().mapErr(dbFailed)? ?? String.create()).view(),
+    )?;
+    // The request's value replaces the appended one, as a later `appends` would.
+    let appended = requestOf("http://localhost/books/appended", "view=table&tags%5B%5D=a&tags%5B%5D=b&page=2")?;
+    let appendedPage = ((await bookTitles().paginate(mut db, 3, borrow appended)).mapErr(dbFailed)?).appends("view", "grid")
+        .mapErr(dbFailed)?.withQueryString().mapErr(dbFailed)?;
+    Check.equalText(
+        "http://localhost/books/appended?view=table&tags%5B%5D=a&tags%5B%5D=b&page=3",
+        (appendedPage.nextPageUrl().mapErr(dbFailed)? ?? String.create()).view(),
+    )?;
+    let _ = await db.close();
+    return Ok();
+}
+
+fn nextOf(page: borrow Paginator<u64>) -> Result<String, TestFailure> =>
+    Ok(page.nextPageUrl().mapErr(dbFailed)? ?? String.create());
+
+@test
+fn nextPageUrlsKeepTheFragmentAfterTheQuery() -> Result<void, TestFailure> {
+    var items = Vector<u64>.create();
+    items.push(1).mapErr(checkRoom)?;
+    let root = PageRequest.at("/").mapErr(dbFailed)?;
+    let page = Paginator<u64>.create(items, 2, 1, 1, borrow root).mapErr(dbFailed)?.withPath("/users#list").mapErr(
+        dbFailed,
+    )?;
+    Check.equalText("/users?page=2#list", nextOf(borrow page)?.view())?;
+    let details = page.withPath("/users#list?details").mapErr(dbFailed)?;
+    Check.equalText("/users?page=2#list?details", nextOf(borrow details)?.view())?;
+    let sorted = details.withPath("/users?sort=name#list").mapErr(dbFailed)?.appends("role", "admin").mapErr(dbFailed)?;
+    return Check.equalText("/users?sort=name&role=admin&page=2#list", nextOf(borrow sorted)?.view());
+}
+
+/// The labels of the page's links, without the arrows.
+fn linkLabels(page: borrow Paginator<u64>) -> Result<String, TestFailure> {
+    let text = pageJson(page)?;
+    let json = Json.parse(text.view().bytes()).mapErr((e) => testFailure("not JSON"))?;
+    var labels = String.create();
+    let links = json.get("links") ?? { return Err(testFailure("no links")); };
+    for (link in (links.asArray() ?? { return Err(testFailure("links isn't a list")); }).view()) {
+        if (labels.length > 0) {
+            labels.append(" ").mapErr(checkRoom)?;
+        }
+        let label = (link.get("label") ?? { return Err(testFailure("no label")); }).asStr() ?? "?";
+        labels.append(
+            if (label == "&laquo; Previous") "Previous" else if (label == "Next &raquo;") "Next" else label,
+        ).mapErr(checkRoom)?;
+    }
+    return Ok(labels);
+}
+
+fn pageOfTwenty(current: u64) -> Result<Paginator<u64>, TestFailure> {
+    let request = PageRequest.at("/").mapErr(dbFailed)?;
+    return Paginator<u64>.create(Vector<u64>.create(), 200, 10, current, borrow request).mapErr(dbFailed);
+}
+
+@test
+fn linksLeaveOutThePagesFarFromTheCurrentPage() -> Result<void, TestFailure> {
+    Check.equalText(
+        "Previous 1 2 ... 7 8 9 10 11 12 13 ... 19 20 Next",
+        linkLabels(borrow pageOfTwenty(10)?)?.view(),
+    )?;
+    Check.equalText("Previous 1 2 3 4 5 6 7 8 9 10 ... 19 20 Next", linkLabels(borrow pageOfTwenty(7)?)?.view())?;
+    Check.equalText("Previous 1 2 ... 5 6 7 8 9 10 11 ... 19 20 Next", linkLabels(borrow pageOfTwenty(8)?)?.view())?;
+    Check.equalText(
+        "Previous 1 2 ... 11 12 13 14 15 16 17 18 19 20 Next",
+        linkLabels(borrow pageOfTwenty(14)?)?.view(),
+    )?;
+    Check.equalText(
+        "Previous 1 2 ... 9 10 11 ... 19 20 Next",
+        linkLabels(borrow pageOfTwenty(10)?.onEachSide(1))?.view(),
+    )?;
+    let request = PageRequest.at("/").mapErr(dbFailed)?;
+    let thirteen = Paginator<u64>.create(Vector<u64>.create(), 130, 10, 1, borrow request).mapErr(dbFailed)?;
+    return Check.equalText("Previous 1 2 3 4 5 6 7 8 9 10 11 12 13 Next", linkLabels(borrow thirteen)?.view());
+}
+
+@test
+async fn nothingToPaginateHasOneEmptyPage() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    let _ = (await DB.table("books").delete(mut db)).mapErr(dbFailed)?;
+    let page = (await bookTitles().paginate(mut db, 3, borrow requestOf("http://localhost/books", "")?)
+        ).mapErr(dbFailed)?;
+    let _ = await db.close();
+    Check.equalText("[]", jsonField(borrow page, "data")?.view())?;
+    Check.equalText("1", jsonField(borrow page, "last_page")?.view())?;
+    return Check.equalText("\"http://localhost/books?page=1\"", jsonField(borrow page, "last_page_url")?.view());
+}
+
+@test
+async fn aSimplePageKnowsWhetherAnotherPageFollowsWithoutCounting() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    let _ = (await DB.table("books").filter(col("title").eq("G")).delete(mut db)).mapErr(dbFailed)?;
+    let books = DB.table("books").orderBy("id");
+    let first = (await books.simplePaginate(mut db, 3, borrow requestOf("http://localhost/books/simple", "")?)
+        ).mapErr(dbFailed)?;
+    let last = (await books.simplePaginate(mut db, 3, borrow requestOf("http://localhost/books/simple", "page=2")?)
+        ).mapErr(dbFailed)?;
+    let _ = await db.close();
+    Check.equalText(
+        """
+        {"current_page":1,"current_page_url":"http://localhost/books/simple?page=1","data":[{"id":1,"author_id":1,"title":"A"},{"id":2,"author_id":2,"title":"B"},{"id":3,"author_id":1,"title":"C"}],"first_page_url":"http://localhost/books/simple?page=1","from":1,"next_page_url":"http://localhost/books/simple?page=2","path":"http://localhost/books/simple","per_page":3,"prev_page_url":null,"to":3}
+        """,
+        pageJson(borrow first)?.view(),
+    )?;
+    Check.equalText("D E F", pageTitles(borrow last)?.view())?;
+    return Check.equalText("null", jsonField(borrow last, "next_page_url")?.view());
+}
+
+// ---- Cursor pages
+
+/// Five articles, newest first: E, then D and C published at the same second, then B, then A.
+async fn seedArticles(db: borrow mut Connection) -> Result<void, DbError> {
+    await db.unprepared(
+        """
+        create table articles (id integer primary key autoincrement, author_id integer not null, title varchar(255) not null, published_at datetime not null)
+        """,
+    )?;
+    let days = ["2026-01-01T09:00:00Z", "2026-01-02T09:00:00Z", "2026-01-03T09:00:00Z", "2026-01-03T09:00:00Z",
+        "2026-01-04T09:00:00Z"];
+    let titles = ["A", "B", "C", "D", "E"];
+    for (i in 0..5) {
+        let at = timestamp(days[i]) ?? { return Err(DbError.create("a bad time")); };
+        let row = Values.create().set("author_id", 1).set("title", titles[i]).set("published_at", at);
+        let _ = await DB.table("articles").insert(db, row)?;
+    }
+    return Ok();
+}
+
+fn headlines() -> Builder =>
+    DB.table("articles").select(["id", "title", "published_at"][..]).orderBy(col("published_at").desc())
+        .orderBy(col("id").desc());
+
+async fn headlinesAfter(
+    db: borrow mut Connection,
+    cursor: StringView?,
+) -> Result<CursorPaginator<Row>, DbError> {
+    let request = PageRequest.at("http://localhost/articles")?.cursor(cursor);
+    return await headlines().cursorPaginate(db, 2, borrow request);
+}
+
+fn cursorText(cursor: Result<String?, DbError>) -> Result<String, TestFailure> =>
+    Ok(cursor.mapErr(dbFailed)? ?? { return Err(testFailure("no cursor")); });
+
+@test
+async fn cursorPagesFollowTheOrderBothWays() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedArticles(mut db)).mapErr(dbFailed)?;
+    let first = (await headlinesAfter(mut db, null)).mapErr(dbFailed)?;
+    Check.equalText("E D", pageTitles(borrow first)?.view())?;
+    Check.isTrue(first.previousCursor().mapErr(dbFailed)?.isNull(), "the first page has no previous cursor")?;
+    let toSecond = cursorText(first.nextCursor())?;
+    let second = (await headlinesAfter(mut db, Some(toSecond.view()))).mapErr(dbFailed)?;
+    // D and C share a time, so `id` orders them.
+    Check.equalText("C B", pageTitles(borrow second)?.view())?;
+    let toLast = cursorText(second.nextCursor())?;
+    let last = (await headlinesAfter(mut db, Some(toLast.view()))).mapErr(dbFailed)?;
+    Check.equalText("A", pageTitles(borrow last)?.view())?;
+    Check.isTrue(last.nextCursor().mapErr(dbFailed)?.isNull(), "the last page has no next cursor")?;
+    Check.isFalse(last.hasMorePages(), "the last page has more pages")?;
+    let toBack = cursorText(last.previousCursor())?;
+    let back = (await headlinesAfter(mut db, Some(toBack.view()))).mapErr(dbFailed)?;
+    Check.equalText("C B", pageTitles(borrow back)?.view())?;
+    Check.isTrue(back.nextCursor().mapErr(dbFailed)?.isSome(), "going back has a next page")?;
+    let toStart = cursorText(back.previousCursor())?;
+    let start = (await headlinesAfter(mut db, Some(toStart.view()))).mapErr(dbFailed)?;
+    Check.equalText("E D", pageTitles(borrow start)?.view())?;
+    Check.isTrue(start.onFirstPage(), "back at the start")?;
+    Check.isTrue(start.previousCursor().mapErr(dbFailed)?.isNull(), "the start has no previous cursor")?;
+    Check.isTrue(start.nextCursor().mapErr(dbFailed)?.isSome(), "the start has a next cursor")?;
+
+    // `where` can't name a select alias, so the cursor compares the expression it names.
+    let doubled = DB.table("articles").select(["id"][..]).addSelect(col("id").times(2).alias("doubled"))
+        .orderBy(col("doubled").desc());
+    let request = PageRequest.at("http://localhost/doubled").mapErr(dbFailed)?;
+    let firstDoubled = (await doubled.cursorPaginate(mut db, 2, borrow request)).mapErr(dbFailed)?;
+    let toNextDoubled = cursorText(firstDoubled.nextCursor())?;
+    let afterRequest = PageRequest.at("http://localhost/doubled").mapErr(dbFailed)?.cursor(Some(toNextDoubled.view()));
+    let nextDoubled = (await doubled.cursorPaginate(mut db, 2, borrow afterRequest)).mapErr(dbFailed)?;
+    Check.equalText("[6,4]", doubledValues(borrow nextDoubled)?.view())?;
+
+    // A grouped query compares in `having`, where an aggregate can stand.
+    let late = timestamp("2026-01-05T09:00:00Z") ?? { return Err(testFailure("a bad time")); };
+    let _ = (await DB.table("articles").insert(
+        mut db,
+        Values.create().set("author_id", 2).set("title", "F").set("published_at", late),
+    )).mapErr(dbFailed)?;
+    let busiest = DB.table("articles").select(["author_id"][..]).addSelect(col("*").count().alias("articles"))
+        .groupBy(["author_id"][..]).orderBy(col("articles").desc()).orderBy("author_id");
+    let firstBusy = (await busiest.cursorPaginate(mut db, 1, borrow request)).mapErr(dbFailed)?;
+    Check.equalText("[{\"author_id\":1,\"articles\":5}]", jsonField(borrow firstBusy, "data")?.view())?;
+    let toNextBusy = cursorText(firstBusy.nextCursor())?;
+    let busyRequest = PageRequest.at("http://localhost/busy").mapErr(dbFailed)?.cursor(Some(toNextBusy.view()));
+    let nextBusy = (await busiest.cursorPaginate(mut db, 1, borrow busyRequest)).mapErr(dbFailed)?;
+    Check.equalText("[{\"author_id\":2,\"articles\":1}]", jsonField(borrow nextBusy, "data")?.view())?;
+    Check.isTrue(nextBusy.nextCursor().mapErr(dbFailed)?.isNull(), "the last group has no next cursor")?;
+    let _ = await db.close();
+    return Ok();
+}
+
+fn doubledValues(page: borrow CursorPaginator<Row>) -> Result<String, TestFailure> {
+    var text = String.from("[").mapErr(checkRoom)?;
+    for (row in page.items()) {
+        if (text.length > 1) {
+            text.append(",").mapErr(checkRoom)?;
+        }
+        let n = row.integer("doubled") ?? -1;
+        text.append(String.format($"{n}").mapErr(checkRoom)?.view()).mapErr(checkRoom)?;
+    }
+    text.append("]").mapErr(checkRoom)?;
+    return Ok(text);
+}
+
+@test
+async fn aCursorPageReadsItsCursorFromTheRequestAndIgnoresRowsAddedBeforeIt() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedArticles(mut db)).mapErr(dbFailed)?;
+    let firstRequest = requestOf("http://localhost/articles", "tag=rust")?;
+    let first = ((await headlines().cursorPaginate(mut db, 2, borrow firstRequest)).mapErr(dbFailed)?)
+        .withQueryString().mapErr(dbFailed)?;
+    let late = timestamp("2026-02-01T09:00:00Z") ?? { return Err(testFailure("a bad time")); };
+    let _ = (await DB.table("articles").insert(
+        mut db,
+        Values.create().set("author_id", 1).set("title", "F").set("published_at", late),
+    )).mapErr(dbFailed)?;
+    let next = cursorText(first.nextPageUrl())?;
+    let cursor = cursorText(first.nextCursor())?;
+    let expected = String.format($"http://localhost/articles?tag=rust&cursor={cursor}").mapErr(checkRoom)?;
+    Check.equalText(expected.view(), next.view())?;
+    let mark = next.view().indexOf("?") ?? 0;
+    let query = next.view()[mark + 1..];
+    let secondRequest = requestOf("http://localhost/articles", query)?;
+    let second = ((await headlines().cursorPaginate(mut db, 2, borrow secondRequest)).mapErr(dbFailed)?)
+        .withQueryString().mapErr(dbFailed)?;
+    Check.equalText("E D", pageTitles(borrow first)?.view())?;
+    Check.equalText("C B", pageTitles(borrow second)?.view())?;
+    Check.equalText("null", jsonField(borrow first, "prev_cursor")?.view())?;
+    Check.equalText("null", jsonField(borrow first, "prev_page_url")?.view())?;
+    Check.equalText("\"http://localhost/articles\"", jsonField(borrow first, "path")?.view())?;
+    Check.equalText("2", jsonField(borrow first, "per_page")?.view())?;
+    Check.isTrue(cursorText(second.previousPageUrl())?.view().contains("tag=rust&cursor="), "the previous URL")?;
+
+    // A cursor without every ordered column, or with a NULL in one, can't place a row.
+    for (asked in ["cursor=", "cursor=nonsense", "cursor=eyJpZCI6MX0",
+        "cursor=eyJwdWJsaXNoZWRfYXQiOm51bGwsImlkIjozLCJfcG9pbnRzVG9OZXh0SXRlbXMiOnRydWV9"]) {
+        let request = requestOf("http://localhost/articles", asked)?;
+        let page = (await headlines().cursorPaginate(mut db, 2, borrow request)).mapErr(dbFailed)?;
+        Check.equalText("F E", pageTitles(borrow page)?.view())?;
+    }
+    let _ = await db.close();
+    return Ok();
+}
+
+async fn cursorFailure(db: borrow mut Connection, query: Builder) -> Result<String, TestFailure> {
+    let request = PageRequest.at("http://localhost/articles").mapErr(dbFailed)?;
+    return match (await query.cursorPaginate(db, 2, borrow request)) {
+        Ok(_) => Err(testFailure("the page was read, and should have failed")),
+        Err(e) => String.from(e.message()).mapErr(checkRoom),
+    };
+}
+
+@test
+async fn cursorPaginationNeedsOrderedColumnsItCanReadBack() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedArticles(mut db)).mapErr(dbFailed)?;
+    Check.equalText(
+        "`cursor_paginate` needs an `order_by`, so each row has one place in the order",
+        (await cursorFailure(mut db, DB.table("articles")))?.view(),
+    )?;
+    Check.equalText(
+        "`cursor_paginate` orders by columns only, such as `\"created_at\"`",
+        (await cursorFailure(mut db, DB.table("articles").orderBy(Expr.random())))?.view(),
+    )?;
+    Check.equalText(
+        "`cursor_paginate` reads `published_at` from each row, so select it",
+        (await cursorFailure(mut db, DB.table("articles").select(["id"][..]).orderBy("published_at")))?.view(),
+    )?;
+    Check.equalText(
+        "`cursor_paginate` can't page through a `union`",
+        (await cursorFailure(mut db, DB.table("articles").union(DB.table("articles")).orderBy("id")))?.view(),
+    )?;
+    (await db.unprepared("create table notes (id integer primary key, pinned_at datetime)")).mapErr(dbFailed)?;
+    (await db.unprepared("insert into notes (id, pinned_at) values (1, null)")).mapErr(dbFailed)?;
+    Check.equalText(
+        "`cursor_paginate` can't order by `pinned_at`, which is NULL in a row; order by columns that can't be NULL",
+        (await cursorFailure(mut db, DB.table("notes").orderBy("pinned_at")))?.view(),
+    )?;
+    let _ = await db.close();
+    return Ok();
+}
+
+@test
+fn aCursorKeepsTheTypeOfEachValue() -> Result<void, TestFailure> {
+    var values = Vector<CursorValue>.create();
+    let at = timestamp("2026-11-04T02:41:00Z") ?? { return Err(testFailure("a bad time")); };
+    values.push(CursorValue { key: String.from("created_at").mapErr(checkRoom)?, value: Value.Timestamp(at) })
+        .mapErr(checkRoom)?;
+    values.push(CursorValue { key: String.from("id").mapErr(checkRoom)?, value: Value.Integer(42) }).mapErr(
+        checkRoom,
+    )?;
+    values.push(CursorValue { key: String.from("slug").mapErr(checkRoom)?, value: Value.text("a/b c").mapErr(checkRoom)? })
+        .mapErr(checkRoom)?;
+    let cursor = PageCursor { values: values, pointsToNext: false };
+    let encoded = cursor.encode().mapErr(dbFailed)?;
+    var json = Vector<u8>.create();
+    Check.isTrue(Base64.decodeUrl(encoded.view().bytes(), mut json).isOk(), "the cursor is base64")?;
+    Check.equalText(
+        """
+        {"created_at":{"timestamp":"2026-11-04T02:41:00Z"},"id":42,"slug":"a/b c","_pointsToNextItems":false}
+        """,
+        StringView.fromUtf8(json.view()) ?? "",
+    )?;
+    let decoded = PageCursor.decode(encoded.view()) ?? { return Err(testFailure("the cursor didn't decode")); };
+    Check.equalText(encoded.view(), decoded.encode().mapErr(dbFailed)?.view())?;
+    for (text in ["", "not a cursor", "eyJpZCI6MX0", "W10", "eyJfcG9pbnRzVG9OZXh0SXRlbXMiOiJ5ZXMifQ"]) {
+        Check.isTrue(PageCursor.decode(text).isNull(), text)?;
+    }
+    return Ok();
+}
+
+// ---- Models
+
+/// A book, written by hand as `laravel-gen` would write it.
+struct Volume {
+    id: i64;
+    authorId: i64;
+    title: String;
+}
+
+impl Model for Volume {
+    @effects() fn table() -> StringView => "books";
+}
+
+static VOLUME_COLUMNS: [StringView; 3] = ["id", "author_id", "title"];
+
+impl ModelRow for Volume {
+    @effects() fn columns() -> Slice<static, StringView> => VOLUME_COLUMNS[..];
+
+    @effects(alloc) fn fromRow(rows: borrow Rows, row: usize) -> Result<Volume, DbError> =>
+        Ok(Volume {
+            id: ModelField.read<i64>(rows, row, "id")?,
+            authorId: ModelField.read<i64>(rows, row, "author_id")?,
+            title: ModelField.read<String>(rows, row, "title")?,
+        });
+
+    @effects(alloc) fn values(borrow this) -> Result<ModelValues, DbError> =>
+        Ok(
+            ModelValues.create()
+                .with("id", this.id.toValue())
+                .with("author_id", this.authorId.toValue())
+                .with("title", this.title.toValue()),
+        );
+
+    @effects() fn modelName() -> StringView => "Volume";
+
+    @effects() fn isRequired(column: StringView) -> bool => column == "author_id" || column == "title";
+}
+
+impl ToJson for Volume {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        ModelField.writeJson<i64>(w, "id", borrow this.id)?;
+        ModelField.writeJson<i64>(w, "author_id", borrow this.authorId)?;
+        ModelField.writeJson<String>(w, "title", borrow this.title)?;
+        return w.endObject();
+    }
+}
+
+@test
+async fn modelQueriesPageThroughModels() -> Result<void, TestFailure> {
+    var db = (await pagesDb()).mapErr(dbFailed)?;
+    (await seedBooks(mut db)).mapErr(dbFailed)?;
+    // The count leaves out the query's limit, and the page's parameter is the one `pageName` gives.
+    let request = requestOf("http://localhost/books/models", "shelf=2&page=4")?.pageName("shelf");
+    let page = (await ModelQuery<Volume>.create().orderBy(col("id").desc()).limit(1).paginate(mut db, 2, borrow request)
+        ).mapErr(dbFailed)?;
+    Check.equalText("E D", pageTitles(borrow page)?.view())?;
+    Check.equalU64(7, page.total())?;
+    Check.equalU64(4, page.lastPage())?;
+    Check.equalText(
+        "http://localhost/books/models?shelf=3",
+        (page.nextPageUrl().mapErr(dbFailed)? ?? String.create()).view(),
+    )?;
+    let simple = (await ModelQuery<Volume>.create().orderBy("id").simplePaginate(
+        mut db,
+        3,
+        borrow requestOf("http://localhost/books/simple", "page=3")?,
+    )).mapErr(dbFailed)?;
+    Check.equalText("G", pageTitles(borrow simple)?.view())?;
+    Check.isFalse(simple.hasMorePages(), "the last simple page has more")?;
+    // An unordered model query pages by its key.
+    let first = (await ModelQuery<Volume>.create().cursorPaginate(mut db, 3, borrow PageRequest.at("/").mapErr(dbFailed)?)
+        ).mapErr(dbFailed)?;
+    Check.equalText("A B C", pageTitles(borrow first)?.view())?;
+    let toNext = cursorText(first.nextCursor())?;
+    let rest = (await ModelQuery<Volume>.create().cursorPaginate(
+        mut db,
+        3,
+        borrow PageRequest.at("/").mapErr(dbFailed)?.cursor(Some(toNext.view())),
+    )).mapErr(dbFailed)?;
+    Check.equalText("D E F", pageTitles(borrow rest)?.view())?;
+    let _ = await db.close();
+    return Ok();
+}
+
+// ---- From a request
+
+struct ListsBooks {}
+
+impl Handler<AppState> for ListsBooks {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let manager = ctx.state().database().mapErr((e) => HandlerError.Internal)?;
+        var db = (await manager.defaultConnection()).mapErr((e) => HandlerError.Internal)?;
+        let pages = PageRequest.fromRequest(request).mapErr((e) => HandlerError.Internal)?;
+        let page = (await bookTitles().paginate(mut db, 3, borrow pages)).mapErr((e) => HandlerError.Internal)?;
+        let _ = await db.close();
+        let body = Json.encode(borrow page).mapErr((e) => HandlerError.Internal)?;
+        return await Reply.json(exchange, Status.ok(), body.view());
+    }
+}
+
+fn bookRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/books", ListsBooks {})?;
+    return Ok();
+}
+
+async fn seedBooksOf(app: borrow Application) -> Result<void, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let result = await seedBooks(mut db);
+    let _ = await db.close();
+    return result;
+}
+
+@test
+fn aHandlerReadsThePageFromItsRequest() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    var env = Env.create();
+    let set = env.set("APP_KEY", SEVENS).isOk() && env.set("DB_CONNECTION", "primary").isOk() &&
+        env.set("DATABASE_URL", url.view()).isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure().withEnv(env).withRouting((routing) => { routing.web(bookRoutes); }).create()
+        .mapErr((e) => testFailure("the application could not be created"))?;
+    let result = Async.run(readsThePage(app));
+    temp.remove();
+    return result;
+}
+
+async fn readsThePage(app: borrow Application) -> Result<void, TestFailure> {
+    (await seedBooksOf(app)).mapErr(dbFailed)?;
+    let response = await app.get("/books?page=2&sort=title")?;
+    response.assertOk()?;
+    let json = response.json()?;
+    let next = (json.get("next_page_url") ?? { return Err(testFailure("no next page")); }).asStr() ?? "";
+    Check.equalText("http://localhost/books?page=3", next)?;
+    let path = (json.get("path") ?? { return Err(testFailure("no path")); }).asStr() ?? "";
+    return Check.equalText("http://localhost/books", path);
+}

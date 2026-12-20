@@ -1,0 +1,277 @@
+// Model queries a page at a time: chunks, rows one by one, and pagination. Laravel for Rust's `model/query.rs`
+// (`chunk`, `chunk_by_id`, `lazy_by_id`, `cursor`) and its `paginate`, `simple_paginate` and `cursor_paginate`.
+
+/// Reads the rows of `select`, a query of `M`'s table, with each of `M`'s columns named.
+async fn modelRowsOf<M: ModelRow + Send>(db: borrow mut Connection, select: borrow Select) -> Result<Rows, DbError> {
+    if (select.isFailed) {
+        return Err(DbError.outOfMemory());
+    }
+    var compiler = Compiler.create(db.driver());
+    compiler.readModel(M.table(), M.columns())?;
+    compiler.select(select, Shape.Plain)?;
+    let sql = compiler.finish();
+    return await db.selectCompiled(borrow sql);
+}
+
+/// The models `rows` hold, with `loaders`' relations loaded into them.
+async fn modelsOfRows<M: ModelRow + Send>(
+    db: borrow mut Connection,
+    rows: borrow Rows,
+    loaders: borrow Vector<Box<dyn Loader<M>>>,
+) -> Result<Vector<M>, DbError> {
+    var models = Vector<M>.create();
+    for (r in 0..rows.count()) {
+        models.push(M.fromRow(rows, r)?).mapErr(allocFailed)?;
+    }
+    await loadAll<M>(db, loaders, mut models, false)?;
+    return Ok(models);
+}
+
+/// A model query's models, a page at a time: what `chunk` and `chunkById` return.
+public struct ModelChunks<M: ModelRow + Send> {
+    walk: PageWalk;
+    loaders: Vector<Box<dyn Loader<M>>>;
+
+    /// The next page's models, with the query's relations loaded; null when there are no more. The errors are
+    /// `RowChunks.next`'s.
+    public async fn next(borrow mut this, db: borrow mut Connection) -> Result<Vector<M>?, DbError> {
+        let page = this.walk.nextSelect()? ?? { return Ok(null); };
+        let rows = await modelRowsOf<M>(db, borrow page)?;
+        this.walk.record(borrow rows)?;
+        if (rows.isEmpty()) {
+            return Ok(null);
+        }
+        return Ok(Some(await modelsOfRows<M>(db, borrow rows, borrow this.loaders)?));
+    }
+}
+
+/// A model query's models one at a time: what `lazyById` and `cursor` return.
+public struct ModelsOneByOne<M: ModelRow + Send> {
+    chunks: ModelChunks<M>?;
+    /// The query a `cursor` reads on its first `next`, until it does.
+    query: Vector<Select>;
+    problem: DbError?;
+    /// The page's models, last first, so that `pop` gives the next.
+    page: Vector<M>;
+
+    /// The next model; null when there are no more.
+    public async fn next(borrow mut this, db: borrow mut Connection) -> Result<M?, DbError> {
+        match (borrow this.problem) {
+            Some(e) => { return Err(copyOfError(e)); }
+            null => {}
+        }
+        while (this.page.length == 0) {
+            var models = Vector<M>.create();
+            let pending = this.query.pop();
+            if (pending.isSome()) {
+                let q = pending ?? Select.create(Source { kind: SourceKind.Failed });
+                let rows = await modelRowsOf<M>(db, borrow q)?;
+                for (r in 0..rows.count()) {
+                    models.push(M.fromRow(borrow rows, r)?).mapErr(allocFailed)?;
+                }
+                if (models.length == 0) {
+                    return Ok(null);
+                }
+            } else {
+                match (borrow mut this.chunks) {
+                    Some(c) => {
+                        let next = await c.next(db)?;
+                        models = next ?? { return Ok(null); };
+                    }
+                    null => { return Ok(null); }
+                }
+            }
+            while (models.length > 0) {
+                let m = models.pop() ?? { break; };
+                this.page.push(m).mapErr(allocFailed)?;
+            }
+        }
+        return Ok(this.page.pop());
+    }
+}
+
+impl<M: ModelRow + Send> ModelQuery<M> {
+    /// The query's select, or what made building it fail.
+    fn takeSelect(this) -> Result<ModelQueryParts<M>, DbError> {
+        let me = this;
+        match (me.problem) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        return Ok(ModelQueryParts<M> { select: me.builder.query, loaders: me.loaders });
+    }
+
+    /// Pages of `size` models, fetched with a limit and an offset, with the query's relations loaded into each page.
+    /// Laravel for Rust's `chunk`; the query needs an `orderBy`.
+    public fn chunk(this, size: u64) -> ModelChunks<M> => match (this.takeSelect()) {
+        Ok(parts) => ModelChunks<M> { walk: PageWalk.chunked(parts.select, size), loaders: parts.loaders },
+        Err(e) => ModelChunks<M>.failing(e),
+    };
+
+    /// Pages of `size` models ordered by their key, smallest first; each page starts after the last key of the one
+    /// before, so the pages stay right when the loop's body updates or deletes models. It replaces the query's order.
+    /// Laravel for Rust's `chunk_by_id`.
+    public fn chunkById(this, size: u64) -> ModelChunks<M> => this.byKey(size, Direction.Asc, WalkMethod.ChunkById);
+
+    /// `chunkById` from the largest key down. Laravel for Rust's `chunk_by_id_desc`.
+    public fn chunkByIdDesc(this, size: u64) -> ModelChunks<M> =>
+        this.byKey(size, Direction.Desc, WalkMethod.ChunkById);
+
+    /// The models one at a time, read in pages of `size` as `chunkById` reads them. Laravel for Rust's
+    /// `lazy_by_id`.
+    public fn lazyById(this, size: u64) -> ModelsOneByOne<M> => ModelsOneByOne<M> {
+        chunks: Some(this.byKey(size, Direction.Asc, WalkMethod.LazyById)),
+        query: Vector<Select>.create(),
+        problem: null,
+        page: Vector<M>.create(),
+    };
+
+    /// `lazyById` from the largest key down. Laravel for Rust's `lazy_by_id_desc`.
+    public fn lazyByIdDesc(this, size: u64) -> ModelsOneByOne<M> => ModelsOneByOne<M> {
+        chunks: Some(this.byKey(size, Direction.Desc, WalkMethod.LazyById)),
+        query: Vector<Select>.create(),
+        problem: null,
+        page: Vector<M>.create(),
+    };
+
+    /// The models one at a time. Laravel for Rust's `cursor`; the first `next` reads the query's rows whole, as the
+    /// drivers do, and a query that loads relations is an error, as in Laravel for Rust: use `lazyById`.
+    public fn cursor(this) -> ModelsOneByOne<M> {
+        var one = ModelsOneByOne<M> {
+            chunks: null,
+            query: Vector<Select>.create(),
+            problem: null,
+            page: Vector<M>.create(),
+        };
+        if (this.loaders.length > 0) {
+            one.problem = Some(
+                DbError.create(
+                    "`cursor` reads one row at a time, so it can't load relations; use `lazy_by_id` instead",
+                ),
+            );
+            return one;
+        }
+        match (this.takeSelect()) {
+            Ok(parts) => {
+                if (one.query.push(parts.select).isErr()) {
+                    one.problem = Some(DbError.outOfMemory());
+                }
+            }
+            Err(e) => { one.problem = Some(e); }
+        }
+        return one;
+    }
+
+    fn byKey(this, size: u64, direction: Direction, method: WalkMethod) -> ModelChunks<M> {
+        let key = match (keyName<M>()) {
+            Ok(k) => k,
+            Err(e) => { return ModelChunks<M>.failing(e); },
+        };
+        return match (this.takeSelect()) {
+            Ok(parts) => ModelChunks<M> {
+                walk: PageWalk.byKey(parts.select, size, col(key.view()).order(direction), method),
+                loaders: parts.loaders,
+            },
+            Err(e) => ModelChunks<M>.failing(e),
+        };
+    }
+
+    /// Counts the models the query matches, then fetches the page of `perPage` that `request` asks for, with the
+    /// query's relations loaded. Laravel for Rust's `paginate`; the count leaves out the query's limit and offset.
+    public async fn paginate(
+        borrow this,
+        db: borrow mut Connection,
+        perPage: u64,
+        request: borrow PageRequest,
+    ) -> Result<Paginator<M>, DbError> {
+        this.checkProblem()?;
+        let window = PageWindow.of(request.requestedText("page"), perPage);
+        let urls = request.urls("page")?;
+        let counting = unwindowed(borrow this.builder.query)?;
+        let total = await counting.count(db)?;
+        var items = Vector<M>.create();
+        match (window.fetchedOffset()) {
+            Some(offset) => {
+                if (offset < total) {
+                    let page = windowed(borrow this.builder.query, offset, window.perPage)?;
+                    let rows = await modelRowsOf<M>(db, borrow page)?;
+                    items = await modelsOfRows<M>(db, borrow rows, borrow this.loaders)?;
+                }
+            }
+            null => {}
+        }
+        return Ok(Paginator<M>.of(items, total, window, urls));
+    }
+
+    /// Fetches the page of `perPage` models that `request` asks for, reading one more to learn whether another page
+    /// follows. Laravel for Rust's `simple_paginate`.
+    public async fn simplePaginate(
+        borrow this,
+        db: borrow mut Connection,
+        perPage: u64,
+        request: borrow PageRequest,
+    ) -> Result<SimplePaginator<M>, DbError> {
+        this.checkProblem()?;
+        let window = PageWindow.of(request.requestedText("page"), perPage);
+        let urls = request.urls("page")?;
+        var items = Vector<M>.create();
+        match (window.fetchedOffset()) {
+            Some(offset) => {
+                let limit = if (window.perPage >= MAX_ROWS) MAX_ROWS else window.perPage + 1;
+                let page = windowed(borrow this.builder.query, offset, limit)?;
+                let rows = await modelRowsOf<M>(db, borrow page)?;
+                items = await modelsOfRows<M>(db, borrow rows, borrow this.loaders)?;
+            }
+            null => {}
+        }
+        return Ok(SimplePaginator<M>.of(items, window, urls));
+    }
+
+    /// Fetches the page of `perPage` models after the cursor `request` asks for, as `Builder.cursorPaginate` does. A
+    /// query with no order pages by the model's key. Laravel for Rust's `cursor_paginate`.
+    public async fn cursorPaginate(
+        borrow this,
+        db: borrow mut Connection,
+        perPage: u64,
+        request: borrow PageRequest,
+    ) -> Result<CursorPaginator<M>, DbError> {
+        this.checkProblem()?;
+        var ordered = copyOfSelect(borrow this.builder.query).mapErr(allocFailed)?;
+        if (ordered.orders.length == 0) {
+            let key = keyName<M>()?;
+            ordered.orders.push(col(key.view()).asc()).mapErr(allocFailed)?;
+        }
+        let read = await readCursorPage(borrow ordered, db, perPage, request, M.table(), M.columns())?;
+        let items = await modelsOfRows<M>(db, borrow read.rows, borrow this.loaders)?;
+        return Ok(
+            CursorPaginator<M> {
+                held: items,
+                pagePer: read.perPage,
+                cursor: read.cursor,
+                more: read.more,
+                first: read.first,
+                last: read.last,
+                urls: read.urls,
+            },
+        );
+    }
+
+    fn checkProblem(borrow this) -> Result<void, DbError> => match (borrow this.problem) {
+        Some(e) => Err(copyOfError(e)),
+        null => Ok(),
+    };
+}
+
+/// A model query taken apart.
+struct ModelQueryParts<M: ModelRow + Send> {
+    select: Select;
+    loaders: Vector<Box<dyn Loader<M>>>;
+}
+
+impl<M: ModelRow + Send> ModelChunks<M> {
+    fn failing(error: DbError) -> ModelChunks<M> {
+        var walk = PageWalk.chunked(Select.create(Source { kind: SourceKind.Failed }), 1);
+        walk.problem = Some(error);
+        return ModelChunks<M> { walk: walk, loaders: Vector<Box<dyn Loader<M>>>.create() };
+    }
+}

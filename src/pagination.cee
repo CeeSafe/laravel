@@ -1,0 +1,1317 @@
+// Pagination: pages of a query's rows with links to the others. Laravel for Rust's `laravel::pagination`
+// (`Paginator`, `SimplePaginator`, `CursorPaginator`) and the queries' `paginate`, `simple_paginate` and
+// `cursor_paginate`. Laravel for Rust reads the page from the current request; a handler here gives the request to
+// `PageRequest.fromRequest(request)`, and the query takes that.
+import web_http;
+import json;
+import encoding.Base64;
+
+/// Databases take limits and offsets as signed 64-bit integers.
+static MAX_ROWS: u64 = 9223372036854775807;
+
+/// The last page a paginator holds, which keeps every page's offset within what a database takes.
+static MAX_PAGE: u64 = 4294967295;
+
+/// One `key=value` of a query string, decoded.
+struct QueryPair {
+    key: String;
+    value: String;
+
+    fn of(key: StringView, value: StringView) -> Result<QueryPair, AllocError> =>
+        Ok(QueryPair { key: String.from(key)?, value: String.from(value)? });
+
+    fn copied(borrow this) -> Result<QueryPair, AllocError> => QueryPair.of(this.key.view(), this.value.view());
+}
+
+fn copyOfPairs(pairs: borrow Vector<QueryPair>) -> Result<Vector<QueryPair>, AllocError> {
+    var out = Vector<QueryPair>.create();
+    for (p in pairs.view()) {
+        out.push(p.copied()?)?;
+    }
+    return Ok(out);
+}
+
+fn pageMemory(e: AllocError) -> DbError => DbError.outOfMemory();
+
+/// Which page a request asks for, and the URL its page links start from. Laravel for Rust reads both from the
+/// current request; here a handler passes `PageRequest.fromRequest(request)` to `paginate`, `simplePaginate` or
+/// `cursorPaginate`.
+public struct PageRequest {
+    /// `scheme://host/path`, which page URLs add their query to.
+    path: String;
+    /// The request's query parameters.
+    query: Vector<QueryPair>;
+    /// The query parameter that holds the page, instead of `page` or `cursor`.
+    name: String?;
+    /// The page number or cursor to fetch, instead of the request's.
+    requested: String?;
+
+    /// The page that `request` asks for in its `page` (or `cursor`) query parameter, with links to its URL: the
+    /// scheme from `X-Forwarded-Proto` or `http`, the `Host`, and the path.
+    public fn fromRequest(request: borrow Request) -> Result<PageRequest, DbError> {
+        var path = String.create();
+        let scheme = StringView.fromUtf8(request.headers().getNamed("x-forwarded-proto") ?? "http".bytes()) ?? "http";
+        path.append(scheme).mapErr(pageMemory)?;
+        path.append("://").mapErr(pageMemory)?;
+        let host = StringView.fromUtf8(request.headers().get(HeaderName.Host) ?? "localhost".bytes()) ?? "localhost";
+        path.append(host).mapErr(pageMemory)?;
+        path.append(request.path()).mapErr(pageMemory)?;
+        return PageRequest.parsed(path.view(), request.query() ?? "");
+    }
+
+    /// A request for `path`, such as `/admin/users`, with the query string `query` (`page=2&sort=name`), for building
+    /// pages outside a request handler.
+    public fn parsed(path: StringView, query: StringView) -> Result<PageRequest, DbError> {
+        var pairs = Vector<QueryPair>.create();
+        for (p in storageParameters(query).mapErr(pageMemory)?.view()) {
+            if (p.raw.view().length == 0) {
+                continue;
+            }
+            pairs.push(QueryPair.of(p.name.view(), p.value.view()).mapErr(pageMemory)?).mapErr(pageMemory)?;
+        }
+        return Ok(
+            PageRequest { path: String.from(path).mapErr(pageMemory)?, query: pairs, name: null, requested: null },
+        );
+    }
+
+    /// The first page, with links to `path`: Laravel for Rust's paginators outside a request, whose links start
+    /// from the application's URL.
+    public fn at(path: StringView) -> Result<PageRequest, DbError> => PageRequest.parsed(path, "");
+
+    /// Fetches page `page`, such as a number from a JSON body, instead of the page that the request asks for.
+    /// Laravel for Rust's `Paginate::page`.
+    public fn page(this, page: u64) -> PageRequest {
+        var me = this;
+        me.requested = String.format($"{page}").ok();
+        return me;
+    }
+
+    /// Fetches the page after or before `cursor` instead of the request's cursor; null reads the request's again.
+    /// Laravel for Rust's `Paginate::cursor`.
+    public fn cursor(this, cursor: StringView?) -> PageRequest {
+        var me = this;
+        me.requested = match (cursor) {
+            Some(c) => String.from(c).ok(),
+            null => null,
+        };
+        return me;
+    }
+
+    /// Reads the page from the query parameter `name` instead of `page` (or `cursor`), and writes it there in the
+    /// page URLs, so that one page can show two lists. Laravel for Rust's `page_name` and `cursor_name`.
+    public fn pageName(this, name: StringView) -> PageRequest {
+        var me = this;
+        me.name = String.from(name).ok();
+        return me;
+    }
+
+    /// The page number that the request asks for: 1 when it asks for none, or for one that isn't a whole number of
+    /// at least 1; pages stop at 4294967295. Laravel for Rust's `pagination::current_page`.
+    public fn currentPage(borrow this) -> u64 => pageNumber(this.requestedText("page"));
+
+    /// What the request asks for under its parameter (`fallback` unless `pageName` named another).
+    fn requestedText(borrow this, fallback: StringView) -> StringView? {
+        match (borrow this.requested) {
+            Some(r) => { return Some(r.view()); }
+            null => {}
+        }
+        let name = match (borrow this.name) {
+            Some(n) => n.view(),
+            null => fallback,
+        };
+        for (p in this.query.view()) {
+            if (p.key.view() == name) {
+                return Some(p.value.view());
+            }
+        }
+        return null;
+    }
+
+    /// The URLs of the pages, under the parameter `fallback` unless `pageName` named another.
+    fn urls(borrow this, fallback: StringView) -> Result<PageUrls, DbError> {
+        let name = match (borrow this.name) {
+            Some(n) => n.view(),
+            null => fallback,
+        };
+        return Ok(
+            PageUrls {
+                name: String.from(name).mapErr(pageMemory)?,
+                path: String.from(this.path.view()).mapErr(pageMemory)?,
+                query: Vector<QueryPair>.create(),
+                requestQuery: copyOfPairs(borrow this.query).mapErr(pageMemory)?,
+            },
+        );
+    }
+}
+
+/// The page that `text` names: 1 unless it is a whole number of at least 1, and at most `MAX_PAGE`.
+fn pageNumber(text: StringView?) -> u64 {
+    let t = text ?? { return 1; };
+    let n = t.parseInt<u64>() ?? { return 1; };
+    return n.max(1).min(MAX_PAGE);
+}
+
+/// How a paginator builds the URLs of its pages: the parameter `name`, set to a page number or a cursor, added to
+/// `path` after the parameters that `query` holds.
+struct PageUrls {
+    name: String;
+    path: String;
+    /// The parameters page URLs carry beside the page.
+    query: Vector<QueryPair>;
+    /// The request's parameters, for `withQueryString`.
+    requestQuery: Vector<QueryPair>;
+
+    fn copied(borrow this) -> Result<PageUrls, AllocError> => Ok(
+        PageUrls {
+            name: String.from(this.name.view())?,
+            path: String.from(this.path.view())?,
+            query: copyOfPairs(borrow this.query)?,
+            requestQuery: copyOfPairs(borrow this.requestQuery)?,
+        },
+    );
+
+    /// The URL with `page` as the page parameter, before the path's fragment.
+    fn url(borrow this, page: StringView) -> Result<String, AllocError> {
+        let full = this.path.view();
+        let cut = full.indexOf("#") ?? full.length;
+        let base = full[..cut];
+        var url = String.from(base)?;
+        var separator = if (base.contains("?")) "&" else "?";
+        for (p in this.query.view()) {
+            url.append(separator)?;
+            appendQueryComponent(mut url, p.key.view())?;
+            url.append("=")?;
+            appendQueryComponent(mut url, p.value.view())?;
+            separator = "&";
+        }
+        url.append(separator)?;
+        appendQueryComponent(mut url, this.name.view())?;
+        url.append("=")?;
+        appendQueryComponent(mut url, page)?;
+        url.append(full[cut..])?;
+        return Ok(url);
+    }
+
+    /// The URL of page number `page`.
+    fn pageUrl(borrow this, page: u64) -> Result<String, AllocError> {
+        let text = String.format($"{page}")?;
+        return this.url(text.view());
+    }
+
+    /// Adds `pairs` to the parameters, replacing the values an earlier call set for their keys; the page's own
+    /// parameter is left out. A key may repeat within `pairs` (`tags[]=a&tags[]=b`).
+    fn replace(borrow mut this, pairs: Vector<QueryPair>) -> Result<void, AllocError> {
+        var adding = pairs;
+        var kept = Vector<QueryPair>.create();
+        for (p in this.query.drain()) {
+            var replaced = false;
+            for (n in adding.view()) {
+                if (n.key.view() == p.key.view()) {
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                kept.push(p)?;
+            }
+        }
+        for (n in adding.drain()) {
+            if (n.key.view() != this.name.view()) {
+                kept.push(n)?;
+            }
+        }
+        this.query = kept;
+        return Ok();
+    }
+
+    fn withQueryString(borrow mut this) -> Result<void, AllocError> {
+        let pairs = copyOfPairs(borrow this.requestQuery)?;
+        return this.replace(pairs);
+    }
+
+    fn append(borrow mut this, key: StringView, value: StringView) -> Result<void, AllocError> {
+        var pairs = Vector<QueryPair>.create();
+        pairs.push(QueryPair.of(key, value)?)?;
+        return this.replace(pairs);
+    }
+}
+
+/// `text` percent-encoded as a query component: letters, digits and `-_.~` stay as they are.
+fn appendQueryComponent(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    for (b in text.bytes()) {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' ||
+            b == '_' || b == '.' || b == '~';
+        if (plain) {
+            out.appendChar(b as u32)?;
+        } else {
+            let hex = String.format($"%{b:02X}")?;
+            out.append(hex.view())?;
+        }
+    }
+    return Ok();
+}
+
+/// Which page a paginator holds.
+struct PageWindow {
+    current: u64;
+    perPage: u64;
+
+    fn of(requested: StringView?, perPage: u64) -> PageWindow =>
+        PageWindow { current: pageNumber(requested), perPage: perPage.max(1) };
+
+    /// The 0-based index of the page's first item, at most `u64`'s largest.
+    fn offset(borrow this) -> u64 {
+        let pagesBefore = this.current - 1;
+        if (pagesBefore > 0 && this.perPage > 18446744073709551615 / pagesBefore) {
+            return 18446744073709551615;
+        }
+        return pagesBefore * this.perPage;
+    }
+
+    /// The offset of the page's first row, or null when it is past any row a table can hold.
+    fn fetchedOffset(borrow this) -> u64? {
+        let o = this.offset();
+        return if (o <= MAX_ROWS) Some(o) else null;
+    }
+
+    /// Writes `from` and `to`, the 1-based positions of the first and last of `count` items, or nulls.
+    fn writeRange(borrow this, w: borrow mut JsonWriter, count: usize) -> Result<void, JsonWriteError> {
+        if (count == 0) {
+            w.key("from")?;
+            w.nullValue()?;
+            return Ok();
+        }
+        w.key("from")?;
+        return w.u64(this.offset() + 1);
+    }
+
+    fn writeTo(borrow this, w: borrow mut JsonWriter, count: usize) -> Result<void, JsonWriteError> {
+        w.key("to")?;
+        if (count == 0) {
+            return w.nullValue();
+        }
+        return w.u64(this.offset() + count as u64);
+    }
+}
+
+fn pageJsonMemory(e: AllocError) -> JsonWriteError => JsonWriteError.OutOfMemory;
+
+fn writeFailed(e: DbError) -> JsonWriteError => JsonWriteError.OutOfMemory;
+
+/// Writes `name` with `url`, or null.
+fn writeUrl(w: borrow mut JsonWriter, name: StringView, url: String?) -> Result<void, JsonWriteError> {
+    w.key(name)?;
+    return match (url) {
+        Some(u) => w.string(u.view()),
+        null => w.nullValue(),
+    };
+}
+
+/// A page of items with the total number of items and a link to every page: what `paginate` returns. Laravel for
+/// Rust's `Paginator`. Its JSON has the items under `data`, with `current_page`, `last_page`, `per_page`, `total`,
+/// `from`, `to`, `path`, `first_page_url`, `last_page_url`, `prev_page_url`, `next_page_url` and `links`, the
+/// `{ url, label, page, active }` entries to render: the previous page, the pages around this one with the first
+/// two and last two, and the next page, a `...` entry standing for the pages left out.
+public struct Paginator<T> {
+    held: Vector<T>;
+    count: u64;
+    window: PageWindow;
+    urls: PageUrls;
+    sides: u64;
+
+    /// A paginator for one page of `items` out of `total`, with links from `request`. Laravel for Rust's
+    /// `Paginator::new`. Pages run from 1 to 4294967295, and a page holds at least 1 item.
+    public fn create(
+        items: Vector<T>,
+        total: u64,
+        perPage: u64,
+        currentPage: u64,
+        request: borrow PageRequest,
+    ) -> Result<Paginator<T>, DbError> {
+        let page = String.format($"{currentPage}").mapErr(pageMemory)?;
+        return Ok(Paginator<T>.of(items, total, PageWindow.of(Some(page.view()), perPage), request.urls("page")?));
+    }
+
+    fn of(items: Vector<T>, total: u64, window: PageWindow, urls: PageUrls) -> Paginator<T> =>
+        Paginator<T> { held: items, count: total, window: window, urls: urls, sides: 3 };
+
+    /// The page's items.
+    public fn items(borrow this) -> Slice<T> => this.held.view();
+
+    /// The page's items, by value.
+    public fn intoItems(this) -> Vector<T> => this.held;
+
+    /// The page's number, from 1.
+    public fn currentPage(borrow this) -> u64 => this.window.current;
+
+    /// The number of the last page, 1 when there are no items.
+    public fn lastPage(borrow this) -> u64 {
+        let per = this.window.perPage;
+        let pages = this.count / per + (if (this.count % per > 0) 1 else 0);
+        return pages.max(1);
+    }
+
+    /// How many items a page holds.
+    public fn perPage(borrow this) -> u64 => this.window.perPage;
+
+    /// How many items there are across the pages.
+    public fn total(borrow this) -> u64 => this.count;
+
+    /// Whether another page follows this one.
+    public fn hasMorePages(borrow this) -> bool => this.currentPage() < this.lastPage();
+
+    /// The query parameter of the page in its URLs, such as `page`.
+    public fn pageName(borrow this) -> StringView => this.urls.name.view();
+
+    /// The URL of page `page`.
+    public fn url(borrow this, page: u64) -> Result<String, DbError> =>
+        this.urls.pageUrl(page.max(1)).mapErr(pageMemory);
+
+    /// The URL of the previous page; null on the first.
+    public fn previousPageUrl(borrow this) -> Result<String?, DbError> {
+        if (this.currentPage() <= 1) {
+            return Ok(null);
+        }
+        return Ok(Some(this.url(this.currentPage() - 1)?));
+    }
+
+    /// The URL of the next page; null on the last.
+    public fn nextPageUrl(borrow this) -> Result<String?, DbError> {
+        if (!this.hasMorePages()) {
+            return Ok(null);
+        }
+        return Ok(Some(this.url(this.currentPage() + 1)?));
+    }
+
+    /// Keeps the request's query parameters, such as filters and sorting, in the page URLs. Laravel for Rust's
+    /// `with_query_string`.
+    public fn withQueryString(this) -> Result<Paginator<T>, DbError> {
+        var me = this;
+        me.urls.withQueryString().mapErr(pageMemory)?;
+        return Ok(me);
+    }
+
+    /// Adds the query parameter `key=value` to the page URLs, replacing one an earlier call added. Laravel for Rust's
+    /// `appends`, which takes pairs or a struct.
+    public fn appends(this, key: StringView, value: StringView) -> Result<Paginator<T>, DbError> {
+        var me = this;
+        me.urls.append(key, value).mapErr(pageMemory)?;
+        return Ok(me);
+    }
+
+    /// Builds the page URLs from `path`, such as `/admin/users`, instead of the request's. Laravel for Rust's
+    /// `with_path`.
+    public fn withPath(this, path: StringView) -> Result<Paginator<T>, DbError> {
+        var me = this;
+        me.urls.path = String.from(path).mapErr(pageMemory)?;
+        return Ok(me);
+    }
+
+    /// How many pages on each side of this one `links` shows; 3 unless this says otherwise. Laravel for Rust's
+    /// `on_each_side`.
+    public fn onEachSide(this, count: u64) -> Paginator<T> {
+        var me = this;
+        me.sides = count;
+        return me;
+    }
+
+    /// The runs of page numbers that `links` shows, as first and last of each, with a gap between runs.
+    fn windows(borrow this) -> Result<Vector<u64>, AllocError> {
+        let current = this.currentPage();
+        let last = this.lastPage();
+        let side = this.sides;
+        var runs = Vector<u64>.create();
+        if (last < side * 2 + 8) {
+            runs.push(1)?;
+            runs.push(last)?;
+            return Ok(runs);
+        }
+        let window = side + 4;
+        if (current <= window) {
+            runs.push(1)?;
+            runs.push(window + side)?;
+        } else if (current > last - window) {
+            runs.push(1)?;
+            runs.push(2)?;
+            runs.push(last + 1 - (window + side))?;
+            runs.push(last)?;
+            return Ok(runs);
+        } else {
+            runs.push(1)?;
+            runs.push(2)?;
+            runs.push(current - side)?;
+            runs.push(current + side)?;
+        }
+        runs.push(last - 1)?;
+        runs.push(last)?;
+        return Ok(runs);
+    }
+
+    fn writeLinks(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        let current = this.currentPage();
+        w.key("links")?;
+        w.beginArray()?;
+        let previous = this.previousPageUrl().mapErr(writeFailed)?;
+        writeLink(w, previous, "&laquo; Previous", if (current > 1) Some(current - 1) else null, false)?;
+        let runs = this.windows().mapErr(pageJsonMemory)?;
+        var i: usize = 0;
+        while (i + 1 < runs.length) {
+            if (i > 0) {
+                w.beginObject()?;
+                w.key("url")?;
+                w.nullValue()?;
+                w.key("label")?;
+                w.string("...")?;
+                w.key("active")?;
+                w.bool(false)?;
+                w.endObject()?;
+            }
+            var page = runs[i];
+            while (page <= runs[i + 1]) {
+                let url = this.urls.pageUrl(page).mapErr(pageJsonMemory)?;
+                let label = String.format($"{page}").mapErr(pageJsonMemory)?;
+                writeLink(w, Some(url), label.view(), Some(page), page == current)?;
+                page += 1;
+            }
+            i += 2;
+        }
+        let next = this.nextPageUrl().mapErr(writeFailed)?;
+        writeLink(w, next, "Next &raquo;", if (this.hasMorePages()) Some(current + 1) else null, false)?;
+        return w.endArray();
+    }
+}
+
+fn writeLink(
+    w: borrow mut JsonWriter,
+    url: String?,
+    label: StringView,
+    page: u64?,
+    active: bool,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    writeUrl(w, "url", url)?;
+    w.key("label")?;
+    w.string(label)?;
+    w.key("page")?;
+    match (page) {
+        Some(p) => { w.u64(p)?; }
+        null => { w.nullValue()?; }
+    }
+    w.key("active")?;
+    w.bool(active)?;
+    return w.endObject();
+}
+
+impl<T: ToJson> ToJson for Paginator<T> {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        let count = this.held.length;
+        w.beginObject()?;
+        w.key("current_page")?;
+        w.u64(this.currentPage())?;
+        w.key("data")?;
+        w.slice(this.held.view())?;
+        writeUrl(w, "first_page_url", Some(this.urls.pageUrl(1).mapErr(pageJsonMemory)?))?;
+        this.window.writeRange(w, count)?;
+        w.key("last_page")?;
+        w.u64(this.lastPage())?;
+        writeUrl(w, "last_page_url", Some(this.urls.pageUrl(this.lastPage()).mapErr(pageJsonMemory)?))?;
+        this.writeLinks(w)?;
+        writeUrl(w, "next_page_url", this.nextPageUrl().mapErr(writeFailed)?)?;
+        w.key("path")?;
+        w.string(this.urls.path.view())?;
+        w.key("per_page")?;
+        w.u64(this.perPage())?;
+        writeUrl(w, "prev_page_url", this.previousPageUrl().mapErr(writeFailed)?)?;
+        this.window.writeTo(w, count)?;
+        w.key("total")?;
+        w.u64(this.count)?;
+        return w.endObject();
+    }
+}
+
+/// A page of items that knows only whether another page follows: what `simplePaginate` returns, which fetches one
+/// row more than the page holds instead of counting. Laravel for Rust's `SimplePaginator`. Its JSON is a
+/// `Paginator`'s without `last_page`, `total`, `last_page_url` and `links`, and with `current_page_url`.
+public struct SimplePaginator<T> {
+    held: Vector<T>;
+    more: bool;
+    window: PageWindow;
+    urls: PageUrls;
+
+    /// The page of `items`, read with one more than the page holds.
+    fn of(items: Vector<T>, window: PageWindow, urls: PageUrls) -> SimplePaginator<T> {
+        var held = items;
+        let more = held.length as u64 > window.perPage;
+        while (held.length as u64 > window.perPage) {
+            let _ = held.pop();
+        }
+        return SimplePaginator<T> { held: held, more: more, window: window, urls: urls };
+    }
+
+    /// The page's items.
+    public fn items(borrow this) -> Slice<T> => this.held.view();
+
+    /// The page's items, by value.
+    public fn intoItems(this) -> Vector<T> => this.held;
+
+    /// The page's number, from 1.
+    public fn currentPage(borrow this) -> u64 => this.window.current;
+
+    /// How many items a page holds.
+    public fn perPage(borrow this) -> u64 => this.window.perPage;
+
+    /// Whether another page follows this one.
+    public fn hasMorePages(borrow this) -> bool => this.more;
+
+    /// The query parameter of the page in its URLs, such as `page`.
+    public fn pageName(borrow this) -> StringView => this.urls.name.view();
+
+    /// The URL of page `page`.
+    public fn url(borrow this, page: u64) -> Result<String, DbError> =>
+        this.urls.pageUrl(page.max(1)).mapErr(pageMemory);
+
+    /// The URL of the previous page; null on the first.
+    public fn previousPageUrl(borrow this) -> Result<String?, DbError> {
+        if (this.currentPage() <= 1) {
+            return Ok(null);
+        }
+        return Ok(Some(this.url(this.currentPage() - 1)?));
+    }
+
+    /// The URL of the next page; null on the last.
+    public fn nextPageUrl(borrow this) -> Result<String?, DbError> {
+        if (!this.more) {
+            return Ok(null);
+        }
+        return Ok(Some(this.url(this.currentPage() + 1)?));
+    }
+
+    /// Keeps the request's query parameters in the page URLs.
+    public fn withQueryString(this) -> Result<SimplePaginator<T>, DbError> {
+        var me = this;
+        me.urls.withQueryString().mapErr(pageMemory)?;
+        return Ok(me);
+    }
+
+    /// Adds the query parameter `key=value` to the page URLs.
+    public fn appends(this, key: StringView, value: StringView) -> Result<SimplePaginator<T>, DbError> {
+        var me = this;
+        me.urls.append(key, value).mapErr(pageMemory)?;
+        return Ok(me);
+    }
+
+    /// Builds the page URLs from `path` instead of the request's.
+    public fn withPath(this, path: StringView) -> Result<SimplePaginator<T>, DbError> {
+        var me = this;
+        me.urls.path = String.from(path).mapErr(pageMemory)?;
+        return Ok(me);
+    }
+}
+
+impl<T: ToJson> ToJson for SimplePaginator<T> {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        let count = this.held.length;
+        w.beginObject()?;
+        w.key("current_page")?;
+        w.u64(this.currentPage())?;
+        writeUrl(w, "current_page_url", Some(this.urls.pageUrl(this.currentPage()).mapErr(pageJsonMemory)?))?;
+        w.key("data")?;
+        w.slice(this.held.view())?;
+        writeUrl(w, "first_page_url", Some(this.urls.pageUrl(1).mapErr(pageJsonMemory)?))?;
+        this.window.writeRange(w, count)?;
+        writeUrl(w, "next_page_url", this.nextPageUrl().mapErr(writeFailed)?)?;
+        w.key("path")?;
+        w.string(this.urls.path.view())?;
+        w.key("per_page")?;
+        w.u64(this.perPage())?;
+        writeUrl(w, "prev_page_url", this.previousPageUrl().mapErr(writeFailed)?)?;
+        this.window.writeTo(w, count)?;
+        return w.endObject();
+    }
+}
+
+// ---- Cursors
+
+/// One ordered column's value in a cursor, under the name the ordering gives the column.
+struct CursorValue {
+    key: String;
+    value: Value;
+}
+
+/// Where a cursor page starts: the ordered columns' values of a row, and whether the page holds the rows after that
+/// row or the rows before it.
+struct PageCursor {
+    values: Vector<CursorValue>;
+    pointsToNext: bool;
+
+    fn value(borrow this, key: StringView) -> borrow(this) Value? {
+        for (v in this.values.view()) {
+            if (v.key.view() == key) {
+                return Some(borrow v.value);
+            }
+        }
+        return null;
+    }
+
+    fn copied(borrow this) -> Result<PageCursor, AllocError> {
+        var values = Vector<CursorValue>.create();
+        for (v in this.values.view()) {
+            values.push(CursorValue { key: String.from(v.key.view())?, value: copyOfValue(borrow v.value)? })?;
+        }
+        return Ok(PageCursor { values: values, pointsToNext: this.pointsToNext });
+    }
+
+    /// URL-safe base64, without padding, of a JSON object with each column's value and `_pointsToNextItems`. A time
+    /// is an object that names its type, `{"timestamp": "2026-11-04T02:41:00Z"}`, so it binds as a time again.
+    fn encode(borrow this) -> Result<String, DbError> {
+        var w = JsonWriter.compact();
+        if (this.writeJson(mut w).isErr()) {
+            return Err(DbError.outOfMemory());
+        }
+        let json = w.intoBytes();
+        var out = Vector<u8>.create();
+        Base64.encodeUrl(json.view(), mut out).mapErr(pageMemory)?;
+        return String.from(StringView.fromUtf8(out.view()) ?? "").mapErr(pageMemory);
+    }
+
+    fn writeJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        for (v in this.values.view()) {
+            w.key(v.key.view())?;
+            match (borrow v.value) {
+                Value.Null => { w.nullValue()?; }
+                Value.Integer(n) => { w.i64(n)?; }
+                Value.Real(x) => { w.f64(x)?; }
+                Value.Text(t) => { w.string(t.view())?; }
+                Value.Boolean(b) => { w.bool(b)?; }
+                Value.Timestamp(t) => {
+                    w.beginObject()?;
+                    w.key("timestamp")?;
+                    let text = jsonTimeText(t).mapErr(pageJsonMemory)?;
+                    w.string(text.view())?;
+                    w.endObject()?;
+                }
+                Value.Blob(_) => { w.nullValue()?; }
+            }
+        }
+        w.key("_pointsToNextItems")?;
+        w.bool(this.pointsToNext)?;
+        return w.endObject();
+    }
+
+    /// The cursor `encode` wrote; null when `encoded` isn't one.
+    fn decode(encoded: StringView) -> PageCursor? {
+        var bytes = Vector<u8>.create();
+        var end = encoded.length;
+        while (end > 0 && encoded.bytes()[end - 1] == '=') {
+            end -= 1;
+        }
+        if (Base64.decodeUrl(encoded[..end].bytes(), mut bytes).isErr()) {
+            return null;
+        }
+        let json = Json.parse(bytes.view()).ok() ?? { return null; };
+        let object = json.asObject() ?? { return null; };
+        var pointsToNext: bool? = null;
+        var values = Vector<CursorValue>.create();
+        for (m in object.members()) {
+            let key = m.key.view();
+            if (key == "_pointsToNextItems") {
+                pointsToNext = Some(m.value.asBool() ?? { return null; });
+                continue;
+            }
+            let value = valueOfJson(borrow m.value) ?? { return null; };
+            let name = String.from(key).ok() ?? { return null; };
+            if (values.push(CursorValue { key: name, value: value }).isErr()) {
+                return null;
+            }
+        }
+        let points = pointsToNext ?? { return null; };
+        return Some(PageCursor { values: values, pointsToNext: points });
+    }
+}
+
+/// The value that `PageCursor.writeJson` wrote; null for JSON it doesn't write, a null among it.
+fn valueOfJson(json: borrow JsonValue) -> Value? {
+    match (json) {
+        JsonValue.Bool(b) => { return Some(Value.Boolean(b)); }
+        JsonValue.Number(n) => {
+            match (n.asI64()) {
+                Some(i) => { return Some(Value.Integer(i)); }
+                null => {}
+            }
+            return Some(Value.Real(n.asF64()));
+        }
+        JsonValue.String(s) => { return Value.text(s.view()).ok(); }
+        JsonValue.Object(o) => {
+            if (o.length() != 1 || o.keyAt(0) != "timestamp") {
+                return null;
+            }
+            let text = o.valueAt(0).asStr() ?? { return null; };
+            return Some(Value.Timestamp(timestamp(text) ?? { return null; }));
+        }
+        _ => { return null; }
+    }
+}
+
+/// A page of items that starts after the last item of the page before it, or before the first item of the page after
+/// it: what `cursorPaginate` returns. Laravel for Rust's `CursorPaginator`. A cursor is URL-safe base64 text that
+/// holds the values of one row's ordered columns; a request with no cursor, or with text that isn't a cursor of the
+/// query's order, gets the first page. Its JSON has the items under `data`, with `path`, `per_page`, `next_cursor`,
+/// `next_page_url`, `prev_cursor` and `prev_page_url`.
+public struct CursorPaginator<T> {
+    held: Vector<T>;
+    pagePer: u64;
+    /// The cursor the page was fetched after; null for the first page.
+    cursor: PageCursor?;
+    /// Whether the query found a row past the page, in the direction it was fetched.
+    more: bool;
+    /// The cursors before the first item and after the last; null on an empty page.
+    first: PageCursor?;
+    last: PageCursor?;
+    urls: PageUrls;
+
+    /// The page's items.
+    public fn items(borrow this) -> Slice<T> => this.held.view();
+
+    /// The page's items, by value.
+    public fn intoItems(this) -> Vector<T> => this.held;
+
+    /// How many items a page holds.
+    public fn perPage(borrow this) -> u64 => this.pagePer;
+
+    /// Whether this is the first page.
+    public fn onFirstPage(borrow this) -> bool => match (borrow this.cursor) {
+        Some(c) => !c.pointsToNext && !this.more,
+        null => true,
+    };
+
+    /// Whether another page follows this one.
+    public fn hasMorePages(borrow this) -> bool => match (borrow this.cursor) {
+        Some(c) => !c.pointsToNext || this.more,
+        null => this.more,
+    };
+
+    /// The cursor of the previous page; null on the first.
+    public fn previousCursor(borrow this) -> Result<String?, DbError> {
+        if (this.onFirstPage()) {
+            return Ok(null);
+        }
+        return match (borrow this.first) {
+            Some(c) => Ok(Some(c.encode()?)),
+            null => Ok(null),
+        };
+    }
+
+    /// The cursor of the next page; null on the last.
+    public fn nextCursor(borrow this) -> Result<String?, DbError> {
+        if (!this.hasMorePages()) {
+            return Ok(null);
+        }
+        return match (borrow this.last) {
+            Some(c) => Ok(Some(c.encode()?)),
+            null => Ok(null),
+        };
+    }
+
+    /// The query parameter of the cursor in its URLs, such as `cursor`.
+    public fn cursorName(borrow this) -> StringView => this.urls.name.view();
+
+    /// The URL of the previous page; null on the first.
+    public fn previousPageUrl(borrow this) -> Result<String?, DbError> {
+        let cursor = this.previousCursor()? ?? { return Ok(null); };
+        return Ok(Some(this.urls.url(cursor.view()).mapErr(pageMemory)?));
+    }
+
+    /// The URL of the next page; null on the last.
+    public fn nextPageUrl(borrow this) -> Result<String?, DbError> {
+        let cursor = this.nextCursor()? ?? { return Ok(null); };
+        return Ok(Some(this.urls.url(cursor.view()).mapErr(pageMemory)?));
+    }
+
+    /// Keeps the request's query parameters in the page URLs.
+    public fn withQueryString(this) -> Result<CursorPaginator<T>, DbError> {
+        var me = this;
+        me.urls.withQueryString().mapErr(pageMemory)?;
+        return Ok(me);
+    }
+
+    /// Adds the query parameter `key=value` to the page URLs.
+    public fn appends(this, key: StringView, value: StringView) -> Result<CursorPaginator<T>, DbError> {
+        var me = this;
+        me.urls.append(key, value).mapErr(pageMemory)?;
+        return Ok(me);
+    }
+
+    /// Builds the page URLs from `path` instead of the request's.
+    public fn withPath(this, path: StringView) -> Result<CursorPaginator<T>, DbError> {
+        var me = this;
+        me.urls.path = String.from(path).mapErr(pageMemory)?;
+        return Ok(me);
+    }
+}
+
+impl<T: ToJson> ToJson for CursorPaginator<T> {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("data")?;
+        w.slice(this.held.view())?;
+        w.key("path")?;
+        w.string(this.urls.path.view())?;
+        w.key("per_page")?;
+        w.u64(this.pagePer)?;
+        writeUrl(w, "next_cursor", this.nextCursor().mapErr(writeFailed)?)?;
+        writeUrl(w, "next_page_url", this.nextPageUrl().mapErr(writeFailed)?)?;
+        writeUrl(w, "prev_cursor", this.previousCursor().mapErr(writeFailed)?)?;
+        writeUrl(w, "prev_page_url", this.previousPageUrl().mapErr(writeFailed)?)?;
+        return w.endObject();
+    }
+}
+
+/// A column the page is ordered by.
+struct CursorOrder {
+    /// The name the cursor holds the value under: the column as the order names it (`posts.id`).
+    key: String;
+    /// The name each row holds the value under.
+    column: String;
+    /// What the cursor compares: the column, or the expression a select alias names.
+    compared: Expr;
+    expr: Expr;
+    direction: Direction;
+    /// Why a row lacks the column, for the error when one does.
+    missing: String;
+}
+
+/// The query's order, each item a column or a select alias whose value a row holds. Laravel for Rust's
+/// `pagination::cursor::query::orders`.
+fn cursorOrders(query: borrow Select) -> Result<Vector<CursorOrder>, DbError> {
+    match (borrow query.source.kind) {
+        SourceKind.Union(_, _) => { return Err(DbError.create("`cursor_paginate` can't page through a `union`")); }
+        _ => {}
+    }
+    if (query.orders.length == 0) {
+        return Err(DbError.create("`cursor_paginate` needs an `order_by`, so each row has one place in the order"));
+    }
+    var orders = Vector<CursorOrder>.create();
+    for (o in query.orders.view()) {
+        let c = match (borrow o.expr.kind) {
+            ExprKind.Column(c) => c,
+            _ => { return Err(DbError.create("`cursor_paginate` orders by columns only, such as `\"created_at\"`")); },
+        };
+        if (c.isStar() || c.isJson()) {
+            return Err(DbError.create("`cursor_paginate` orders by columns only, such as `\"created_at\"`"));
+        }
+        let column = c.name.view();
+        var key = String.create();
+        for (q in c.qualifiers.view()) {
+            key.append(q.view()).mapErr(allocFailed)?;
+            key.append(".").mapErr(allocFailed)?;
+        }
+        key.append(column).mapErr(allocFailed)?;
+        // `where` and `having` can't name a select alias, so the cursor compares the expression it names.
+        var compared = copyOfExpr(borrow o.expr).mapErr(allocFailed)?;
+        var aliasOf: StringView? = null;
+        for (s in query.columns.view()) {
+            match (borrow s.name) {
+                Some(alias) => {
+                    if (c.qualifiers.length == 0 && alias.view() == column) {
+                        compared = copyOfExpr(borrow s.expr).mapErr(allocFailed)?;
+                    }
+                    if (s.outputName().isSome()) {
+                        let selected = Selection { expr: copyOfExpr(borrow s.expr).mapErr(allocFailed)?, name: null };
+                        if (selected.outputName() == Some(column) && alias.view() != column) {
+                            aliasOf = Some(alias.view());
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        let missing = match (aliasOf) {
+            Some(alias) => String.format(
+                $"`cursor_paginate` reads `{column}` from each row, but the query selects it as `{alias}`, so order by `{alias}`",
+            ),
+            null => String.format($"`cursor_paginate` reads `{column}` from each row, so select it"),
+        }.mapErr(allocFailed)?;
+        for (other in orders.view()) {
+            if (other.column.view() == column) {
+                let first = other.key.view();
+                let second = key.view();
+                var renamed = String.create();
+                for (part in second.split(".")) {
+                    if (renamed.length > 0) {
+                        renamed.append("_").mapErr(allocFailed)?;
+                    }
+                    renamed.append(part).mapErr(allocFailed)?;
+                }
+                let suggested = renamed.view();
+                return Err(
+                    errorOf(
+                        String.format(
+                            $"`cursor_paginate` orders by `{first}` and `{second}`, which each row holds as `{column}`; select one with an alias, such as `\"{second} as {suggested}\"`, and order by the alias",
+                        ),
+                    ),
+                );
+            }
+        }
+        orders.push(
+            CursorOrder {
+                key: key,
+                column: String.from(column).mapErr(allocFailed)?,
+                compared: compared,
+                expr: copyOfExpr(borrow o.expr).mapErr(allocFailed)?,
+                direction: o.direction,
+                missing: missing,
+            },
+        ).mapErr(allocFailed)?;
+    }
+    return Ok(orders);
+}
+
+/// The direction a page reads `order` in: its own, or the other one going backwards.
+fn readDirection(order: borrow CursorOrder, backwards: bool) -> Direction => match (order.direction) {
+    Direction.Asc => if (backwards) Direction.Desc else Direction.Asc,
+    Direction.Desc => if (backwards) Direction.Asc else Direction.Desc,
+};
+
+/// The rows past `cursor` in the order of `orders[from..]`: past its first column's value, or equal to it and past
+/// the rest. The first column is bounded on its own, so that an index scan can start at the cursor's value.
+fn pastCursor(
+    orders: borrow Vector<CursorOrder>,
+    from: usize,
+    cursor: borrow PageCursor,
+    backwards: bool,
+) -> Result<Condition, DbError> {
+    let order = borrow orders[from];
+    let value = cursor.value(order.key.view()) ?? { return Err(DbError.create("the cursor lacks an ordered column")); };
+    let direction = readDirection(order, backwards);
+    let past = match (direction) {
+        Direction.Asc => copyOfExpr(borrow order.compared).mapErr(allocFailed)?.gt(
+            copyOfValue(value).mapErr(allocFailed)?,
+        ),
+        Direction.Desc => copyOfExpr(borrow order.compared).mapErr(allocFailed)?.lt(
+            copyOfValue(value).mapErr(allocFailed)?,
+        ),
+    };
+    if (from + 1 == orders.length) {
+        return Ok(past);
+    }
+    let bound = match (direction) {
+        Direction.Asc => copyOfExpr(borrow order.compared).mapErr(allocFailed)?.ge(
+            copyOfValue(value).mapErr(allocFailed)?,
+        ),
+        Direction.Desc => copyOfExpr(borrow order.compared).mapErr(allocFailed)?.le(
+            copyOfValue(value).mapErr(allocFailed)?,
+        ),
+    };
+    let same = copyOfExpr(borrow order.compared).mapErr(allocFailed)?.eq(copyOfValue(value).mapErr(allocFailed)?);
+    let rest = pastCursor(orders, from + 1, cursor, backwards)?;
+    return Ok(bound.and(past.or(same.and(rest))));
+}
+
+/// `query` limited to one row more than a page, after `cursor` in the order, or before it going backwards. A grouped
+/// query compares in `having`, where an aggregate can stand.
+fn cursorPage(
+    query: borrow Select,
+    orders: borrow Vector<CursorOrder>,
+    cursor: borrow PageCursor?,
+    backwards: bool,
+    perPage: u64,
+) -> Result<Select, DbError> {
+    var page = copyOfSelect(query).mapErr(allocFailed)?;
+    match (cursor) {
+        Some(c) => {
+            let past = pastCursor(orders, 0, c, backwards)?;
+            if (page.groups.length == 0) {
+                page.filters.push(past).mapErr(allocFailed)?;
+            } else {
+                page.havings.push(past).mapErr(allocFailed)?;
+            }
+        }
+        null => {}
+    }
+    page.orders.clear();
+    for (o in orders.view()) {
+        let e = copyOfExpr(borrow o.expr).mapErr(allocFailed)?;
+        page.orders.push(e.order(readDirection(o, backwards))).mapErr(allocFailed)?;
+    }
+    page.skipRows = null;
+    page.maxRows = Some(if (perPage >= MAX_ROWS) MAX_ROWS else perPage + 1);
+    return Ok(page);
+}
+
+/// The cursor at row `row` of `rows`, pointing at the rows after it, or before it.
+fn cursorAt(
+    rows: borrow Rows,
+    row: usize,
+    orders: borrow Vector<CursorOrder>,
+    pointsToNext: bool,
+) -> Result<PageCursor, DbError> {
+    var values = Vector<CursorValue>.create();
+    for (o in orders.view()) {
+        let value = rows.get(row, o.column.view()) ?? { return Err(DbError.create(o.missing.view())); };
+        values.push(
+            CursorValue {
+                key: String.from(o.key.view()).mapErr(allocFailed)?,
+                value: copyOfValue(value).mapErr(allocFailed)?,
+            },
+        ).mapErr(allocFailed)?;
+    }
+    return Ok(PageCursor { values: values, pointsToNext: pointsToNext });
+}
+
+/// A cursor page's rows, read: the page cut to `perPage` rows in the order the query asks for, with the cursors at
+/// its ends. What `cursorPaginate` on a query or a model query reads before it makes its items.
+struct CursorRead {
+    rows: Rows;
+    cursor: PageCursor?;
+    more: bool;
+    first: PageCursor?;
+    last: PageCursor?;
+    urls: PageUrls;
+    perPage: u64;
+}
+
+/// Reads the page of `query` after or before the cursor `request` asks for, with `read` reading the page's select.
+async fn readCursorPage(
+    query: borrow Select,
+    db: borrow mut Connection,
+    perPage: u64,
+    request: borrow PageRequest,
+    modelTable: StringView,
+    modelColumns: Slice<StringView>,
+) -> Result<CursorRead, DbError> {
+    if (query.isFailed) {
+        return Err(DbError.outOfMemory());
+    }
+    let per = perPage.max(1);
+    let urls = request.urls("cursor")?;
+    let orders = cursorOrders(query)?;
+    var cursor = match (request.requestedText("cursor")) {
+        Some(text) => PageCursor.decode(text),
+        null => null,
+    };
+    // A cursor of another order can't place a row, so it reads as the first page.
+    match (borrow cursor) {
+        Some(c) => {
+            for (o in orders.view()) {
+                let placed = match (c.value(o.key.view())) {
+                    Some(v) => !v.isNull(),
+                    null => false,
+                };
+                if (!placed) {
+                    cursor = null;
+                    break;
+                }
+            }
+        }
+        null => {}
+    }
+    let backwards = match (borrow cursor) {
+        Some(c) => !c.pointsToNext,
+        null => false,
+    };
+    let page = cursorPage(query, borrow orders, borrow cursor, backwards, per)?;
+    var compiler = Compiler.create(db.driver());
+    if (modelTable.length > 0) {
+        compiler.readModel(modelTable, modelColumns)?;
+    }
+    compiler.select(borrow page, Shape.Plain)?;
+    let sql = compiler.finish();
+    var rows = await db.selectCompiled(borrow sql)?;
+    for (r in 0..rows.count()) {
+        for (o in orders.view()) {
+            let v = rows.get(r, o.column.view()) ?? { return Err(DbError.create(o.missing.view())); };
+            if (v.isNull()) {
+                let key = o.key.view();
+                return Err(
+                    errorOf(
+                        String.format(
+                            $"`cursor_paginate` can't order by `{key}`, which is NULL in a row; order by columns that can't be NULL",
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+    let more = rows.count() as u64 > per;
+    while (rows.values.length as u64 > per) {
+        let _ = rows.values.pop();
+    }
+    if (backwards) {
+        let n = rows.values.length;
+        var i: usize = 0;
+        while (i < n / 2) {
+            rows.values.swap(i, n - 1 - i);
+            i += 1;
+        }
+    }
+    var first: PageCursor? = null;
+    var last: PageCursor? = null;
+    if (rows.count() > 0) {
+        first = Some(cursorAt(borrow rows, 0, borrow orders, false)?);
+        last = Some(cursorAt(borrow rows, rows.count() - 1, borrow orders, true)?);
+    }
+    return Ok(
+        CursorRead {
+            rows: rows,
+            cursor: cursor,
+            more: more,
+            first: first,
+            last: last,
+            urls: urls,
+            perPage: per,
+        },
+    );
+}
+
+// ---- Rows as items
+
+/// One row of a query, as a page's item: `Row` reads a column by name, and its JSON is an object of the columns.
+/// Laravel for Rust maps a page's rows into a type of the application's own (`paginate::<User>`); here they are
+/// rows, as `get` returns them.
+public struct Row {
+    names: Vector<String>;
+    values: Vector<Value>;
+
+    /// The value in the column named `column`, in any letter case; null when there is no such column.
+    public fn get(borrow this, column: StringView) -> borrow(this) Value? {
+        for (c in 0..this.names.length) {
+            if (this.names[c].view().equalsIgnoreAsciiCase(column)) {
+                return Some(borrow this.values[c]);
+            }
+        }
+        return null;
+    }
+
+    /// The text in `column`; null when it isn't text.
+    public fn text(borrow this, column: StringView) -> StringView? {
+        let v = this.get(column) ?? { return null; };
+        return v.textView();
+    }
+
+    /// The integer in `column`; null when it isn't one.
+    public fn integer(borrow this, column: StringView) -> i64? {
+        let v = this.get(column) ?? { return null; };
+        return v.integer();
+    }
+
+    /// The columns' names.
+    public fn columns(borrow this) -> Slice<String> => this.names.view();
+}
+
+impl ToJson for Row {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        for (c in 0..this.names.length) {
+            w.key(this.names[c].view())?;
+            writeValueJson(w, borrow this.values[c])?;
+        }
+        return w.endObject();
+    }
+}
+
+/// `rows` as a row each.
+fn rowItems(rows: Rows) -> Result<Vector<Row>, DbError> {
+    var all = rows;
+    var items = Vector<Row>.create();
+    for (row in all.values.drain()) {
+        var names = Vector<String>.create();
+        for (n in all.names.view()) {
+            names.push(String.from(n.view()).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        }
+        items.push(Row { names: names, values: row }).mapErr(allocFailed)?;
+    }
+    return Ok(items);
+}
+
+/// The query without its limit and offset, which a paginator's count reads.
+fn unwindowed(query: borrow Select) -> Result<Builder, DbError> {
+    var copy = copyOfSelect(query).mapErr(allocFailed)?;
+    copy.maxRows = null;
+    copy.skipRows = null;
+    return Ok(Builder { query: copy });
+}
+
+/// The query's page at `offset`, at most `limit` rows.
+fn windowed(query: borrow Select, offset: u64, limit: u64) -> Result<Select, DbError> {
+    var copy = copyOfSelect(query).mapErr(allocFailed)?;
+    copy.skipRows = Some(offset);
+    copy.maxRows = Some(limit.min(MAX_ROWS));
+    return Ok(copy);
+}
+
+impl Builder {
+    /// Counts the rows the query matches, then fetches the page of `perPage` rows that `request` asks for (its `page`
+    /// parameter). Laravel for Rust's `paginate`. A `perPage` of 0 holds one row a page, and when no row matches only
+    /// the count runs. Order the query so that each row has one place.
+    public async fn paginate(
+        borrow this,
+        db: borrow mut Connection,
+        perPage: u64,
+        request: borrow PageRequest,
+    ) -> Result<Paginator<Row>, DbError> {
+        let window = PageWindow.of(request.requestedText("page"), perPage);
+        let urls = request.urls("page")?;
+        let counting = unwindowed(borrow this.query)?;
+        let total = await counting.count(db)?;
+        var items = Vector<Row>.create();
+        match (window.fetchedOffset()) {
+            Some(offset) => {
+                if (offset < total) {
+                    let page = windowed(borrow this.query, offset, window.perPage)?;
+                    items = rowItems(await pageRows(db, borrow page)?)?;
+                }
+            }
+            null => {}
+        }
+        return Ok(Paginator<Row>.of(items, total, window, urls));
+    }
+
+    /// Fetches the page of `perPage` rows that `request` asks for without counting the rows: it reads one row more,
+    /// to learn whether another page follows. Laravel for Rust's `simple_paginate`.
+    public async fn simplePaginate(
+        borrow this,
+        db: borrow mut Connection,
+        perPage: u64,
+        request: borrow PageRequest,
+    ) -> Result<SimplePaginator<Row>, DbError> {
+        let window = PageWindow.of(request.requestedText("page"), perPage);
+        let urls = request.urls("page")?;
+        var items = Vector<Row>.create();
+        match (window.fetchedOffset()) {
+            Some(offset) => {
+                let limit = if (window.perPage >= MAX_ROWS) MAX_ROWS else window.perPage + 1;
+                let page = windowed(borrow this.query, offset, limit)?;
+                items = rowItems(await pageRows(db, borrow page)?)?;
+            }
+            null => {}
+        }
+        return Ok(SimplePaginator<Row>.of(items, window, urls));
+    }
+
+    /// Fetches the page of `perPage` rows after the cursor that `request` asks for (its `cursor` parameter). Laravel
+    /// for Rust's `cursor_paginate`. A page's cursor holds the ordered columns' values of its last row, so the next
+    /// page starts after that row without counting or skipping rows, and rows added meanwhile don't shift the pages.
+    /// Order the query by columns that can't be NULL and that together tell the rows apart, such as `created_at` and
+    /// then `id`, and select them; an ordered column may be a select alias. A query with no order, an order that isn't
+    /// a column, a union, or a NULL in an ordered column is an error.
+    public async fn cursorPaginate(
+        borrow this,
+        db: borrow mut Connection,
+        perPage: u64,
+        request: borrow PageRequest,
+    ) -> Result<CursorPaginator<Row>, DbError> {
+        let read = await readCursorPage(borrow this.query, db, perPage, request, "", [][..])?;
+        return Ok(
+            CursorPaginator<Row> {
+                held: rowItems(read.rows)?,
+                pagePer: read.perPage,
+                cursor: read.cursor,
+                more: read.more,
+                first: read.first,
+                last: read.last,
+                urls: read.urls,
+            },
+        );
+    }
+}

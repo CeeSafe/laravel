@@ -27,7 +27,8 @@ fallback routes with Laravel's `405`s, route middleware, the authentication midd
 verification, password resets, gates and policies, and uploads, and then the rest of validation: the date, list,
 pattern, password, file, conditional and database rules, `bail` and messages of the application's own, form arrays
 (`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`, and request guards with `acting_as`
-for tests. The plan for the rest is in the porting
+for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, and transactions
+with savepoints, retries and after-commit work. The plan for the rest is in the porting
 plan doc.
 
 ## What's here
@@ -74,7 +75,25 @@ plan doc.
     (`col("options->theme")`) and `raw("total * ").value(2)` compile to the SQL Laravel for Rust writes;
     `query.toSql(driver)` shows it. On MySQL and MariaDB, `upsert` is `on duplicate key update`, `insertOrIgnore` is
     `insert ignore`, `sharedLock` is `lock in share mode` (or `for share`), and `insertGetId` reads the insert's ID. CeeSafe has no operator overloading, so conditions combine with `and`, `or` and
-    `negate`, and arithmetic is `plus`, `minus`, `times`, `dividedBy` and `remainder`.
+    `negate`, and arithmetic is `plus`, `minus`, `times`, `dividedBy` and `remainder`. `truncate` empties a table
+    and resets its counter (`truncate .. restart identity cascade` on PostgreSQL, `delete from` and `sqlite_sequence`
+    on SQLite) and refuses a query that chooses rows.
+  - A query a page at a time: `chunk(100)` (by limit and offset, in the query's order), `chunkById(100, "id")` and
+    `lazyById` (each page after the last key of the one before, so the loop may change the rows), and `cursor()`,
+    each a value whose `await pages.next(mut db)` reads the next page or row, and the same on `User.query()` for
+    models with their relations loaded (`chunkByIdDesc`, `lazyByIdDesc`). Pagination: `paginate`, `simplePaginate`
+    and `cursorPaginate` take the number a page holds and `PageRequest.fromRequest(request)` (or `PageRequest.parsed`
+    and `at`; `page`, `cursor` and `pageName` change what it asks for), and give a `Paginator`, `SimplePaginator` or
+    `CursorPaginator` whose JSON is Laravel for Rust's, with `data`, the page numbers and URLs, and `links`
+    (`onEachSide`, `withQueryString`, `appends`, `withPath`). Cursors are URL-safe base64 of the ordered columns'
+    values, which may be select aliases. A query's items are `Row`s; a model query's, its models.
+  - Transactions: `await db.transaction<T>(async (tx) => { ...; return Ok(value); })` commits when the work returns
+    `Ok` and rolls back on an error, and is a savepoint inside another (`transactionLevel()`);
+    `transactionWithAttempts(3, ..)` runs it again when the database cancels it for a deadlock, a serialization
+    failure or a lock (`isRetryable`: SQLite's busy, MySQL's 1020, 1205 and 1213, PostgreSQL's `40P01` and `40001`),
+    once inside another transaction. `await db.afterCommit(SendReceipt { orderId: id })` runs a value's `impl
+    AfterCommit` once the outermost transaction commits (or now outside one); a rollback drops it, a released
+    savepoint hands it up, and a failure after the commit is `isAfterCommitError`.
   - Models' columns: a struct with `impl Model for User { @effects() fn table() -> StringView => "users"; }`, for
     which `laravel-gen` writes `User.columns()`, `User.fromRow(rows, row)`, `user.values()` and its JSON. A field is an
     `i32`, `i64`, `u64`, `f64`, `bool`, `String`, `UnixTime`, `PasswordHash` or `RememberToken`, or one of them with
@@ -829,8 +848,11 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - Redis has no clusters, Sentinel, subscriptions (`laravel::redis`'s pub/sub) or typed command helpers: a lease is
   the `redis` package's connection, which runs any command. Connections can't be added or removed while the
   application runs (`add_connection`, `remove_connection`, `purge`).
-- The database layer has no schema dumps (`--schema-path`, `--schema-only`), `make:migration`, and no transactions API beyond what migrations
-  use. Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, and
+- The database layer has no schema dumps (`--schema-path`, `--schema-only`) or `make:migration`. A transaction's
+  work gets the connection, not a `Transaction` value: there is no `begin()` handle that rolls back when dropped,
+  no `scope`, no observers (`TransactionObserver`), and queries on another handle of the same connection don't join
+  it, as a connection here is one handle. After-commit work is a value with `impl AfterCommit`, not an async closure
+  (CEESAFE_GAPS.md). Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, and
   `sqlite::memory:` lasts one connection. SQLite changes that rebuild a table (changing a column, dropping a primary
   key or foreign key) aren't ported. `migrate` doesn't create a missing PostgreSQL, MySQL or MariaDB database. On MySQL
   and MariaDB, a change to a table's definition commits as it runs, so a failed migration keeps the tables it made
@@ -838,8 +860,12 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   tests ran on MariaDB 10.11 only, so MySQL's own statements (`as excluded`, `drop check`, `for share`) are checked
   as SQL, not run. Laravel for Rust's
   migrations only go forward; `down` and `migrate:rollback`, `reset` and `refresh` follow PHP Laravel.
-- The query builder has no `truncate`, `chunk`, `chunk_by_id`, cursors, pagination, full-text search, vectors,
-  `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`). A query is cloned with `copied()`, which can fail, not `clone()`.
+- Pagination reads the page from a `PageRequest` that the handler gives, not from the current request, and a query's
+  page holds `Row`s, not a type of the application's own (`paginate::<User>`). `cursor()` reads the query's rows
+  whole on its first `next`, as a connection's queries here read their rows whole; `lazyById` holds a page at a time.
+  Cursors hold integers, floats, text, booleans and times, not bytes.
+- The query builder has no full-text search (`db::search`, `relevance`), vectors (`cosine_distance`, pgvector and
+  MariaDB vector values), `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`). A query is cloned with `copied()`, which can fail, not `clone()`.
   Rows come as `Rows`, not as a type. An aggregate of a distinct or limited query that joins needs its columns named,
   and one of a union can't name a member's table (`sum("peer.id")`): both are errors, where Laravel for Rust reads the
   columns' names from the database first. A `String` goes into a condition as `text.view()` (CEESAFE_GAPS.md).
