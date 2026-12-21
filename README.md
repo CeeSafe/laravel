@@ -636,7 +636,7 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
 
 ## Use it
 
-Needs ceesafec 0.95.112 or later.
+Needs ceesafec 0.95.113 or later.
 
 ```sh
 ceesafec test                          # the package's tests
