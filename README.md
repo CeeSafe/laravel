@@ -255,7 +255,8 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `confirmed`, `same`, `different`, `oneOf`, `notOneOf`, `startsWith`, `endsWith`, `doesntStartWith`,
     `doesntEndWith`, `alpha`, `alphaNum`, `alphaDash`, `ascii`, `lowercase`, `uppercase`, `digits`, `digitsBetween`,
     `minDigits`, `maxDigits`, `base64`, `uuid`/`uuidVersion(n)`, `ulid`, `ip`, `ipv4`, `ipv6`, `macAddress`, `hexColor`,
-    `json`, `regex` and `notRegex` (through CeeSafeLibs' `regex`); the date rules `date` (`YYYY-MM-DD`), `datetime` (RFC 3339), `after`,
+    `json`, `regex` and `notRegex` (through CeeSafeLibs' `regex`); the date rules `date` (`YYYY-MM-DD`), `datetime` (RFC 3339),
+    `dateFormat(["%d/%m/%Y"][..])?` (`strftime`'s directives, matched exactly), `timezone` (the names of the tz database's release 2026f), `after`,
     `afterOrEqual`, `before`, `beforeOrEqual`, `dateEquals` (against another field) and `afterToday`,
     `todayOrAfter`, `beforeToday`, `todayOrBefore` (in UTC, on the clock `rules.at(now)` gives); the conditional
     rules `requiredIf`, `requiredUnless`, `prohibitedIf`, `prohibitedUnless`, `acceptedIf`, `declinedIf` (with a
@@ -265,7 +266,9 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `missing…` kin; the list rules `array`, `list`, `minItems`, `maxItems`, `distinct`,
     `contains`, `doesntContain`, `allowedKeys` and `requiredKeys`, and `rules.each("tags", rule)` for each item
     (`tags.*`, with `:index` and `:position`); `password(PasswordRule.min(12).letters().mixedCase().numbers()
-    .symbols())`, with a message for each requirement missed; the file rules `file`, `image`, `mimes`, `extensions`,
+    .symbols())`, with a message for each requirement missed; `currentPassword`, the logged-in
+    user's; `custom(Slug {})`, a rule of the application's own, a struct with an `impl ValidationRule`;
+    the file rules `file`, `image`, `mimes`, `extensions`,
     `minKilobytes` and `maxKilobytes`, on the request's uploads (`photos[]` too); and the database rules `unique` and
     `exists`, or `database(DatabaseRule.unique("users", "email").ignore(Value.Integer(id)).filter(..))`, which
     `await rules.validateIn(mut db, borrow input)` runs through the query builder. `.message("Please enter your
@@ -805,8 +808,10 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `minValue`, `maxValue` and `between` take whole limits and compare as `f64`, where `gt` and its kin, `decimal` and
   `multipleOf` compare the digits sent; `multipleOf` takes its step as text, of at most a `u64`'s digits, and a JSON
   number beyond an `f64`'s precision is rounded before any rule sees it.
-  Validation has no custom rules of the application's own (`ValidationRule`, closures), `current_password`,
-  `uncompromised`, `date_format`, `timezone`, `exclude` rules,
+  A custom rule (`ValidationRule`) isn't asynchronous, and the compiler refuses one that blocks, so it can't query the
+  database or read a file, where Laravel for Rust's can,
+  and `currentPassword` runs after a field's other checks. `dateFormat` refuses the directives that CeeSafeLibs'
+  `time` can't read back, such as weeks (`%G`, `%V`, `%U`). Validation has no
   `nested`/`each` with a form request's own type, item labels (`item_label`, `item_invalid`), `invalid` messages for a type, Precognition or
   query input (`Query<T>`). A form request is decoded after its rules pass, so a field of the wrong type takes its
   type's empty value rather than failing as Laravel for Rust's decoding does; its rules are a function, not

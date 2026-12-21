@@ -7,6 +7,7 @@ import json;
 import httpserver.Reply;
 import regex.Regex;
 import regex.RegexError;
+import time.TimeError;
 import url;
 import url.UrlViolation;
 import validate;
@@ -517,6 +518,10 @@ enum RuleCheck {
     MinKilobytes(usize),
     MaxKilobytes(usize),
     Database(DatabaseRule),
+    Timezone,
+    DateFormat(Vector<String>),
+    CurrentPassword,
+    Custom(Box<dyn ValidationRule + Send + Share>),
 }
 
 impl RuleCheck {
@@ -547,6 +552,7 @@ impl RuleCheck {
         RuleCheck.MissingUnless(_, _) => true,
         RuleCheck.MissingWith(_) => true,
         RuleCheck.MissingWithAll(_) => true,
+        RuleCheck.Custom(rule) => rule.implicit(),
         _ => false,
     };
 
@@ -600,6 +606,7 @@ public struct Rule {
                 RuleCheck.Bail => mark == Mark.Bail,
                 RuleCheck.Password(_) => mark == Mark.Password,
                 RuleCheck.Database(_) => mark == Mark.Database,
+                RuleCheck.CurrentPassword => mark == Mark.CurrentPassword,
                 _ => false,
             };
             if (found) {
@@ -992,6 +999,26 @@ public struct Rule {
     /// The field must be a time in RFC 3339, `2024-02-29T13:45:00Z`, with its offset. Laravel for Rust's `datetime`.
     public fn datetime(this) -> Rule => this.adding(RuleCheck.DateTime);
 
+    /// The field must be text that one of `formats` writes: `dateFormat(["%d/%m/%Y"][..])`, with `strftime`'s
+    /// directives. The date must be real, and written exactly as the format writes it: `1/02/2024` isn't `%d/%m/%Y`.
+    /// `TimeError.BadPattern` for no formats, and for one that doesn't describe a whole date or a time with its
+    /// hour, or has a directive that can't be read back, such as `%Z`. Laravel for Rust's `date_format`.
+    public fn dateFormat(this, formats: Slice<StringView>) -> Result<Rule, TimeError> {
+        if (formats.length == 0) {
+            return Err(TimeError.BadPattern);
+        }
+        for (format in formats) {
+            if (!isDateFormat(format).mapErr((e) => TimeError.OutOfMemory)?) {
+                return Err(TimeError.BadPattern);
+            }
+        }
+        return Ok(this.adding(RuleCheck.DateFormat(texts(formats).mapErr((e) => TimeError.OutOfMemory)?)));
+    }
+
+    /// The field must be the name of a time zone of the tz database, `America/Chicago` or `UTC`, in any case; not an
+    /// offset. The names are those of the database's release 2026f. Laravel's `timezone`.
+    public fn timezone(this) -> Rule => this.adding(RuleCheck.Timezone);
+
     /// The field must be a date, or a time, after the field `other`'s. Laravel's `after:`.
     public fn after(this, other: StringView) -> Rule => this.comparing(DateOrder.After, other);
 
@@ -1106,6 +1133,21 @@ public struct Rule {
     /// A row of `table` must have the field's value in `column`. Laravel's `exists:`.
     public fn exists(this, table: StringView, column: StringView) -> Rule =>
         this.database(DatabaseRule.exists(table, column));
+
+    /// The field must be the logged-in user's password; a guest has none. The rules are checked with
+    /// `Rules.validateWith`, as `Valid<T>.load` does, and need `.withAuth<User>()`. Laravel's `current_password`.
+    public fn currentPassword(this) -> Rule => this.adding(RuleCheck.CurrentPassword);
+
+    /// The field must pass a rule of the application's own. Laravel for Rust's `Rule::custom`.
+    public fn custom<R: ValidationRule + Send + Share>(this, rule: R) -> Rule {
+        match (Box.create(rule)) {
+            Ok(boxed) => {
+                let own: Box<dyn ValidationRule + Send + Share> = boxed;
+                return this.adding(RuleCheck.Custom(own));
+            }
+            Err(_) => { return this.failing(); }
+        }
+    }
 }
 
 /// What `Rule.has` looks for.
@@ -1116,6 +1158,7 @@ enum Mark {
     Bail,
     Password,
     Database,
+    CurrentPassword,
 }
 
 fn texts(values: Slice<StringView>) -> Result<Vector<String>, AllocError> {
@@ -1138,7 +1181,7 @@ struct FieldLabel {
     label: String;
 }
 
-/// A check of a rule that queries the database, found while the other checks ran: `Rules.validateIn` runs it.
+/// A check of the database or of the logged-in user's password, found while the other checks ran, and run after them.
 struct DeferredCheck {
     /// The field's path, which the message goes under.
     path: String;
@@ -1208,9 +1251,14 @@ public struct Rules {
     }
 
     /// Whether a rule queries the database, so that the rules are checked with `validateIn`.
-    public fn queriesDatabase(borrow this) -> bool {
+    public fn queriesDatabase(borrow this) -> bool => this.anyHas(Mark.Database);
+
+    /// Whether a rule checks the logged-in user's password, so that the rules are checked with `validateWith`.
+    public fn checksCurrentPassword(borrow this) -> bool => this.anyHas(Mark.CurrentPassword);
+
+    fn anyHas(borrow this, mark: Mark) -> bool {
         for (i in 0..this.fields.length) {
-            if (this.fields[i].rule.has(Mark.Database)) {
+            if (this.fields[i].rule.has(mark)) {
                 return true;
             }
         }
@@ -1236,6 +1284,7 @@ public struct Rules {
                 "a rule that queries the database (`unique`, `exists`) is checked with `Rules.validateIn`",
             )));
         }
+        this.refuseCurrentPassword()?;
         var deferred = Vector<DeferredCheck>.create();
         let invalid = this.checkAll(input, files, mut deferred)?;
         if (invalid.isEmpty()) {
@@ -1251,8 +1300,69 @@ public struct Rules {
         db: borrow mut Connection,
         input: borrow RequestInput,
     ) -> Result<void, ValidationError> {
+        this.refuseCurrentPassword()?;
         var deferred = Vector<DeferredCheck>.create();
         var invalid = this.checkAll(input.all(), input.files(), mut deferred)?;
+        await this.runQueries(db, borrow deferred, mut invalid)?;
+        if (invalid.isEmpty()) {
+            return Ok();
+        }
+        return Err(ValidationError.Invalid(invalid));
+    }
+
+    fn refuseCurrentPassword(borrow this) -> Result<void, ValidationError> {
+        if (this.checksCurrentPassword()) {
+            return Err(ValidationError.Failed(DbError.create(
+                "the rule `currentPassword` is checked with `Rules.validateWith`",
+            )));
+        }
+        return Ok();
+    }
+
+    /// Checks a request's input with every kind of rule: those that query the database, on the default connection,
+    /// and `currentPassword`, with the application's session guard. `Valid<T>.load` checks a form request with it.
+    public async fn validateWith(
+        borrow this,
+        state: borrow AppState,
+        input: borrow RequestInput,
+    ) -> Result<void, ValidationError> {
+        var deferred = Vector<DeferredCheck>.create();
+        var invalid = this.checkAll(input.all(), input.files(), mut deferred)?;
+        if (this.queriesDatabase()) {
+            let manager = state.database().mapErr(validationOutOfMemory)?;
+            var db = match (await manager.defaultConnection()) {
+                Ok(c) => c,
+                Err(e) => { return Err(ValidationError.Failed(e)); },
+            };
+            let outcome = await this.runQueries(mut db, borrow deferred, mut invalid);
+            let _ = await db.close();
+            outcome?;
+        }
+        for (d in 0..deferred.length) {
+            let check = borrow deferred[d];
+            let entry = borrow this.fields[check.field].rule.entries[check.entry];
+            let checksPassword = match (borrow entry.check) {
+                RuleCheck.CurrentPassword => true,
+                _ => false,
+            };
+            if (!checksPassword || await isCurrentPassword(state, check.value.textView() ?? "")?) {
+                continue;
+            }
+            addDeferred(mut invalid, check, entry, RuleMessage.CurrentPassword).mapErr(validationOutOfMemory)?;
+        }
+        if (invalid.isEmpty()) {
+            return Ok();
+        }
+        return Err(ValidationError.Invalid(invalid));
+    }
+
+    /// Runs the checks of `deferred` that query the database.
+    async fn runQueries(
+        borrow this,
+        db: borrow mut Connection,
+        deferred: borrow Vector<DeferredCheck>,
+        invalid: borrow mut InvalidInput,
+    ) -> Result<void, ValidationError> {
         for (d in 0..deferred.length) {
             let check = borrow deferred[d];
             let entry = borrow this.fields[check.field].rule.entries[check.entry];
@@ -1267,28 +1377,12 @@ public struct Rules {
             if (passes) {
                 continue;
             }
-            let failure = Failure { message: rule.failureMessage(), params: Params.none() };
-            let template = match (borrow entry.message) {
-                Some(m) => m.view(),
-                null => failure.message.template(),
-            };
-            let text = render(template, check.attribute.view(), borrow failure.params, check.path.view())
-                .mapErr(validationOutOfMemory)?;
-            let seen = match (invalid.errors().get(check.path.view())) {
-                Some(messages) => hasMessage(messages, text.view()),
-                null => false,
-            };
-            if (!seen) {
-                invalid.add(check.path.view(), text.view()).mapErr(validationOutOfMemory)?;
-            }
+            addDeferred(invalid, check, entry, rule.failureMessage()).mapErr(validationOutOfMemory)?;
         }
-        if (invalid.isEmpty()) {
-            return Ok();
-        }
-        return Err(ValidationError.Invalid(invalid));
+        return Ok();
     }
 
-    /// Runs every check but those that query the database, which go into `deferred`.
+    /// Runs every check but those that query the database or the logged-in user, which go into `deferred`.
     fn checkAll(
         borrow this,
         input: borrow JsonObject,
@@ -1302,7 +1396,7 @@ public struct Rules {
         var invalid = InvalidInput.create();
         for (i in 0..this.fields.length) {
             let field = borrow this.fields[i];
-            if (!field.each && field.rule.has(Mark.Password)) {
+            if (!field.each && (field.rule.has(Mark.Password) || field.rule.has(Mark.CurrentPassword))) {
                 invalid.hidden.push(field.name.clone().mapErr(validationOutOfMemory)?).mapErr(validationOutOfMemory)?;
                 invalid.hidden.push(String.format($"{field.name}_confirmation").mapErr(validationOutOfMemory)?)
                     .mapErr(validationOutOfMemory)?;
@@ -1315,8 +1409,7 @@ public struct Rules {
             let field = borrow this.fields[i];
             let scope = FieldScope { input: input, files: files, today: today, field: i };
             if (!field.each) {
-                this.checkField(field.name.view(), borrow field.rule, borrow scope, mut invalid, deferred)
-                    .mapErr(validationOutOfMemory)?;
+                this.checkField(field.name.view(), borrow field.rule, borrow scope, mut invalid, deferred)?;
                 continue;
             }
             let collection = lookup(input, field.name.view()) ?? { continue; };
@@ -1327,8 +1420,7 @@ public struct Rules {
                             break;
                         }
                         let path = String.format($"{field.name}.{n}").mapErr(validationOutOfMemory)?;
-                        this.checkField(path.view(), borrow field.rule, borrow scope, mut invalid, deferred)
-                            .mapErr(validationOutOfMemory)?;
+                        this.checkField(path.view(), borrow field.rule, borrow scope, mut invalid, deferred)?;
                     }
                 }
                 null => {}
@@ -1341,8 +1433,7 @@ public struct Rules {
                         }
                         let key = members.keyAt(n);
                         let path = String.format($"{field.name}.{key}").mapErr(validationOutOfMemory)?;
-                        this.checkField(path.view(), borrow field.rule, borrow scope, mut invalid, deferred)
-                            .mapErr(validationOutOfMemory)?;
+                        this.checkField(path.view(), borrow field.rule, borrow scope, mut invalid, deferred)?;
                     }
                 }
                 null => {}
@@ -1369,12 +1460,27 @@ public struct Rules {
         scope: borrow FieldScope,
         invalid: borrow mut InvalidInput,
         deferred: borrow mut Vector<DeferredCheck>,
-    ) -> Result<void, AllocError> {
+    ) -> Result<void, ValidationError> {
+        match (this.checkEntries(name, rule, scope, invalid, deferred).mapErr(validationOutOfMemory)?) {
+            Some(why) => { return Err(ValidationError.Failed(DbError.create(why.view()))); }
+            null => { return Ok(); }
+        }
+    }
+
+    /// Runs the checks of `name`; the reason when a rule of the application's own couldn't run.
+    fn checkEntries(
+        borrow this,
+        name: StringView,
+        rule: borrow Rule,
+        scope: borrow FieldScope,
+        invalid: borrow mut InvalidInput,
+        deferred: borrow mut Vector<DeferredCheck>,
+    ) -> Result<String?, AllocError> {
         let value = lookup(scope.input, name);
         let fileCount = filesNamed(scope.files, name);
         let present = value.isSome() || fileCount > 0;
         if (!present && rule.has(Mark.Sometimes)) {
-            return Ok();
+            return Ok(null);
         }
         let nullable = rule.has(Mark.Nullable);
         let bail = rule.has(Mark.Bail);
@@ -1422,6 +1528,54 @@ public struct Rules {
                     }
                     continue;
                 }
+                RuleCheck.CurrentPassword => {
+                    let password = match (value) {
+                        Some(v) => v.asStr(),
+                        null => null,
+                    };
+                    match (password) {
+                        Some(text) => {
+                            deferred.push(DeferredCheck {
+                                path: String.from(name)?,
+                                attribute: attribute.clone()?,
+                                field: scope.field,
+                                entry: c,
+                                value: Value.text(text)?,
+                            })?;
+                            continue;
+                        }
+                        null => {}
+                    }
+                }
+                RuleCheck.Custom(own) => {
+                    let field = RuleField {
+                        name: name,
+                        value: value,
+                        input: scope.input,
+                        label: attribute.view(),
+                    };
+                    let text = match (own.validate(borrow field)) {
+                        Ok() => { continue; },
+                        Err(RuleError.Rejected(template)) => {
+                            let chosen = match (borrow entry.message) {
+                                Some(m) => m.view(),
+                                null => template.view(),
+                            };
+                            render(chosen, attribute.view(), borrow Params.none(), name)?
+                        },
+                        Err(RuleError.Invalid(message)) => message,
+                        Err(RuleError.Failed(why)) => { return Ok(Some(why)); },
+                        Err(RuleError.OutOfMemory) => { return Err(AllocError.OutOfMemory); },
+                    };
+                    if (!wasReported(failed[..], text.view())) {
+                        invalid.add(name, text.view())?;
+                        failed.push(text)?;
+                    }
+                    if (bail) {
+                        break;
+                    }
+                    continue;
+                }
                 _ => {}
             }
             let outcome = this.run(check, name, value, scope)?;
@@ -1455,13 +1609,7 @@ public struct Rules {
             }
             for (t in 0..texts.length) {
                 let text = texts[t].view();
-                var seen = false;
-                for (f in 0..failed.length) {
-                    if (failed[f].view() == text) {
-                        seen = true;
-                    }
-                }
-                if (!seen) {
+                if (!wasReported(failed[..], text)) {
                     invalid.add(name, text)?;
                     failed.push(String.from(text)?)?;
                 }
@@ -1470,7 +1618,7 @@ public struct Rules {
                 break;
             }
         }
-        return Ok();
+        return Ok(null);
     }
 }
 
@@ -1484,6 +1632,38 @@ struct FieldScope<region s> {
 }
 
 fn validationOutOfMemory(e: AllocError) -> ValidationError => ValidationError.OutOfMemory;
+
+/// Whether `text` is among the messages a field has.
+fn wasReported(failed: Slice<String>, text: StringView) -> bool {
+    for (message in failed) {
+        if (message.view() == text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Adds the message of `check`, which failed after the other checks ran, unless its field has it.
+fn addDeferred(
+    invalid: borrow mut InvalidInput,
+    check: borrow DeferredCheck,
+    entry: borrow RuleEntry,
+    message: RuleMessage,
+) -> Result<void, AllocError> {
+    let template = match (borrow entry.message) {
+        Some(m) => m.view(),
+        null => message.template(),
+    };
+    let text = render(template, check.attribute.view(), borrow Params.none(), check.path.view())?;
+    let seen = match (invalid.errors().get(check.path.view())) {
+        Some(messages) => hasMessage(messages, text.view()),
+        null => false,
+    };
+    if (!seen) {
+        invalid.add(check.path.view(), text.view())?;
+    }
+    return Ok();
+}
 
 /// Whether `messages`, a JSON list, holds the text `message`.
 fn hasMessage(messages: borrow JsonValue, message: StringView) -> bool {
@@ -1607,6 +1787,9 @@ enum RuleMessage {
     Json,
     Regex,
     Date,
+    DateFormat,
+    Timezone,
+    CurrentPassword,
     DateEquals,
     After,
     AfterOrEqual,
@@ -1718,6 +1901,9 @@ impl RuleMessage {
         RuleMessage.Json => "The :attribute field must be a valid JSON string.",
         RuleMessage.Regex => "The :attribute field format is invalid.",
         RuleMessage.Date => "The :attribute field must be a valid date.",
+        RuleMessage.DateFormat => "The :attribute field must match the format :format.",
+        RuleMessage.Timezone => "The :attribute field must be a valid timezone.",
+        RuleMessage.CurrentPassword => "The password is incorrect.",
         RuleMessage.DateEquals => "The :attribute field must be a date equal to :date.",
         RuleMessage.After => "The :attribute field must be a date after :date.",
         RuleMessage.AfterOrEqual => "The :attribute field must be a date after or equal to :date.",
@@ -1787,6 +1973,7 @@ enum Placeholder {
     Digits,
     Decimal,
     Unexpected,
+    Format,
 }
 
 impl Placeholder {
@@ -1800,6 +1987,7 @@ impl Placeholder {
         Placeholder.Digits => "digits",
         Placeholder.Decimal => "decimal",
         Placeholder.Unexpected => "unexpected",
+        Placeholder.Format => "format",
     };
 }
 
