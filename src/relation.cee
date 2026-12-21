@@ -57,8 +57,16 @@ struct RelationSpec {
     joinRelatedColumn: String;
     /// The join table's columns that a load reads into each join row.
     pivots: Vector<String>;
-    /// Whether the join table has `created_at` and `updated_at`, which attaching sets.
-    pivotTimestamps: bool;
+    /// Whether the join table has a `created_at` and an `updated_at`, which attaching sets.
+    pivotCreatedAt: bool;
+    pivotUpdatedAt: bool;
+    /// The struct of the relation's join rows, empty for a relation without one, and its columns that a new join row
+    /// needs. Laravel for Rust's `JoinColumn`.
+    pivotName: String;
+    pivotRequired: Vector<String>;
+    /// The condition that every related row meets, whose columns are qualified; null for a relation without one.
+    /// Laravel for Rust's `filter` option.
+    scope: Condition?;
     /// The type column of a polymorphic relation, empty for any other: the related table's for a morph-one or
     /// morph-many relation, the parent's for one type of a morph-to relation, the join table's for a morph-to-many one, the intermediate table's for a through one.
     morphColumn: String;
@@ -94,7 +102,11 @@ struct RelationSpec {
             joinParentColumn: String.create(),
             joinRelatedColumn: String.create(),
             pivots: Vector<String>.create(),
-            pivotTimestamps: false,
+            pivotCreatedAt: false,
+            pivotUpdatedAt: false,
+            pivotName: String.create(),
+            pivotRequired: Vector<String>.create(),
+            scope: null,
             morphColumn: String.create(),
             morphValue: String.create(),
             throughTable: String.create(),
@@ -146,10 +158,6 @@ struct RelationSpec {
     }
 
     fn copied(borrow this) -> Result<RelationSpec, DbError> {
-        var pivots = Vector<String>.create();
-        for (i in 0..this.pivots.length) {
-            pivots.push(copyOfText(borrow this.pivots[i]).mapErr(allocFailed)?).mapErr(allocFailed)?;
-        }
         return Ok(
             RelationSpec {
                 kind: this.kind,
@@ -161,8 +169,12 @@ struct RelationSpec {
                 joinTable: copyOfText(borrow this.joinTable).mapErr(allocFailed)?,
                 joinParentColumn: copyOfText(borrow this.joinParentColumn).mapErr(allocFailed)?,
                 joinRelatedColumn: copyOfText(borrow this.joinRelatedColumn).mapErr(allocFailed)?,
-                pivots: pivots,
-                pivotTimestamps: this.pivotTimestamps,
+                pivots: copyOfTexts(borrow this.pivots).mapErr(allocFailed)?,
+                pivotCreatedAt: this.pivotCreatedAt,
+                pivotUpdatedAt: this.pivotUpdatedAt,
+                pivotName: copyOfText(borrow this.pivotName).mapErr(allocFailed)?,
+                pivotRequired: copyOfTexts(borrow this.pivotRequired).mapErr(allocFailed)?,
+                scope: this.copiedScope()?,
                 morphColumn: copyOfText(borrow this.morphColumn).mapErr(allocFailed)?,
                 morphValue: copyOfText(borrow this.morphValue).mapErr(allocFailed)?,
                 throughTable: copyOfText(borrow this.throughTable).mapErr(allocFailed)?,
@@ -174,6 +186,22 @@ struct RelationSpec {
                     Some(e) => Some(copyOfError(e)),
                     null => null,
                 },
+            },
+        );
+    }
+
+    fn copiedScope(borrow this) -> Result<Condition?, DbError> => match (borrow this.scope) {
+        Some(c) => Ok(Some(c.copied()?)),
+        null => Ok(null),
+    };
+
+    /// Also requires `condition` of every related row.
+    fn require(borrow mut this, condition: Condition) {
+        let held = replace(mut this.scope, null);
+        this.scope = Some(
+            match (held) {
+                Some(c) => c.and(condition),
+                null => condition,
             },
         );
     }
@@ -193,8 +221,21 @@ struct RelationSpec {
     fn through(borrow this, related: StringView) -> Expr => columnOf(this.throughText(related));
 
     /// `query`, a query of the related table named `related`, with the joins and conditions that reach the parent's
-    /// key. Laravel for Rust's `joined`.
+    /// key, and the condition that every related row meets. Laravel for Rust's `joined`.
     fn joined(borrow this, query: Builder, related: StringView) -> Builder {
+        let reached = this.reached(query, related);
+        return match (this.copiedScope()) {
+            Ok(condition) => reached.filter(condition),
+            Err(_) => {
+                var failing = reached;
+                failing.query.isFailed = true;
+                failing
+            },
+        };
+    }
+
+    /// `joined` without the condition that every related row meets.
+    fn reached(borrow this, query: Builder, related: StringView) -> Builder {
         let morphed = this.morphColumn.view().length > 0;
         return match (this.kind) {
             RelationKind.BelongsTo => query,
@@ -275,6 +316,14 @@ fn relationText(text: StringView, failed: borrow mut bool) -> String => match (S
     },
 };
 
+fn copyOfTexts(texts: borrow Vector<String>) -> Result<Vector<String>, AllocError> {
+    var copy = Vector<String>.create();
+    for (i in 0..texts.length) {
+        copy.push(copyOfText(borrow texts[i])?)?;
+    }
+    return Ok(copy);
+}
+
 /// `table.column`.
 fn qualifiedText(table: StringView, column: StringView) -> Result<String, AllocError> =>
     String.format($"{table}.{column}");
@@ -298,11 +347,6 @@ fn namesOf(list: StringView) -> Result<Vector<String>, AllocError> {
     }
     return Ok(names);
 }
-
-/// The name under which a subquery reads a table again when the outer query reads it too, so that their columns
-/// don't clash: a relation of a model to itself. Laravel for Rust numbers its names; one name serves here, so such a
-/// relation's condition can't nest inside another one's.
-const RESERVED: StringView = "laravel_reserved_0";
 
 /// The column `column` of `model`; null when it is null. Laravel for Rust's `parent_key`.
 @effects(alloc)
@@ -662,7 +706,59 @@ public struct Relation<M: ModelRow + Send, N: ModelRow + Send> {
     /// `withTimestamps`.
     public fn withTimestamps(this) -> Relation<M, N> {
         var me = this.pivot("created_at, updated_at");
-        me.spec.pivotTimestamps = true;
+        me.spec.pivotCreatedAt = true;
+        me.spec.pivotUpdatedAt = true;
+        return me;
+    }
+
+    /// The relation, whose join rows are `J`s: loads read `J`'s columns into each join row, and attaching needs those
+    /// that aren't optional, and sets its `created_at` and `updated_at`. Laravel for Rust's
+    /// `BelongsToMany<Role, Membership>`.
+    public fn joinedBy<J: PivotRow>(this) -> Relation<M, N> {
+        var me = this;
+        var failed = false;
+        me.spec.pivotName = relationText(J.pivotName(), mut failed);
+        for (c in J.columns()) {
+            failed = me.spec.pivots.push(relationText(c, mut failed)).isErr() || failed;
+            if (J.isRequired(c)) {
+                failed = me.spec.pivotRequired.push(relationText(c, mut failed)).isErr() || failed;
+            }
+            me.spec.pivotCreatedAt = me.spec.pivotCreatedAt || c == "created_at";
+            me.spec.pivotUpdatedAt = me.spec.pivotUpdatedAt || c == "updated_at";
+        }
+        me.spec.failedWhen(failed);
+        if (J.table() != me.spec.joinTable.view()) {
+            let relation = me.spec.name.view();
+            let row = J.pivotName();
+            let own = J.table();
+            let joins = me.spec.joinTable.view();
+            let error = errorOf(
+                String.format($"`{relation}` joins `{joins}`, and `{row}` is a row of `{own}`; name one table in both"),
+            );
+            me.spec.fail(error);
+        }
+        return me;
+    }
+
+    /// The relation, whose related rows all meet `condition`, wherever it is used: loading, counting, `has`, the row
+    /// that a relation picks among many, and the queries and writes of one parent. A bare column is the related
+    /// table's, or the join table's when the related model doesn't have it. The columns that the condition says are
+    /// equal to a value are set on the rows that the relation creates or attaches. Laravel for Rust's `filter` option.
+    public fn scopedTo<C: IntoCondition>(this, condition: C) -> Relation<M, N> {
+        var me = this;
+        var required = condition.intoCondition() ?? { return me; };
+        var failed = false;
+        var qualifier = ColumnQualifier {
+            table: relationText(N.table(), mut failed),
+            columns: Vector<String>.create(),
+            joinTable: relationText(me.spec.joinTable.view(), mut failed),
+        };
+        for (c in N.columns()) {
+            failed = qualifier.columns.push(relationText(c, mut failed)).isErr() || failed;
+        }
+        failed = walkCondition<ColumnQualifier>(mut required, mut qualifier).isErr() || failed;
+        me.spec.require(required);
+        me.spec.failedWhen(failed);
         return me;
     }
 
@@ -787,17 +883,14 @@ public struct Relation<M: ModelRow + Send, N: ModelRow + Send> {
     fn correlated(this, condition: Condition?, counting: bool) -> Builder {
         var me = this;
         let table = N.table();
-        let selfRelated = table == M.table() && me.spec.kind != RelationKind.BelongsToMany;
-        var query = replace(mut me.related, DB.table(""));
-        if (selfRelated) {
-            match (String.format($"{table} as {RESERVED}")) {
-                Ok(source) => { query.query.source = source.view().intoSource(); }
-                Err(_) => { query.query.isFailed = true; }
-            }
+        var query = me.spec.joined(replace(mut me.related, DB.table("")), table);
+        query = pickedOrFailed<N>(borrow me.spec, query, table, [][..]).filter(condition);
+        var name = String.create();
+        match (if (table == M.table()) underReservedName(mut query.query, table) else String.from(table)) {
+            Ok(n) => { name = n; }
+            Err(_) => { query.query.isFailed = true; }
         }
-        let related = if (selfRelated) RESERVED else table;
-        query = pickedOrFailed<N>(borrow me.spec, me.spec.joined(query, related), related, [][..]);
-        query = query.filter(condition);
+        let related = name.view();
         let parent = columnOf(qualifiedText(M.table(), me.spec.parentColumn.view()));
         query = query.filter(me.spec.through(related).eq(parent));
         if (me.spec.isPart) {
@@ -1151,7 +1244,8 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Loader<M> for EagerLoad<M, N> {
                             }
                         }
                         null => {
-                            if (this.spec.required) {
+                            // One that the relation's condition leaves out isn't missing.
+                            if (this.spec.required && this.spec.scope.isNull()) {
                                 let name = this.spec.name.view();
                                 let relatedName = N.modelName();
                                 return Err(
@@ -1536,10 +1630,25 @@ public struct RelationThrough {
         spec.throughKey = relationText(second.spec.parentColumn.view(), mut failed);
         spec.morphColumn = relationText(first.spec.morphColumn.view(), mut failed);
         spec.morphValue = relationText(first.spec.morphValue.view(), mut failed);
+        addScope(mut spec, borrow first.spec, mut failed);
+        addScope(mut spec, borrow second.spec, mut failed);
         spec.failedWhen(failed);
         checkHop(mut spec, borrow first.spec);
         checkHop(mut spec, borrow second.spec);
         return Relation<M, N>.of(spec, state);
+    }
+}
+
+/// Requires of `spec`'s rows, a through relation's, the condition of `hop`, one of the two relations it goes through.
+fn addScope(spec: borrow mut RelationSpec, hop: borrow RelationSpec, failed: borrow mut bool) {
+    match (hop.copiedScope()) {
+        Ok(found) => {
+            match (found) {
+                Some(condition) => { spec.require(condition); }
+                null => {}
+            }
+        }
+        Err(_) => { failed = true; }
     }
 }
 

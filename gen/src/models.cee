@@ -30,6 +30,7 @@ enum RelationType {
     HasMany,
     BelongsTo,
     BelongsToMany,
+    BelongsToManyWith,
     MorphTo,
 }
 
@@ -39,17 +40,20 @@ impl RelationType {
         RelationType.HasMany => "HasMany",
         RelationType.BelongsTo => "BelongsTo",
         RelationType.BelongsToMany => "BelongsToMany",
+        RelationType.BelongsToManyWith => "BelongsToManyWith",
         RelationType.MorphTo => "MorphTo",
     };
 
     /// The relation's options, as `relations()` takes them.
     fn options(this) -> StringView => match (this) {
-        RelationType.BelongsTo => "`foreign_key` and `owner_key`",
+        RelationType.BelongsTo => "`foreign_key`, `owner_key` and `filter`",
         RelationType.BelongsToMany =>
-            "`table`, `foreign_join_key`, `related_join_key`, `pivot`, `timestamps`, `morph`, `morphed_by` and `morph_name`",
+            "`table`, `foreign_join_key`, `related_join_key`, `pivot`, `timestamps`, `morph`, `morphed_by`, `morph_name` and `filter`",
+        RelationType.BelongsToManyWith =>
+            "`foreign_join_key`, `related_join_key`, `morph`, `morphed_by`, `morph_name` and `filter`",
         RelationType.HasOne =>
-            "`foreign_key`, `local_key`, `morph`, `through`, `latest_of_many`, `oldest_of_many` and `of_many`",
-        RelationType.HasMany => "`foreign_key`, `local_key`, `morph` and `through`",
+            "`foreign_key`, `local_key`, `morph`, `through`, `latest_of_many`, `oldest_of_many`, `of_many` and `filter`",
+        RelationType.HasMany => "`foreign_key`, `local_key`, `morph`, `through` and `filter`",
         RelationType.MorphTo => "no options",
     };
 }
@@ -63,6 +67,8 @@ struct ModelRelation {
     kind: RelationType;
     /// The related model's type, or for a morph-to relation the enum of its models.
     related: String;
+    /// The type of the join rows of a `BelongsToManyWith`; empty for any other relation.
+    joinRow: String;
     /// The expression that makes the relation, as the generated code writes it.
     declaration: String;
     holdsOne: bool;
@@ -82,6 +88,12 @@ struct ModelInfo {
     marks: Vector<SearchMark>?;
     /// Whether the file has `impl ModelHooks` for the model, Laravel for Rust's `#[model(hooks)]`.
     hasHooks: bool;
+}
+
+/// A struct that `impl Pivot` marks: Laravel for Rust's `#[join_row]`.
+struct PivotInfo {
+    name: String;
+    columns: Vector<ModelColumn>;
 }
 
 /// A column that a searchable model's `searchMarks()` marks, with its roles: Laravel for Rust's `#[search(..)]`.
@@ -230,6 +242,79 @@ fn modelsOf(unit: borrow Node) -> Result<Vector<ModelInfo>, ModelError> {
         }
     }
     return Ok(models);
+}
+
+/// The join rows of the file whose tree is `unit`, in the order of their `impl Pivot`.
+fn pivotsOf(unit: borrow Node) -> Result<Vector<PivotInfo>, ModelError> {
+    var pivots = Vector<PivotInfo>.create();
+    for (item in unit.parts()) {
+        let parts = item.parts();
+        // (impl Pivot for Membership ...)
+        if (!item.isList("impl") || parts.length < 4 || !parts[2].isWord("for")) {
+            continue;
+        }
+        if (unqualified(parts[1].word() ?? "") != "Pivot") {
+            continue;
+        }
+        let name = parts[3].word() ?? "";
+        let declared = structNamed(unit, name) ?? {
+            return Err(
+                problem(String.format($"`impl Pivot for {name}`: the struct `{name}` isn't in this file")),
+            );
+        };
+        pivots.push(pivotOf(name, declared, parts[4..])?).mapErr(noRoom)?;
+    }
+    return Ok(pivots);
+}
+
+fn pivotOf(name: StringView, declared: borrow Node, settings: Slice<Node>) -> Result<PivotInfo, ModelError> {
+    var columns = Vector<ModelColumn>.create();
+    for (part in declared.parts()) {
+        if (part.isList("type-params")) {
+            return Err(problem(String.format($"`{name}`: a join row is a struct without type parameters")));
+        }
+        if (!part.isList("field")) {
+            continue;
+        }
+        match (relationFieldOf(name, part)?) {
+            Some(r) => {
+                let field = r.field.view();
+                return Err(
+                    problem(String.format($"`{name}`: a join row has no relations; remove the field `{field}`")),
+                );
+            }
+            null => {}
+        }
+        let column = columnOf(name, part)?;
+        for (other in columns) {
+            if (other.column.view() == column.column.view()) {
+                let both = column.column.view();
+                return Err(problem(String.format($"`{name}`: two fields hold the column `{both}`")));
+            }
+        }
+        if (isSecret(column.typeName.view())) {
+            let field = column.field.view();
+            let typeName = column.typeName.view();
+            return Err(
+                problem(String.format($"`{name}`: `{field}` is a `{typeName}`, which a join row can't hold")),
+            );
+        }
+        columns.push(column).mapErr(noRoom)?;
+    }
+    if (columns.length == 0) {
+        return Err(
+            problem(
+                String.format(
+                    $"`{name}`: a join row needs a field for a column of the join table; for none, use `BelongsToMany`",
+                ),
+            ),
+        );
+    }
+    let defaults = columnsNamedBy(name, "defaults", settings, borrow columns)?;
+    for (i in defaults) {
+        columns[i].hasDefault = true;
+    }
+    return Ok(PivotInfo { name: String.from(name).mapErr(noRoom)?, columns: columns });
 }
 
 /// An enum of models that `impl Morph` marks: Laravel for Rust's `#[morph]`.
@@ -791,6 +876,8 @@ struct RelationField {
     field: String;
     kind: RelationType;
     related: String;
+    /// The type of the join rows of a `BelongsToManyWith`; empty for any other relation.
+    joinRow: String;
 }
 
 /// The relation field of `(field public posts (HasMany Post))`; null for a field of any other type.
@@ -808,10 +895,23 @@ fn relationFieldOf(model: StringView, field: borrow Node) -> Result<RelationFiel
         else if (head == "HasMany") RelationType.HasMany
         else if (head == "BelongsTo") RelationType.BelongsTo
         else if (head == "BelongsToMany") RelationType.BelongsToMany
+        else if (head == "BelongsToManyWith") RelationType.BelongsToManyWith
         else if (head == "MorphTo") RelationType.MorphTo
         else { return Ok(null); };
     let name = parts[2].word() ?? "";
-    let related = (if (written.length == 2) written[1].word() else null) ?? {
+    let wanted: usize = if (kind == RelationType.BelongsToManyWith) 3 else 2;
+    let joinRow = (if (wanted == 3 && written.length == 3) written[2].word() else null) ?? "";
+    let isComplete = written.length == wanted && (wanted == 2 || joinRow.length > 0);
+    let related = (if (isComplete) written[1].word() else null) ?? {
+        if (kind == RelationType.BelongsToManyWith) {
+            return Err(
+                problem(
+                    String.format(
+                        $"`{model}`: `{name}` is a `BelongsToManyWith` of a model and a join row, such as `BelongsToManyWith<Role, Membership>`",
+                    ),
+                ),
+            );
+        }
         if (kind == RelationType.MorphTo) {
             return Err(
                 problem(
@@ -831,6 +931,7 @@ fn relationFieldOf(model: StringView, field: borrow Node) -> Result<RelationFiel
                 field: String.from(name).mapErr(noRoom)?,
                 kind: kind,
                 related: String.from(unqualified(related)).mapErr(noRoom)?,
+                joinRow: String.from(unqualified(joinRow)).mapErr(noRoom)?,
             },
         ),
     );
@@ -921,6 +1022,61 @@ fn pickOf(model: StringView, field: StringView, options: borrow Vector<RelationO
         call = String.format($".{method}(\"{column}\")").mapErr(noRoom)?;
     }
     return Ok(call);
+}
+
+/// The call that gives a relation its `filter` option, the name of a function that returns the condition every related
+/// row meets: `Post.published`, or one of the model's own by its bare name. Empty without the option.
+fn filterOf(
+    model: StringView,
+    field: StringView,
+    options: borrow Vector<RelationOption>,
+) -> Result<String, ModelError> {
+    let written = optionValue(options, "filter") ?? { return Ok(String.create()); };
+    var given: usize = 0;
+    for (o in options) {
+        if (o.name.view() == "filter") {
+            given += 1;
+        }
+    }
+    if (given > 1) {
+        return Err(
+            problem(
+                String.format(
+                    $"`{model}`: `{field}` gives `filter` twice; join the conditions with `and` in one function",
+                ),
+            ),
+        );
+    }
+    var parts: usize = 0;
+    var isName = true;
+    for (part in written.split(".")) {
+        parts += 1;
+        isName = isName && isIdentifier(part);
+    }
+    if (!isName || parts > 2) {
+        return Err(
+            problem(
+                String.format(
+                    $"`{model}`: `{field}`'s `filter` names a function without parameters that returns a `Condition`: `filter = Post.published`",
+                ),
+            ),
+        );
+    }
+    let owner = if (parts == 1) String.format($"{model}.{written}") else String.from(written);
+    let function = owner.mapErr(noRoom)?;
+    return String.format($".scopedTo({function}())").mapErr(noRoom);
+}
+
+/// Whether `text` can be a name: a letter or `_`, then letters, digits and `_`.
+fn isIdentifier(text: StringView) -> bool {
+    let bytes = text.bytes();
+    for (i in 0..bytes.length) {
+        let isDigit = bytes[i] >= '0' && bytes[i] <= '9';
+        if (!isTypeStart(bytes[i]) && bytes[i] != '_' && !(isDigit && i > 0)) {
+            return false;
+        }
+    }
+    return bytes.length > 0;
 }
 
 /// `name`'s first letter in upper case: `Posts`.
@@ -1019,7 +1175,10 @@ fn relationsOf(
                 return Err(problem(String.format($"`{model}`: two fields are named `{field}`")));
             }
         }
-        for (suffix in ["Relation", "Query"]) {
+        for (suffix in ["Relation", "Query", "Joined"]) {
+            if (suffix == "Joined" && f.kind != RelationType.BelongsToManyWith) {
+                continue;
+            }
             let taken = String.format($"{field}{suffix}").mapErr(noRoom)?;
             for (c in columns) {
                 if (c.field.view() == taken.view()) {
@@ -1058,11 +1217,13 @@ fn relationOf(
     let related = f.related.view();
     let kind = f.kind;
     let allowed = match (kind) {
-        RelationType.BelongsTo => "foreign_key owner_key",
+        RelationType.BelongsTo => "foreign_key owner_key filter",
         RelationType.BelongsToMany =>
-            "table foreign_join_key related_join_key pivot timestamps morph morphed_by morph_name",
-        RelationType.HasOne => "foreign_key local_key morph through latest_of_many oldest_of_many of_many",
-        RelationType.HasMany => "foreign_key local_key morph through",
+            "table foreign_join_key related_join_key pivot timestamps morph morphed_by morph_name filter",
+        RelationType.BelongsToManyWith =>
+            "foreign_join_key related_join_key morph morphed_by morph_name filter",
+        RelationType.HasOne => "foreign_key local_key morph through latest_of_many oldest_of_many of_many filter",
+        RelationType.HasMany => "foreign_key local_key morph through filter",
         RelationType.MorphTo => "",
     };
     for (o in options) {
@@ -1086,6 +1247,7 @@ fn relationOf(
     let state = String.format($"relationOf{model}{capital}").mapErr(noRoom)?;
     let name = String.format($"{model}.{field}").mapErr(noRoom)?;
     let relatedSnake = snakeCase(related).mapErr(noRoom)?;
+    let filter = filterOf(model, field, options)?;
     var foreignKey = String.create();
     var ownerKey = String.create();
     var declaration = String.create();
@@ -1147,7 +1309,7 @@ fn relationOf(
                 $"MorphRelation<{model}, {related}>.create(\"{name}\", \"{ownerKey}\", \"{foreignKey}\", {required}, {state})",
             ).mapErr(noRoom)?;
         },
-        RelationType.BelongsToMany => {
+        RelationType.BelongsToMany | RelationType.BelongsToManyWith => {
             let morphed = optionValue(options, "morph");
             let morphedBy = optionValue(options, "morphed_by");
             if (morphed.isSome() && morphedBy.isSome()) {
@@ -1182,7 +1344,12 @@ fn relationOf(
                     else String.format($"{relatedSnake}_{snake}");
                 defaultTable = pair.mapErr(noRoom)?;
             }
-            let table = optionValue(options, "table") ?? defaultTable.view();
+            // The join row's type says its table.
+            let joinRowName = f.joinRow.view();
+            let named = optionValue(options, "table") ?? defaultTable.view();
+            let table = if (joinRowName.length > 0) String.format($"{joinRowName}.table()")
+                else String.format($"\"{named}\"");
+            let tableText = table.mapErr(noRoom)?;
             let foreign = optionValue(options, "foreign_join_key") ?? defaultForeign.view();
             let relatedKey = optionValue(options, "related_join_key") ?? defaultRelated.view();
             if (foreign == relatedKey) {
@@ -1195,7 +1362,7 @@ fn relationOf(
                 );
             }
             declaration = String.format(
-                $"{typeName}.belongsToMany(\"{name}\", \"{table}\", \"{foreign}\", \"{relatedKey}\", {state}){morphCall}",
+                $"{typeName}.belongsToMany(\"{name}\", {tableText}, \"{foreign}\", \"{relatedKey}\", {state}){morphCall}",
             ).mapErr(noRoom)?;
             match (optionValue(options, "pivot")) {
                 Some(p) => {
@@ -1205,6 +1372,9 @@ fn relationOf(
             }
             if (optionValue(options, "timestamps").isSome()) {
                 declaration.append(".withTimestamps()").mapErr(noRoom)?;
+            }
+            if (kind == RelationType.BelongsToManyWith) {
+                declaration.append(String.format($".joinedBy<{joinRowName}>()").mapErr(noRoom)?.view()).mapErr(noRoom)?;
             }
         }
         _ => {
@@ -1293,12 +1463,14 @@ fn relationOf(
             }
         }
     }
+    declaration.append(filter.view()).mapErr(noRoom)?;
     return Ok(
         ModelRelation {
             field: String.from(field).mapErr(noRoom)?,
             key: snakeCase(field).mapErr(noRoom)?,
             kind: kind,
             related: String.from(related).mapErr(noRoom)?,
+            joinRow: String.from(f.joinRow.view()).mapErr(noRoom)?,
             declaration: declaration,
             holdsOne: kind == RelationType.HasOne || kind == RelationType.BelongsTo || kind == RelationType.MorphTo,
             foreignKey: foreignKey,

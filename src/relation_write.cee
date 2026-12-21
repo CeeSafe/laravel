@@ -67,10 +67,20 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Relation<M, N> {
         };
     }
 
+    /// `values` with the related model's columns that the relation's condition says are equal to a value.
+    fn scopedValues(borrow this, values: ModelValues) -> Result<ModelValues, DbError> {
+        var me = checkedValues(values)?;
+        match (borrow this.spec.scope) {
+            Some(condition) => { addEqualities<N>(condition, mut me)?; }
+            null => {}
+        }
+        return Ok(me);
+    }
+
     /// `values` with the columns that a row of a has-one or has-many relation of `parent` holds: its foreign key, and
     /// a polymorphic relation's type.
     fn throughValues(borrow this, values: ModelValues, parent: borrow M) -> Result<ModelValues, DbError> {
-        var me = checkedValues(values)?;
+        var me = this.scopedValues(values)?;
         me.put(this.spec.relatedColumn.view(), this.parentKeyOf(parent)?)?;
         if (this.spec.morphColumn.view().length > 0) {
             me.put(this.spec.morphColumn.view(), Value.text(this.spec.morphValue.view()).mapErr(allocFailed)?)?;
@@ -98,9 +108,9 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Relation<M, N> {
             ),
             RelationKind.BelongsToMany => {
                 let parentKey = this.parentKeyOf(parent)?;
-                let created = await ModelWriter.insertOne<N>(db, row.intoModelValues())?;
+                let created = await ModelWriter.insertOne<N>(db, this.scopedValues(row.intoModelValues())?)?;
                 let key = ModelField.keyOf<N>(borrow created, this.spec.relatedColumn.view())?;
-                await insertJoinRows(borrow this.spec, db, parentKey, oneKey(key)?, null)?;
+                await insertJoinRows(borrow this.spec, db, parentKey, JoinLinks.ofKeys(borrow oneKey(key)?, null)?)?;
                 Ok(created)
             },
             RelationKind.BelongsTo => Err(
@@ -163,7 +173,7 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Relation<M, N> {
             RelationKind.BelongsToMany => {
                 let key = ModelField.keyOf<N>(child, this.spec.relatedColumn.view())?;
                 let parentKey = this.parentKeyOf(parent)?;
-                await insertJoinRows(borrow this.spec, db, parentKey, oneKey(key)?, null)
+                await insertJoinRows(borrow this.spec, db, parentKey, JoinLinks.ofKeys(borrow oneKey(key)?, null)?)
             },
             RelationKind.HasOne => await ModelWriter.update<N>(
                 child,
@@ -251,21 +261,35 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Relation<M, N> {
     ) -> Result<void, DbError> {
         this.manyToMany("attach")?;
         let parentKey = this.parentKeyOf(parent)?;
-        return await insertJoinRows(borrow this.spec, db, parentKey, distinctKeys<K>(keys)?, null);
+        let links = JoinLinks.ofKeys(borrow distinctKeys<K>(keys)?, null)?;
+        return await insertJoinRows(borrow this.spec, db, parentKey, links);
     }
 
-    /// `attach` with the join row columns `values`: `Values.create().set("level", "owner")`. Laravel for Rust's
-    /// `attach((role, joined!(..)))`.
-    public async fn attachWith<K: ModelKey + Copy>(
+    /// `attach` with the join row columns `values`: `Membership.row().level("owner")`, or for a relation without a join
+    /// row type `Values.create().set("level", "owner")`. Laravel for Rust's `attach((role, joined!(..)))`.
+    public async fn attachWith<K: ModelKey + Copy, V: JoinValues>(
         this,
         db: borrow mut Connection,
         parent: borrow M,
         keys: Slice<K>,
-        values: Values,
+        values: V,
     ) -> Result<void, DbError> {
         this.manyToMany("attach")?;
         let parentKey = this.parentKeyOf(parent)?;
-        return await insertJoinRows(borrow this.spec, db, parentKey, distinctKeys<K>(keys)?, Some(borrow values));
+        let links = withValues<K, V>(keys, values)?;
+        return await insertJoinRows(borrow this.spec, db, parentKey, links);
+    }
+
+    /// `attach` with each key's own join row values.
+    public async fn attachEach(
+        this,
+        db: borrow mut Connection,
+        parent: borrow M,
+        links: JoinLinks,
+    ) -> Result<void, DbError> {
+        this.manyToMany("attach")?;
+        let parentKey = this.parentKeyOf(parent)?;
+        return await insertJoinRows(borrow this.spec, db, parentKey, links.checked()?);
     }
 
     /// Removes the join rows from `parent` to the related models whose keys are `keys`, and returns how many there
@@ -282,13 +306,18 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Relation<M, N> {
             return Ok(0);
         }
         let parentKey = this.parentKeyOf(parent)?;
-        return await deleteJoinRows(borrow this.spec, db, parentKey, wanted.view());
+        let held = await heldKeys(borrow this.spec, N.table(), db, borrow parentKey, wanted)?;
+        return await deleteJoinRows(borrow this.spec, db, parentKey, held.view());
     }
 
-    /// Removes every join row of `parent`. Laravel's `detach()` with no keys.
+    /// Removes every join row of `parent` that the relation reads. Laravel's `detach()` with no keys.
     public async fn detachAll(this, db: borrow mut Connection, parent: borrow M) -> Result<u64, DbError> {
         this.manyToMany("detach")?;
         let parentKey = this.parentKeyOf(parent)?;
+        if (this.spec.scope.isSome()) {
+            let linked = await linkedKeys(borrow this.spec, N.table(), db, borrow parentKey)?;
+            return await deleteJoinRows(borrow this.spec, db, parentKey, linked.view());
+        }
         return await joinRowsOf(borrow this.spec, parentKey).delete(db);
     }
 
@@ -302,7 +331,30 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Relation<M, N> {
     ) -> Result<SyncChanges, DbError> {
         this.manyToMany("sync")?;
         let parentKey = this.parentKeyOf(parent)?;
-        return await changeLinks(borrow this.spec, db, parentKey, distinctKeys<K>(keys)?, true, false);
+        let links = JoinLinks.ofKeys(borrow distinctKeys<K>(keys)?, null)?;
+        return await changeLinks(borrow this.spec, N.table(), db, parentKey, links, LinkChange.Sync);
+    }
+
+    /// `sync` that gives the join row of each of `keys` the columns `values`: those it attaches, and those that `parent`
+    /// has already, which `updated` lists. Laravel for Rust's `sync((roles, joined!(..)))`.
+    public async fn syncWith<K: ModelKey + Copy, V: JoinValues>(
+        this,
+        db: borrow mut Connection,
+        parent: borrow M,
+        keys: Slice<K>,
+        values: V,
+    ) -> Result<SyncChanges, DbError> => await this.syncEach(db, parent, withValues<K, V>(keys, values)?);
+
+    /// `sync` with each key's own join row values. A key without any keeps the join row that it has.
+    public async fn syncEach(
+        this,
+        db: borrow mut Connection,
+        parent: borrow M,
+        links: JoinLinks,
+    ) -> Result<SyncChanges, DbError> {
+        this.manyToMany("sync")?;
+        let parentKey = this.parentKeyOf(parent)?;
+        return await changeLinks(borrow this.spec, N.table(), db, parentKey, links.checked()?, LinkChange.Sync);
     }
 
     /// Attaches the related models whose keys are `keys` that `parent` lacks, and detaches none. Laravel for Rust's
@@ -315,7 +367,8 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Relation<M, N> {
     ) -> Result<SyncChanges, DbError> {
         this.manyToMany("attach")?;
         let parentKey = this.parentKeyOf(parent)?;
-        return await changeLinks(borrow this.spec, db, parentKey, distinctKeys<K>(keys)?, false, false);
+        let links = JoinLinks.ofKeys(borrow distinctKeys<K>(keys)?, null)?;
+        return await changeLinks(borrow this.spec, N.table(), db, parentKey, links, LinkChange.AttachMissing);
     }
 
     /// Detaches the related models whose keys are `keys` that `parent` has, and attaches the others. Laravel for
@@ -328,26 +381,50 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Relation<M, N> {
     ) -> Result<SyncChanges, DbError> {
         this.manyToMany("toggle")?;
         let parentKey = this.parentKeyOf(parent)?;
-        return await changeLinks(borrow this.spec, db, parentKey, distinctKeys<K>(keys)?, false, true);
+        let links = JoinLinks.ofKeys(borrow distinctKeys<K>(keys)?, null)?;
+        return await changeLinks(borrow this.spec, N.table(), db, parentKey, links, LinkChange.Toggle);
     }
 
-    /// Sets `values` on the join rows from `parent` to the related models whose keys are `keys`, with a new
-    /// `updated_at` when the join table has timestamps, and returns how many changed. Laravel for Rust's
-    /// `update_join_row`.
-    public async fn updateJoinRow<K: ModelKey + Copy>(
+    /// `toggle` that gives the join rows it attaches the columns `values`.
+    public async fn toggleWith<K: ModelKey + Copy, V: JoinValues>(
         this,
         db: borrow mut Connection,
         parent: borrow M,
         keys: Slice<K>,
-        values: Values,
+        values: V,
+    ) -> Result<SyncChanges, DbError> => await this.toggleEach(db, parent, withValues<K, V>(keys, values)?);
+
+    /// `toggle` with the join row values of each key that it attaches.
+    public async fn toggleEach(
+        this,
+        db: borrow mut Connection,
+        parent: borrow M,
+        links: JoinLinks,
+    ) -> Result<SyncChanges, DbError> {
+        this.manyToMany("toggle")?;
+        let parentKey = this.parentKeyOf(parent)?;
+        return await changeLinks(borrow this.spec, N.table(), db, parentKey, links.checked()?, LinkChange.Toggle);
+    }
+
+    /// Sets `values` on the join rows from `parent` to the related models whose keys are `keys`, with a new
+    /// `updated_at` when the join table has timestamps, and returns how many changed. Laravel for Rust's
+    /// `update_join_row`. Values that set no column write nothing.
+    public async fn updateJoinRow<K: ModelKey + Copy, V: JoinValues>(
+        this,
+        db: borrow mut Connection,
+        parent: borrow M,
+        keys: Slice<K>,
+        values: V,
     ) -> Result<u64, DbError> {
         this.manyToMany("update a join row")?;
+        let changes = values.intoJoinValues()?;
         let wanted = distinctKeys<K>(keys)?;
         if (wanted.length == 0) {
             return Ok(0);
         }
         let parentKey = this.parentKeyOf(parent)?;
-        return await updateJoinRows(borrow this.spec, db, parentKey, wanted, values);
+        let held = await heldKeys(borrow this.spec, N.table(), db, borrow parentKey, wanted)?;
+        return await updateJoinRows(borrow this.spec, db, parentKey, held, changes);
     }
 }
 
@@ -361,31 +438,111 @@ fn joinRowsOf(spec: borrow RelationSpec, parentKey: Value) -> Builder {
     return rows;
 }
 
-/// Inserts a join row from `parentKey` to each of `keys`, with `values` and the timestamps.
+/// Each of `keys`, with the join row columns `values`.
+fn withValues<K: ModelKey + Copy, V: JoinValues>(keys: Slice<K>, values: V) -> Result<JoinLinks, DbError> {
+    let own = values.intoJoinValues()?;
+    return JoinLinks.ofKeys(borrow distinctKeys<K>(keys)?, Some(borrow own));
+}
+
+/// The keys of `relatedTable` that `parentKey`'s join rows link, but for those that the relation's condition leaves out.
+/// Laravel for Rust's `linked`.
+async fn linkedKeys(
+    spec: borrow RelationSpec,
+    relatedTable: StringView,
+    db: borrow mut Connection,
+    parentKey: borrow Value,
+) -> Result<Vector<Value>, DbError> {
+    let own = copyOfValue(parentKey).mapErr(allocFailed)?;
+    if (spec.scope.isNull()) {
+        return await joinRowsOf(spec, own).pluck(db, spec.joinRelatedColumn.view());
+    }
+    let column = qualifiedText(relatedTable, spec.relatedColumn.view()).mapErr(allocFailed)?;
+    let rows = spec.joined(DB.table(relatedTable), relatedTable).filter(spec.through(relatedTable).eq(own));
+    return await rows.orderBy(col(column.view()).asc()).pluck(db, column.view());
+}
+
+/// `keys` without those that the relation's condition leaves out, so that a write to such a relation touches no other
+/// join row of the parent. Laravel for Rust's `in_relation`.
+async fn heldKeys(
+    spec: borrow RelationSpec,
+    relatedTable: StringView,
+    db: borrow mut Connection,
+    parentKey: borrow Value,
+    keys: Vector<Value>,
+) -> Result<Vector<Value>, DbError> {
+    if (spec.scope.isNull()) {
+        return Ok(keys);
+    }
+    let linked = await linkedKeys(spec, relatedTable, db, parentKey)?;
+    var held = Vector<Value>.create();
+    var all = keys;
+    for (key in all.drain()) {
+        if (holdsKey(borrow linked, borrow key)) {
+            held.push(key).mapErr(allocFailed)?;
+        }
+    }
+    return Ok(held);
+}
+
+/// The columns of a join row that `links` leave out and that the relation's join row type needs, as an error.
+fn checkRequired(spec: borrow RelationSpec, row: borrow Values) -> Result<void, DbError> {
+    var missing = Vector<String>.create();
+    for (i in 0..spec.pivotRequired.length) {
+        let target = ColumnRef.parse(spec.pivotRequired[i].view()).mapErr(allocFailed)?;
+        if (row.find(borrow target).isNull()) {
+            missing.push(copyOfText(borrow spec.pivotRequired[i]).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        }
+    }
+    if (missing.length == 0) {
+        return Ok();
+    }
+    let table = spec.joinTable.view();
+    let name = spec.pivotName.view();
+    let columns = namesText(borrow missing).mapErr(allocFailed)?;
+    return Err(
+        errorOf(
+            String.format(
+                $"can't insert a `{table}` row without {columns}; give it with `attachWith` and a `{name}.row()` that sets it",
+            ),
+        ),
+    );
+}
+
+/// Inserts a join row from `parentKey` to each of `links`, with its values, those that the relation's condition says
+/// are equal to a value, and the timestamps.
 async fn insertJoinRows(
     spec: borrow RelationSpec,
     db: borrow mut Connection,
     parentKey: Value,
-    keys: Vector<Value>,
-    values: (borrow Values)?,
+    links: JoinLinks,
 ) -> Result<void, DbError> {
-    if (keys.length == 0) {
+    if (links.links.length == 0) {
         return Ok();
     }
     let now = db.now();
     var rows = Vector<Values>.create();
-    var all = keys;
-    for (key in all.drain()) {
+    var scoped = Vector<Equality>.create();
+    match (borrow spec.scope) {
+        Some(condition) => {
+            equalitiesOf(condition, spec.joinTable.view(), mut scoped).mapErr(allocFailed)?;
+        }
+        null => {}
+    }
+    var all = links;
+    for (link in all.links.drain()) {
         var row = Values.create()
             .set(spec.joinParentColumn.view(), copyOfValue(borrow parentKey).mapErr(allocFailed)?)
-            .set(spec.joinRelatedColumn.view(), key);
+            .set(spec.joinRelatedColumn.view(), link.key);
         if (spec.morphColumn.view().length > 0) {
             row = row.set(spec.morphColumn.view(), spec.morphValue.view());
         }
         var setsCreated = false;
         var setsUpdated = false;
-        match (values) {
+        match (borrow link.values) {
             Some(given) => {
+                if (given.isFailed) {
+                    return Err(DbError.outOfMemory());
+                }
                 for (i in 0..given.entries.length) {
                     let column = given.entries[i].target.name.view();
                     setsCreated = setsCreated || column == "created_at";
@@ -395,17 +552,28 @@ async fn insertJoinRows(
             }
             null => {}
         }
-        if (spec.pivotTimestamps) {
-            if (!setsCreated) {
-                row = row.set("created_at", now);
-            }
-            if (!setsUpdated) {
-                row = row.set("updated_at", now);
-            }
+        for (i in 0..scoped.length) {
+            row = row.set(scoped[i].column.view(), copyOfValue(borrow scoped[i].value).mapErr(allocFailed)?);
         }
+        if (spec.pivotCreatedAt && !setsCreated) {
+            row = row.set("created_at", now);
+        }
+        if (spec.pivotUpdatedAt && !setsUpdated) {
+            row = row.set("updated_at", now);
+        }
+        checkRequired(spec, borrow row)?;
         rows.push(row).mapErr(allocFailed)?;
     }
-    let _ = await DB.table(spec.joinTable.view()).insertAll(db, rows)?;
+    // Rows that set other columns than the ones before them go in another insert.
+    var run = Vector<Values>.create();
+    for (row in rows.drain()) {
+        if (run.length > 0 && !setSameColumns(borrow run[0], borrow row)) {
+            let full = replace(mut run, Vector<Values>.create());
+            let _ = await DB.table(spec.joinTable.view()).insertAll(db, full)?;
+        }
+        run.push(row).mapErr(allocFailed)?;
+    }
+    let _ = await DB.table(spec.joinTable.view()).insertAll(db, run)?;
     return Ok();
 }
 
@@ -415,6 +583,9 @@ async fn deleteJoinRows(
     parentKey: Value,
     keys: Slice<Value>,
 ) -> Result<u64, DbError> {
+    if (keys.length == 0) {
+        return Ok(0);
+    }
     let column = qualifiedText(spec.joinTable.view(), spec.joinRelatedColumn.view()).mapErr(allocFailed)?;
     return await joinRowsOf(spec, parentKey).filter(keysIn(column.view(), keys)?).delete(db);
 }
@@ -426,8 +597,11 @@ async fn updateJoinRows(
     keys: Vector<Value>,
     values: Values,
 ) -> Result<u64, DbError> {
+    if (keys.length == 0 || (values.isEmpty() && !values.isFailed)) {
+        return Ok(0);
+    }
     var changes = values;
-    if (spec.pivotTimestamps) {
+    if (spec.pivotUpdatedAt) {
         var setsUpdated = false;
         for (i in 0..changes.entries.length) {
             setsUpdated = setsUpdated || changes.entries[i].target.name.view() == "updated_at";
@@ -440,51 +614,52 @@ async fn updateJoinRows(
     return await joinRowsOf(spec, parentKey).filter(keysIn(column.view(), keys.view())?).update(db, changes);
 }
 
-/// Attaches the keys of `wanted` that `parentKey` lacks; with `detachOthers`, detaches its other keys; with
-/// `toggles`, detaches those of `wanted` it has.
+/// Which links `changeLinks` changes.
+@derive(Equal)
+enum LinkChange {
+    /// Attaches those that the parent lacks, updates those with values that it has, and detaches the others.
+    Sync,
+    /// Attaches those that the parent lacks.
+    AttachMissing,
+    /// Attaches those that the parent lacks, and detaches those that it has.
+    Toggle,
+}
+
+/// Changes `parentKey`'s links to `wanted`, as `change` says, in one transaction.
 async fn changeLinks(
     spec: borrow RelationSpec,
+    relatedTable: StringView,
     db: borrow mut Connection,
     parentKey: Value,
-    wanted: Vector<Value>,
-    detachOthers: bool,
-    toggles: bool,
+    wanted: JoinLinks,
+    change: LinkChange,
 ) -> Result<SyncChanges, DbError> {
-    let linked = await joinRowsOf(spec, copyOfValue(borrow parentKey).mapErr(allocFailed)?)
-        .pluck(db, spec.joinRelatedColumn.view())?;
+    let linked = await linkedKeys(spec, relatedTable, db, borrow parentKey)?;
     var changes = SyncChanges.none();
-    for (key in wanted.view()) {
-        let has = holdsKey(borrow linked, key);
-        if (!has) {
-            changes.attached.push(copyOfValue(key).mapErr(allocFailed)?).mapErr(allocFailed)?;
-        } else if (toggles) {
-            changes.detached.push(copyOfValue(key).mapErr(allocFailed)?).mapErr(allocFailed)?;
-        }
-    }
-    if (detachOthers) {
+    var attaching = JoinLinks.create();
+    var updating = JoinLinks.create();
+    if (change == LinkChange.Sync) {
         for (key in linked.view()) {
-            if (!holdsKey(borrow wanted, key)) {
+            if (wanted.find(key).isNull()) {
                 changes.detached.push(copyOfValue(key).mapErr(allocFailed)?).mapErr(allocFailed)?;
             }
         }
     }
-    await db.beginTransaction()?;
-    var done: Result<void, DbError> = Ok();
-    if (changes.detached.length > 0) {
-        let key = copyOfValue(borrow parentKey).mapErr(allocFailed)?;
-        done = match (await deleteJoinRows(spec, db, key, changes.detached.view())) {
-            Ok(_) => Ok(),
-            Err(e) => Err(e),
-        };
-    }
-    if (done.isOk()) {
-        var attaching = Vector<Value>.create();
-        for (k in changes.attached.view()) {
-            attaching.push(copyOfValue(k).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    var all = wanted;
+    for (link in all.links.drain()) {
+        let key = copyOfValue(borrow link.key).mapErr(allocFailed)?;
+        if (!holdsKey(borrow linked, borrow key)) {
+            changes.attached.push(key).mapErr(allocFailed)?;
+            attaching.put(link.key, link.values)?;
+        } else if (change == LinkChange.Toggle) {
+            changes.detached.push(key).mapErr(allocFailed)?;
+        } else if (change == LinkChange.Sync && link.values.isSome()) {
+            changes.updated.push(key).mapErr(allocFailed)?;
+            updating.put(link.key, link.values)?;
         }
-        done = await insertJoinRows(spec, db, parentKey, attaching, null);
     }
-    match (done) {
+    await db.beginTransaction()?;
+    match (await writeLinks(spec, db, borrow parentKey, changes.detached.view(), attaching, updating)) {
         Ok() => { await db.commit()?; }
         Err(e) => {
             let _ = await db.rollBack();
@@ -492,4 +667,24 @@ async fn changeLinks(
         }
     }
     return Ok(changes);
+}
+
+/// The writes of `changeLinks`, inside its transaction.
+async fn writeLinks(
+    spec: borrow RelationSpec,
+    db: borrow mut Connection,
+    parentKey: borrow Value,
+    detached: Slice<Value>,
+    attaching: JoinLinks,
+    updating: JoinLinks,
+) -> Result<void, DbError> {
+    let _ = await deleteJoinRows(spec, db, copyOfValue(parentKey).mapErr(allocFailed)?, detached)?;
+    await insertJoinRows(spec, db, copyOfValue(parentKey).mapErr(allocFailed)?, attaching)?;
+    var all = updating;
+    for (link in all.links.drain()) {
+        let values = link.values ?? { continue; };
+        let own = copyOfValue(parentKey).mapErr(allocFailed)?;
+        let _ = await updateJoinRows(spec, db, own, oneKey(link.key)?, values)?;
+    }
+    return Ok();
 }

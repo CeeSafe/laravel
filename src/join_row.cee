@@ -1,0 +1,341 @@
+// Join rows of a type: a struct of a many-to-many relation's join table's columns, which the relation reads beside each
+// related model, writes that set them, and queries that return both. Laravel for Rust's
+// crates/database/src/model/join_row.rs.
+import json;
+
+/// Marks a struct as a row of a many-to-many relation's join table, with fields for the columns to read besides the two
+/// keys. `laravel-gen` writes the rest, for a relation field `BelongsToManyWith<Role, Membership>`. Laravel for Rust's
+/// `#[join_row]`.
+public interface Pivot {
+    /// The join table's name.
+    @effects() fn table() -> StringView;
+
+    /// The columns that the database gives a value when attaching sets none, separated by commas. Attaching may leave
+    /// them out. `laravel-gen` reads it, so it must be a literal.
+    @effects() fn defaults() -> StringView => "";
+}
+
+/// A join row's columns, and how it is read. `laravel-gen` implements it, and `Membership.row()` which starts the
+/// values of one to write.
+public interface PivotRow: Pivot {
+    /// The columns, in the order of the struct's fields.
+    @effects() fn columns() -> Slice<static, StringView>;
+
+    /// The join row that `row` holds.
+    @effects(alloc) fn fromJoinRow(row: borrow JoinRow) -> Result<Self, DbError>;
+
+    /// The struct's name, which error messages use.
+    @effects() fn pivotName() -> StringView;
+
+    /// Whether attaching must set `column`: it isn't optional, a timestamp, the key, or one with a default.
+    @effects() fn isRequired(column: StringView) -> bool;
+}
+
+/// What can be the values of a join row: `Values.create().set("level", "owner")`, or `Membership.row().level("owner")`
+/// of a join row's own type.
+public interface JoinValues {
+    /// The columns with their values.
+    @effects(alloc) fn intoJoinValues(this) -> Result<Values, DbError>;
+}
+
+impl JoinValues for Values {
+    @effects(alloc) fn intoJoinValues(this) -> Result<Values, DbError> => Ok(this);
+}
+
+/// The key of a related model to link, with the values for its join row; null for none of its own.
+struct JoinLink {
+    key: Value;
+    values: Values?;
+}
+
+/// Related models' keys, each with its own join row values, for `attachEach`, `syncEach` and `toggleEach`:
+/// `JoinLinks.create().link(1, Membership.row().level("owner")).key(2)`. Laravel for Rust's lists of pairs.
+public struct JoinLinks {
+    links: Vector<JoinLink>;
+    problem: DbError?;
+
+    /// No keys.
+    public fn create() -> JoinLinks => JoinLinks { links: Vector<JoinLink>.create(), problem: null };
+
+    /// Also the related model with the key `key`, whose join row gets `values`.
+    public fn link<K: ModelKey, V: JoinValues>(this, key: K, values: V) -> JoinLinks =>
+        this.added(key.keyValue(), values.intoJoinValues());
+
+    /// Also the related model with the key `key`, with no values of its own.
+    public fn key<K: ModelKey>(this, key: K) -> JoinLinks => this.added(key.keyValue(), null);
+
+    fn added(this, key: Result<Value, DbError>, values: Result<Values, DbError>?) -> JoinLinks {
+        var me = this;
+        var held: Values? = null;
+        match (values) {
+            Some(Ok(v)) => { held = Some(v); }
+            Some(Err(e)) => {
+                me.problem = Some(e);
+                return me;
+            }
+            null => {}
+        }
+        match (key) {
+            Ok(k) => {
+                match (me.put(k, held)) {
+                    Ok() => {}
+                    Err(e) => { me.problem = Some(e); }
+                }
+            }
+            Err(e) => { me.problem = Some(e); }
+        }
+        return me;
+    }
+
+    /// Adds a key, unless it is there already.
+    fn put(borrow mut this, key: Value, values: Values?) -> Result<void, DbError> {
+        if (this.find(borrow key).isSome()) {
+            return Ok();
+        }
+        return this.links.push(JoinLink { key: key, values: values }).mapErr(allocFailed);
+    }
+
+    fn find(borrow this, key: borrow Value) -> usize? {
+        for (i in 0..this.links.length) {
+            if (sameKey(borrow this.links[i].key, key)) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Each of `keys`, with a copy of `values`.
+    @effects(alloc)
+    fn ofKeys(keys: borrow Vector<Value>, values: (borrow Values)?) -> Result<JoinLinks, DbError> {
+        var me = JoinLinks.create();
+        for (i in 0..keys.length) {
+            let own: Values? = match (values) {
+                Some(v) => Some(copyOfJoinValues(v)?),
+                null => null,
+            };
+            me.put(copyOfValue(borrow keys[i]).mapErr(allocFailed)?, own)?;
+        }
+        return Ok(me);
+    }
+
+    /// The links, or what went wrong while they were built.
+    fn checked(this) -> Result<JoinLinks, DbError> => match (this.problem) {
+        Some(e) => Err(e),
+        null => Ok(JoinLinks { links: this.links, problem: null }),
+    };
+}
+
+@effects(alloc)
+fn copyOfJoinValues(values: borrow Values) -> Result<Values, DbError> {
+    var copy = Values.create();
+    for (i in 0..values.entries.length) {
+        let target = copyOfColumnRef(borrow values.entries[i].target).mapErr(allocFailed)?;
+        let value = values.entries[i].value.copied()?;
+        copy.entries.push(Assignment { target: target, value: value }).mapErr(allocFailed)?;
+    }
+    copy.isFailed = values.isFailed;
+    return Ok(copy);
+}
+
+/// Whether both set the same columns, so that one insert can hold them.
+fn setSameColumns(a: borrow Values, b: borrow Values) -> bool {
+    if (a.entries.length != b.entries.length) {
+        return false;
+    }
+    for (i in 0..a.entries.length) {
+        if (b.find(borrow a.entries[i].target).isNull()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// A related model with its join row, as `JoinedQuery` returns them. Laravel for Rust's `Joined`.
+public struct Joined<N, J> {
+    public model: N;
+    public join: J;
+}
+
+impl<N: ToJson, J: ToJson> ToJson for Joined<N, J> {
+    /// The model's own keys, then the join row under `join`.
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        var row = JsonWriter.compact();
+        this.join.toJson(mut row)?;
+        let text = row.finish()?;
+        return writeWithJoin<N>(w, borrow this.model, text.view());
+    }
+}
+
+/// One parent's related models of a many-to-many relation with their join rows: what `laravel-gen`'s
+/// `user.rolesJoined()` returns. Laravel for Rust's `JoinedQuery`, without `cursor`.
+public struct JoinedQuery<N: ModelRow + Send, J: PivotRow> {
+    models: ModelQuery<N>;
+    spec: RelationSpec;
+
+    /// `relation`'s rows of `parent`.
+    public fn of<M: ModelRow + Send>(relation: Relation<M, N>, parent: borrow M) -> JoinedQuery<N, J> {
+        // `joinedBy` checks that the relation joins `J`'s table, and gives it `J`'s columns.
+        var joined = relation;
+        if (joined.spec.pivotName.view() != J.pivotName()) {
+            joined = joined.joinedBy<J>();
+        }
+        var spec = RelationSpec.create(RelationKind.BelongsToMany, "", "", "");
+        var problem: DbError? = null;
+        match (joined.spec.copied()) {
+            Ok(s) => { spec = s; }
+            Err(e) => { problem = Some(e); }
+        }
+        var models = RelationQuery.of<M, N>(joined, parent);
+        if (problem.isSome()) {
+            models.problem = problem;
+        }
+        return JoinedQuery<N, J> { models: models, spec: spec };
+    }
+
+    /// Adds the model query's clauses that `clauses` does, such as an order, or `with` for the related models'
+    /// relations. The join row's columns are named with their table: `role_user.level`.
+    public fn query(this, clauses: @effects(alloc) fn(ModelQuery<N>) -> ModelQuery<N>) -> JoinedQuery<N, J> =>
+        JoinedQuery<N, J> { models: clauses(this.models), spec: this.spec };
+
+    /// Only the rows that meet `condition`.
+    public fn filter<C: IntoCondition>(this, condition: C) -> JoinedQuery<N, J> =>
+        JoinedQuery<N, J> { models: this.models.filter(condition), spec: this.spec };
+
+    /// Orders the rows by `order`.
+    public fn orderBy<O: IntoOrder>(this, order: O) -> JoinedQuery<N, J> =>
+        JoinedQuery<N, J> { models: this.models.orderBy(order), spec: this.spec };
+
+    /// The query with the join row's columns, which its models don't read.
+    fn selected(borrow this) -> Result<Builder, DbError> {
+        this.models.checkProblem()?;
+        return Ok(this.spec.pivotSelections(this.models.builder.copied()?, this.spec.joinTable.view()));
+    }
+
+    async fn read(
+        borrow this,
+        db: borrow mut Connection,
+        select: borrow Select,
+    ) -> Result<Vector<Joined<N, J>>, DbError> {
+        let rows = await modelRowsOf<N>(db, select)?;
+        var joins = Vector<J>.create();
+        for (r in 0..rows.count()) {
+            let cells = this.spec.joinRowOf(borrow rows, r)?;
+            joins.push(J.fromJoinRow(borrow cells)?).mapErr(allocFailed)?;
+        }
+        var models = await modelsOfRows<N>(db, borrow rows, borrow this.models.loaders)?;
+        // `pop` takes the last one, so the join rows are turned around first.
+        var waiting = Vector<J>.create();
+        while (joins.length > 0) {
+            let join = joins.pop() ?? { break; };
+            waiting.push(join).mapErr(allocFailed)?;
+        }
+        var found = Vector<Joined<N, J>>.create();
+        for (model in models.drain()) {
+            let join = waiting.pop() ?? { break; };
+            found.push(Joined<N, J> { model: model, join: join }).mapErr(allocFailed)?;
+        }
+        return Ok(found);
+    }
+
+    /// The related models with their join rows.
+    public async fn get(borrow this, db: borrow mut Connection) -> Result<Vector<Joined<N, J>>, DbError> {
+        let rows = this.selected()?;
+        return await this.read(db, borrow rows.query);
+    }
+
+    /// The first one; null when there is none.
+    public async fn first(borrow this, db: borrow mut Connection) -> Result<Joined<N, J>?, DbError> {
+        let rows = this.selected()?.limit(1);
+        var found = await this.read(db, borrow rows.query)?;
+        return Ok(found.pop());
+    }
+
+    /// The first one, or an error that is a 404.
+    public async fn firstOrFail(borrow this, db: borrow mut Connection) -> Result<Joined<N, J>, DbError> {
+        let found = await this.first(db)?;
+        return match (found) {
+            Some(j) => Ok(j),
+            null => Err(modelNotFound<N>(null)),
+        };
+    }
+
+    /// The related model whose key is `key`; null when the parent isn't linked to it.
+    public async fn find<K: ModelKey>(
+        borrow this,
+        db: borrow mut Connection,
+        key: K,
+    ) -> Result<Joined<N, J>?, DbError> {
+        let value = key.keyValue()?;
+        let found = await this.findValue(db, value)?;
+        return Ok(found);
+    }
+
+    async fn findValue(borrow this, db: borrow mut Connection, key: Value) -> Result<Joined<N, J>?, DbError> {
+        let rows = this.selected()?.filter(keyIs<N>(key)?).limit(1);
+        var found = await this.read(db, borrow rows.query)?;
+        return Ok(found.pop());
+    }
+
+    /// The related model whose key is `key`, or an error that is a 404.
+    public async fn findOrFail<K: ModelKey>(
+        borrow this,
+        db: borrow mut Connection,
+        key: K,
+    ) -> Result<Joined<N, J>, DbError> {
+        let value = key.keyValue()?;
+        let shown = copyOfValue(borrow value).mapErr(allocFailed)?;
+        let found = await this.findValue(db, value)?;
+        return match (found) {
+            Some(j) => Ok(j),
+            null => Err(modelNotFound<N>(Some(borrow shown))),
+        };
+    }
+
+    /// Counts them, then fetches the page of `perPage` that `request` asks for, as a model query's `paginate` does.
+    public async fn paginate(
+        borrow this,
+        db: borrow mut Connection,
+        perPage: u64,
+        request: borrow PageRequest,
+    ) -> Result<Paginator<Joined<N, J>>, DbError> {
+        let rows = this.selected()?;
+        let window = PageWindow.of(request.requestedText("page"), perPage);
+        let urls = request.urls("page")?;
+        let counting = unwindowed(borrow this.models.builder.query)?;
+        let total = await counting.count(db)?;
+        var items = Vector<Joined<N, J>>.create();
+        match (window.fetchedOffset()) {
+            Some(offset) => {
+                if (offset < total) {
+                    let page = windowed(borrow rows.query, offset, window.perPage)?;
+                    items = await this.read(db, borrow page)?;
+                }
+            }
+            null => {}
+        }
+        return Ok(Paginator<Joined<N, J>>.of(items, total, window, urls));
+    }
+
+    /// Fetches the page of `perPage` that `request` asks for, reading one more to learn whether another page follows,
+    /// as a model query's `simplePaginate` does.
+    public async fn simplePaginate(
+        borrow this,
+        db: borrow mut Connection,
+        perPage: u64,
+        request: borrow PageRequest,
+    ) -> Result<SimplePaginator<Joined<N, J>>, DbError> {
+        let rows = this.selected()?;
+        let window = PageWindow.of(request.requestedText("page"), perPage);
+        let urls = request.urls("page")?;
+        var items = Vector<Joined<N, J>>.create();
+        match (window.fetchedOffset()) {
+            Some(offset) => {
+                let limit = if (window.perPage >= MAX_ROWS) MAX_ROWS else window.perPage + 1;
+                let page = windowed(borrow rows.query, offset, limit)?;
+                items = await this.read(db, borrow page)?;
+            }
+            null => {}
+        }
+        return Ok(SimplePaginator<Joined<N, J>>.of(items, window, urls));
+    }
+}

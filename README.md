@@ -184,6 +184,20 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `Post.authorRelation().associate(db, mut post, borrow user)` and `dissociate`, and for a many-to-many
     `attach`, `attachWith` (join row values), `detach`, `detachAll`, `sync` (a `SyncChanges`), `attachMissing`,
     `toggle` and `updateJoinRow`. A query a program builds can be copied with `copied()`.
+  - Join rows of a type (Laravel for Rust's `#[join_row]` and `BelongsToMany<Role, Membership>`): a struct of the join
+    table's columns with an `impl Pivot` that names the table, and a field `roles: BelongsToManyWith<Role,
+    Membership>`. `user.roles.joinRow(0)?.level` reads one, `user.rolesJoined()` is a query that returns each role with
+    its join row (`get`, `first`, `find`, `paginate` and `simplePaginate` of `Joined<Role, Membership>`), and
+    `Membership.row().level("owner")` gives the values of `attachWith`, `syncWith`, `toggleWith` and `updateJoinRow`.
+    `attachEach`, `syncEach` and `toggleEach` take `JoinLinks`, with values for each key. Attaching without a column
+    that isn't optional is an error before anything is written, unless `defaults()` names it. A `created_at` or
+    `updated_at` in the struct is set as the join rows are written.
+  - A relation's own condition (Laravel for Rust's `filter` option): `"publishedPosts(filter = Post.published)"`, where
+    `Post.published()` is a function that returns a `Condition`. It holds wherever the relation is used: loading,
+    counting, `has`, a route's nested binding, the row that `latest_of_many` picks, and each relation of a through one.
+    Creating through the relation, or attaching, sets the columns that the condition says are equal to a value, and
+    `detach`, `sync`, `toggle` and `updateJoinRow` leave the join rows it doesn't hold alone. In a program,
+    `relation.scopedTo(condition)` does the same.
   - One of many (Laravel for Rust's `latest_of_many`, `oldest_of_many` and `of_many`): a `HasOne` field, through
     another model or polymorphic too, that holds the row with the largest or smallest key, or value of a column:
     `"latestOrder(latest_of_many), firstOrder(oldest_of_many = placed_at), largestOrder(of_many = price max)"`. Ties go
@@ -1019,13 +1033,13 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   sub-minute repeats once a second, between them, as a run starts no task at once. A task's clock is UTC, a fixed
   offset, the system's or a named zone of the tz database (`timezone("America/New_York")`), which is read from the
   system: a minimal container image needs its `tzdata` package.
-- Relationships have no `filter = ..` option in a relation's declaration (a relation's rows are filtered where it is
-  used). A morph-to relation's type column is a `String`, not a `MorphType<Commentable>`, so a name that the enum
+- A relation's `filter` names a function, as `relations()` is a text. A join row of a type is read with a `Result`, as
+  its columns are decoded when it is read and not when the relation loads; its values are checked against its struct,
+  but not against the relation they are given to; its columns are named by text (`col("role_user.level")`); and
+  `rolesJoined()` has no `cursor`. A morph-to relation's type column is a `String`, not a `MorphType<Commentable>`, so a name that the enum
   doesn't list is an error when the relation loads, not when the row is read; the relation can't be counted with
-  `withCount`; and a create doesn't put the parent it was given in the field, as `associate` does. A many-to-many's join row is a `JoinRow` read by column, not a
-  typed pivot struct (`#[pivot]`). `refresh` keeps the relations a model had loaded rather than loading them again,
-  `loadMissing` doesn't reach into relations of models that are loaded already, and a self relation's `has` can't
-  nest another `has` of the same table, as there is one reserved alias. A nested load of the wrong model is an error
+  `withCount`; and a create doesn't put the parent it was given in the field, as `associate` does. `refresh` keeps the relations a model had loaded rather than loading them again,
+  `loadMissing` doesn't reach into relations of models that are loaded already. A nested load of the wrong model is an error
   when the query runs, not when it compiles (CEESAFE_GAPS.md). Relations are declared in `relations()`, a text that
   `laravel-gen` reads, not by attributes, and their accessors are `postsRelation()` and `postsQuery()`, as a method
   can't share a field's name.
