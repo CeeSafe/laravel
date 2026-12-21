@@ -250,7 +250,8 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     .maxLength(255)).label("email", "email address")`, then `rules.validate(input.all())`, or
     `rules.validateInput(borrow input)` to see the uploaded files. The rules are `required`, `nullable`, `sometimes`,
     `filled`, `present`, `missing`, `prohibited`, `bail`, `string`, `integer`, `numeric`, `boolean`, `accepted`,
-    `declined`, `minLength`, `maxLength`, `minValue`, `maxValue`, `between`, `email`, `url`/`urlWith(schemes)`,
+    `declined`, `minLength`, `maxLength`, `minValue`, `maxValue`, `between`, `gt`/`gte`/`lt`/`lte` (another field's
+    number), `decimal`/`decimalBetween`, `multipleOf("0.05")`, `email`, `url`/`urlWith(schemes)`,
     `confirmed`, `same`, `different`, `oneOf`, `notOneOf`, `startsWith`, `endsWith`, `doesntStartWith`,
     `doesntEndWith`, `alpha`, `alphaNum`, `alphaDash`, `ascii`, `lowercase`, `uppercase`, `digits`, `digitsBetween`,
     `uuid`/`uuidVersion(n)`, `ulid`, `ip`, `ipv4`, `ipv6`, `macAddress`, `hexColor`, `json`, `regex` and `notRegex`
@@ -800,10 +801,12 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   bodies up to 2 MB, with no per-route `LimitBody`. A form's
   fields are texts, the last of a name that repeats, or lists and objects for bracketed names; a form has no
   limit on its fields (`SERVER_MAX_INPUT_VARS`).
+  `minValue`, `maxValue` and `between` take whole limits and compare as `f64`, where `gt` and its kin, `decimal` and
+  `multipleOf` compare the digits sent; `multipleOf` takes its step as text, of at most a `u64`'s digits, and a JSON
+  number beyond an `f64`'s precision is rounded before any rule sees it.
   Validation has no custom rules of the application's own (`ValidationRule`, closures), `current_password`,
-  `uncompromised`, `date_format`, `timezone`, the decimal and comparison rules (`decimal`, `multiple_of`, `gt`,
-  `lte` and the rest), `present_if`/`missing_if` and their kin, `exclude` rules, `nested`/`each` with a form
-  request's own type, item labels (`item_label`, `item_invalid`), `invalid` messages for a type, Precognition or
+  `uncompromised`, `date_format`, `timezone`, `present_if`/`missing_if` and their kin, `exclude` rules,
+  `nested`/`each` with a form request's own type, item labels (`item_label`, `item_invalid`), `invalid` messages for a type, Precognition or
   query input (`Query<T>`). A form request is decoded after its rules pass, so a field of the wrong type takes its
   type's empty value rather than failing as Laravel for Rust's decoding does; its rules are a function, not
   attributes on the fields, and a field can't be a date, a UUID or a nested struct yet. `Rules.validate` is
@@ -864,8 +867,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - Uploads are kept in memory with the request's body, which is read whole (up to 16 MB), where Laravel for Rust
   writes each file to a temporary file as it arrives (httpserver's `Upload` could read them so), so there is no
   `path()` and the limits aren't per route (`LimitUploads`, `LimitBody`). A file is a part with a file name; there is
-  no `name[]` grouping beyond `field()`. Validation has no file rules (`file`, `image`, `mimes`, `max_kilobytes`), as
-  it reads the input's fields, not its files, and there are no typed form requests to hold an `UploadedFile`. The
+  no `name[]` grouping beyond `field()`, and a typed form request can't hold an `UploadedFile`. The
   formats are detected by a short list of signatures of this package's own, not the `infer` crate's. There are no
   temporary upload URLs or PUTs at a mount. Reads and writes hold the whole file in memory, with no streams, and a
   copy or move between disks reads and writes it. S3 disks have no profile, SSO or role credentials, and make a client
