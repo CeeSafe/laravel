@@ -68,6 +68,13 @@ main branches. Those pin ceetls 972652b, CeeSafe.Web 63dbf26 and CeeSafeLibs 01b
 `[patch]` again (N0326): `ceetls` and `ceetls_tls` at 972652b, `web_core` and `web_transport` at 7cf72e0, `json` and
 `encoding` at 4cb2fed. The skeleton, the fixture and the posts example take it with `patches = true` (ADR 0392).
 
+Status 2026-12-21: on ceesafec 0.95.113 (Phase 8: the throttle middleware, the rest of the cache, events in
+transactions and queued listeners, and the Slack and SMS channels). Workarounds dropped or eased: `remember` and a
+lock's `get` take async callbacks that capture (their `@effectsOf` parameters already allowed it, which the old row
+missed), and after-commit work may be an owning async closure (`afterCommitOwning`, ADR 0375). Not touched, and so
+left as they were: sync `Gate` policies and `schedule.call`, and handler structs beside `Route`. New: the response
+fields an `Exchange` can't read or replace (CeeSafe.Web table).
+
 Kinds: **blocker** (a Laravel feature can't be ported until it's fixed), **workaround** (ported another way, worse
 than it should be), **papercut** (small friction), **docs** (the repo says something that isn't so).
 
