@@ -1,0 +1,258 @@
+// The `Throttle` route middleware: a rate limit on requests, counted in the default cache store by `RateLimiter`.
+// Laravel for Rust's `laravel::http::middleware::Throttle`.
+import web_http;
+import httpserver.Context;
+import httpserver.Flow;
+
+/// What a throttle counts requests by.
+enum ThrottleKey {
+    /// Each logged-in user by their type and ID, and each guest by IP address.
+    Client,
+    /// Every client together.
+    Global,
+    /// A key the application gives: `by("team:42")`.
+    Custom(String),
+}
+
+/// Limits how many requests each client may make, such as 60 a minute: Laravel for Rust's `Throttle`.
+///
+/// It counts each logged-in user's requests by the user's type and ID (the session guard's user, a request guard's
+/// or a test's `actingAs`), and each guest's by IP address. A request over the limit doesn't reach the handler: it
+/// gets `429 Too Many Requests` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
+/// `X-RateLimit-Reset`. The counts live in the default cache store.
+///
+/// ```ceesafe
+/// route.middleware(Throttle.perMinute(60)).post("/messages", Messages {})?;
+/// route.middleware(Throttle.perMinute(10).and(Limit.perDay(100))).post("/exports", Exports {})?;
+/// ```
+///
+/// Routes with equal throttles share each client's count, unless a `bucket` gives them counts of their own. Each
+/// response a handler gives has `X-RateLimit-Limit` and `X-RateLimit-Remaining`; when several throttles count a
+/// request (a group's and a route's), they report the one with the fewest requests left. A route middleware of the
+/// application's own can choose a throttle for each request and run it with `handle`, as Laravel for Rust's
+/// middleware functions do.
+public struct Throttle {
+    /// Its limits, shortest span first.
+    limits: Vector<Limit>;
+    bucketName: String?;
+    key: ThrottleKey;
+    failed: bool;
+
+    /// Limits each client's requests to `limit`: Laravel for Rust's `Throttle::new`.
+    public fn create(limit: Limit) -> Throttle {
+        var throttle = Throttle {
+            limits: Vector<Limit>.create(),
+            bucketName: null,
+            key: ThrottleKey.Client,
+            failed: false,
+        };
+        if (throttle.limits.push(limit).isErr()) {
+            throttle.failed = true;
+        }
+        return throttle;
+    }
+
+    /// `max` requests a second.
+    public fn perSecond(max: u32) -> Throttle => Throttle.create(Limit.perSecond(max));
+
+    /// `max` requests a minute.
+    public fn perMinute(max: u32) -> Throttle => Throttle.create(Limit.perMinute(max));
+
+    /// `max` requests an hour.
+    public fn perHour(max: u32) -> Throttle => Throttle.create(Limit.perHour(max));
+
+    /// `max` requests a day.
+    public fn perDay(max: u32) -> Throttle => Throttle.create(Limit.perDay(max));
+
+    /// `max` requests every `span`, such as `Span.minutes(5)`.
+    public fn per(max: u32, span: Span) -> Throttle => Throttle.create(Limit.per(max, span));
+
+    /// Also limits requests to `limit`. A request must be within every limit, and one that a limit refuses doesn't
+    /// count toward the others.
+    public fn and(this, limit: Limit) -> Throttle {
+        var throttle = this;
+        var at: usize = 0;
+        while (at < throttle.limits.length && throttle.limits[at].millis <= limit.millis) {
+            at += 1;
+        }
+        if (throttle.limits.insert(at, limit).isErr()) {
+            throttle.failed = true;
+        }
+        return throttle;
+    }
+
+    /// Counts requests in the bucket `name`, apart from equal throttles in another bucket or none; throttles with the
+    /// same bucket share their counts. Each client still has its own count in it, unless the throttle uses `by` or
+    /// `global`. When a bucket's limit changes, as when it comes from a team's plan, the share of the limit each client
+    /// has used carries over.
+    public fn bucket(this, name: StringView) -> Throttle {
+        var throttle = this;
+        match (String.from(name)) {
+            Ok(s) => { throttle.bucketName = Some(s); }
+            Err(_) => { throttle.failed = true; }
+        }
+        return throttle;
+    }
+
+    /// Counts requests by `key` rather than by user or IP address, for clients that share a limit, such as a team's
+    /// members: `Throttle.perMinute(60).by("team:42")`.
+    public fn by(this, key: StringView) -> Throttle {
+        var throttle = this;
+        match (String.from(key)) {
+            Ok(s) => { throttle.key = ThrottleKey.Custom(s); }
+            Err(_) => { throttle.failed = true; }
+        }
+        return throttle;
+    }
+
+    /// Counts every client's requests together, as one limit that every route with an equal throttle shares.
+    public fn global(this) -> Throttle {
+        var throttle = this;
+        throttle.key = ThrottleKey.Global;
+        return throttle;
+    }
+
+    /// The text that names what it counts, as Laravel for Rust's: a bucket alone names it, so that a bucket's counts
+    /// carry over when its limits change; without one, the limits do.
+    async fn keyText(borrow this, ctx: borrow mut Context<AppState>) -> Result<String, HandlerError> {
+        var key = String.from("throttle").mapErr(throttleMemory)?;
+        match (borrow this.bucketName) {
+            Some(name) => {
+                key.append("|bucket:").mapErr(throttleMemory)?;
+                appendQuoted(mut key, name.view()).mapErr(throttleMemory)?;
+            }
+            null => {
+                for (i in 0..this.limits.length) {
+                    let max = this.limits[i].max;
+                    let millis = this.limits[i].millis;
+                    key.append(
+                        String.format($":{max}/{millis}").mapErr(throttleMemory)?.view(),
+                    ).mapErr(throttleMemory)?;
+                }
+            }
+        }
+        match (borrow this.key) {
+            ThrottleKey.Global => { key.append("|global").mapErr(throttleMemory)?; }
+            ThrottleKey.Custom(custom) => {
+                key.append("|by:").mapErr(throttleMemory)?;
+                appendQuoted(mut key, custom.view()).mapErr(throttleMemory)?;
+            }
+            ThrottleKey.Client => {
+                match (await requestUserKey(ctx.state())?) {
+                    Some(user) => {
+                        key.append("|user:").mapErr(throttleMemory)?;
+                        key.append(user.view()).mapErr(throttleMemory)?;
+                    }
+                    null => {
+                        key.append("|ip:").mapErr(throttleMemory)?;
+                        match (ctx.connection().peerAddress()) {
+                            Some(peer) => {
+                                key.append(ipText(peer).mapErr(throttleMemory)?.view()).mapErr(throttleMemory)?;
+                            }
+                            null => { key.append("unknown").mapErr(throttleMemory)?; }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(key);
+    }
+}
+
+impl RouteMiddleware for Throttle {
+    @effects() fn name(borrow this) -> StringView => "laravel::http::middleware::Throttle";
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        if (this.failed) {
+            await report("a throttle could not be made", "out of memory");
+            return Err(HandlerError.Internal);
+        }
+        let key = await this.keyText(ctx)?;
+        let limiter = ctx.state().rateLimiter();
+        var counted = Vector<String>.create();
+        var fewest: Quota? = null;
+        for (i in 0..this.limits.length) {
+            let limit = this.limits[i];
+            let millis = limit.millis;
+            let name = key.view();
+            let bucket = String.format($"{name}|per:{millis}").mapErr(throttleMemory)?;
+            match (await limiter.attempt(bucket.view(), limit)) {
+                Ok(Ok(quota)) => {
+                    let fewer = match (fewest) {
+                        Some(f) => quota.remaining() < f.remaining(),
+                        null => true,
+                    };
+                    if (fewer) {
+                        fewest = Some(quota);
+                    }
+                    counted.push(bucket).mapErr(throttleMemory)?;
+                }
+                Ok(Err(tooMany)) => {
+                    for (j in 0..counted.length) {
+                        match (await limiter.giveBack(counted[j].view(), this.limits[j])) {
+                            Ok() => {}
+                            Err(e) => { return Err(await throttleFailed(e)); }
+                        }
+                    }
+                    await tooMany.respond(ctx, request, exchange)?;
+                    return Ok(Flow.Responded);
+                }
+                Err(e) => { return Err(await throttleFailed(e)); }
+            }
+        }
+        match (fewest) {
+            Some(quota) => { let _ = WEB_REQUEST.with((web) => web.recordQuota(quota)); }
+            null => {}
+        }
+        return Ok(Flow.Continue);
+    }
+}
+
+fn throttleMemory(e: AllocError) -> HandlerError => HandlerError.Internal;
+
+async fn throttleFailed(e: CacheError) -> HandlerError {
+    await report("a rate limit could not be counted", e.message());
+    return HandlerError.Internal;
+}
+
+/// The key of the request's user, their type and ID, for counting each user: what a request guard or a test's
+/// `actingAs` found, else the session guard's logged-in user. Null for a guest, and where no session guard is
+/// registered. Laravel for Rust's `identity::user_key`.
+async fn requestUserKey(state: borrow AppState) -> Result<String?, HandlerError> {
+    match (guardedUser()) {
+        GuardedUser.User(id) => {
+            let kind = WEB_REQUEST.with((web) => web.guardKindText()) ?? Ok(String.create());
+            let name = kind.mapErr(throttleMemory)?;
+            let text = name.view();
+            return Ok(Some(String.format($"{text}:{id}").mapErr(throttleMemory)?));
+        }
+        GuardedUser.Guest => { return Ok(null); }
+        GuardedUser.Nobody => {}
+    }
+    let found = match (borrow state.guard.get().guard) {
+        Some(g) => await g.userKey(state),
+        null => { return Ok(null); },
+    };
+    match (found) {
+        Ok(key) => { return Ok(key); }
+        Err(AuthError.NoSession) => { return Ok(null); }
+        Err(e) => { return Err(await authRefused(e)); }
+    }
+}
+
+/// Adds the `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers of the throttle with the fewest requests left,
+/// if a throttle counted the request, to a response whose head isn't sent yet.
+fn addRateLimitHeaders(exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+    let packed = WEB_REQUEST.with((web) => web.rateQuota.load()) ?? 0;
+    if (packed == 0 || exchange.headSent()) {
+        return Ok();
+    }
+    exchange.header("x-ratelimit-limit", headerNumber(packed >> 32)?.view().bytes())?;
+    exchange.header("x-ratelimit-remaining", headerNumber(packed & 0xFFFFFFFF)?.view().bytes())?;
+    return Ok();
+}

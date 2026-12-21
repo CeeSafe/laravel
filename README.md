@@ -28,7 +28,8 @@ verification, password resets, gates and policies, and uploads, and then the res
 pattern, password, file, conditional and database rules, `bail` and messages of the application's own, form arrays
 (`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`, and request guards with `acting_as`
 for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, transactions
-with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`. Routes and
+with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`.
+Phase 8 so far: the `Throttle` middleware. Routes and
 scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`, `schedule.callAsync`,
 `schedule.callOwning`). The plan for the rest is in the porting plan doc.
 
@@ -366,7 +367,21 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `cache:clear [store]` and `cache:prune [store]`.
   - Rate limiting: `ctx.state().rateLimiter()` with `attempt(key, Limit.perMinute(60))`, `check`, `hit` and `clear`,
     Laravel for Rust's generic cell rate algorithm on the default cache store: attempts come back one at a time, and
-    a refused one says how long to wait (`TooManyAttempts.retryAfter()`, `httpError()` answers `429`).
+    a refused one says how long to wait (`TooManyAttempts.retryAfter()`; `respond(ctx, request, exchange)` answers
+    `429` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`, and
+    `httpError()` is the bare `429`).
+  - The `Throttle` route middleware, Laravel for Rust's `Throttle`: `route.middleware(Throttle.perMinute(60))
+    .post("/messages", ..)`, with `perSecond`, `perHour`, `perDay`, `per(max, span)`, `create(limit)` and
+    `.and(Limit.perDay(100))` for several limits (a request one refuses doesn't count toward the others). It counts
+    each user by their type and ID (the session guard's user, a request guard's, whose type is the guard's name, or
+    a test's `actingAs`) and each guest by IP address; `.bucket("uploads")` gives equal throttles counts of their
+    own (a bucket keeps the share of its limit used when the limit changes), `.by("team:42")` counts by a key of the
+    application's own, and `.global()` counts every client together. A response a handler gives has
+    `X-RateLimit-Limit` and `X-RateLimit-Remaining` from the throttle with the fewest requests left (a group's and a
+    route's); a refused request gets the `429` above, JSON on an API route. A middleware of the application's own
+    chooses a throttle for each request and runs its `handle`, as Laravel for Rust's middleware functions do. In
+    tests, `app.fromIp("10.0.0.1").get(..)` makes a request from another address (Laravel for Rust's `with_ip`);
+    other test requests come from `127.0.0.1`.
   - The queue: the `queue` section of the configuration (`QUEUE_CONNECTION`, the `database` connection's
     `DB_QUEUE_CONNECTION`, `DB_QUEUE_TABLE` and `DB_QUEUE`, `DB_QUEUE_FAILED_CONNECTION` and `DB_QUEUE_FAILED_TABLE`),
     with Laravel for Rust's connections: `database` (the default), `sync`, `discard`, `redis` (`REDIS_QUEUE_CONNECTION`,
@@ -846,8 +861,12 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   holds its spans until then. Sampling, the resource and the exporter are this package's own (CEESAFE_GAPS.md); the
   resource's `telemetry.sdk.*` name this port. A scheduled command runs in-process, so its span is the task's child
   without `TRACEPARENT`. `OTEL_BSP_*` variables aren't read.
-- Rate limiting has no `throttle` middleware, so no `X-RateLimit-*` or `Retry-After` headers and no per-user or
-  per-IP keys: a handler calls the limiter with a key of its own.
+- Rate limiting: a `Throttle` is route middleware, so it can't be global middleware (there is none) or be left out
+  of one route of a group (`without_middleware`), and the headers of a request that another route middleware
+  answers come from no throttle. A guest's address is the connection's, as there are no trusted proxies (Laravel
+  for Rust's `TrustProxies`), and a `TooManyAttempts` has no error renderer of the application's own. A request
+  guard's user is counted under the guard's name, as a guard gives an ID, not a typed user, so one user found by two
+  guards, or by a guard and the session, has two counts.
 - Inertia: no partial reloads or deferred, merge and once props, no dot-key
   props, no `<head>` beyond the title, no server-side rendering. The version check runs in `render`, not as
   middleware, and the manifest is read on each request.

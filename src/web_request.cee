@@ -499,6 +499,12 @@ struct WebRequest {
     guardUser: AtomicU64;
     /// How `guardUser` was set: `GUARD_NONE`, `GUARD_USER`, `GUARD_GUEST` or `GUARD_ACTING`.
     guardState: AtomicU32;
+    /// The type of `guardUser`, for the key `Throttle` counts a user by: the request guard's name, or the model a
+    /// test's `actingAs` gave.
+    guardKind: Mutex<String>;
+    /// The quota of the throttle with the fewest requests left, its limit in the high 32 bits and the requests left in
+    /// the low; 0 when no throttle counted the request.
+    rateQuota: AtomicU64;
 
     /// The column the route binds parameter `name`'s model by, if the route names one.
     fn boundField(borrow this, name: StringView) -> Result<String?, AllocError> {
@@ -531,6 +537,31 @@ struct WebRequest {
     fn setGuard(borrow this, state: u32, id: u64) {
         this.guardUser.store(id);
         this.guardState.store(state);
+    }
+
+    /// Records the type of the user a request guard found: the guard's name.
+    fn setGuardKind(borrow this, kind: StringView) -> Result<void, AllocError> {
+        let text = String.from(kind)?;
+        var guard = locked(borrow this.guardKind);
+        guard.data().clear();
+        guard.data().append(text.view())?;
+        return Ok();
+    }
+
+    /// A copy of the type of the user a request guard or `actingAs` found.
+    fn guardKindText(borrow this) -> Result<String, AllocError> {
+        var guard = locked(borrow this.guardKind);
+        return String.from(guard.data().view());
+    }
+
+    /// Keeps `quota` for the response's `X-RateLimit-*` headers, unless a throttle that counted the request before has
+    /// fewer requests left. Of two with as many left, the later (the inner) is kept, as in Laravel for Rust.
+    fn recordQuota(borrow this, quota: Quota) {
+        let kept = this.rateQuota.load();
+        if (kept != 0 && (kept & 0xFFFFFFFF) < (quota.remaining() as u64)) {
+            return;
+        }
+        this.rateQuota.store(((quota.limit() as u64) << 32) | (quota.remaining() as u64));
     }
 
     /// Sets the `XSRF-TOKEN` cookie on the response.
@@ -598,8 +629,12 @@ struct WebRequest {
             boundFields: Vector<BoundField>.create(),
             features: Arc<FeatureMemo>.create(FeatureMemo.create().mapErr(sessionMemory)?).mapErr(sessionMemory)?,
             origin: requestOrigin(request).mapErr(sessionMemory)?,
-            guardUser: AtomicU64.create(ACTING_AS.get() ?? 0),
+            guardUser: AtomicU64.create(ACTING_AS.with((acting) => acting.id) ?? 0),
             guardState: AtomicU32.create(if (ACTING_AS.isSet()) GUARD_ACTING else GUARD_NONE),
+            guardKind: Mutex<String>.create(
+                (ACTING_AS.with((acting) => acting.kind.clone()) ?? Ok(String.create())).mapErr(sessionMemory)?,
+            ).mapErr(sessionMemory)?,
+            rateQuota: AtomicU64.create(0),
         });
     }
 
@@ -883,6 +918,7 @@ impl<H: Handler<AppState> + Send + Share> WebRoute<H> {
                 Flow.Responded => { return Ok(); }
             }
         }
+        addRateLimitHeaders(exchange)?;
         return await this.inner.handle(ctx, request, exchange);
     }
 }

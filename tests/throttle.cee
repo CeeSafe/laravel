@@ -1,0 +1,454 @@
+// The `Throttle` middleware, against Laravel for Rust's tests/rate_limiting.rs: the 429 and its headers, attempts
+// coming back one at a time, each IP address and user (of each type) counted alone, shared counts, buckets, `by`,
+// `global`, several limits, nested throttles and a middleware of the application's own choosing a throttle. The
+// readers are those of tests/auth_routes.cee, and `EmailTokens` that of tests/auth_guards.cee.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Flow;
+import httpserver.Reply;
+import httpserver.RouteError;
+
+/// 2026-10-28T12:00:00Z.
+const THROTTLE_NOON: i64 = 1793188800;
+
+fn throttleAt(seconds: i64) -> UnixTime => UnixTime { seconds: THROTTLE_NOON + seconds, nanoseconds: 0 };
+
+/// Answers "ok".
+struct ThrottledOk {}
+
+impl Handler<AppState> for ThrottledOk {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> => await Reply.text(exchange, Status.ok(), "ok");
+}
+
+/// Authenticates a request whose bearer token is `device-<id>`, as a device rather than a reader.
+struct DeviceIds {}
+
+impl RequestGuard for DeviceIds {
+    @effects() fn name(borrow this) -> StringView => "tests::DeviceIds";
+
+    async fn authenticate(borrow this, state: borrow AppState, request: borrow Request) -> Result<u64?, AuthError> {
+        let token = bearerToken(request) ?? { return Ok(null); };
+        if (!token.startsWith("device-")) {
+            return Ok(null);
+        }
+        return Ok(token["device-".length..].parseInt<u64>());
+    }
+}
+
+/// The text of a request's header, or null.
+fn headerText<region r>(request: borrow(r) Request, name: StringView) -> StringView<r>? {
+    let bytes = request.headers().getNamed(name) ?? { return null; };
+    return StringView.fromUtf8(bytes);
+}
+
+/// Throttles each team, from the `x-team` header, two a minute, and lets admins through; a request without a team
+/// gets one a minute. Laravel for Rust's `throttle_teams` middleware function.
+struct ThrottleTeams {}
+
+impl RouteMiddleware for ThrottleTeams {
+    @effects() fn name(borrow this) -> StringView => "tests::ThrottleTeams";
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        let team = headerText(request, "x-team") ?? {
+            return await Throttle.create(Limit.perMinute(1)).handle(ctx, request, exchange);
+        };
+        if (team == "admins") {
+            return Ok(Flow.Continue);
+        }
+        let key = String.format($"team:{team}").mapErr((e) => HandlerError.Internal)?;
+        return await Throttle.create(Limit.perMinute(2)).by(key.view()).handle(ctx, request, exchange);
+    }
+}
+
+/// Throttles each team's exports in a bucket of their own. Laravel for Rust's `throttle_team_exports`.
+struct ThrottleTeamExports {}
+
+impl RouteMiddleware for ThrottleTeamExports {
+    @effects() fn name(borrow this) -> StringView => "tests::ThrottleTeamExports";
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        let team = headerText(request, "x-team") ?? "default";
+        let key = String.format($"team:{team}").mapErr((e) => HandlerError.Internal)?;
+        let throttle = Throttle.create(Limit.perMinute(2)).bucket("exports").by(key.view());
+        return await throttle.handle(ctx, request, exchange);
+    }
+}
+
+/// Throttles every request in one bucket, at the limit the `x-limit` header names, as a limit from a team's plan.
+/// Laravel for Rust's `throttle_plan`.
+struct ThrottlePlan {}
+
+impl RouteMiddleware for ThrottlePlan {
+    @effects() fn name(borrow this) -> StringView => "tests::ThrottlePlan";
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        let max = (headerText(request, "x-limit") ?? "1").parseInt<u32>() ?? 1;
+        let throttle = Throttle.create(Limit.perMinute(max)).bucket("plan").global();
+        return await throttle.handle(ctx, request, exchange);
+    }
+}
+
+fn throttledWebRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    readerRoutes(route)?;
+    route.middleware(Throttle.create(Limit.perMinute(3))).get("/three", ThrottledOk {})?;
+    route.middleware(Throttle.create(Limit.perMinute(3))).get("/also-three", ThrottledOk {})?;
+    route.middleware(Throttle.create(Limit.perMinute(10))).get("/ten", ThrottledOk {})?;
+    route.middleware(Throttle.create(Limit.perMinute(1))).get("/custom", ThrottledOk {})?;
+    route.middleware(Throttle.create(Limit.perMinute(2)).global()).get("/global", ThrottledOk {})?;
+    route.middleware(Throttle.create(Limit.perMinute(3)).bucket("uploads")).get("/uploads", ThrottledOk {})?;
+    route.middleware(Throttle.create(Limit.perMinute(2)).bucket("signups").global()).get("/signups", ThrottledOk {})?;
+    route.middleware(Throttle.create(Limit.perSecond(1)).and(Limit.perMinute(3))).get("/second-and-minute", ThrottledOk {})?;
+    route.middleware(ThrottleTeams {}).get("/teams", ThrottledOk {})?;
+    route.middleware(ThrottleTeamExports {}).get("/team-exports", ThrottledOk {})?;
+    route.middleware(ThrottlePlan {}).get("/plan", ThrottledOk {})?;
+    route.group(RouteGroup.create().middleware(Throttle.create(Limit.perMinute(100))), (nested) => {
+        nested.middleware(Throttle.create(Limit.perMinute(2))).get("/nested", ThrottledOk {})?;
+        return Ok();
+    })?;
+    route.get("/unthrottled", ThrottledOk {})?;
+    return Ok();
+}
+
+fn throttledApiRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.group(RouteGroup.create().middleware(Throttle.create(Limit.perMinute(2))), (limited) => {
+        limited.get("/open", ThrottledOk {})?;
+        limited.middleware(Authenticate.via(EmailTokens {})).middleware(Throttle.create(Limit.perMinute(1))).get(
+            "/me",
+            ThrottledOk {},
+        )?;
+        return Ok();
+    })?;
+    route.middleware(Authenticate.via(DeviceIds {})).middleware(Throttle.create(Limit.perMinute(1))).get(
+        "/sensor",
+        ThrottledOk {},
+    )?;
+    route.middleware(Throttle.perMinute(2)).get("/minute", ThrottledOk {})?;
+    route.middleware(Throttle.perSecond(1)).get("/second", ThrottledOk {})?;
+    route.middleware(Throttle.perHour(1)).get("/hour", ThrottledOk {})?;
+    route.middleware(Throttle.perDay(1)).get("/day", ThrottledOk {})?;
+    route.middleware(Throttle.per(1, Span.minutes(5))).get("/span", ThrottledOk {})?;
+    return Ok();
+}
+
+/// An application with the throttled routes, Taylor and Abigail as readers, at 2026-10-28T12:00:00Z.
+fn throttledApp(url: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("APP_KEY", SEVENS).isOk() && env.set("SESSION_DRIVER", "memory").isOk() &&
+        env.set("BCRYPT_ROUNDS", "4").isOk() && env.set("DB_CONNECTION", "primary").isOk() &&
+        env.set("DATABASE_URL", url).isOk() && env.set("CACHE_STORE", "memory").isOk();
+    Check.isTrue(set, "the environment")?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withAuth<Reader>()
+        .withMigrations((migrations) => { migrations.add(CreateReaders {}); })
+        .withRouting((routing) => {
+            routing.web(throttledWebRoutes);
+            routing.api(throttledApiRoutes);
+        })
+        .create()
+        .mapErr((e) => testFailure("the application could not be created"))?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    Async.run(addReader(app, "taylor@example.com", "secret")).mapErr(dbFailed)?;
+    Async.run(addReader(app, "abigail@example.com", "secret")).mapErr(dbFailed)?;
+    app.travelTo(throttleAt(0));
+    return Ok(app);
+}
+
+fn onThrottledApp(body: fn(borrow mut Application) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = match (throttledApp(url.view())) {
+        Ok(app) => {
+            var running = app;
+            body(mut running)
+        },
+        Err(e) => Err(e),
+    };
+    temp.remove();
+    return result;
+}
+
+/// The `Retry-After` header's seconds.
+fn retryAfter(response: borrow TestResponse) -> Result<i64, TestFailure> {
+    let text = response.header("retry-after") ?? { return Err(TestFailure.create("a Retry-After header")); };
+    return Ok(text.parseInt<i64>() ?? { return Err(TestFailure.create("a Retry-After header in seconds")); });
+}
+
+/// Laravel for Rust's `requests_over_the_limit_are_rejected_until_attempts_become_available`.
+@test
+fn requestsOverTheLimitAreRefusedUntilAttemptsComeBack() -> Result<void, TestFailure> =>
+    onThrottledApp((app) => Async.run(overTheLimit(app)));
+
+async fn overTheLimit(app: borrow mut Application) -> Result<void, TestFailure> {
+    for (remaining in ["2", "1", "0"]) {
+        let allowed = await app.get("/three")?;
+        allowed.assertOk()?;
+        allowed.assertHeader("x-ratelimit-limit", "3")?;
+        allowed.assertHeader("x-ratelimit-remaining", remaining)?;
+    }
+    let refused = await app.get("/three")?;
+    refused.assertStatus(429)?;
+    refused.assertHeader("x-ratelimit-limit", "3")?;
+    refused.assertHeader("x-ratelimit-remaining", "0")?;
+    refused.assertSee("Too Many Requests")?;
+    // Three a minute gives one attempt back every 20 seconds.
+    let wait = retryAfter(refused)?;
+    Check.equalI64(20, wait)?;
+    refused.assertHeader("x-ratelimit-reset", "1793188820")?;
+    // Refused requests don't count, so trying again doesn't make the wait longer.
+    app.travelTo(throttleAt(wait - 1));
+    (await app.get("/three"))?.assertStatus(429)?;
+    app.travelTo(throttleAt(wait));
+    let back = await app.get("/three")?;
+    back.assertOk()?;
+    back.assertHeader("x-ratelimit-remaining", "0")?;
+    (await app.get("/three"))?.assertStatus(429)?;
+    return Ok();
+}
+
+/// Laravel for Rust's `attempts_become_available_one_at_a_time_rather_than_all_at_once`.
+@test
+fn attemptsReturnOneAtATime() -> Result<void, TestFailure> => onThrottledApp((app) => Async.run(oneAtATime(app)));
+
+async fn oneAtATime(app: borrow mut Application) -> Result<void, TestFailure> {
+    for (i in 0..10) {
+        (await app.get("/ten"))?.assertOk()?;
+    }
+    (await app.get("/ten"))?.assertStatus(429)?;
+    var allowed: u64 = 0;
+    for (second in 1..121) {
+        app.travelTo(throttleAt(second as i64));
+        if ((await app.get("/ten"))?.status() == 200) {
+            allowed += 1;
+        }
+    }
+    // One every 6 seconds, not bursts of 10.
+    Check.equalU64(20, allowed)?;
+    return Ok();
+}
+
+/// Laravel for Rust's `each_ip_address_and_each_user_has_its_own_count`.
+@test
+fn eachAddressAndEachUserHasACount() -> Result<void, TestFailure> => onThrottledApp((app) => Async.run(ownCounts(app)));
+
+async fn ownCounts(app: borrow mut Application) -> Result<void, TestFailure> {
+    (await app.fromIp("10.0.0.1").get("/custom"))?.assertOk()?;
+    (await app.fromIp("10.0.0.1").get("/custom"))?.assertStatus(429)?;
+    (await app.fromIp("10.0.0.2").get("/custom"))?.assertOk()?;
+    let taylor = await readerNamed(app, "taylor@example.com")?;
+    let abigail = await readerNamed(app, "abigail@example.com")?;
+    (await app.actingAs(borrow taylor).get("/custom"))?.assertOk()?;
+    (await app.actingAs(borrow taylor).get("/custom"))?.assertStatus(429)?;
+    (await app.actingAs(borrow abigail).get("/custom"))?.assertOk()?;
+    return Ok();
+}
+
+/// Laravel for Rust's `the_session_guards_user_is_counted_by_id_from_any_address`.
+@test
+fn theSessionsUserIsCountedFromAnyAddress() -> Result<void, TestFailure> =>
+    onThrottledApp((app) => Async.run(sessionUser(app)));
+
+async fn sessionUser(app: borrow mut Application) -> Result<void, TestFailure> {
+    let guest = await app.get("/login")?;
+    let login = await postAs(app, "/login", guest.cookieHeader()?.view(), "email=taylor%40example.com&password=secret")?;
+    login.assertStatus(302)?;
+    let session = login.cookieHeader()?;
+    (await app.fromIp("10.0.0.1").getWith("/custom", session.view()))?.assertOk()?;
+    (await app.fromIp("10.0.0.2").getWith("/custom", session.view()))?.assertStatus(429)?;
+    (await app.fromIp("10.0.0.2").get("/custom"))?.assertOk()?;
+    return Ok();
+}
+
+/// Laravel for Rust's `api_routes_without_authentication_count_guests_by_ip_address`, and
+/// `api_routes_count_the_user_a_request_guard_authenticates`.
+@test
+fn apiRoutesCountGuestsByAddressAndGuardsUsers() -> Result<void, TestFailure> =>
+    onThrottledApp((app) => Async.run(apiCounts(app)));
+
+async fn apiCounts(app: borrow mut Application) -> Result<void, TestFailure> {
+    let first = await app.get("/api/open")?;
+    first.assertOk()?;
+    first.assertHeader("x-ratelimit-remaining", "1")?;
+    (await app.get("/api/open"))?.assertOk()?;
+    let refused = await app.get("/api/open")?;
+    refused.assertStatus(429)?;
+    refused.assertHeader("content-type", "application/json")?;
+    refused.assertSee("Too Many Attempts.")?;
+    (await app.fromIp("10.0.0.1").get("/api/open"))?.assertOk()?;
+
+    let taylor = "authorization: Bearer taylor@example.com";
+    let me = await app.fromIp("10.0.0.2").getWith("/api/me", taylor)?;
+    me.assertOk()?;
+    // The route's own throttle has fewer requests left than its group's.
+    me.assertHeader("x-ratelimit-limit", "1")?;
+    me.assertHeader("x-ratelimit-remaining", "0")?;
+    (await app.fromIp("10.0.0.3").getWith("/api/me", taylor))?.assertStatus(429)?;
+    (await app.fromIp("10.0.0.4").getWith("/api/me", "authorization: Bearer abigail@example.com"))?.assertOk()?;
+    return Ok();
+}
+
+/// Laravel for Rust's `users_of_different_types_with_the_same_id_have_their_own_counts`: a device with ID 1, which a
+/// request guard found, and the reader with ID 1.
+@test
+fn usersOfDifferentTypesHaveTheirOwnCounts() -> Result<void, TestFailure> =>
+    onThrottledApp((app) => Async.run(differentTypes(app)));
+
+async fn differentTypes(app: borrow mut Application) -> Result<void, TestFailure> {
+    let taylor = await readerNamed(app, "taylor@example.com")?;
+    Check.equalU64(1, taylor.id)?;
+    (await app.fromIp("10.0.0.9").getWith("/api/sensor", "authorization: Bearer device-1"))?.assertOk()?;
+    (await app.fromIp("10.0.0.8").getWith("/api/sensor", "authorization: Bearer device-1"))?.assertStatus(429)?;
+    (await app.actingAs(borrow taylor).get("/custom"))?.assertOk()?;
+    (await app.actingAs(borrow taylor).get("/custom"))?.assertStatus(429)?;
+    return Ok();
+}
+
+/// Laravel for Rust's `routes_with_equal_throttles_share_a_count_and_others_dont`.
+@test
+fn equalThrottlesShareACount() -> Result<void, TestFailure> => onThrottledApp((app) => Async.run(sharedCounts(app)));
+
+async fn sharedCounts(app: borrow mut Application) -> Result<void, TestFailure> {
+    (await app.get("/three"))?.assertOk()?;
+    (await app.get("/also-three"))?.assertHeader("x-ratelimit-remaining", "1")?;
+    (await app.get("/ten"))?.assertHeader("x-ratelimit-remaining", "9")?;
+    (await app.get("/uploads"))?.assertHeader("x-ratelimit-remaining", "2")?;
+    return Ok();
+}
+
+/// Laravel for Rust's `a_global_throttle_counts_every_client_together`.
+@test
+fn aGlobalThrottleCountsEveryClient() -> Result<void, TestFailure> => onThrottledApp((app) => Async.run(globalCount(app)));
+
+async fn globalCount(app: borrow mut Application) -> Result<void, TestFailure> {
+    let taylor = await readerNamed(app, "taylor@example.com")?;
+    (await app.fromIp("10.0.0.1").get("/global"))?.assertOk()?;
+    (await app.actingAs(borrow taylor).get("/global"))?.assertOk()?;
+    (await app.fromIp("10.0.0.2").get("/global"))?.assertStatus(429)?;
+    (await app.fromIp("10.0.0.3").get("/signups"))?.assertOk()?;
+    (await app.fromIp("10.0.0.4").get("/signups"))?.assertOk()?;
+    (await app.fromIp("10.0.0.5").get("/signups"))?.assertStatus(429)?;
+    return Ok();
+}
+
+/// Laravel for Rust's `requests_that_one_limit_rejects_dont_count_toward_the_others`.
+@test
+fn aLimitsRefusalsDontCountTowardTheOthers() -> Result<void, TestFailure> =>
+    onThrottledApp((app) => Async.run(severalLimits(app)));
+
+async fn severalLimits(app: borrow mut Application) -> Result<void, TestFailure> {
+    (await app.get("/second-and-minute"))?.assertOk()?;
+    for (i in 0..5) {
+        (await app.get("/second-and-minute"))?.assertStatus(429)?;
+    }
+    app.travelTo(throttleAt(2));
+    (await app.get("/second-and-minute"))?.assertOk()?;
+    app.travelTo(throttleAt(4));
+    let third = await app.get("/second-and-minute")?;
+    third.assertOk()?;
+    third.assertHeader("x-ratelimit-remaining", "0")?;
+    app.travelTo(throttleAt(6));
+    let refused = await app.get("/second-and-minute")?;
+    refused.assertStatus(429)?;
+    refused.assertHeader("x-ratelimit-limit", "3")?;
+    return Ok();
+}
+
+/// Laravel for Rust's `nested_throttles_report_the_fewest_remaining_and_can_be_excluded`, without the exclusion
+/// (`without_middleware`), which routes here don't have.
+@test
+fn nestedThrottlesReportTheFewestLeft() -> Result<void, TestFailure> => onThrottledApp((app) => Async.run(nested(app)));
+
+async fn nested(app: borrow mut Application) -> Result<void, TestFailure> {
+    let response = await app.get("/nested")?;
+    response.assertOk()?;
+    response.assertHeader("x-ratelimit-limit", "2")?;
+    response.assertHeader("x-ratelimit-remaining", "1")?;
+    let plain = await app.get("/unthrottled")?;
+    plain.assertOk()?;
+    Check.isTrue(plain.header("x-ratelimit-limit").isNull(), "a route without a throttle has no rate limit headers")?;
+    return Ok();
+}
+
+/// Laravel for Rust's `a_middleware_function_chooses_the_limit_for_each_request`.
+@test
+fn aMiddlewareChoosesTheLimitForEachRequest() -> Result<void, TestFailure> =>
+    onThrottledApp((app) => Async.run(chosenLimits(app)));
+
+async fn chosenLimits(app: borrow mut Application) -> Result<void, TestFailure> {
+    for (i in 0..2) {
+        (await app.fromIp("10.0.0.1").getWith("/teams", "x-team: red"))?.assertOk()?;
+    }
+    (await app.fromIp("10.0.0.2").getWith("/teams", "x-team: red"))?.assertStatus(429)?;
+    (await app.getWith("/teams", "x-team: blue"))?.assertOk()?;
+    // A bucket of its own with the same `by` key has its own count.
+    (await app.fromIp("10.0.0.1").getWith("/team-exports", "x-team: red"))?.assertOk()?;
+    (await app.fromIp("10.0.0.2").getWith("/team-exports", "x-team: red"))?.assertOk()?;
+    (await app.fromIp("10.0.0.3").getWith("/team-exports", "x-team: red"))?.assertStatus(429)?;
+    for (i in 0..5) {
+        let admin = await app.getWith("/teams", "x-team: admins")?;
+        admin.assertOk()?;
+        Check.isTrue(admin.header("x-ratelimit-limit").isNull(), "admins aren't throttled")?;
+    }
+    (await app.get("/teams"))?.assertOk()?;
+    (await app.get("/teams"))?.assertStatus(429)?;
+    return Ok();
+}
+
+/// Laravel for Rust's `a_bucket_keeps_the_share_of_its_limit_used_when_the_limit_changes`.
+@test
+fn aBucketKeepsItsShareWhenTheLimitChanges() -> Result<void, TestFailure> =>
+    onThrottledApp((app) => Async.run(changedLimit(app)));
+
+async fn changedLimit(app: borrow mut Application) -> Result<void, TestFailure> {
+    for (i in 0..2) {
+        (await app.getWith("/plan", "x-limit: 4"))?.assertOk()?;
+    }
+    let half = await app.getWith("/plan", "x-limit: 2")?;
+    half.assertOk()?;
+    half.assertHeader("x-ratelimit-remaining", "0")?;
+    (await app.getWith("/plan", "x-limit: 2"))?.assertStatus(429)?;
+    return Ok();
+}
+
+/// Laravel for Rust's `throttle_convenience_constructors_match_limit_constructors`.
+@test
+fn theShorthandsMatchTheLimits() -> Result<void, TestFailure> => onThrottledApp((app) => Async.run(shorthands(app)));
+
+async fn shorthands(app: borrow mut Application) -> Result<void, TestFailure> {
+    (await app.get("/api/minute"))?.assertOk()?;
+    (await app.get("/api/minute"))?.assertOk()?;
+    let refused = await app.get("/api/minute")?;
+    refused.assertStatus(429)?;
+    Check.equalI64(30, retryAfter(refused)?)?;
+    let paths = ["/api/second", "/api/hour", "/api/day", "/api/span"];
+    let waits = [1i64, 3600i64, 86400i64, 300i64];
+    for (i in 0..paths.length) {
+        (await app.get(paths[i]))?.assertOk()?;
+        let again = await app.get(paths[i])?;
+        again.assertStatus(429)?;
+        Check.equalI64(waits[i], retryAfter(again)?)?;
+    }
+    return Ok();
+}

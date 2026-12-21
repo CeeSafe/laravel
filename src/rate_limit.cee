@@ -2,6 +2,8 @@
 // Laravel for Rust's `laravel::rate_limit`, a token bucket (GCRA) whose one stored number, when the bucket is full
 // again, changes only by compare and swap, so that concurrent attempts are each counted once.
 import web_http;
+import httpserver.Context;
+import httpserver.Flow;
 
 /// How many attempts a span of time allows: `Limit.perMinute(60)`. Laravel for Rust's `rate_limit::Limit`. A limit
 /// allows at least one attempt in a span of at least a millisecond; less is raised to that.
@@ -26,6 +28,9 @@ public struct Limit {
 
     /// The attempts it allows.
     public fn maxAttempts(borrow this) -> u32 => this.max;
+
+    /// Its span in milliseconds.
+    public fn spanMillis(borrow this) -> u64 => this.millis;
 }
 
 /// An attempt's place in its limit. Laravel for Rust's `Quota`.
@@ -44,6 +49,8 @@ public struct Quota {
 public struct TooManyAttempts {
     max: u32;
     waitNanos: u64;
+    /// The time of the attempt, in seconds since 1970.
+    atSeconds: u64;
 
     /// The attempts the limit allows.
     public fn limit(borrow this) -> u32 => this.max;
@@ -60,9 +67,32 @@ public struct TooManyAttempts {
     /// "Too Many Attempts.".
     public fn message(borrow this) -> StringView => "Too Many Attempts.";
 
-    /// The error a handler returns for it: 429.
+    /// The `X-RateLimit-Reset` header's time: when the next attempt is allowed, in whole seconds since 1970.
+    public fn resetAt(borrow this) -> u64 => this.atSeconds.saturatingAdd(this.retryAfterSeconds());
+
+    /// The error a handler returns for it: 429, without the rate limit's headers; `respond` sends them.
     public fn httpError(borrow this) -> HandlerError => statusError(429);
+
+    /// Answers the request with `429 Too Many Requests` and the `Retry-After`, `X-RateLimit-Limit`,
+    /// `X-RateLimit-Remaining` and `X-RateLimit-Reset` headers, as Laravel for Rust's error response for
+    /// `TooManyAttempts` does: JSON on a route without a session, or for a client that expects it, else the error page.
+    public async fn respond(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        exchange.header("retry-after", headerNumber(this.retryAfterSeconds())?.view().bytes())?;
+        exchange.header("x-ratelimit-limit", headerNumber(this.max as u64)?.view().bytes())?;
+        exchange.header("x-ratelimit-remaining", "0".bytes())?;
+        exchange.header("x-ratelimit-reset", headerNumber(this.resetAt())?.view().bytes())?;
+        let status = StatusCode.of(429) ?? { return Err(HandlerError.Internal); };
+        return await ErrorPage.send(ctx, request, exchange, status, this.message(), Session.current().isNull());
+    }
 }
+
+/// `n` in decimal, for a header.
+fn headerNumber(n: u64) -> Result<String, HandlerError> => String.format($"{n}").mapErr((e) => HandlerError.Internal);
 
 /// How many times an attempt that keeps losing a race to change the bucket tries again.
 const RATE_TRIES: u32 = 100;
@@ -161,7 +191,7 @@ public struct RateLimiter {
                 Take.Always => true,
             };
             let outcome: Result<Quota, TooManyAttempts> = match (wait) {
-                Some(w) => Err(TooManyAttempts { max: rate.max, waitNanos: w }),
+                Some(w) => Err(TooManyAttempts { max: rate.max, waitNanos: w, atSeconds: now / 1000000000 }),
                 null => Ok(rate.quota(if (taken) Some(rate.afterTaking(stored, now)) else stored, now)),
             };
             if (!taken) {
@@ -185,6 +215,32 @@ public struct RateLimiter {
         }
         let name = bucket.view();
         return Err(cacheFailure(String.format($"the rate limit `{name}` kept changing while it was counted")));
+    }
+
+    /// Gives back an attempt that `attempt` took for `key`, as `Throttle` does when another of its limits refuses the
+    /// request: Laravel for Rust's `Bucket::give_back`.
+    async fn giveBack(borrow this, key: StringView, limit: Limit) -> Result<void, CacheError> {
+        let bucket = rateLimitKey(key)?;
+        let rate = Rate.of(limit);
+        for (lost in 0..RATE_TRIES) {
+            let now = saturatingTruncate<u64>(nanosOf(this.cache.now()));
+            let stored = await this.cache.get<u64>(bucket.view())? ?? { return Ok(); };
+            let back = stored.saturatingSub(rate.interval);
+            let fullAt = if (back > now) back else now;
+            let current = String.format($"{stored}").mapErr(cacheMemory)?;
+            let new = String.format($"{fullAt}").mapErr(cacheMemory)?;
+            var lifetime = fullAt.saturatingSub(now);
+            if (lifetime < 1000000) {
+                lifetime = 1000000;
+            }
+            let ttl = Span.nanoseconds(saturatingTruncate<i64>(lifetime));
+            if (await this.cache.compareAndSwap(bucket.view(), Some(current.view()), new.view(), ttl)?) {
+                return Ok();
+            }
+            await backOff(lost);
+        }
+        let name = bucket.view();
+        return Err(cacheFailure(String.format($"the rate limit `{name}` kept changing while it was given back")));
     }
 }
 
