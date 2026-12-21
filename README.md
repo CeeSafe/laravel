@@ -265,7 +265,9 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `requiredWithoutAll`, `prohibits`, and `presentIf`, `presentUnless`, `presentWith`, `presentWithAll` and their
     `missing…` kin; the list rules `array`, `list`, `minItems`, `maxItems`, `distinct`,
     `contains`, `doesntContain`, `allowedKeys` and `requiredKeys`, and `rules.each("tags", rule)` for each item
-    (`tags.*`, with `:index` and `:position`); `password(PasswordRule.min(12).letters().mixedCase().numbers()
+    (`tags.*`, with `:index` and `:position`, and `itemLabel("tags", "tag")`); `nested<Address>("address")` and
+    `eachNested<LineItem>("items")` check an object, or each in a list, with another form request's rules, which name
+    fields of that object alone; `password(PasswordRule.min(12).letters().mixedCase().numbers()
     .symbols())`, with a message for each requirement missed; `currentPassword`, the logged-in
     user's; `custom(Slug {})`, a rule of the application's own, a struct with an `impl ValidationRule`;
     the file rules `file`, `image`, `mimes`, `extensions`,
@@ -287,10 +289,13 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
   - Typed form requests, Laravel for Rust's `#[derive(Validate)]` and `Valid<T>`: a struct in `src/requests/` with an
     `impl FormRequest` (its `rules()`, and `authorize`, which answers `403` when it says no), for which `laravel-gen`
     writes `impl FormInput` (`fromInput`), reading each field from the input member of its name in snake case. A field
-    is a `String`, `i64`, `i32`, `u64`, `f64` or `bool`, with `?` or in a `Vector`. `let post = await
+    is a `String`, `i64`, `i32`, `u64`, `f64` or `bool`, with `?` or in a `Vector`, or another form request of the file, the
+    same ways. `let post = await
     Valid<StorePost>.load(ctx.state(), request, exchange)? ?? { return Ok(); };` checks the request's input and
     reads it, running the database rules on the default connection; invalid input is answered as `InvalidInput`
-    answers, and the handler gets null.
+    answers, and the handler gets null. `let search = await Query<Search>.load(ctx.state(), request)?;` reads the query
+    string alone: a filter that is blank or invalid is left out, and a required one that is missing or invalid is a
+    `400`.
   - Redirects, Laravel for Rust's `Redirect`: `await Redirect.to("/users/2").withQuery("tab", "comments")
     .withFragment("reply").withText("status", "Saved!").send(exchange)`, with `back(request)` (the `Referer` only when
     it is this site's, else the session's previous URL, else `/`), `with(key, json)`, `withErrors`, `withInput`,
@@ -811,11 +816,11 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   A custom rule (`ValidationRule`) isn't asynchronous, and the compiler refuses one that blocks, so it can't query the
   database or read a file, where Laravel for Rust's can,
   and `currentPassword` runs after a field's other checks. `dateFormat` refuses the directives that CeeSafeLibs'
-  `time` can't read back, such as weeks (`%G`, `%V`, `%U`). Validation has no
-  `nested`/`each` with a form request's own type, item labels (`item_label`, `item_invalid`), `invalid` messages for a type, Precognition or
-  query input (`Query<T>`). A form request is decoded after its rules pass, so a field of the wrong type takes its
+  `time` can't read back, such as weeks (`%G`, `%V`, `%U`). Rules in a nested form request see no uploaded
+  files. Validation has no `invalid` and `item_invalid` messages for a type, nor Precognition. `Query<T>` has no
+  defaults on its fields: a filter left out is null, or its type's empty value. A form request is decoded after its rules pass, so a field of the wrong type takes its
   type's empty value rather than failing as Laravel for Rust's decoding does; its rules are a function, not
-  attributes on the fields, and a field can't be a date, a UUID or a nested struct yet. `Rules.validate` is
+  attributes on the fields, and a field can't be a date or a UUID yet; a nested form request must be in the same file, for `laravel-gen`. `Rules.validate` is
   synchronous, so the database rules run in `validateIn` after a field's other checks, and their messages come after
   the others; they compare the value as sent (text as text) on the connection given, with no `connection` option or
   route model filters. `regex` takes CeeSafeLibs' syntax, which has no Unicode classes (`\p{L}`) (CEESAFE_GAPS.md).

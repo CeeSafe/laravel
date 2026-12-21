@@ -189,8 +189,22 @@ fn forgetPath(input: borrow mut JsonObject, path: StringView) {
     }
     let halves = path.splitOnce(".") ?? { return; };
     let inner = input.getMut(halves.left) ?? { return; };
-    let object = inner.asObjectMut() ?? { return; };
-    forgetPath(object, halves.right);
+    forgetIn(inner, halves.right);
+}
+
+/// Removes the member at `path` from `value`, an object, or a list whose items `path` starts with the index of.
+fn forgetIn(value: borrow mut JsonValue, path: StringView) {
+    if (value.isObject()) {
+        let object = value.asObjectMut() ?? { return; };
+        forgetPath(object, path);
+        return;
+    }
+    let halves = path.splitOnce(".") ?? { return; };
+    let index = halves.left.parseInt<usize>() ?? { return; };
+    let items = value.asArrayMut() ?? { return; };
+    if (index < items.length) {
+        forgetIn(mut items[index], halves.right);
+    }
 }
 /// Why validation didn't pass: the input is invalid, there wasn't the memory to check it, or a check couldn't run.
 public enum ValidationError {
@@ -525,6 +539,11 @@ enum RuleCheck {
 }
 
 impl RuleCheck {
+    fn isDatabase(borrow this) -> bool => match (this) {
+        RuleCheck.Database(_) => true,
+        _ => false,
+    };
+
     /// Whether the check runs on a missing field, blank text and a null the rule allows: the checks of presence, as
     /// Laravel's implicit rules.
     fn isImplicit(borrow this) -> bool => match (this) {
@@ -1174,11 +1193,26 @@ struct FieldRule {
     rule: Rule;
     /// Whether the rule is for each item of the field, not the field.
     each: bool;
+    /// The rules of the object that the field, or each of its items, holds.
+    nested: Box<dyn NestedRules + Send + Share>?;
+}
+
+/// The rules of a form request within another, built when an input has one, so that a type may hold a list of itself.
+interface NestedRules {
+    @effects(alloc) fn build(borrow this) -> Rules;
+}
+
+struct NestedForm<T: FormRequest> {}
+
+impl<T: FormRequest> NestedRules for NestedForm<T> {
+    @effects(alloc) fn build(borrow this) -> Rules => T.rules();
 }
 
 struct FieldLabel {
     name: String;
     label: String;
+    /// Whether it is for each item of the field, not the field.
+    each: bool;
 }
 
 /// A check of the database or of the logged-in user's password, found while the other checks ran, and run after them.
@@ -1189,7 +1223,34 @@ struct DeferredCheck {
     /// Where the check is: its field rule and its entry.
     field: usize;
     entry: usize;
+    /// The nested rules it is of, in `Deferred.schemas`; null for the rules checked.
+    schema: usize?;
     value: Value;
+}
+
+/// The checks that run after the others, and the nested rules that some are of.
+struct Deferred {
+    checks: Vector<DeferredCheck>;
+    schemas: Vector<Rules>;
+
+    fn create() -> Deferred => Deferred {
+        checks: Vector<DeferredCheck>.create(),
+        schemas: Vector<Rules>.create(),
+    };
+
+    fn queriesDatabase(borrow this, root: borrow Rules) -> bool {
+        for (d in 0..this.checks.length) {
+            let check = borrow this.checks[d];
+            let queries = match (check.schema) {
+                Some(i) => this.schemas[i].entryOf(check).check.isDatabase(),
+                null => root.entryOf(check).check.isDatabase(),
+            };
+            if (queries) {
+                return true;
+            }
+        }
+        return false;
+    }
 }
 
 /// The rules of a request's fields: `Rules.create().field("email", Rule.create().required().email())`. Laravel's
@@ -1200,6 +1261,10 @@ public struct Rules {
     labels: Vector<FieldLabel>;
     today: UnixTime?;
     outOfMemory: bool;
+    /// Where the object that these rules check is in the input, with a dot after it: `members.0.`; empty for the input.
+    prefix: String;
+    /// These rules' place in `Deferred.schemas`; null for those that aren't nested.
+    schema: usize?;
 
     /// No fields.
     public fn create() -> Rules => Rules {
@@ -1207,13 +1272,25 @@ public struct Rules {
         labels: Vector<FieldLabel>.create(),
         today: null,
         outOfMemory: false,
+        prefix: String.create(),
+        schema: null,
     };
 
-    fn adding(this, name: StringView, rule: Rule, each: bool) -> Rules {
+    fn adding(this, name: StringView, rule: Rule, each: bool) -> Rules => this.addingField(name, rule, each, null);
+
+    fn addingField(
+        this,
+        name: StringView,
+        rule: Rule,
+        each: bool,
+        nested: Box<dyn NestedRules + Send + Share>?,
+    ) -> Rules {
         var rules = this;
         match (String.from(name)) {
             Ok(owned) => {
-                if (rule.outOfMemory || rules.fields.push(FieldRule { name: owned, rule: rule, each: each }).isErr()) {
+                let failed = rule.outOfMemory;
+                let field = FieldRule { name: owned, rule: rule, each: each, nested: nested };
+                if (failed || rules.fields.push(field).isErr()) {
                     rules.outOfMemory = true;
                 }
             }
@@ -1229,12 +1306,42 @@ public struct Rules {
     /// `tags.*`, Laravel for Rust's `each_value`. A message's `:index` is the item's index and `:position` one more.
     public fn each(this, name: StringView, rule: Rule) -> Rules => this.adding(name, rule, true);
 
+    /// These rules and those of the form request `T` for the object that `name` holds: `nested<Address>("address")`
+    /// checks `address.city`. The rules see that object alone, so that a field they name, as `requiredIf` does, is
+    /// one of the object's. Nothing is checked when the input has no object there: a `field` rule, such as
+    /// `required`, says whether it must. A nested rule sees no uploaded files. Laravel for Rust's `nested`.
+    public fn nested<T: FormRequest>(this, name: StringView) -> Rules => this.nesting<T>(name, false);
+
+    /// These rules and those of the form request `T` for each object in the list or object `name`:
+    /// `eachNested<LineItem>("items")` checks `items.0.sku`. `T` may have a list of itself. Laravel for Rust's `each`.
+    public fn eachNested<T: FormRequest>(this, name: StringView) -> Rules => this.nesting<T>(name, true);
+
+    fn nesting<T: FormRequest>(this, name: StringView, each: bool) -> Rules {
+        match (Box.create(NestedForm<T> {})) {
+            Ok(boxed) => {
+                let form: Box<dyn NestedRules + Send + Share> = boxed;
+                return this.addingField(name, Rule.create(), each, Some(form));
+            }
+            Err(_) => {
+                var rules = this;
+                rules.outOfMemory = true;
+                return rules;
+            }
+        }
+    }
+
     /// What messages call `name`: `label` in place of its name in words, as `:attribute`.
-    public fn label(this, name: StringView, label: StringView) -> Rules {
+    public fn label(this, name: StringView, label: StringView) -> Rules => this.labeling(name, label, false);
+
+    /// What messages call each item of the list or object `name`, which has a rule for its items. The field keeps its
+    /// own label. Laravel for Rust's `item_label`.
+    public fn itemLabel(this, name: StringView, label: StringView) -> Rules => this.labeling(name, label, true);
+
+    fn labeling(this, name: StringView, label: StringView, each: bool) -> Rules {
         var rules = this;
         match (String.from(name), String.from(label)) {
             (Ok(n), Ok(l)) => {
-                if (rules.labels.push(FieldLabel { name: n, label: l }).isErr()) {
+                if (rules.labels.push(FieldLabel { name: n, label: l, each: each }).isErr()) {
                     rules.outOfMemory = true;
                 }
             }
@@ -1285,8 +1392,13 @@ public struct Rules {
             )));
         }
         this.refuseCurrentPassword()?;
-        var deferred = Vector<DeferredCheck>.create();
+        var deferred = Deferred.create();
         let invalid = this.checkAll(input, files, mut deferred)?;
+        if (deferred.checks.length > 0) {
+            return Err(ValidationError.Failed(DbError.create(
+                "a nested rule queries the database or checks the current password: use `Rules.validateWith`",
+            )));
+        }
         if (invalid.isEmpty()) {
             return Ok();
         }
@@ -1301,14 +1413,20 @@ public struct Rules {
         input: borrow RequestInput,
     ) -> Result<void, ValidationError> {
         this.refuseCurrentPassword()?;
-        var deferred = Vector<DeferredCheck>.create();
+        var deferred = Deferred.create();
         var invalid = this.checkAll(input.all(), input.files(), mut deferred)?;
         await this.runQueries(db, borrow deferred, mut invalid)?;
+        for (d in 0..deferred.schemas.length) {
+            deferred.schemas[d].refuseCurrentPassword()?;
+        }
         if (invalid.isEmpty()) {
             return Ok();
         }
         return Err(ValidationError.Invalid(invalid));
     }
+
+    fn entryOf(borrow this, check: borrow DeferredCheck) -> borrow(this) RuleEntry =>
+        borrow this.fields[check.field].rule.entries[check.entry];
 
     fn refuseCurrentPassword(borrow this) -> Result<void, ValidationError> {
         if (this.checksCurrentPassword()) {
@@ -1326,9 +1444,9 @@ public struct Rules {
         state: borrow AppState,
         input: borrow RequestInput,
     ) -> Result<void, ValidationError> {
-        var deferred = Vector<DeferredCheck>.create();
+        var deferred = Deferred.create();
         var invalid = this.checkAll(input.all(), input.files(), mut deferred)?;
-        if (this.queriesDatabase()) {
+        if (deferred.queriesDatabase(this)) {
             let manager = state.database().mapErr(validationOutOfMemory)?;
             var db = match (await manager.defaultConnection()) {
                 Ok(c) => c,
@@ -1338,9 +1456,12 @@ public struct Rules {
             let _ = await db.close();
             outcome?;
         }
-        for (d in 0..deferred.length) {
-            let check = borrow deferred[d];
-            let entry = borrow this.fields[check.field].rule.entries[check.entry];
+        for (d in 0..deferred.checks.length) {
+            let check = borrow deferred.checks[d];
+            let entry = match (check.schema) {
+                Some(i) => deferred.schemas[i].entryOf(check),
+                null => this.entryOf(check),
+            };
             let checksPassword = match (borrow entry.check) {
                 RuleCheck.CurrentPassword => true,
                 _ => false,
@@ -1360,12 +1481,15 @@ public struct Rules {
     async fn runQueries(
         borrow this,
         db: borrow mut Connection,
-        deferred: borrow Vector<DeferredCheck>,
+        deferred: borrow Deferred,
         invalid: borrow mut InvalidInput,
     ) -> Result<void, ValidationError> {
-        for (d in 0..deferred.length) {
-            let check = borrow deferred[d];
-            let entry = borrow this.fields[check.field].rule.entries[check.entry];
+        for (d in 0..deferred.checks.length) {
+            let check = borrow deferred.checks[d];
+            let entry = match (check.schema) {
+                Some(i) => deferred.schemas[i].entryOf(check),
+                null => this.entryOf(check),
+            };
             let rule = match (borrow entry.check) {
                 RuleCheck.Database(r) => r,
                 _ => { continue; },
@@ -1387,18 +1511,51 @@ public struct Rules {
         borrow this,
         input: borrow JsonObject,
         files: Slice<UploadedFile>,
-        deferred: borrow mut Vector<DeferredCheck>,
+        deferred: borrow mut Deferred,
     ) -> Result<InvalidInput, ValidationError> {
         if (this.outOfMemory) {
             return Err(ValidationError.OutOfMemory);
         }
-        let today = todayOf(this.today ?? Clock.now());
+        for (i in 0..this.labels.length) {
+            if (this.labels[i].each && !this.hasItemRule(this.labels[i].name.view())) {
+                return Err(ValidationError.Failed(DbError.create("`itemLabel` is for a field with no `each` rule")));
+            }
+        }
         var invalid = InvalidInput.create();
+        this.checkObject(input, files, todayOf(this.today ?? Clock.now()), mut invalid, deferred)?;
+        return Ok(invalid);
+    }
+
+    fn hasItemRule(borrow this, name: StringView) -> bool {
+        for (i in 0..this.fields.length) {
+            if (this.fields[i].each && this.fields[i].name.view() == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Where the field `name` is in the input: its name after the path of the object that these rules check.
+    fn pathOf(borrow this, name: StringView) -> Result<String, AllocError> => String.format($"{this.prefix}{name}");
+
+    /// Checks `input`, the whole input or, for nested rules, the object at `prefix`.
+    fn checkObject(
+        borrow this,
+        input: borrow JsonObject,
+        files: Slice<UploadedFile>,
+        today: i64,
+        invalid: borrow mut InvalidInput,
+        deferred: borrow mut Deferred,
+    ) -> Result<void, ValidationError> {
         for (i in 0..this.fields.length) {
             let field = borrow this.fields[i];
             if (!field.each && (field.rule.has(Mark.Password) || field.rule.has(Mark.CurrentPassword))) {
-                invalid.hidden.push(field.name.clone().mapErr(validationOutOfMemory)?).mapErr(validationOutOfMemory)?;
-                invalid.hidden.push(String.format($"{field.name}_confirmation").mapErr(validationOutOfMemory)?)
+                invalid.hidden.push(
+                    this.pathOf(field.name.view()).mapErr(validationOutOfMemory)?,
+                ).mapErr(validationOutOfMemory)?;
+                invalid.hidden.push(
+                    String.format($"{this.prefix}{field.name}_confirmation").mapErr(validationOutOfMemory)?,
+                )
                     .mapErr(validationOutOfMemory)?;
             }
         }
@@ -1408,8 +1565,15 @@ public struct Rules {
             }
             let field = borrow this.fields[i];
             let scope = FieldScope { input: input, files: files, today: today, field: i };
+            match (borrow field.nested) {
+                Some(form) => {
+                    this.checkNested(field, form.build(), borrow scope, invalid, deferred)?;
+                    continue;
+                }
+                null => {}
+            }
             if (!field.each) {
-                this.checkField(field.name.view(), borrow field.rule, borrow scope, mut invalid, deferred)?;
+                this.checkField(field.name.view(), borrow field.rule, borrow scope, invalid, deferred)?;
                 continue;
             }
             let collection = lookup(input, field.name.view()) ?? { continue; };
@@ -1420,7 +1584,7 @@ public struct Rules {
                             break;
                         }
                         let path = String.format($"{field.name}.{n}").mapErr(validationOutOfMemory)?;
-                        this.checkField(path.view(), borrow field.rule, borrow scope, mut invalid, deferred)?;
+                        this.checkField(path.view(), borrow field.rule, borrow scope, invalid, deferred)?;
                     }
                 }
                 null => {}
@@ -1433,24 +1597,78 @@ public struct Rules {
                         }
                         let key = members.keyAt(n);
                         let path = String.format($"{field.name}.{key}").mapErr(validationOutOfMemory)?;
-                        this.checkField(path.view(), borrow field.rule, borrow scope, mut invalid, deferred)?;
+                        this.checkField(path.view(), borrow field.rule, borrow scope, invalid, deferred)?;
                     }
                 }
                 null => {}
             }
         }
-        return Ok(invalid);
+        return Ok();
     }
 
-    /// What messages call `name`: its label, or its name in words. An item of a list takes its list's label for
-    /// `name.*`.
-    fn labelOf(borrow this, name: StringView) -> Result<String, AllocError> {
+    /// Checks the object, or each object, that `field` holds with `built`, the rules of its type.
+    fn checkNested(
+        borrow this,
+        field: borrow FieldRule,
+        built: Rules,
+        scope: borrow FieldScope,
+        invalid: borrow mut InvalidInput,
+        deferred: borrow mut Deferred,
+    ) -> Result<void, ValidationError> {
+        var rules = built;
+        if (rules.outOfMemory) {
+            return Err(ValidationError.OutOfMemory);
+        }
+        let value = lookup(scope.input, field.name.view()) ?? { return Ok(); };
+        // Their place is kept while they run, as rules nested in them take the next ones.
+        let place = deferred.schemas.length;
+        deferred.schemas.push(Rules.create()).mapErr(validationOutOfMemory)?;
+        rules.schema = Some(place);
+        let count = if (field.each) itemCount(value) ?? 0 else 1;
+        for (n in 0..count) {
+            if (invalid.isFull()) {
+                break;
+            }
+            let item = if (field.each) itemAt(value, n) else value;
+            let object = item.asObject() ?? { continue; };
+            rules.prefix = this.nestedPrefix(field, value, n).mapErr(validationOutOfMemory)?;
+            rules.checkObject(object, [], scope.today, invalid, deferred)?;
+        }
+        if (rules.queriesDatabase() || rules.checksCurrentPassword()) {
+            deferred.schemas[place] = rules;
+        }
+        return Ok();
+    }
+
+    fn nestedPrefix(
+        borrow this,
+        field: borrow FieldRule,
+        value: borrow JsonValue,
+        n: usize,
+    ) -> Result<String, AllocError> {
+        if (!field.each) {
+            return String.format($"{this.prefix}{field.name}.");
+        }
+        match (value.asObject()) {
+            Some(members) => {
+                let key = members.keyAt(n);
+                return String.format($"{this.prefix}{field.name}.{key}.");
+            }
+            null => { return String.format($"{this.prefix}{field.name}.{n}."); }
+        }
+    }
+
+    /// What messages call `name`: its label, or its path in words.
+    fn labelOf(borrow this, name: StringView) -> Result<String, AllocError> => this.labelFor(name, name, false);
+
+    /// The label given to `name`, or to its items if `each`; without one, `field`'s path in words.
+    fn labelFor(borrow this, name: StringView, field: StringView, each: bool) -> Result<String, AllocError> {
         for (i in 0..this.labels.length) {
-            if (this.labels[i].name.view() == name) {
+            if (this.labels[i].each == each && this.labels[i].name.view() == name) {
                 return this.labels[i].label.clone();
             }
         }
-        return displayName(name);
+        return displayName(this.pathOf(field)?.view());
     }
 
     fn checkField(
@@ -1459,7 +1677,7 @@ public struct Rules {
         rule: borrow Rule,
         scope: borrow FieldScope,
         invalid: borrow mut InvalidInput,
-        deferred: borrow mut Vector<DeferredCheck>,
+        deferred: borrow mut Deferred,
     ) -> Result<void, ValidationError> {
         match (this.checkEntries(name, rule, scope, invalid, deferred).mapErr(validationOutOfMemory)?) {
             Some(why) => { return Err(ValidationError.Failed(DbError.create(why.view()))); }
@@ -1474,7 +1692,7 @@ public struct Rules {
         rule: borrow Rule,
         scope: borrow FieldScope,
         invalid: borrow mut InvalidInput,
-        deferred: borrow mut Vector<DeferredCheck>,
+        deferred: borrow mut Deferred,
     ) -> Result<String?, AllocError> {
         let value = lookup(scope.input, name);
         let fileCount = filesNamed(scope.files, name);
@@ -1492,7 +1710,10 @@ public struct Rules {
             Some(v) => isBlankText(v),
             null => false,
         };
-        let attribute = this.labelOf(name)?;
+        let field = borrow this.fields[scope.field];
+        let attribute = this.labelFor(if (field.each) field.name.view() else name, name, field.each)?;
+        let fullPath = this.pathOf(name)?;
+        let path = fullPath.view();
         var failed = Vector<String>.create();
         for (c in 0..rule.entries.length) {
             let entry = borrow rule.entries[c];
@@ -1506,11 +1727,12 @@ public struct Rules {
                 RuleCheck.Database(database) => {
                     match (database.bound(value)?) {
                         Some(bound) => {
-                            deferred.push(DeferredCheck {
-                                path: String.from(name)?,
+                            deferred.checks.push(DeferredCheck {
+                                path: String.from(path)?,
                                 attribute: attribute.clone()?,
                                 field: scope.field,
                                 entry: c,
+                                schema: this.schema,
                                 value: bound,
                             })?;
                         }
@@ -1519,8 +1741,8 @@ public struct Rules {
                                 Some(m) => m.view(),
                                 null => database.failureMessage().template(),
                             };
-                            let text = render(template, attribute.view(), borrow Params.none(), name)?;
-                            invalid.add(name, text.view())?;
+                            let text = render(template, attribute.view(), borrow Params.none(), path)?;
+                            invalid.add(path, text.view())?;
                             if (bail) {
                                 break;
                             }
@@ -1535,11 +1757,12 @@ public struct Rules {
                     };
                     match (password) {
                         Some(text) => {
-                            deferred.push(DeferredCheck {
-                                path: String.from(name)?,
+                            deferred.checks.push(DeferredCheck {
+                                path: String.from(path)?,
                                 attribute: attribute.clone()?,
                                 field: scope.field,
                                 entry: c,
+                                schema: this.schema,
                                 value: Value.text(text)?,
                             })?;
                             continue;
@@ -1548,27 +1771,27 @@ public struct Rules {
                     }
                 }
                 RuleCheck.Custom(own) => {
-                    let field = RuleField {
-                        name: name,
+                    let checked = RuleField {
+                        name: path,
                         value: value,
                         input: scope.input,
                         label: attribute.view(),
                     };
-                    let text = match (own.validate(borrow field)) {
+                    let text = match (own.validate(borrow checked)) {
                         Ok() => { continue; },
                         Err(RuleError.Rejected(template)) => {
                             let chosen = match (borrow entry.message) {
                                 Some(m) => m.view(),
                                 null => template.view(),
                             };
-                            render(chosen, attribute.view(), borrow Params.none(), name)?
+                            render(chosen, attribute.view(), borrow Params.none(), path)?
                         },
                         Err(RuleError.Invalid(message)) => message,
                         Err(RuleError.Failed(why)) => { return Ok(Some(why)); },
                         Err(RuleError.OutOfMemory) => { return Err(AllocError.OutOfMemory); },
                     };
                     if (!wasReported(failed[..], text.view())) {
-                        invalid.add(name, text.view())?;
+                        invalid.add(path, text.view())?;
                         failed.push(text)?;
                     }
                     if (bail) {
@@ -1598,19 +1821,19 @@ public struct Rules {
                     for (f in 0..failures.length) {
                         params.extend(borrow failures[f].params)?;
                     }
-                    texts.push(render(template, attribute.view(), borrow params, name)?)?;
+                    texts.push(render(template, attribute.view(), borrow params, path)?)?;
                 }
                 null => {
                     for (f in 0..failures.length) {
                         let failure = borrow failures[f];
-                        texts.push(render(failure.message.template(), attribute.view(), borrow failure.params, name)?)?;
+                        texts.push(render(failure.message.template(), attribute.view(), borrow failure.params, path)?)?;
                     }
                 }
             }
             for (t in 0..texts.length) {
                 let text = texts[t].view();
                 if (!wasReported(failed[..], text)) {
-                    invalid.add(name, text)?;
+                    invalid.add(path, text)?;
                     failed.push(String.from(text)?)?;
                 }
             }

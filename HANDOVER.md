@@ -40,7 +40,7 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
 - ceesafec **0.95.113** (`ceesafec = ">=0.95.113"` in every manifest).
 - `ceesafec check`, `ceesafec fmt --check`, and
   `ceesafec test --jobs 4 --cc clang --cflag -O0` in the library, `skeleton/`, `gen/` and `gen/fixture/`.
-- Counts on `main`: library 730, skeleton 24, gen 16, gen/fixture 10, all passing.
+- Counts on `main`: library 734, skeleton 24, gen 16, gen/fixture 11, all passing.
 - Builds are slow: a library check takes 5 to 7 minutes and a full library test build 20 to 25. A build reads the
   sources during its first minutes, so don't edit files while one starts.
 - Run the library's tests with the `AWS_*` variables unset. Once, an SES test sent a request to the real AWS with keys
