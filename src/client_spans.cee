@@ -1,0 +1,216 @@
+// The client spans of what the framework itself calls: database queries, cache operations, Redis commands, and the
+// emails and text messages it sends. Laravel for Rust's spans of the `laravel::db`, `laravel::cache`, `laravel::redis`,
+// `laravel::mail` and `laravel::sms` targets. Without a tracer none is made, so an application that doesn't export
+// traces pays a look at the logger.
+
+/// One client span, or none without a tracer or inside untraced work. It isn't the running task's span unless
+/// `LOG_SPAN.scope` binds it.
+struct ClientSpan {
+    span: Arc<LogSpan>?;
+
+    fn none() -> ClientSpan => ClientSpan { span: null };
+
+    /// The span that `build` describes, named `name` in the trace, on `target`.
+    fn start(name: StringView, target: StringView, otelName: StringView, kind: SpanKind) -> ClientSpan {
+        if (installedTracer().isNull()) {
+            return ClientSpan.none();
+        }
+        let span = Log.span(name).target(target).otelName(otelName).kind(kind).start().ok() ?? {
+            return ClientSpan.none();
+        };
+        return if (hasTrace(span.get())) ClientSpan { span: Some(span) } else ClientSpan.none();
+    }
+
+    /// Another handle to the span, to bind to the task.
+    fn handle(borrow this) -> Arc<LogSpan>? => match (borrow this.span) {
+        Some(s) => Some(s.clone()),
+        null => null,
+    };
+
+    fn setText(borrow this, key: StringView, value: StringView) => this.set(key, OtelValue.text(value));
+
+    fn setInt(borrow this, key: StringView, value: i64) => this.set(key, Ok(OtelValue.Int(value)));
+
+    fn setBool(borrow this, key: StringView, value: bool) => this.set(key, Ok(OtelValue.Bool(value)));
+
+    fn set(borrow this, key: StringView, value: Result<OtelValue, AllocError>) {
+        let span = borrow this.span ?? { return; };
+        match (span.get().trace()) {
+            Some(t) => {
+                match (value) {
+                    Ok(v) => { t.setAttribute(key, v); }
+                    Err(_) => {}
+                }
+            }
+            null => {}
+        }
+    }
+
+    /// Ends the span as failed by an error whose message holds `text`, which may quote a value, an address or a
+    /// response, so the span says `errorType` and `description` instead, as do the spans around it when the same error
+    /// fails them.
+    fn fail(borrow this, text: StringView, errorType: StringView, description: StringView) {
+        let span = borrow this.span ?? { return; };
+        noteFailure(span, text, errorType, description);
+        span.get().fail(errorType, description);
+        span.get().end();
+    }
+
+    /// Ends the span as failed by the application's or the framework's own error `message`, unless it says what a
+    /// span inside it failed with.
+    fn failWith(borrow this, message: StringView) {
+        let span = borrow this.span ?? { return; };
+        span.get().fail("_OTHER", message);
+        span.get().end();
+    }
+
+    fn end(borrow this) {
+        match (borrow this.span) {
+            Some(s) => { s.get().end(); }
+            null => {}
+        }
+    }
+}
+
+/// A span to bind to work that is to have no spans, and to carry no trace in its requests and jobs: the framework's own
+/// upkeep, such as an idle worker's reservations. Null when nothing is traced. Laravel for Rust's
+/// `telemetry::untraced`.
+fn untracedSpan() -> Arc<LogSpan>? {
+    if (installedTracer().isNull()) {
+        return null;
+    }
+    return Log.span(UNTRACED_SPAN).target("laravel::untraced").suppressing().start().ok();
+}
+
+// ---- Queries
+
+/// Starts the span of one statement: a query, or a transaction's `BEGIN`, `COMMIT`, `ROLLBACK` or savepoint command.
+/// It is named by the operation and the table, `SELECT orders`. Laravel for Rust's `db::query::span`.
+fn startQuerySpan(driver: Driver, sql: StringView) -> ClientSpan {
+    let system = match (driver) {
+        Driver.Sqlite => "sqlite",
+        Driver.Postgres => "postgresql",
+        Driver.MySql => "mysql",
+        Driver.MariaDb => "mariadb",
+    };
+    let span = ClientSpan.start("db_query", "laravel::db", system, SpanKind.Client);
+    let handle = span.handle() ?? { return span; };
+    span.setText("db.system.name", system);
+    match (statementTarget(sql).ok() ?? null) {
+        Some(target) => {
+            let operation = target.operation.view();
+            span.setText("db.operation.name", operation);
+            var name = String.from(operation).ok() ?? String.create();
+            match (borrow target.collection) {
+                Some(table) => {
+                    span.setText("db.collection.name", table.view());
+                    let _ = name.append(" ");
+                    let _ = name.append(table.view());
+                }
+                null => {}
+            }
+            match (handle.get().trace()) {
+                Some(t) => { t.rename(name.view()); }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    match (sanitizedSql(sql, driver).ok() ?? null) {
+        Some(text) => { span.setText("db.query.text", text.view()); }
+        null => {}
+    }
+    return span;
+}
+
+/// Ends a statement's span, which an error fails with the database's code: `database error 23505`. The error's
+/// message, which can quote a value, stays out.
+fn endQuerySpan<T>(span: borrow ClientSpan, result: borrow Result<T, DbError>) {
+    if (span.span.isNull()) {
+        return;
+    }
+    match (result) {
+        Ok(_) => { span.end(); }
+        Err(e) => {
+            let code = e.code.view();
+            if (code.length == 0) {
+                span.fail(e.message(), "_OTHER", "database error");
+                return;
+            }
+            span.setText("db.response.status_code", code);
+            let description = String.format($"database error {code}").ok() ?? String.create();
+            span.fail(e.message(), code, description.view());
+        }
+    }
+}
+
+// ---- Redis
+
+/// Starts the span of the Redis command `command`, or of a `PIPELINE`. Its arguments, which may hold secrets, stay out.
+fn startRedisSpan(command: StringView) -> ClientSpan {
+    let span = ClientSpan.start("redis", "laravel::redis", command, SpanKind.Client);
+    span.setText("db.system.name", "redis");
+    span.setText("db.operation.name", command);
+    return span;
+}
+
+/// Ends a command's span, which an error reply fails with its first word: `redis error WRONGTYPE`.
+fn endRedisSpan<T>(
+    span: borrow ClientSpan,
+    result: borrow Result<T, redis.RedisError>,
+    c: borrow redis.RedisConnection,
+) {
+    if (span.span.isNull()) {
+        return;
+    }
+    match (result) {
+        Ok(_) => { span.end(); }
+        Err(e) => {
+            match (e) {
+                redis.RedisError.Server(_) => { failRedisSpan(span, c.lastError()); }
+                _ => { span.fail(redis.RedisErrors.describe(*e), "_OTHER", "redis error"); }
+            }
+        }
+    }
+}
+
+/// Ends a command's or pipeline's span as failed by the error reply `reply`.
+fn failRedisSpan(span: borrow ClientSpan, reply: StringView) {
+    let code = match (reply.indexOf(" ")) {
+        Some(at) => reply[0..at],
+        null => reply,
+    };
+    if (code.length == 0) {
+        span.fail(reply, "_OTHER", "redis error");
+        return;
+    }
+    span.setText("db.response.status_code", code);
+    let description = String.format($"redis error {code}").ok() ?? String.create();
+    span.fail(reply, code, description.view());
+}
+
+// ---- Mail and SMS
+
+/// Ends the span of a send as failed by `error`: a provider's rejection by its HTTP status, `Resend rejected the email
+/// with HTTP 422`, and another refusal without its reason, which can quote the provider.
+fn failSendSpan(span: borrow ClientSpan, error: borrow MailError) {
+    let message = error.message();
+    match (error.answered) {
+        Some(status) => {
+            let code = String.format($"{status}").ok() ?? String.create();
+            let marker = String.format($"HTTP {status}").ok() ?? String.create();
+            let end = match (message.indexOf(marker.view())) {
+                Some(at) => at + marker.length,
+                null => 0,
+            };
+            span.fail(message, code.view(), message[0..end]);
+        }
+        null => {
+            if (error.isRefused()) {
+                span.fail(message, "refused", "the provider refused the message");
+            } else {
+                span.failWith(message);
+            }
+        }
+    }
+}

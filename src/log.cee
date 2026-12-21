@@ -57,6 +57,10 @@ public struct LogSpan {
     entered: Mutex<Vector<Arc<LogSpan>>>;
     /// A number no other span of the process has.
     serial: u64;
+    /// Whether nothing inside the span is traced: the framework's own upkeep.
+    suppressed: bool;
+    /// How the client spans inside this one failed, so that an error that fails this one too is told by its summary.
+    failures: Mutex<Vector<NotedFailure>>;
 
     /// The span's name, such as `request`.
     public fn name(borrow this) -> StringView => this.spanName.view();
@@ -117,17 +121,84 @@ public struct LogSpan {
         }
     }
 
-    /// Marks the span's OpenTelemetry side as failed (`error.type` and a status description).
+    /// Marks the span's OpenTelemetry side as failed (`error.type` and a status description). A description that holds
+    /// the message of a database, Redis or provider error of a span inside this one, which can quote a value, an
+    /// address or a response, is replaced by that error's summary, such as `database error 23505`.
     public fn fail(borrow this, errorType: StringView, description: StringView) {
-        match (borrow this.traced) {
-            Some(t) => { t.fail(errorType, description); }
-            null => {}
+        let traced = borrow this.traced ?? { return; };
+        match (this.notedIn(description)) {
+            Some(noted) => { traced.fail(noted.errorType.view(), noted.description.view()); }
+            null => { traced.fail(errorType, description); }
         }
+    }
+
+    /// The failure whose text `message` holds, if any: the last one.
+    fn notedIn(borrow this, message: StringView) -> NotedFailure? {
+        var guard = locked(borrow this.failures);
+        let list = guard.data();
+        var i = list.length;
+        while (i > 0) {
+            i -= 1;
+            if (message.contains(list[i].text.view())) {
+                return list[i].copied().ok();
+            }
+        }
+        return null;
     }
 
     /// Nanoseconds since the span started, on the monotonic clock.
     public fn elapsedNanos(borrow this) -> u64 => Clock.monotonicNanos() - this.startedNanos;
 }
+
+/// How a client span failed: the error's own text, and what spans say instead. Laravel for Rust's
+/// `telemetry::Summary`, which it reads from the error's type; errors here pass from one type to another by their
+/// messages, so the text is what tells them.
+struct NotedFailure {
+    text: String;
+    errorType: String;
+    description: String;
+
+    fn copied(borrow this) -> Result<NotedFailure, AllocError> => Ok(NotedFailure {
+        text: this.text.clone()?,
+        errorType: this.errorType.clone()?,
+        description: this.description.clone()?,
+    });
+}
+
+/// The most failures a span remembers, the newest, and the shortest text that tells an error.
+const MAX_NOTED_FAILURES: usize = 8;
+const MIN_NOTED_TEXT: usize = 8;
+
+/// Remembers on `span` and the spans around it that `text` is the message of an error to be told as `description`.
+fn noteFailure(span: borrow Arc<LogSpan>, text: StringView, errorType: StringView, description: StringView) {
+    if (text.length < MIN_NOTED_TEXT) {
+        return;
+    }
+    var at = span.clone();
+    loop {
+        if (hasTrace(at.get())) {
+            let noted = NotedFailure {
+                text: String.from(text).ok() ?? { return; },
+                errorType: String.from(errorType).ok() ?? { return; },
+                description: String.from(description).ok() ?? { return; },
+            };
+            var guard = locked(borrow at.get().failures);
+            let list = guard.data();
+            if (list.length >= MAX_NOTED_FAILURES) {
+                let _ = list.remove(0);
+            }
+            let _ = list.push(noted);
+        }
+        let parent = match (borrow at.get().parentSpan) {
+            Some(p) => p.clone(),
+            null => { return; },
+        };
+        at = parent;
+    }
+}
+
+/// The name of the span that stops tracing, which log lines don't show.
+const UNTRACED_SPAN: StringView = "untraced";
 
 static SPAN_SERIALS: AtomicU64 = AtomicU64.constant(1);
 
@@ -237,10 +308,13 @@ fn hasTrace(span: borrow LogSpan) -> bool => match (borrow span.traced) {
     null => false,
 };
 
-/// The nearest span of `span` and its parents that has an OpenTelemetry side.
+/// The nearest span of `span` and its parents that has an OpenTelemetry side; none inside untraced work.
 fn tracedOf(span: borrow Arc<LogSpan>) -> Arc<LogSpan>? {
     var at = span.clone();
     loop {
+        if (at.get().suppressed) {
+            return null;
+        }
         if (hasTrace(at.get())) {
             return Some(at);
         }
@@ -273,6 +347,7 @@ public struct LogSpanBuilder {
     attributes: Vector<OtelAttribute>;
     remote: TraceContext?;
     exported: bool;
+    suppresses: bool;
     lost: bool;
 
     /// The span's target, `app` by default.
@@ -363,12 +438,23 @@ public struct LogSpanBuilder {
         return b;
     }
 
+    /// Keeps the span and everything inside it out of the traces: `untracedSpan`.
+    fn suppressing(this) -> LogSpanBuilder {
+        var b = this;
+        b.suppresses = true;
+        return b;
+    }
+
     /// Starts the span as a child of the span the running task's work belongs to. Bind it with `LOG_SPAN.scope`, and
     /// `end()` it when its work ends.
     public fn start(this) -> Result<Arc<LogSpan>, AllocError> {
         let parent = currentSpan();
         var traced: TraceSpan? = null;
-        if (this.exported) {
+        let suppressed = this.suppresses || (this.remote.isNull() && match (borrow parent) {
+            Some(p) => p.get().suppressed,
+            null => false,
+        });
+        if (this.exported && !suppressed) {
             match (installedTracer()) {
                 Some(tracer) => {
                     var parentContext: TraceContext? = null;
@@ -409,6 +495,8 @@ public struct LogSpanBuilder {
             startedNanos: Clock.monotonicNanos(),
             entered: Mutex<Vector<Arc<LogSpan>>>.create(Vector<Arc<LogSpan>>.create())?,
             serial: SPAN_SERIALS.fetchAdd(1),
+            suppressed: suppressed,
+            failures: Mutex<Vector<NotedFailure>>.create(Vector<NotedFailure>.create())?,
         });
     }
 }
@@ -532,6 +620,7 @@ public struct Log {
         attributes: Vector<OtelAttribute>.create(),
         remote: null,
         exported: true,
+        suppresses: false,
         lost: false,
     };
 
@@ -771,7 +860,9 @@ fn spanChain() -> Vector<Arc<LogSpan>> {
             Some(p) => Some(p.clone()),
             null => null,
         };
-        let _ = chain.insert(0, span);
+        if (span.get().name() != UNTRACED_SPAN) {
+            let _ = chain.insert(0, span);
+        }
         at = parent;
     }
     return chain;
@@ -791,7 +882,8 @@ static CONTENT_FIELDS: [StringView; 7] = ["to", "from", "cc", "bcc", "subject", 
 fn isFramework(target: StringView) -> bool => target == "laravel" || target.startsWith("laravel::");
 
 /// Adds `line` to the running span's OpenTelemetry events: the application's lines as written, Laravel's with only
-/// the exported fields, and none that show a message's content or come from the exporter itself.
+/// the exported fields, and none that show a message's content or come from the exporter itself. A field of Laravel's
+/// that holds a database, Redis or provider error has its summary instead.
 fn addSpanEvent(line: borrow LogLine, chain: Slice<Arc<LogSpan>>) {
     if (chain.length == 0) {
         return;
@@ -834,7 +926,18 @@ fn addSpanEvent(line: borrow LogLine, chain: Slice<Arc<LogSpan>>) {
         if (!exported) {
             continue;
         }
-        match (otelValueOf(borrow f.value)) {
+        var summary: String? = null;
+        if (framework) {
+            match (span.get().notedIn(f.value.asStr() ?? "")) {
+                Some(noted) => { summary = Some(noted.description); }
+                null => {}
+            }
+        }
+        let value = match (borrow summary) {
+            Some(s) => OtelValue.text(s.view()),
+            null => otelValueOf(borrow f.value),
+        };
+        match (value) {
             Ok(v) => {
                 match (OtelAttribute.of(f.key.view(), v)) {
                     Ok(a) => { let _ = attributes.push(a); }

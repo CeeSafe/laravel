@@ -266,6 +266,22 @@ fn configuredStore(
 /// How long a `failover` store skips a store that failed, in nanoseconds: ten seconds.
 const FAILOVER_COOLDOWN: u64 = 10000000000;
 
+/// Ends an operation's span, which an error fails.
+fn endCacheSpan<T>(span: borrow ClientSpan, result: borrow Result<T, CacheError>) {
+    match (result) {
+        Ok(_) => { span.end(); }
+        Err(e) => { span.failWith(e.message()); }
+    }
+}
+
+/// Ends a read's span, which a value that can't be decoded fails.
+fn endReadSpan<T>(span: borrow ClientSpan, decoded: borrow Result<T, CacheError>) {
+    match (decoded) {
+        Ok(_) => { span.end(); }
+        Err(e) => { span.fail(e.message(), "decode", "cache decode failed"); }
+    }
+}
+
 fn unusable(reason: String) -> Result<Box<dyn CacheStore + Send + Share>, AllocError> =>
     Ok(Box.create(UnusableCacheStore { reason: reason })?);
 
@@ -288,6 +304,17 @@ public struct Repository {
         Repository { manager: manager, index: index, clock: clock, memoized: false };
 
     fn now(borrow this) -> UnixTime => this.clock.get().now();
+
+    /// Starts the span of `operation`, on `key` when it has one: Laravel for Rust's `Repository::span`.
+    fn span(borrow this, operation: StringView, key: StringView?) -> ClientSpan {
+        let span = ClientSpan.start("cache", "laravel::cache", operation, SpanKind.Client);
+        span.setText("cache.store", this.name());
+        match (key) {
+            Some(k) => { span.setText("cache.key", k); }
+            null => {}
+        }
+        return span;
+    }
 
     fn key(borrow this, key: StringView) -> Result<String, CacheError> {
         var prefixed = String.from(this.manager.get().prefix.view()).mapErr(cacheMemory)?;
@@ -399,60 +426,99 @@ public struct Repository {
         }
     }
 
-    async fn read(borrow this, key: StringView) -> Result<String?, CacheError> {
+    /// The encoded value of `key`, and the open span of its read, which one a memo has doesn't have.
+    async fn read(borrow this, key: StringView) -> Result<(String?, ClientSpan), CacheError> {
         let prefixed = this.key(key)?;
         if (!this.memoized) {
-            return await this.readStore(prefixed.view());
+            return await this.readStore(key, prefixed.view());
         }
         let memoKey = this.memoKey(prefixed.view())?;
         match (WEB_REQUEST.with((web) => web.cacheMemo(memoKey.view()))) {
             Some(read) => {
                 match (read.mapErr(cacheMemory)?) {
-                    CacheMemo.Found(value) => { return Ok(Some(value)); }
-                    CacheMemo.Missing => { return Ok(null); }
+                    CacheMemo.Found(value) => { return Ok((Some(value), ClientSpan.none())); }
+                    CacheMemo.Missing => { return Ok((null, ClientSpan.none())); }
                     CacheMemo.Unread => {}
                 }
             }
-            null => { return await this.readStore(prefixed.view()); }
+            null => { return await this.readStore(key, prefixed.view()); }
         }
-        let value = await this.readStore(prefixed.view())?;
+        let (value, span) = await this.readStore(key, prefixed.view())?;
         let kept = labelOf(borrow value);
         let remembered = WEB_REQUEST.with((web) => web.keepCacheMemo(memoKey.view(), kept)) ?? Ok();
         remembered.mapErr(cacheMemory)?;
-        return Ok(value);
+        return Ok((value, span));
     }
 
-    async fn readStore(borrow this, prefixed: StringView) -> Result<String?, CacheError> {
+    async fn readStore(
+        borrow this,
+        key: StringView,
+        prefixed: StringView,
+    ) -> Result<(String?, ClientSpan), CacheError> {
         let now = this.now();
-        return await this.attempt(async (store) => await store.get(prefixed, now));
+        let span = this.span("cache.get", Some(key));
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(
+                on,
+                async () => await this.attempt(async (store) => await store.get(prefixed, now)),
+            ),
+            null => await this.attempt(async (store) => await store.get(prefixed, now)),
+        };
+        match (result) {
+            Ok(value) => {
+                span.setBool("cache.hit", value.isSome());
+                return Ok((value, span));
+            }
+            Err(e) => {
+                span.failWith(e.message());
+                return Err(e);
+            }
+        }
     }
 
     /// The value of `key`, or null when there is none or it has expired: `cache.get<User>("user:42")`. A value that
     /// isn't a `T` is an error. Laravel for Rust's `get`.
     public async fn get<T: FromJson>(borrow this, key: StringView) -> Result<T?, CacheError> {
-        let value = await this.read(key)? ?? { return Ok(null); };
-        return Ok(Some(this.decode<T>(key, value.view())?));
+        let (value, span) = await this.read(key)?;
+        let text = value ?? {
+            span.end();
+            return Ok(null);
+        };
+        let decoded = this.decode<T>(key, text.view());
+        endReadSpan(borrow span, borrow decoded);
+        return Ok(Some(decoded?));
     }
 
     /// Whether `key` has a value, which may be JSON's null.
-    public async fn has(borrow this, key: StringView) -> Result<bool, CacheError> =>
-        Ok((await this.read(key)?).isSome());
+    public async fn has(borrow this, key: StringView) -> Result<bool, CacheError> {
+        let (value, span) = await this.read(key)?;
+        span.end();
+        return Ok(value.isSome());
+    }
 
     /// The value of each of `keys`, in their order, in one call to the store; a memo reads only the keys it hasn't.
     public async fn many<T: FromJson>(borrow this, keys: Slice<StringView>) -> Result<Vector<T?>, CacheError> {
-        var values = await this.readMany(keys)?;
+        let (values, span) = await this.readMany(keys)?;
         var decoded = Vector<T?>.create();
         for (i in 0..keys.length) {
             match (borrow values[i]) {
-                Some(value) => { decoded.push(Some(this.decode<T>(keys[i], value.view())?)).mapErr(cacheMemory)?; }
+                Some(value) => {
+                    let one = this.decode<T>(keys[i], value.view());
+                    if (one.isErr()) {
+                        endReadSpan(borrow span, borrow one);
+                    }
+                    decoded.push(Some(one?)).mapErr(cacheMemory)?;
+                }
                 null => { decoded.push(null).mapErr(cacheMemory)?; }
             }
         }
+        span.end();
         return Ok(decoded);
     }
 
-    /// The encoded values of `keys`, from a memo where it has them, else in one call to the store.
-    async fn readMany(borrow this, keys: Slice<StringView>) -> Result<Vector<String?>, CacheError> {
+    /// The encoded values of `keys`, from a memo where it has them, else in one call to the store, and the call's open
+    /// span.
+    async fn readMany(borrow this, keys: Slice<StringView>) -> Result<(Vector<String?>, ClientSpan), CacheError> {
         var values = Vector<String?>.create();
         var unread = Vector<String>.create();
         var places = Vector<usize>.create();
@@ -485,10 +551,21 @@ public struct Repository {
             }
         }
         if (unread.length == 0) {
-            return Ok(values);
+            return Ok((values, ClientSpan.none()));
         }
         let now = this.now();
-        var read = await this.attempt(async (store) => await store.many(unread.view(), now))?;
+        let span = this.span("cache.get", null);
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(
+                on,
+                async () => await this.attempt(async (store) => await store.many(unread.view(), now)),
+            ),
+            null => await this.attempt(async (store) => await store.many(unread.view(), now)),
+        };
+        if (result.isErr()) {
+            endCacheSpan(borrow span, borrow result);
+        }
+        var read = result?;
         for (k in 0..places.length) {
             let value = read[k].take();
             if (this.memoized) {
@@ -499,7 +576,7 @@ public struct Repository {
             }
             values[places[k]] = value;
         }
-        return Ok(values);
+        return Ok((values, span));
     }
 
     /// The value of `key`, which is then forgotten.
@@ -528,7 +605,15 @@ public struct Repository {
     async fn putEncoded(borrow this, key: StringView, encoded: StringView, ttl: Span) -> Result<void, CacheError> {
         let prefixed = this.key(key)?;
         let now = this.now();
-        let result = await this.attempt(async (store) => await store.put(prefixed.view(), encoded, ttl, now));
+        let span = this.span("cache.put", Some(key));
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(
+                on,
+                async () => await this.attempt(async (store) => await store.put(prefixed.view(), encoded, ttl, now)),
+            ),
+            null => await this.attempt(async (store) => await store.put(prefixed.view(), encoded, ttl, now)),
+        };
+        endCacheSpan(borrow span, borrow result);
         this.forgetMemo(prefixed.view())?;
         return result;
     }
@@ -560,12 +645,25 @@ public struct Repository {
             }
             return Ok();
         }
-        return await this.putEntries(entries, ttl);
+        return await this.putEntries(null, entries, ttl);
     }
 
-    async fn putEntries(borrow this, entries: Vector<CacheEntry>, ttl: Span) -> Result<void, CacheError> {
+    async fn putEntries(
+        borrow this,
+        key: StringView?,
+        entries: Vector<CacheEntry>,
+        ttl: Span,
+    ) -> Result<void, CacheError> {
         let now = this.now();
-        let result = await this.attempt(async (store) => await store.putMany(entries.view(), ttl, now));
+        let span = this.span("cache.put", key);
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(
+                on,
+                async () => await this.attempt(async (store) => await store.putMany(entries.view(), ttl, now)),
+            ),
+            null => await this.attempt(async (store) => await store.putMany(entries.view(), ttl, now)),
+        };
+        endCacheSpan(borrow span, borrow result);
         for (i in 0..entries.length) {
             this.forgetMemo(entries[i].key.view())?;
         }
@@ -585,7 +683,17 @@ public struct Repository {
         let encoded = this.encode(key, value)?;
         let prefixed = this.key(key)?;
         let now = this.now();
-        let result = await this.attempt(async (store) => await store.add(prefixed.view(), encoded.view(), ttl, now));
+        let span = this.span("cache.put", Some(key));
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(
+                on,
+                async () => await this.attempt(
+                    async (store) => await store.add(prefixed.view(), encoded.view(), ttl, now),
+                ),
+            ),
+            null => await this.attempt(async (store) => await store.add(prefixed.view(), encoded.view(), ttl, now)),
+        };
+        endCacheSpan(borrow span, borrow result);
         this.forgetMemo(prefixed.view())?;
         return result;
     }
@@ -594,7 +702,15 @@ public struct Repository {
     public async fn increment(borrow this, key: StringView, by: i64) -> Result<i64?, CacheError> {
         let prefixed = this.key(key)?;
         let now = this.now();
-        let result = await this.attempt(async (store) => await store.increment(prefixed.view(), by, now));
+        let span = this.span("cache.increment", Some(key));
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(
+                on,
+                async () => await this.attempt(async (store) => await store.increment(prefixed.view(), by, now)),
+            ),
+            null => await this.attempt(async (store) => await store.increment(prefixed.view(), by, now)),
+        };
+        endCacheSpan(borrow span, borrow result);
         this.forgetMemo(prefixed.view())?;
         return result;
     }
@@ -607,7 +723,17 @@ public struct Repository {
         }
         let prefixed = this.key(key)?;
         let now = this.now();
-        let result = await this.attempt(async (store) => await store.incrementOrAdd(prefixed.view(), by, ttl, now));
+        let span = this.span("cache.increment", Some(key));
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(
+                on,
+                async () => await this.attempt(
+                    async (store) => await store.incrementOrAdd(prefixed.view(), by, ttl, now),
+                ),
+            ),
+            null => await this.attempt(async (store) => await store.incrementOrAdd(prefixed.view(), by, ttl, now)),
+        };
+        endCacheSpan(borrow span, borrow result);
         this.forgetMemo(prefixed.view())?;
         return result;
     }
@@ -630,9 +756,19 @@ public struct Repository {
     ) -> Result<bool, CacheError> {
         let prefixed = this.key(key)?;
         let now = this.now();
-        let result = await this.attempt(
-            async (store) => await store.compareAndSwap(prefixed.view(), current, new, ttl, now),
-        );
+        let span = this.span("cache.put", Some(key));
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(
+                on,
+                async () => await this.attempt(
+                    async (store) => await store.compareAndSwap(prefixed.view(), current, new, ttl, now),
+                ),
+            ),
+            null => await this.attempt(
+                async (store) => await store.compareAndSwap(prefixed.view(), current, new, ttl, now),
+            ),
+        };
+        endCacheSpan(borrow span, borrow result);
         this.forgetMemo(prefixed.view())?;
         return result;
     }
@@ -641,7 +777,15 @@ public struct Repository {
     public async fn forget(borrow this, key: StringView) -> Result<bool, CacheError> {
         let prefixed = this.key(key)?;
         let now = this.now();
-        let result = await this.attempt(async (store) => await store.forget(prefixed.view(), now));
+        let span = this.span("cache.remove", Some(key));
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(
+                on,
+                async () => await this.attempt(async (store) => await store.forget(prefixed.view(), now)),
+            ),
+            null => await this.attempt(async (store) => await store.forget(prefixed.view(), now)),
+        };
+        endCacheSpan(borrow span, borrow result);
         this.forgetMemo(prefixed.view())?;
         return result;
     }
@@ -669,7 +813,9 @@ public struct Repository {
         ttl: Span,
         compute: borrow fn() -> Result<T, CacheError>,
     ) -> Result<T, CacheError> {
-        match (await this.read(key)?) {
+        let (read, span) = await this.read(key)?;
+        span.end();
+        match (read) {
             Some(value) => {
                 match (Json.decode<T>(value.view().bytes())) {
                     Ok(decoded) => { return Ok(decoded); }
@@ -690,7 +836,9 @@ public struct Repository {
         key: StringView,
         compute: borrow fn() -> Result<T, CacheError>,
     ) -> Result<T, CacheError> {
-        match (await this.read(key)?) {
+        let (read, span) = await this.read(key)?;
+        span.end();
+        match (read) {
             Some(value) => {
                 match (Json.decode<T>(value.view().bytes())) {
                     Ok(decoded) => { return Ok(decoded); }
@@ -719,7 +867,8 @@ public struct Repository {
         compute: borrow fn() -> Result<T, CacheError>,
     ) -> Result<T, CacheError> {
         let createdKey = flexibleCreatedKey(key)?;
-        let found = await this.readMany([key, createdKey.view()][..])?;
+        let (found, span) = await this.readMany([key, createdKey.view()][..])?;
+        span.end();
         match (borrow found[0]) {
             Some(value) => {
                 match (Json.decode<T>(value.view().bytes())) {
@@ -768,7 +917,7 @@ public struct Repository {
             key: this.key(createdKey.view())?,
             value: String.format($"{millis}").mapErr(cacheMemory)?,
         }).mapErr(cacheMemory)?;
-        return await this.putEntries(entries, stale);
+        return await this.putEntries(Some(key), entries, stale);
     }
 
     /// Computes and keeps a new value for the stale `key`, computed at `created`, unless another process holds its
@@ -810,7 +959,8 @@ public struct Repository {
     ) -> Result<void, CacheError> {
         let createdKey = flexibleCreatedKey(key)?;
         let prefixed = this.key(createdKey.view())?;
-        let current = await this.readStore(prefixed.view())?;
+        let (current, span) = await this.readStore(createdKey.view(), prefixed.view())?;
+        span.end();
         let same = match (borrow current) {
             Some(c) => c.view().parseInt<i64>() == Some(created),
             null => false,
@@ -832,7 +982,12 @@ public struct Repository {
 
     /// Removes every value, and keeps the locks; memos forget what they remembered.
     public async fn flush(borrow this) -> Result<void, CacheError> {
-        let result = await this.attempt(async (store) => await store.flush());
+        let span = this.span("cache.flush", null);
+        let result = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(on, async () => await this.attempt(async (store) => await store.flush())),
+            null => await this.attempt(async (store) => await store.flush()),
+        };
+        endCacheSpan(borrow span, borrow result);
         let _ = WEB_REQUEST.with((web) => web.clearCacheMemos());
         return result;
     }

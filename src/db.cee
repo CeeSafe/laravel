@@ -144,12 +144,14 @@ public struct Rows {
 public struct DbError {
     text: String;
     kind: DbErrorKind;
+    /// The database's own code for the error: an SQLSTATE, MySQL's number or SQLite's result code; empty for none.
+    code: String;
 
     /// An error with the message `reason`.
     public fn create(reason: StringView) -> DbError {
         var text = String.create();
         let _ = text.append(reason);
-        return DbError { text: text, kind: DbErrorKind.Other };
+        return DbError { text: text, kind: DbErrorKind.Other, code: String.create() };
     }
 
     /// The error that memory ran out.
@@ -164,7 +166,14 @@ public struct DbError {
         let _ = text.append(context);
         let _ = text.append(": ");
         let _ = text.append(this.text.view());
-        return DbError { text: text, kind: this.kind };
+        return DbError { text: text, kind: this.kind, code: this.code };
+    }
+
+    /// The error with the database's own code for it.
+    fn coded(this, code: StringView) -> DbError {
+        var me = this;
+        me.code = String.from(code).ok() ?? String.create();
+        return me;
     }
 
     /// Whether a unique index refused the write. Laravel for Rust's `is_unique_violation`.
@@ -215,7 +224,7 @@ fn failure(reason: StringView, connection: StringView, driver: Driver, sql: Stri
         let _ = text.append(sql);
     }
     let _ = text.append(")");
-    return DbError { text: text, kind: DbErrorKind.Other };
+    return DbError { text: text, kind: DbErrorKind.Other, code: String.create() };
 }
 
 fn allocFailed(e: AllocError) -> DbError => DbError.outOfMemory();
@@ -419,8 +428,20 @@ public struct Connection {
     async fn selectCompiled(borrow mut this, sql: borrow Sql) -> Result<Rows, DbError> =>
         await this.fetch(sql.text(), sql.bindings(), true);
 
-    /// `numbered` says the SQL has the driver's own placeholders, so a `?` in it is SQL.
+    /// `numbered` says the SQL has the driver's own placeholders, so a `?` in it is SQL. The statement has a span.
     async fn change(
+        borrow mut this,
+        sql: StringView,
+        params: Slice<Value>,
+        numbered: bool,
+    ) -> Result<u64, DbError> {
+        let span = startQuerySpan(this.kind, sql);
+        let result = await this.runChange(sql, params, numbered);
+        endQuerySpan(borrow span, borrow result);
+        return result;
+    }
+
+    async fn runChange(
         borrow mut this,
         sql: StringView,
         params: Slice<Value>,
@@ -466,6 +487,18 @@ public struct Connection {
         params: Slice<Value>,
         numbered: bool,
     ) -> Result<Rows, DbError> {
+        let span = startQuerySpan(this.kind, sql);
+        let result = await this.runFetch(sql, params, numbered);
+        endQuerySpan(borrow span, borrow result);
+        return result;
+    }
+
+    async fn runFetch(
+        borrow mut this,
+        sql: StringView,
+        params: Slice<Value>,
+        numbered: bool,
+    ) -> Result<Rows, DbError> {
         let name = this.connectionName.view();
         let driver = this.kind;
         let precision = this.precision;
@@ -503,6 +536,13 @@ public struct Connection {
     /// Runs `sql`, which may hold several statements separated by `;`, without parameters. Laravel for Rust's
     /// `query(..).unprepared()`.
     public async fn unprepared(borrow mut this, sql: StringView) -> Result<void, DbError> {
+        let span = startQuerySpan(this.kind, sql);
+        let result = await this.runScript(sql);
+        endQuerySpan(borrow span, borrow result);
+        return result;
+    }
+
+    async fn runScript(borrow mut this, sql: StringView) -> Result<void, DbError> {
         let name = this.connectionName.view();
         let driver = this.kind;
         match (borrow mut this.link) {
@@ -816,7 +856,7 @@ fn sqliteRows(result: sqlite.QueryResult) -> Result<Rows, AllocError> {
 
 fn sqliteFailure(e: borrow sqlite.SqliteError, connection: StringView, sql: StringView) -> DbError {
     let reason = e.messageText().ok() ?? String.create();
-    var error = failure(reason.view(), connection, Driver.Sqlite, sql);
+    var error = failure(reason.view(), connection, Driver.Sqlite, sql).coded(sqliteCode(e, reason.view()));
     if (reason.view().startsWith("UNIQUE constraint failed")) {
         error.kind = DbErrorKind.UniqueViolation;
     }
@@ -826,6 +866,22 @@ fn sqliteFailure(e: borrow sqlite.SqliteError, connection: StringView, sql: Stri
     }
     return error;
 }
+
+/// SQLite's result code for `e`, extended where the message tells it, as the `sqlite` package gives no numbers: a
+/// `UNIQUE constraint failed` is `19`, since it can't be told from a primary key's. Empty for none.
+fn sqliteCode(e: borrow sqlite.SqliteError, reason: StringView) -> StringView<static> => match (e) {
+    sqlite.SqliteError.Sql(_) => "1",
+    sqlite.SqliteError.Constraint(_) => if (reason.startsWith("FOREIGN KEY")) "787" else (if (reason.startsWith(
+        "NOT NULL",
+    )) "1299" else (if (reason.startsWith("CHECK")) "275" else "19")),
+    sqlite.SqliteError.Busy(_) => "5",
+    sqlite.SqliteError.ReadOnly(_) => "8",
+    sqlite.SqliteError.Interrupted => "9",
+    sqlite.SqliteError.Io(_) => "10",
+    sqlite.SqliteError.Corrupt(_) => "11",
+    sqlite.SqliteError.NotADatabase(_) => "26",
+    _ => "",
+};
 
 /// `sql` with each `?` outside quotes and comments numbered as PostgreSQL's `$1`, `$2`, ...
 fn postgresPlaceholders(sql: StringView) -> Result<String, AllocError> {
@@ -943,8 +999,8 @@ fn postgresFailure(
 ) -> DbError {
     match (e) {
         postgres.PgError.Server => {
-            var error = failure(c.lastError().message(), connection, Driver.Postgres, sql);
             let code = c.lastError().code();
+            var error = failure(c.lastError().message(), connection, Driver.Postgres, sql).coded(code);
             if (code == "23505") {
                 error.kind = DbErrorKind.UniqueViolation;
             } else if (code == "40P01" || code == "40001") {
@@ -1053,6 +1109,7 @@ fn mysqlFailure(e: borrow mysql.MySqlError, driver: Driver, connection: StringVi
                 error.kind = DbErrorKind.UniqueViolation;
             }
             let code = mysql.MySqlErrors.code(e);
+            error.code = String.format($"{code}").ok() ?? String.create();
             if (code == 1020 || code == 1205 || code == 1213) {
                 error.kind = DbErrorKind.Retryable;
             }
@@ -1476,7 +1533,7 @@ fn unknownValue(value: StringView, what: StringView) -> DbError {
     let _ = text.append(value);
     let _ = text.append("\" for ");
     let _ = text.append(what);
-    return DbError { text: text, kind: DbErrorKind.Other };
+    return DbError { text: text, kind: DbErrorKind.Other, code: String.create() };
 }
 
 /// `text` with each `%XX` escape decoded.

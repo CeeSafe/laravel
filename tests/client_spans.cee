@@ -1,0 +1,519 @@
+// The client spans of queries, cache operations, Redis commands, emails and text messages, and what a failure exports
+// of itself, against Laravel for Rust's tests/tracing_policy.rs, tests/opentelemetry.rs and the tests of
+// crates/database/src/db/sanitize.rs and query.rs. PostgreSQL and MySQL run when LARAVEL_TEST_POSTGRES_URL and
+// LARAVEL_TEST_MYSQL_URL name a database; Redis runs when redis-server is installed.
+
+fn sanitizedText(sql: StringView, driver: Driver) -> String =>
+    sanitizedSql(sql, driver)! ?? String.from("<none>")!;
+
+@test
+fn sqlIsExportedWithoutItsLiterals() -> Result<void, TestFailure> {
+    let cases = [
+        [
+            "select \"id\" from \"users\" where \"email\" = 'a@b.test' and \"age\" > 41 and \"id\" = $1",
+            "select \"id\" from \"users\" where \"email\" = ? and \"age\" > ? and \"id\" = $1",
+        ],
+        ["select 'it''s'::text, 1.5e3, .5, -7", "select ?::text, ?, ?, -?"],
+        ["select $$secret$$, $tag$a $$ b$tag$, E'a\\'b'", "select ?, ?, ?"],
+        ["select x'ff', b'01', table2.col1 from t1", "select ?, ?, table2.col1 from t1"],
+        ["select 'a\\', 'secret'", "select ?, ?"],
+        ["select \"é\" from t where a = 'ü' and é1 = 2", "select \"é\" from t where a = ? and é1 = ?"],
+        ["select 'secret", "<none>"],
+        ["select $$secret", "<none>"],
+        ["select /* secret", "<none>"],
+    ];
+    for (c in cases) {
+        Check.equalText(c[1], sanitizedText(c[0], Driver.Postgres).view())?;
+    }
+    Check.equalText(
+        "select * from t \nwhere a = ?  ",
+        sanitizedText("select * from t -- token 'abc'\nwhere a = ? /* 42 */", Driver.Sqlite).view(),
+    )?;
+    Check.equalText(
+        "select `t1`.`id` from `t1` where a = ? and b = ? and c = ?",
+        sanitizedText("select `t1`.`id` from `t1` where a = \"secret\" and b = 'it\\'s' and c = 0xFF", Driver.MySql).view(),
+    )?;
+    Check.equalText("select ? \n", sanitizedText("select ? # 99\n", Driver.MySql).view())?;
+    return Check.equalText("<none>", sanitizedText("select 'a\\'", Driver.MariaDb).view());
+}
+
+@test
+fn statementsNameTheirOperationAndTable() -> Result<void, TestFailure> {
+    let cases = [
+        ["select \"orders\".* from \"orders\" where \"orders\".\"id\" = $1 limit 1", "SELECT orders"],
+        ["SELECT * FROM `app`.`orders` WHERE `id` = ?", "SELECT app.orders"],
+        ["select * from \"public\".\"orders\"", "SELECT public.orders"],
+        [
+            "SELECT 'from fake', EXTRACT(YEAR FROM created_at), (SELECT count(*) FROM \"items\") FROM \"orders\"",
+            "SELECT orders",
+        ],
+        ["SELECT * FROM ONLY \"orders\"", "SELECT orders"],
+        ["select 1", "SELECT"],
+        ["select * from (select * from \"orders\") as sub", "SELECT"],
+        ["select * from generate_series(1, 10)", "SELECT"],
+        ["insert into \"jobs\" (\"queue\", \"payload\") values ($1, $2)", "INSERT jobs"],
+        ["insert or replace into \"cache\" (\"key\", \"value\") values (?, ?)", "INSERT cache"],
+        ["INSERT IGNORE INTO `jobs` (`queue`) VALUES (?)", "INSERT jobs"],
+        ["REPLACE INTO \"sessions\" (\"id\") VALUES (?)", "REPLACE sessions"],
+        ["update \"workflow_runs\" set \"status\" = $1 where \"id\" = $2", "UPDATE workflow_runs"],
+        ["UPDATE ONLY \"orders\" SET status = $1", "UPDATE orders"],
+        ["delete from \"workflow_waits\" where \"run_id\" in ($1)", "DELETE workflow_waits"],
+        ["TRUNCATE TABLE \"sessions\"", "TRUNCATE sessions"],
+        ["MERGE INTO \"orders\" USING \"staging\" ON orders.id = staging.id", "MERGE orders"],
+        ["CREATE TABLE IF NOT EXISTS \"users\" (\"id\" integer primary key)", "CREATE users"],
+        ["CREATE INDEX \"orders_tenant_idx\" ON \"orders\" (\"tenant\")", "CREATE"],
+        ["ALTER TABLE \"users\" ADD COLUMN \"bio\" text", "ALTER users"],
+        ["DROP TABLE IF EXISTS \"temp_imports\"", "DROP temp_imports"],
+        [
+            "WITH stale AS (SELECT id FROM \"jobs\" WHERE attempts > 3) DELETE FROM \"jobs\" WHERE id IN (SELECT id FROM stale)",
+            "DELETE jobs",
+        ],
+        ["/* load orders */\n-- primary lookup\n(SELECT * FROM \"orders\")", "SELECT orders"],
+        ["COMMIT", "COMMIT"],
+        ["select * from \"a\"\"b\"", "SELECT a\"b"],
+        ["   ", "<none>"],
+    ];
+    for (c in cases) {
+        var shown = String.create();
+        match (statementTarget(c[0])!) {
+            Some(target) => {
+                shown.append(target.operation.view())!;
+                match (borrow target.collection) {
+                    Some(table) => {
+                        shown.append(" ")!;
+                        shown.append(table.view())!;
+                    }
+                    null => {}
+                }
+            }
+            null => { shown.append("<none>")!; }
+        }
+        Check.equalText(c[1], shown.view())?;
+    }
+    return Ok();
+}
+
+// ---- Spans of real work
+
+/// An application with `pairs` as its environment, which gives its spans to `exporter`, with its logger installed.
+fn exportingApp(
+    pairs: Slice<StringView>,
+    exporter: borrow MemorySpanExporter,
+    adjust: borrow @effects(alloc) fn(borrow mut Config),
+) -> Result<Application, TestFailure> {
+    withoutProcessTrace();
+    return Application.configure()
+        .withEnv(envOf(pairs)?)
+        .withConfig((config) => {
+            config.logging.channels.clear();
+            adjust(config);
+        })
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withLogging((logging) => { logging.exportSpansTo(exporter.share()); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+/// Runs `work` in a span named `planted`, ends it, failed with what `work` gives, and exports everything.
+async fn inPlantedSpan(guard: borrow LogGuard, span: Arc<LogSpan>, failure: String?) {
+    match (borrow failure) {
+        Some(f) => { span.get().fail("_OTHER", f.view()); }
+        null => {}
+    }
+    span.get().end();
+    await guard.flush();
+}
+
+/// The span named `name` whose attribute `key` is `value`.
+fn spanWith<region r>(
+    spans: Slice<r, SpanData>,
+    name: StringView,
+    key: StringView,
+    value: StringView,
+) -> Result<borrow(r) SpanData, TestFailure> {
+    for (i in 0..spans.length) {
+        if (spans[i].name.view() == name && attributeText(borrow spans[i], key).view() == value) {
+            return Ok(borrow spans[i]);
+        }
+    }
+    var seen = String.format($"no span {name} with {key} = {value} among:")!;
+    for (s in spans) {
+        seen.append(" ")!;
+        seen.append(s.name.view())!;
+        seen.append("(")!;
+        seen.append(attributeText(s, key).view())!;
+        seen.append(")")!;
+    }
+    return Err(TestFailure.create(seen.view()));
+}
+
+/// That `span` failed with `errorType` and `description`.
+fn failedAs(span: borrow SpanData, errorType: StringView, description: StringView) -> Result<void, TestFailure> {
+    Check.isTrue(span.status.isError(), span.name.view())?;
+    Check.equalText(errorType, attributeText(span, "error.type").view())?;
+    return Check.equalText(description, span.status.description());
+}
+
+/// That `span` ran right inside `parent`.
+fn isInside(span: borrow SpanData, parent: borrow SpanData) -> Result<void, TestFailure> =>
+    Check.equalText(parent.context.spanIdHex()!.view(), hexOf((span.parentSpanId ?? [0u8; 8])[..]).view());
+
+/// That no name, attribute, event or status of `spans` holds `secret`.
+fn neverSays(spans: Slice<SpanData>, secret: StringView) -> Result<void, TestFailure> {
+    for (s in spans) {
+        Check.isTrue(!s.name.view().contains(secret), s.name.view())?;
+        Check.isTrue(!s.status.description().contains(secret), s.status.description())?;
+        for (a in s.attributes.view()) {
+            Check.isTrue(!attributeText(s, a.key.view()).view().contains(secret), a.key.view())?;
+        }
+        for (e in s.events.view()) {
+            Check.isTrue(!e.name.view().contains(secret), e.name.view())?;
+            for (a in e.attributes.view()) {
+                Check.isTrue(!(a.value.asText() ?? "").contains(secret), a.key.view())?;
+            }
+        }
+    }
+    return Ok();
+}
+
+/// Queries, a transaction and failing statements, and the message of the last failure.
+async fn plantedQueries(app: borrow Application, failing: StringView) -> Result<String?, DbError> {
+    let manager = app.database().mapErr(allocFailed)?;
+    var db = await manager.defaultConnection()?;
+    let none = Vector<Value>.create();
+    let _ = await db.statement("drop table if exists planted_orders", none.view())?;
+    let _ = await db.statement(
+        "create table planted_orders (id integer primary key, status varchar(40) not null)",
+        none.view(),
+    )?;
+    let _ = await DB.table("planted_orders").insert(
+        mut db,
+        Values.create().set("id", 1).set("status", String.from("planted-secret").mapErr(allocFailed)?),
+    )?;
+    let _ = await db.select("select id from planted_orders where status = 'planted-secret' and id > 0", none.view())?;
+    await db.beginTransaction()?;
+    await db.beginTransaction()?;
+    await db.rollBack()?;
+    await db.commit()?;
+    let failed = await db.select(failing, none.view());
+    let _ = await db.statement("drop table planted_orders", none.view())?;
+    await db.close()?;
+    return match (failed) {
+        Ok(_) => Ok(null),
+        Err(e) => Ok(Some(String.from(e.within("the planted query").message()).mapErr(allocFailed)?)),
+    };
+}
+
+/// The spans of `plantedQueries` on `url`, whose `failing` statement the database refuses with `code`.
+fn queriesAreTraced(
+    url: StringView,
+    system: StringView,
+    failing: StringView,
+    exported: StringView,
+    code: StringView,
+) -> Result<void, TestFailure> {
+    let exporter = MemorySpanExporter.create()!;
+    let app = exportingApp(["DATABASE_URL", url][..], borrow exporter, (config) => {})?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    let span = Log.span("planted").start()!;
+    let failure = Async.run(LOG_SPAN.scope(span.clone(), async () => await plantedQueries(borrow app, failing)))
+        .mapErr(dbFailed)?;
+    Check.isTrue(failure.isSome(), "the last query fails")?;
+    Async.run(inPlantedSpan(borrow guard, span, failure));
+    let spans = exporter.spans()!;
+    let planted = exportedSpan(spans.view(), "planted")?;
+
+    for (name in ["CREATE planted_orders", "INSERT planted_orders", "SELECT planted_orders", "DROP planted_orders"]) {
+        let one = exportedSpan(spans.view(), name)?;
+        Check.isTrue(one.kind == SpanKind.Client, name)?;
+        isInside(one, planted)?;
+        Check.equalText(system, attributeText(one, "db.system.name").view())?;
+        Check.equalText("planted_orders", attributeText(one, "db.collection.name").view())?;
+        Check.isTrue(!one.status.isError(), name)?;
+    }
+    let selected = exportedSpan(spans.view(), "SELECT planted_orders")?;
+    Check.equalText("SELECT", attributeText(selected, "db.operation.name").view())?;
+    Check.equalText(
+        "select id from planted_orders where status = ? and id > ?",
+        attributeText(selected, "db.query.text").view(),
+    )?;
+    for (step in ["BEGIN", "SAVEPOINT", "ROLLBACK", "RELEASE", "COMMIT"]) {
+        let one = exportedSpan(spans.view(), step)?;
+        isInside(one, planted)?;
+        Check.equalText("<none>", attributeText(one, "db.collection.name").view())?;
+    }
+    let failed = spanWith(spans.view(), "SELECT", "db.query.text", exported)?;
+    let summary = String.format($"database error {code}").mapErr(noMemory)?;
+    failedAs(failed, code, summary.view())?;
+    Check.equalText(code, attributeText(failed, "db.response.status_code").view())?;
+    // The span around it fails with the summary too, not with the message, which quotes the value.
+    failedAs(planted, code, summary.view())?;
+    Check.equalText("<none>", attributeText(planted, "db.response.status_code").view())?;
+    return neverSays(spans.view(), "planted-secret");
+}
+
+@test
+fn queriesAreClientSpansOnSqlite() -> Result<void, TestFailure> => queriesAreTraced(
+    "sqlite::memory:",
+    "sqlite",
+    "select planted_secret('planted-secret')",
+    "select planted_secret(?)",
+    "1",
+);
+
+@test
+fn queriesAreClientSpansOnPostgres() -> Result<void, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let url = match (env.text("LARAVEL_TEST_POSTGRES_URL")) {
+        Some(u) => String.from(u).mapErr(noMemory)?,
+        null => {
+            Console.writeLine("skipped: LARAVEL_TEST_POSTGRES_URL is not set");
+            return Ok();
+        },
+    };
+    return queriesAreTraced(
+        url.view(),
+        "postgresql",
+        "select 'planted-secret'::integer",
+        "select ?::integer",
+        "22P02",
+    );
+}
+
+@test
+fn queriesAreClientSpansOnMySql() -> Result<void, TestFailure> {
+    let url = mysqlTestUrl()? ?? { return Ok(); };
+    return queriesAreTraced(
+        url.view(),
+        if (url.view().startsWith("mariadb")) "mariadb" else "mysql",
+        "select extractvalue('<a/>', '//planted-secret[')",
+        "select extractvalue(?, ?)",
+        "1105",
+    );
+}
+
+/// A write, reads that hit, miss and can't be decoded, a counter, a removal and a flush.
+async fn plantedCache(cache: borrow Repository) -> Result<String?, CacheError> {
+    let minute = Span.minutes(1);
+    await cache.put<String>("planted", borrow String.from("planted-secret").mapErr(cacheMemory)?, minute)?;
+    let _ = await cache.get<String>("planted")?;
+    let _ = await cache.get<String>("missing")?;
+    let _ = await cache.incrementOrAdd("counted", 2, minute)?;
+    let _ = await cache.many<String>(["planted", "missing"][..])?;
+    let wrong = await cache.get<i64>("planted");
+    let _ = await cache.forget("planted")?;
+    await cache.flush()?;
+    return match (wrong) {
+        Ok(_) => Ok(null),
+        Err(e) => Ok(Some(String.from(e.message()).mapErr(cacheMemory)?)),
+    };
+}
+
+@test
+fn cacheOperationsAreClientSpans() -> Result<void, TestFailure> {
+    let exporter = MemorySpanExporter.create()!;
+    let app = exportingApp(["CACHE_STORE", "memory"][..], borrow exporter, (config) => {})?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    let span = Log.span("planted").start()!;
+    let cache = app.cache();
+    let failure = cached(Async.run(LOG_SPAN.scope(span.clone(), async () => await plantedCache(borrow cache))))?;
+    Async.run(inPlantedSpan(borrow guard, span, failure));
+    let spans = exporter.spans()!;
+    let planted = exportedSpan(spans.view(), "planted")?;
+    for (name in ["cache.put", "cache.get", "cache.increment", "cache.remove", "cache.flush"]) {
+        let one = exportedSpan(spans.view(), name)?;
+        Check.isTrue(one.kind == SpanKind.Client, name)?;
+        isInside(one, planted)?;
+        Check.equalText("memory", attributeText(one, "cache.store").view())?;
+    }
+    Check.equalText("planted", attributeText(exportedSpan(spans.view(), "cache.put")?, "cache.key").view())?;
+    let missed = spanWith(spans.view(), "cache.get", "cache.key", "missing")?;
+    Check.isTrue(match (missed.attribute("cache.hit")) { Some(OtelValue.Bool(hit)) => !hit, _ => false }, "a miss")?;
+    let several = spanWith(spans.view(), "cache.get", "cache.key", "<none>")?;
+    Check.isTrue(!several.status.isError(), "many reads")?;
+    var undecoded = 0;
+    for (s in spans.view()) {
+        if (s.name.view() == "cache.get" && s.status.isError()) {
+            failedAs(s, "decode", "cache decode failed")?;
+            undecoded += 1;
+        }
+    }
+    Check.equalI64(1, undecoded as i64)?;
+    failedAs(planted, "decode", "cache decode failed")?;
+    return neverSays(spans.view(), "planted-secret");
+}
+
+/// The `database` store's queries run inside the cache's spans.
+@test
+fn aCacheStoresQueriesAreInsideItsSpans() -> Result<void, TestFailure> {
+    let exporter = MemorySpanExporter.create()!;
+    let app = exportingApp(
+        ["DATABASE_URL", "sqlite::memory:", "CACHE_STORE", "database"][..],
+        borrow exporter,
+        (config) => {},
+    )?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    let cache = app.cache();
+    // There is no `cache` table, so the read fails, as does its query.
+    Check.isTrue(Async.run(cache.get<String>("planted")).isErr(), "no table")?;
+    Async.run(flushedSpans(borrow guard));
+    let spans = exporter.spans()!;
+    let read = exportedSpan(spans.view(), "cache.get")?;
+    let query = exportedSpan(spans.view(), "SELECT cache")?;
+    isInside(query, read)?;
+    failedAs(query, "1", "database error 1")?;
+    return failedAs(read, "1", "database error 1");
+}
+
+async fn plantedRedis(app: borrow Application) -> Result<String?, TestFailure> {
+    let cache = app.cache();
+    cached(await cache.put<i64>("planted", borrow 7, Span.minutes(1)))?;
+    let _ = cached(await cache.increment("planted", 2))?;
+    {
+        var lease = (await app.redis().acquire("cache")).mapErr(redisTestFailed)?;
+        let _ = (await lease.connection().rpush("laravel_cache_listed", ["planted-secret"][..])).mapErr(
+            redisClientFailed,
+        )?;
+    }
+    return match (await cache.get<i64>("listed")) {
+        Ok(_) => Ok(null),
+        Err(e) => Ok(Some(String.from(e.message()).mapErr(noMemory)?)),
+    };
+}
+
+@test
+fn redisCommandsAreClientSpansInsideTheCaches() -> Result<void, TestFailure> {
+    let server = RedisTestServer.start()? ?? { return Ok(); };
+    let url = server.url()?;
+    let exporter = MemorySpanExporter.create()!;
+    let app = exportingApp(["REDIS_URL", url.view(), "CACHE_STORE", "redis"][..], borrow exporter, (config) => {})?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    let failure = Async.run(plantedRedis(borrow app))?;
+    Check.isTrue(failure.isSome(), "a list isn't a value")?;
+    Async.run(flushedSpans(borrow guard));
+    let spans = exporter.spans()!;
+    let written = exportedSpan(spans.view(), "PSETEX")?;
+    Check.isTrue(written.kind == SpanKind.Client, "a client span")?;
+    Check.equalText("redis", attributeText(written, "db.system.name").view())?;
+    Check.equalText("PSETEX", attributeText(written, "db.operation.name").view())?;
+    isInside(written, exportedSpan(spans.view(), "cache.put")?)?;
+    isInside(exportedSpan(spans.view(), "EVALSHA")?, exportedSpan(spans.view(), "cache.increment")?)?;
+    let refused = exportedSpan(spans.view(), "GET")?;
+    failedAs(refused, "WRONGTYPE", "redis error WRONGTYPE")?;
+    Check.equalText("WRONGTYPE", attributeText(refused, "db.response.status_code").view())?;
+    failedAs(exportedSpan(spans.view(), "cache.get")?, "WRONGTYPE", "redis error WRONGTYPE")?;
+    return neverSays(spans.view(), "planted-secret");
+}
+
+/// The email's error message, and the text message's.
+async fn plantedMessages(app: borrow AppState) -> Result<String, TestFailure> {
+    let mailed = await Mail.to("secret-reader@example.com").send(
+        Message.create().subject("Receipt").text("Paid"),
+        app,
+    );
+    let text = SmsMessage.create("Your code is 123456").mapErr(noMemory)?;
+    let texted = await Sms.send(app, "+15555550123", borrow text);
+    match (texted) {
+        Ok(_) => { return Err(TestFailure.create("Telnyx refuses the message")); }
+        Err(e) => { Check.isTrue(e.message().contains("not a secret-reader"), e.message())?; }
+    }
+    return match (mailed) {
+        Ok(_) => Err(TestFailure.create("Resend refuses the email")),
+        Err(e) => String.from(e.message()).mapErr(noMemory),
+    };
+}
+
+/// A provider's rejection is told by its status, without what the provider said, on the send's span and on those
+/// around it, a failover mailer's too.
+@test
+fn sendsAreClientSpansWithoutAddressesOrAnswers() -> Result<void, TestFailure> {
+    let provider = FakeCollector.answering(
+        "422 Unprocessable Content",
+        "{\"message\": \"not a secret-reader\", \"errors\": [{\"detail\": \"not a secret-reader\"}]}",
+    );
+    let url = provider.url();
+    let exporter = MemorySpanExporter.create()!;
+    let app = exportingApp(
+        [
+            "MAIL_MAILER",
+            "both",
+            "MAIL_FROM_ADDRESS",
+            "orders@acme.test",
+            "SMS_SENDER",
+            "telnyx",
+            "TELNYX_KEY",
+            "KEY0123",
+            "SMS_FROM",
+            "+15555550100",
+            "RESEND_API_KEY",
+            "re_test",
+        ][..],
+        borrow exporter,
+        (config) => {
+            config.sms.telnyx.endpoint = url.clone().ok() ?? String.create();
+            let resend = ResendMailerConfig.create("re_test").ok() ?? { return; };
+            let pointed = resend.withEndpoint(url.view()).ok() ?? { return; };
+            let _ = config.mail.addMailer("resend", MailerKind.Resend(pointed));
+            var members = Vector<String>.create();
+            let _ = members.push(String.from("resend").ok() ?? String.create());
+            let _ = config.mail.addMailer("both", MailerKind.Failover(members));
+        },
+    )?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    let span = Log.span("planted").start()!;
+    let failure = Async.run(LOG_SPAN.scope(span.clone(), async () => await plantedMessages(app.app.state())))?;
+    Async.run(inPlantedSpan(borrow guard, span, Some(failure)));
+    let spans = exporter.spans()!;
+    let _ = provider.finish();
+    let planted = exportedSpan(spans.view(), "planted")?;
+    let rendered = exportedSpan(spans.view(), "mail.render")?;
+    Check.isTrue(rendered.kind == SpanKind.Internal, "rendering calls nothing")?;
+    isInside(rendered, planted)?;
+    let both = spanWith(spans.view(), "mail.send", "mail.mailer", "both")?;
+    isInside(both, planted)?;
+    Check.equalText("failover", attributeText(both, "mail.transport").view())?;
+    Check.equalText("1", attributeText(both, "mail.recipients").view())?;
+    Check.equalText(
+        attributeText(rendered, "mail.message.id").view(),
+        attributeText(both, "mail.message.id").view(),
+    )?;
+    let member = spanWith(spans.view(), "mail.send", "mail.mailer", "resend")?;
+    isInside(member, both)?;
+    for (s in [0, 1, 2]) {
+        let failed = if (s == 0) member else (if (s == 1) both else planted);
+        failedAs(failed, "422", "Resend rejected the email with HTTP 422")?;
+    }
+    let texted = exportedSpan(spans.view(), "sms.send")?;
+    isInside(texted, planted)?;
+    Check.equalText("telnyx", attributeText(texted, "sms.sender").view())?;
+    failedAs(texted, "422", "Telnyx rejected the SMS with HTTP 422")?;
+    neverSays(spans.view(), "secret-reader")?;
+    return neverSays(spans.view(), "5555550123");
+}
+
+/// A worker that finds no jobs exports nothing, though it reads its signals and its queue.
+@test
+fn aWorkersUpkeepIsNotTraced() -> Result<void, TestFailure> {
+    let exporter = MemorySpanExporter.create()!;
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let app = exportingApp(
+        ["DATABASE_URL", url.view(), "QUEUE_CONNECTION", "database", "CACHE_STORE", "memory"][..],
+        borrow exporter,
+        (config) => { config.queue.failed = FailedJobsConfig.Discard; },
+    )?;
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    let worked = app.command("queue:work --stop-when-empty");
+    Check.equalI64(0, worked.exitCode as i64)?;
+    Async.run(flushedSpans(borrow guard));
+    let spans = exporter.spans()!;
+    var names = String.create();
+    for (s in spans.view()) {
+        names.append(s.name.view()).mapErr(noMemory)?;
+        names.append(";").mapErr(noMemory)?;
+    }
+    temp.remove();
+    return Check.equalText("", names.view());
+}

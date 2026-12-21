@@ -192,9 +192,51 @@ struct MailManager {
         app: borrow AppState,
     ) -> Result<SentMessage, MailError> {
         var loaded = email;
+        let span = this.span(index, borrow loaded);
+        let sent = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(on, async () => await this.loadAndSend(index, mut loaded, app)),
+            null => await this.loadAndSend(index, mut loaded, app),
+        };
+        endMailSpan(borrow span, borrow sent);
+        return sent;
+    }
+
+    async fn loadAndSend(
+        borrow this,
+        index: usize,
+        email: borrow mut Email,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError> {
         let base = app.basePath();
-        await Async.blocking(() => loaded.loadAttachments(base))?;
-        return await this.sendThrough(index, borrow loaded, app);
+        await Async.blocking(() => email.loadAttachments(base))?;
+        return await this.sendThrough(index, email, app);
+    }
+
+    /// Starts the span of `email`'s send through the mailer at `index`, without addresses, subject or body.
+    fn span(borrow this, index: usize, email: borrow Email) -> ClientSpan {
+        let definition = borrow this.mailers[index].definition;
+        let span = ClientSpan.start("mail", "laravel::mail", "mail.send", SpanKind.Client);
+        span.setText("mail.mailer", definition.name());
+        span.setText("mail.transport", definition.driver());
+        span.setText("mail.message.id", email.id());
+        span.setInt("mail.recipients", saturatingTruncate<i64>(email.recipientCount()));
+        return span;
+    }
+
+    /// `sendLeaf` in a span of its own, for a member of a failover mailer.
+    async fn sendMember(
+        borrow this,
+        index: usize,
+        email: borrow Email,
+        app: borrow AppState,
+    ) -> Result<SentMessage, MailError> {
+        let span = this.span(index, email);
+        let sent = match (span.handle()) {
+            Some(on) => await LOG_SPAN.scope(on, async () => await this.sendLeaf(index, email, app)),
+            null => await this.sendLeaf(index, email, app),
+        };
+        endMailSpan(borrow span, borrow sent);
+        return sent;
     }
 
     /// Sends `email` through the mailer at `index`, as it is.
@@ -210,7 +252,7 @@ struct MailManager {
                 var failure: MailError? = null;
                 for (m in 0..members.length) {
                     let member = members[m];
-                    match (await this.sendLeaf(member, email, app)) {
+                    match (await this.sendMember(member, email, app)) {
                         Ok(sent) => { return Ok(sent); }
                         Err(e) => {
                             let failover = mailer.definition.name();
@@ -261,6 +303,20 @@ struct MailManager {
                 return Err(MailError.owned(String.format($"mailer `{name}` fails over to itself")));
             }
         }
+    }
+}
+
+/// Ends a send's span with the provider's ID for the message, or as failed.
+fn endMailSpan(span: borrow ClientSpan, sent: borrow Result<SentMessage, MailError>) {
+    match (sent) {
+        Ok(answer) => {
+            match (answer.id()) {
+                Some(id) => { span.setText("mail.provider.message_id", id); }
+                null => {}
+            }
+            span.end();
+        }
+        Err(e) => { failSendSpan(span, e); }
     }
 }
 
@@ -435,7 +491,17 @@ public struct PendingMail {
         let mailer = manager.mailerIndex(labelOf(borrow this.mailerName) ?? manager.defaultName.view())?;
         let envelope = borrow this.envelope;
         let built = borrow mailable;
-        let email = await Async.blocking(() => renderMailable<M>(app, built, envelope))?;
+        let span = ClientSpan.start("mail", "laravel::mail", "mail.render", SpanKind.Internal);
+        span.setText("mail.mailable", typeName<M>());
+        let result = await Async.blocking(() => renderMailable<M>(app, built, envelope));
+        match (borrow result) {
+            Ok(made) => {
+                span.setText("mail.message.id", made.id());
+                span.end();
+            }
+            Err(e) => { failSendSpan(borrow span, e); }
+        }
+        let email = result?;
         if (email.recipientCount() == 0) {
             return Err(MailError.create("the email has no recipients"));
         }

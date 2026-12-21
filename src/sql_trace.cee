@@ -1,0 +1,463 @@
+// What a query's span says of its SQL: the text with every literal replaced by `?`, and the operation and table it
+// names. Laravel for Rust's `db::sanitize` and the statement scanner of `db::query`.
+
+/// `sql` with each quoted string, number, hex or binary literal, and PostgreSQL dollar-quoted string replaced by `?`,
+/// and comments removed. Placeholders such as `$1` and `?` stay as written. Null when the text can't be parsed, such
+/// as with an unterminated quote, so that the span leaves the text out rather than export a literal.
+fn sanitizedSql(sql: StringView, driver: Driver) -> Result<String?, AllocError> {
+    let mysql = driver == Driver.MySql || driver == Driver.MariaDb;
+    let bytes = sql.bytes();
+    var out = String.create();
+    // What is written up to `i` is in `out`, but for `sql[kept..i]`.
+    var kept: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.length) {
+        let b = bytes[i];
+        let next = if (i + 1 < bytes.length) bytes[i + 1] else 0;
+        let followsWord = i > 0 && isSqlWordByte(bytes[i - 1]);
+        // Where the part that is replaced ends, and what replaces it.
+        var end = i;
+        var shown = "?";
+        if (b == '\'') {
+            end = sqlStringEnd(bytes, i, b, mysql) ?? { return Ok(null); };
+        } else if (b == '"' && mysql) {
+            // MySQL quotes strings with double quotes too; elsewhere they quote identifiers.
+            end = sqlStringEnd(bytes, i, b, true) ?? { return Ok(null); };
+        } else if (b == '"' || b == '`') {
+            i = sqlStringEnd(bytes, i, b, false) ?? { return Ok(null); };
+            continue;
+        } else if (!followsWord && next == '\'' && isStringPrefix(b)) {
+            // A prefixed string, such as `x'ff'`, `b'01'`, `E'\n'` or `N'name'`.
+            let backslashes = mysql || b == 'e' || b == 'E';
+            end = sqlStringEnd(bytes, i + 1, next, backslashes) ?? { return Ok(null); };
+        } else if ((b == '-' && next == '-') || (b == '#' && mysql)) {
+            end = sqlLineEnd(bytes, i);
+            shown = "";
+        } else if (b == '/' && next == '*') {
+            let close = sql[i + 2..].indexOf("*/") ?? { return Ok(null); };
+            end = i + 2 + close + 2;
+            shown = " ";
+        } else if (b == '$' && !followsWord) {
+            let digits = sqlRun(bytes, i + 1, isSqlDigit);
+            if (digits > 0) {
+                i += 1 + digits;
+                continue;
+            }
+            // A dollar-quoted string, such as `$$text$$` or `$tag$text$tag$`.
+            let tagEnd = i + 1 + sqlRun(bytes, i + 1, isSqlWordByte);
+            if (tagEnd >= bytes.length || bytes[tagEnd] != '$') {
+                i += 1;
+                continue;
+            }
+            let tag = sql[i..tagEnd + 1];
+            let close = sql[tagEnd + 1..].indexOf(tag) ?? { return Ok(null); };
+            end = tagEnd + 1 + close + tag.length;
+        } else if (!followsWord && (isSqlDigit(b) || (b == '.' && isSqlDigit(next)))) {
+            end = i + sqlNumberLength(bytes[i..]);
+        } else {
+            i += 1;
+            continue;
+        }
+        out.append(sql[kept..i])?;
+        out.append(shown)?;
+        i = end;
+        kept = end;
+    }
+    out.append(sql[kept..])?;
+    return Ok(Some(out));
+}
+
+fn isStringPrefix(b: u8) -> bool {
+    for (p in "xXbBeEnN".bytes()) {
+        if (b == p) {
+            return true;
+        }
+    }
+    return false;
+}
+
+@effects() fn isSqlDigit(b: u8) -> bool => b >= '0' && b <= '9';
+
+@effects() fn isSqlLetter(b: u8) -> bool => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z');
+
+/// A byte of a word: a letter, a digit, `_`, or part of a character beyond ASCII.
+@effects() fn isSqlWordByte(b: u8) -> bool => isSqlLetter(b) || isSqlDigit(b) || b == '_' || b >= 128;
+
+/// How many bytes from `start` on `accepts` takes.
+fn sqlRun(bytes: Slice<u8>, start: usize, accepts: @effects() fn(u8) -> bool) -> usize {
+    var n: usize = 0;
+    while (start + n < bytes.length && accepts(bytes[start + n])) {
+        n += 1;
+    }
+    return n;
+}
+
+/// The end of the line that `start` is in: its newline, or the end of the text.
+fn sqlLineEnd(bytes: Slice<u8>, start: usize) -> usize {
+    var i = start;
+    while (i < bytes.length && bytes[i] != '\n') {
+        i += 1;
+    }
+    return i;
+}
+
+/// Where the string quoted by `quote` at `start` ends, after its closing quote; null when it doesn't. A doubled quote
+/// continues the string, as does a backslash escape when `backslashes` allows it.
+fn sqlStringEnd(bytes: Slice<u8>, start: usize, quote: u8, backslashes: bool) -> usize? {
+    var i = start + 1;
+    while (i < bytes.length) {
+        if (backslashes && bytes[i] == '\\') {
+            i += 2;
+        } else if (bytes[i] != quote) {
+            i += 1;
+        } else if (i + 1 < bytes.length && bytes[i + 1] == quote) {
+            i += 2;
+        } else {
+            return Some(i + 1);
+        }
+    }
+    return null;
+}
+
+/// The length of the number that `bytes` starts with: decimal with an optional fraction and exponent, or a `0x` or
+/// `0b` literal.
+fn sqlNumberLength(bytes: Slice<u8>) -> usize {
+    if (bytes.length > 2 && bytes[0] == '0') {
+        let kind = bytes[1] | 32;
+        if (kind == 'x' || kind == 'b') {
+            return 2 + sqlRun(bytes, 2, (b) => isSqlDigit(b) || ((b | 32) >= 'a' && (b | 32) <= 'f'));
+        }
+    }
+    var i = sqlRun(bytes, 0, isSqlDigit);
+    if (i < bytes.length && bytes[i] == '.') {
+        i += 1 + sqlRun(bytes, i + 1, isSqlDigit);
+    }
+    if (i < bytes.length && (bytes[i] | 32) == 'e') {
+        var digitsAt = i + 1;
+        if (digitsAt < bytes.length && (bytes[digitsAt] == '+' || bytes[digitsAt] == '-')) {
+            digitsAt += 1;
+        }
+        let digits = sqlRun(bytes, digitsAt, isSqlDigit);
+        if (digits > 0) {
+            i = digitsAt + digits;
+        }
+    }
+    return i;
+}
+
+/// What a statement does, `SELECT`, and the table it does it to, `orders`, or null when no one table applies.
+struct StatementTarget {
+    operation: String;
+    collection: String?;
+}
+
+/// The operation and the table of `sql`; null when it doesn't start with a word. A `WITH` is named by the statement
+/// after its tables.
+fn statementTarget(sql: StringView) -> Result<StatementTarget?, AllocError> {
+    var scanner = SqlScanner { sql: sql, at: 0 };
+    var token = scanner.next()?;
+    while (token.kind == SqlTokenKind.Open) {
+        token = scanner.next()?;
+    }
+    if (!token.isLetters()) {
+        return Ok(null);
+    }
+    if (token.isKeyword("WITH")) {
+        match (scanner.afterTables()?) {
+            Some(first) => { token = first; }
+            null => { return Ok(Some(StatementTarget { operation: token.text, collection: null })); }
+        }
+    }
+    var operation = String.create();
+    for (b in token.text.view().bytes()) {
+        operation.appendUtf8([if (b >= 'a' && b <= 'z') b - 32 else b][..])?;
+    }
+    let collection = scanner.tableOf(operation.view())?;
+    return Ok(Some(StatementTarget { operation: operation, collection: collection }));
+}
+
+enum SqlTokenKind {
+    End,
+    Word,
+    /// A quoted name, without its quotes.
+    Name,
+    Open,
+    Close,
+    Dot,
+    Comma,
+    Semicolon,
+    Other,
+}
+
+struct SqlToken {
+    kind: SqlTokenKind;
+    text: String;
+
+    fn of(kind: SqlTokenKind) -> SqlToken => SqlToken { kind: kind, text: String.create() };
+
+    fn isKeyword(borrow this, word: StringView) -> bool =>
+        this.kind == SqlTokenKind.Word && sameAsciiText(this.text.view(), word);
+
+    fn isOneOf(borrow this, words: Slice<StringView>) -> bool {
+        for (w in words) {
+            if (this.isKeyword(w)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether it is a word of letters alone.
+    fn isLetters(borrow this) -> bool {
+        if (this.kind != SqlTokenKind.Word) {
+            return false;
+        }
+        for (b in this.text.view().bytes()) {
+            if (!isSqlLetter(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+/// Reads SQL a token at a time, past its blanks and comments.
+struct SqlScanner<region r> {
+    sql: StringView<r>;
+    at: usize;
+
+    fn next(borrow mut this) -> Result<SqlToken, AllocError> {
+        let bytes = this.sql.bytes();
+        while (this.at < bytes.length) {
+            let b = bytes[this.at];
+            let next = if (this.at + 1 < bytes.length) bytes[this.at + 1] else 0;
+            if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+                this.at += 1;
+                continue;
+            }
+            if (b == '-' && next == '-') {
+                this.at = sqlLineEnd(bytes, this.at);
+                continue;
+            }
+            if (b == '/' && next == '*') {
+                this.at = match (this.sql[this.at + 2..].indexOf("*/")) {
+                    Some(close) => this.at + 2 + close + 2,
+                    null => bytes.length,
+                };
+                continue;
+            }
+            if (b == '\'') {
+                this.at = sqlStringEnd(bytes, this.at, b, false) ?? bytes.length;
+                return Ok(SqlToken.of(SqlTokenKind.Other));
+            }
+            if (b == '"' || b == '`' || b == '[') {
+                return this.quotedName(if (b == '[') ']' else b);
+            }
+            if (isSqlLetter(b) || b == '_') {
+                let start = this.at;
+                this.at += sqlRun(
+                    bytes,
+                    start,
+                    (c) => isSqlLetter(c) || isSqlDigit(c) || c == '_' || c == '$',
+                );
+                return Ok(SqlToken { kind: SqlTokenKind.Word, text: String.from(this.sql[start..this.at])? });
+            }
+            this.at += 1;
+            return Ok(SqlToken.of(
+                if (b == '(') SqlTokenKind.Open else (if (b == ')') SqlTokenKind.Close else (if (b ==
+                    '.') SqlTokenKind.Dot else (if (b == ',') SqlTokenKind.Comma else (if (b ==
+                    ';') SqlTokenKind.Semicolon else SqlTokenKind.Other)))),
+            ));
+        }
+        return Ok(SqlToken.of(SqlTokenKind.End));
+    }
+
+    /// The name quoted at `at`, whose closing quote is `close`, doubled where the name holds it.
+    fn quotedName(borrow mut this, close: u8) -> Result<SqlToken, AllocError> {
+        let bytes = this.sql.bytes();
+        let start = this.at + 1;
+        let end = sqlStringEnd(bytes, this.at, close, false) ?? {
+            this.at = bytes.length;
+            return Ok(SqlToken.of(SqlTokenKind.Other));
+        };
+        this.at = end;
+        var text = String.create();
+        var from = start;
+        var i = start;
+        while (i < end - 1) {
+            if (bytes[i] == close) {
+                text.append(this.sql[from..i + 1])?;
+                i += 2;
+                from = i;
+            } else {
+                i += 1;
+            }
+        }
+        text.append(this.sql[from..end - 1])?;
+        return Ok(SqlToken { kind: SqlTokenKind.Name, text: text });
+    }
+
+    /// The first word after a `WITH`'s tables, `with recent as (..), old as (..) select`; null when they don't read.
+    fn afterTables(borrow mut this) -> Result<SqlToken?, AllocError> {
+        var token = this.next()?;
+        if (token.isKeyword("RECURSIVE")) {
+            token = this.next()?;
+        }
+        loop {
+            if (token.kind != SqlTokenKind.Word && token.kind != SqlTokenKind.Name) {
+                return Ok(null);
+            }
+            token = this.next()?;
+            if (token.kind == SqlTokenKind.Open) {
+                if (!this.skipParentheses()?) {
+                    return Ok(null);
+                }
+                token = this.next()?;
+            }
+            if (!token.isKeyword("AS")) {
+                return Ok(null);
+            }
+            token = this.next()?;
+            if (token.isKeyword("NOT")) {
+                token = this.next()?;
+            }
+            if (token.isKeyword("MATERIALIZED")) {
+                token = this.next()?;
+            }
+            if (token.kind != SqlTokenKind.Open || !this.skipParentheses()?) {
+                return Ok(null);
+            }
+            token = this.next()?;
+            if (token.kind != SqlTokenKind.Comma) {
+                break;
+            }
+            token = this.next()?;
+        }
+        return Ok(if (token.isLetters()) Some(token) else null);
+    }
+
+    /// Reads past the parenthesis that closes the one just read. Whether there is one.
+    fn skipParentheses(borrow mut this) -> Result<bool, AllocError> {
+        var depth: usize = 1;
+        while (depth > 0) {
+            let token = this.next()?;
+            match (token.kind) {
+                SqlTokenKind.End => { return Ok(false); }
+                SqlTokenKind.Open => { depth += 1; }
+                SqlTokenKind.Close => { depth -= 1; }
+                _ => {}
+            }
+        }
+        return Ok(true);
+    }
+
+    /// The table that `operation`, whose word was just read, applies to.
+    fn tableOf(borrow mut this, operation: StringView) -> Result<String?, AllocError> {
+        if (operation == "SELECT" || operation == "DELETE") {
+            return this.tableAfterFrom();
+        }
+        if (operation == "INSERT" || operation == "REPLACE") {
+            var token = this.skipKeywords(["IGNORE", "LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY"][..])?;
+            if (token.isKeyword("INTO")) {
+                token = this.next()?;
+            }
+            return this.readTable(token);
+        }
+        if (operation == "UPDATE") {
+            let token = this.skipKeywords(["LOW_PRIORITY", "IGNORE", "ONLY"][..])?;
+            return this.readTable(token);
+        }
+        if (operation == "MERGE") {
+            let token = this.skipKeywords(["INTO", "ONLY"][..])?;
+            return this.readTable(token);
+        }
+        if (operation == "TRUNCATE") {
+            let token = this.skipKeywords(["TABLE", "ONLY"][..])?;
+            return this.readTable(token);
+        }
+        if (operation != "CREATE" && operation != "ALTER" && operation != "DROP") {
+            return Ok(null);
+        }
+        let what = this.skipKeywords(["TEMP", "TEMPORARY", "UNLOGGED", "GLOBAL", "LOCAL"][..])?;
+        if (!what.isKeyword("TABLE")) {
+            return Ok(null);
+        }
+        var token = this.skipKeywords(["ONLY"][..])?;
+        if (token.isKeyword("IF")) {
+            token = this.next()?;
+            if (token.isKeyword("NOT")) {
+                token = this.next()?;
+            }
+            if (!token.isKeyword("EXISTS")) {
+                return Ok(null);
+            }
+            token = this.skipKeywords(["ONLY"][..])?;
+        }
+        return this.readTable(token);
+    }
+
+    /// The table after the statement's own `FROM`, not a subquery's; null when it reads from a subquery or a function.
+    fn tableAfterFrom(borrow mut this) -> Result<String?, AllocError> {
+        var depth: usize = 0;
+        loop {
+            let token = this.next()?;
+            match (token.kind) {
+                SqlTokenKind.End => { return Ok(null); }
+                SqlTokenKind.Semicolon => {
+                    if (depth == 0) {
+                        return Ok(null);
+                    }
+                }
+                SqlTokenKind.Open => { depth += 1; }
+                SqlTokenKind.Close => { depth = depth.saturatingSub(1); }
+                SqlTokenKind.Word => {
+                    if (depth == 0 && token.isKeyword("FROM")) {
+                        let first = this.skipKeywords(["ONLY"][..])?;
+                        let table = this.readTable(first)?;
+                        let after = this.next()?;
+                        return Ok(if (after.kind == SqlTokenKind.Open) null else table);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The table name that starts with `first`, with its schema: `public.orders`.
+    fn readTable(borrow mut this, first: SqlToken) -> Result<String?, AllocError> {
+        let named = first.kind == SqlTokenKind.Name && first.text.length > 0;
+        if (!named && first.kind != SqlTokenKind.Word) {
+            return Ok(null);
+        }
+        if (first.isOneOf(["LATERAL", "SELECT", "VALUES", "WHERE", "SET"][..])) {
+            return Ok(null);
+        }
+        var name = first.text;
+        loop {
+            let saved = this.at;
+            if ((this.next()?).kind != SqlTokenKind.Dot) {
+                this.at = saved;
+                return Ok(Some(name));
+            }
+            let part = this.next()?;
+            if ((part.kind != SqlTokenKind.Word && part.kind != SqlTokenKind.Name) || part.text.length == 0) {
+                this.at = saved;
+                return Ok(Some(name));
+            }
+            name.append(".")?;
+            name.append(part.text.view())?;
+        }
+    }
+
+    /// The next token that isn't one of `keywords`, or an `OR` with the word after it (`insert or replace`).
+    fn skipKeywords(borrow mut this, keywords: Slice<StringView>) -> Result<SqlToken, AllocError> {
+        loop {
+            let token = this.next()?;
+            if (token.isKeyword("OR")) {
+                let _ = this.next()?;
+            } else if (!token.isOneOf(keywords)) {
+                return Ok(token);
+            }
+        }
+    }
+}

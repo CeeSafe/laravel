@@ -748,7 +748,16 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     a queued job's payload carries its dispatcher's trace (`"trace": {"traceparent": ..}`), which each attempt's
     consumer span continues (`messaging.*`); commands (but `serve`, `queue:work`, `schedule:work` and `reverb:start`)
     continue `TRACEPARENT` from the process and record `process.exit.code`; scheduled tasks, workflow runs (`workflow
-    orders.ship`) and steps (`step charge`) are spans too. Log lines become their span's events (the framework's with
+    orders.ship`) and steps (`step charge`) are spans too.
+    What the framework itself calls has client spans: each query and transaction step (`SELECT orders`, with
+    `db.system.name`, `db.operation.name`, `db.collection.name`, and `db.query.text` with each literal replaced by
+    `?`), each cache operation (`cache.get`, `cache.put`, `cache.remove`, `cache.increment`, `cache.flush`, with
+    `cache.store`, `cache.key` and `cache.hit`) with its store's queries or Redis commands inside it, the Redis commands
+    of the cache, queues and sessions (`GET`, without arguments), and each email and text message (`mail.render`,
+    `mail.send`, `sms.send`, without addresses, subjects or bodies). A failed one exports a summary, never the error's
+    message: `error.type` `23505` and `database error 23505`, `redis error WRONGTYPE`, `cache decode failed`, `Resend
+    rejected the email with HTTP 422`; so do the spans around it that the same error fails, and the framework's log lines
+    about it. A queue worker's upkeep and the scheduler's locks have no spans, so an idle worker sends nothing. Log lines become their span's events (the framework's with
     only its exported fields) and JSON lines carry `trace_id` and `span_id`. `logging.exportSpansTo(exporter)` sends
     spans to an `impl SpanExporter` instead, such as `MemorySpanExporter` in a test.
 - `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` and `#[derive(Validate)]` macros do.
@@ -992,9 +1001,11 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   that logs, a channel's file through `Async.blocking`, not by a background writer. Spans a job on the `sync` connection,
   a workflow run or a step opens are entered on the running span rather than bound with a scope (CEESAFE_GAPS.md), so
   a line of operations running at once in an `Async.scope` may carry another's span.
-- OpenTelemetry has no spans for database queries, cache operations, Redis commands, mail renders and sends, SMS,
-  ticks or background tasks yet, and no error summaries by type (`error.type` is a status code, an exit code or
-  `_OTHER` with the error's message). There is no background exporter: the batch is exported when a request, a job or
+- OpenTelemetry has no spans for ticks or background tasks, which aren't ported. A Redis command that the application
+  sends through `redis().acquire(..)` has none either, as the `redis` package has no hook for one (CEESAFE_GAPS.md). An
+  error is known by its message, not its type, so a span is told by a summary only when the error's message still holds
+  the failed query's or command's own; and a request's `5xx` is described by its status, as a handler's error holds no
+  cause. SQLite's codes are worked out from the error's kind and message (a unique index's is `19`). There is no background exporter: the batch is exported when a request, a job or
   a command ends and finds it due (full, or five seconds old), and when the logger is flushed; a long idle worker
   holds its spans until then. Sampling, the resource and the exporter are this package's own (CEESAFE_GAPS.md); the
   resource's `telemetry.sdk.*` name this port. A scheduled command runs in-process, so its span is the task's child
