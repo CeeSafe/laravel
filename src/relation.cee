@@ -14,6 +14,12 @@ const RANKED: StringView = "laravel_ranked";
 const ROW: StringView = "laravel_row";
 /// The prefix of a join row's columns, as a load reads them.
 const PIVOT_PREFIX: StringView = "laravel_pivot_";
+/// The columns of the subqueries that find the row a relation picks for each parent.
+const PARTITION: StringView = "laravel_partition";
+const EXTREME: StringView = "laravel_extreme";
+/// The subquery with each parent's largest or smallest value, and the one with the key of the row that has it.
+const EXTREMES: StringView = "laravel_extremes";
+const PICKED: StringView = "laravel_picked";
 /// The most keys that one eager-loading query binds. Laravel for Rust's `CHUNK`.
 const CHUNK: usize = 1000;
 
@@ -54,13 +60,19 @@ struct RelationSpec {
     /// Whether the join table has `created_at` and `updated_at`, which attaching sets.
     pivotTimestamps: bool;
     /// The type column of a polymorphic relation, empty for any other: the related table's for a morph-one or
-    /// morph-many relation, the join table's for a morph-to-many one, the intermediate table's for a through one.
+    /// morph-many relation, the parent's for one type of a morph-to relation, the join table's for a morph-to-many one, the intermediate table's for a through one.
     morphColumn: String;
     /// The morph name that the type column holds for this relation's rows.
     morphValue: String;
     /// The intermediate table of a through relation, and its column that the related rows' column holds.
     throughTable: String;
     throughKey: String;
+    /// The related column by which a relation picks one of many rows, empty for any other relation, and whether it picks
+    /// the row with the largest value or the one with the smallest. Laravel for Rust's `OfMany`.
+    pickColumn: String;
+    pickLargest: bool;
+    /// Whether it is the part of a polymorphic relation that leads to one type, which no field holds.
+    isPart: bool;
     /// What went wrong while the relation was built, which a query that uses it reports.
     problem: DbError?;
 
@@ -87,6 +99,9 @@ struct RelationSpec {
             morphValue: String.create(),
             throughTable: String.create(),
             throughKey: String.create(),
+            pickColumn: String.create(),
+            pickLargest: false,
+            isPart: false,
             problem: null,
         };
         if (failed) {
@@ -114,6 +129,22 @@ struct RelationSpec {
         null => Ok(),
     };
 
+    /// `check`, and that a field holds the relation, so that it can load.
+    fn checkLoad(borrow this) -> Result<void, DbError> {
+        this.check()?;
+        if (this.isPart) {
+            let name = this.name.view();
+            return Err(
+                errorOf(
+                    String.format(
+                        $"`{name}` loads every type at once: load the relation itself, and not `of` one type",
+                    ),
+                ),
+            );
+        }
+        return Ok();
+    }
+
     fn copied(borrow this) -> Result<RelationSpec, DbError> {
         var pivots = Vector<String>.create();
         for (i in 0..this.pivots.length) {
@@ -136,6 +167,9 @@ struct RelationSpec {
                 morphValue: copyOfText(borrow this.morphValue).mapErr(allocFailed)?,
                 throughTable: copyOfText(borrow this.throughTable).mapErr(allocFailed)?,
                 throughKey: copyOfText(borrow this.throughKey).mapErr(allocFailed)?,
+                pickColumn: copyOfText(borrow this.pickColumn).mapErr(allocFailed)?,
+                pickLargest: this.pickLargest,
+                isPart: this.isPart,
                 problem: match (borrow this.problem) {
                     Some(e) => Some(copyOfError(e)),
                     null => null,
@@ -151,6 +185,10 @@ struct RelationSpec {
         RelationKind.Through => qualifiedText(this.throughTable.view(), this.joinParentColumn.view()),
         _ => qualifiedText(related, this.relatedColumn.view()),
     };
+
+    /// The condition that a row of `parent` refers to this type, for one type of a morph-to relation.
+    fn isOfType(borrow this, parent: StringView) -> Condition =>
+        columnOf(qualifiedText(parent, this.morphColumn.view())).eq(this.morphValue.view());
 
     fn through(borrow this, related: StringView) -> Expr => columnOf(this.throughText(related));
 
@@ -188,6 +226,9 @@ struct RelationSpec {
                 else query,
         };
     }
+
+    /// Whether the relation holds one row that it picks among many.
+    fn picks(borrow this) -> bool => this.pickColumn.view().length > 0;
 
     /// The join table's columns that a load selects, under the names it reads them by.
     fn pivotSelections(borrow this, query: Builder, from: StringView) -> Builder {
@@ -297,6 +338,76 @@ fn keysIn(column: StringView, keys: Slice<Value>) -> Result<Condition, DbError> 
     return Ok(Condition.of(ConditionKind.In(col(column), any)));
 }
 
+/// `query`, a query of a relation's rows in the table named `related`, with only the row that the relation picks for each
+/// parent; `query` itself for a relation that picks none. Clauses that a caller adds apply after the pick. With `keys`,
+/// the pick reads only the rows of the parents with those keys. Laravel for Rust's `apply_pick`.
+///
+/// One grouped subquery finds each parent's largest or smallest value, which passes nulls by, and a second one breaks
+/// ties by key in the same direction. Neither refers to the outer query, so the database runs each once.
+@effects(alloc)
+fn pickedRows<N: ModelRow + Send>(
+    spec: borrow RelationSpec,
+    query: Builder,
+    related: StringView,
+    keys: Slice<Value>,
+) -> Result<Builder, DbError> {
+    if (!spec.picks()) {
+        return Ok(query);
+    }
+    let table = N.table();
+    let column = spec.pickColumn.view();
+    var tied = spec.joined(DB.table(table), table);
+    if (column != "id") {
+        let value = columnOf(qualifiedText(table, column));
+        let values = extremes<N>(spec, spec.joined(DB.table(table), table), value, keys)?;
+        let on = columnOf(qualifiedText(EXTREMES, PARTITION)).eq(spec.through(table)).and(
+            columnOf(qualifiedText(EXTREMES, EXTREME)).eq(columnOf(qualifiedText(table, column))),
+        );
+        tied = tied.join(DB.sub(values, EXTREMES), on);
+    }
+    let picked = extremes<N>(spec, tied, columnOf(qualifiedText(table, "id")), keys)?;
+    let on = columnOf(qualifiedText(PICKED, PARTITION)).eq(spec.through(related)).and(
+        columnOf(qualifiedText(PICKED, EXTREME)).eq(columnOf(qualifiedText(related, "id"))),
+    );
+    return Ok(query.join(DB.sub(picked, PICKED), on));
+}
+
+/// The largest or smallest `value` of each parent's rows in `rows`, whichever the relation picks by.
+@effects(alloc)
+fn extremes<N: ModelRow + Send>(
+    spec: borrow RelationSpec,
+    rows: Builder,
+    value: Expr,
+    keys: Slice<Value>,
+) -> Result<Builder, DbError> {
+    let table = N.table();
+    let extreme = if (spec.pickLargest) value.max() else value.min();
+    let grouped = rows.addSelect(spec.through(table).alias(PARTITION))
+        .addSelect(extreme.alias(EXTREME))
+        .groupByExpr(spec.through(table));
+    if (keys.length == 0) {
+        return Ok(grouped);
+    }
+    let through = spec.throughText(table).mapErr(allocFailed)?;
+    return Ok(grouped.filter(keysIn(through.view(), keys)?));
+}
+
+/// `pickedRows` where a failure is the query's, which reports it when it runs.
+@effects(alloc)
+fn pickedOrFailed<N: ModelRow + Send>(
+    spec: borrow RelationSpec,
+    query: Builder,
+    related: StringView,
+    keys: Slice<Value>,
+) -> Builder => match (pickedRows<N>(spec, query, related, keys)) {
+    Ok(q) => q,
+    Err(_) => {
+        var failing = DB.table(N.table());
+        failing.query.isFailed = true;
+        failing
+    },
+};
+
 /// Something that loads into the models of a query after it read them: a relation, or a value computed from one.
 /// Laravel for Rust's `Loader`.
 interface Loader<M> {
@@ -307,6 +418,26 @@ interface Loader<M> {
         models: borrow mut Vector<M>,
         missing: bool,
     ) -> Result<void, DbError>;
+}
+
+/// A relation's load, of whatever type the related models are.
+public struct ModelLoad<M> {
+    loader: Box<dyn Loader<M>>;
+}
+
+/// A relation of `M` that loads into its models: what `with` and `load` take.
+public interface LoadsInto<M> {
+    /// The relation's load.
+    @effects(alloc) fn intoLoad(this) -> Result<ModelLoad<M>, DbError>;
+}
+
+/// A relation of `M` whose related rows filter its models: what `has` and `doesntHave` take.
+public interface RelatedRows<M> {
+    /// The condition that a model has a related row that meets `condition`, or any at all when it is null.
+    @effects(alloc) fn presence(this, condition: Condition?) -> Condition;
+
+    /// The condition that a model has none.
+    @effects(alloc) fn absence(this, condition: Condition?) -> Condition;
 }
 
 /// Runs each loader over `models`.
@@ -584,9 +715,52 @@ public struct Relation<M: ModelRow + Send, N: ModelRow + Send> {
         return me;
     }
 
+    /// Holds the one of many related rows with the largest `column`: the newest deployment by `latestOfMany("id")`. Ties
+    /// go to the larger key, and a row whose `column` is null is never picked. A condition on the relation applies to the
+    /// row it picked. Laravel for Rust's `latest_of_many` and `of_many(column, max)`.
+    public fn latestOfMany(this, column: StringView) -> Relation<M, N> => this.ofMany(column, true);
+
+    /// Holds the one of many related rows with the smallest `column`; ties go to the smaller key. Laravel for Rust's
+    /// `oldest_of_many` and `of_many(column, min)`.
+    public fn oldestOfMany(this, column: StringView) -> Relation<M, N> => this.ofMany(column, false);
+
+    fn ofMany(this, column: StringView, largest: bool) -> Relation<M, N> {
+        var me = this;
+        let name = String.format($"{me.spec.name}");
+        let written = match (borrow name) {
+            Ok(n) => n.view(),
+            Err(_) => "",
+        };
+        let reaches = me.spec.kind == RelationKind.HasOne || me.spec.kind == RelationKind.Through;
+        if (!reaches || !me.spec.holdsOne) {
+            me.spec.fail(
+                errorOf(
+                    String.format($"`{written}` picks one of many rows, which only a has-one relation does"),
+                ),
+            );
+        }
+        var isColumn = false;
+        for (c in N.columns()) {
+            isColumn = isColumn || c == column;
+        }
+        if (!isColumn) {
+            let related = N.modelName();
+            me.spec.fail(
+                errorOf(
+                    String.format($"`{written}` picks a row by `{column}`, which isn't a column of `{related}`"),
+                ),
+            );
+        }
+        var failed = false;
+        me.spec.pickColumn = relationText(column, mut failed);
+        me.spec.pickLargest = largest;
+        me.spec.failedWhen(failed);
+        return me;
+    }
+
     /// Adds the query builder's clauses that `clauses` does to the related rows' query. Laravel for Rust's
     /// `Relation::query`.
-    public fn query(this, clauses: fn(Builder) -> Builder) -> Relation<M, N> {
+    public fn query(this, clauses: @effects(alloc) fn(Builder) -> Builder) -> Relation<M, N> {
         var me = this;
         me.related = clauses(replace(mut me.related, DB.table("")));
         return me;
@@ -622,10 +796,13 @@ public struct Relation<M: ModelRow + Send, N: ModelRow + Send> {
             }
         }
         let related = if (selfRelated) RESERVED else table;
-        query = me.spec.joined(query, related);
+        query = pickedOrFailed<N>(borrow me.spec, me.spec.joined(query, related), related, [][..]);
         query = query.filter(condition);
         let parent = columnOf(qualifiedText(M.table(), me.spec.parentColumn.view()));
         query = query.filter(me.spec.through(related).eq(parent));
+        if (me.spec.isPart) {
+            query = query.filter(me.spec.isOfType(M.table()));
+        }
         if (me.spec.problem.isSome()) {
             query.query.isFailed = true;
         }
@@ -669,6 +846,25 @@ impl<M: ModelRow + Send, N: ModelRow + Send> NestedRelation for Relation<M, N> {
     @effects(alloc) fn intoNested(this) -> NestedLoad => NestedLoad.of<M>(M.modelName(), EagerLoad<M, N>.boxed(this));
 }
 
+impl<M: ModelRow + Send, N: ModelRow + Send> LoadsInto<M> for Relation<M, N> {
+    @effects(alloc) fn intoLoad(this) -> Result<ModelLoad<M>, DbError> =>
+        Ok(ModelLoad<M> { loader: EagerLoad<M, N>.boxed(this)? });
+}
+
+impl<M: ModelRow + Send, N: ModelRow + Send> RelatedRows<M> for Relation<M, N> {
+    @effects(alloc) fn presence(this, condition: Condition?) -> Condition =>
+        Condition.exists(this.correlated(condition, false));
+
+    /// For one type of a morph-to relation, only among the rows that refer to that type.
+    @effects(alloc) fn absence(this, condition: Condition?) -> Condition {
+        if (!this.spec.isPart) {
+            return this.presence(condition).negate();
+        }
+        let ofType = this.spec.isOfType(M.table());
+        return ofType.and(this.presence(condition).negate());
+    }
+}
+
 /// A relation prepared to load: its query of the related rows, with the parent key and the join row columns it
 /// reads. Laravel for Rust's `Eager`.
 struct EagerLoad<M: ModelRow + Send, N: ModelRow + Send> {
@@ -694,6 +890,9 @@ struct EagerLoad<M: ModelRow + Send, N: ModelRow + Send> {
         let table = N.table();
         var rows = spec.joined(replace(mut me.related, DB.table("")), table);
         let ranked = rows.query.maxRows.isSome() || rows.query.skipRows.isSome();
+        if (ranked) {
+            rows = pickedOrFailed<N>(borrow spec, rows, table, [][..]);
+        }
         var failed = false;
         var keyColumn = String.create();
         if (!ranked) {
@@ -867,7 +1066,7 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Loader<M> for EagerLoad<M, N> {
         models: borrow mut Vector<M>,
         missing: bool,
     ) -> Result<void, DbError> {
-        this.spec.check()?;
+        this.spec.checkLoad()?;
         let parents = parentKeys<M, N>(models, this.spec.parentColumn.view(), this.state, borrow Held.Loaded, missing)?;
         if (parents.places.length == 0) {
             return Ok();
@@ -882,7 +1081,13 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Loader<M> for EagerLoad<M, N> {
             let condition = keysIn(this.keyColumn.view(), parents.distinct.view()[at..end])?;
             var compiler = Compiler.create(db.driver());
             compiler.readModel(if (this.ranked) RANKED else N.table(), N.columns())?;
-            compiler.select(borrow this.rows.query, Shape.Filtered(borrow condition))?;
+            if (this.spec.picks() && !this.ranked) {
+                let chunk = parents.distinct.view()[at..end];
+                let picked = pickedRows<N>(borrow this.spec, this.rows.copied()?, N.table(), chunk)?;
+                compiler.select(borrow picked.query, Shape.Filtered(borrow condition))?;
+            } else {
+                compiler.select(borrow this.rows.query, Shape.Filtered(borrow condition))?;
+            }
             let sql = compiler.finish();
             let rows = await db.selectCompiled(borrow sql)?;
             for (r in 0..rows.count()) {
@@ -1044,7 +1249,7 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Loader<M> for AggregateLoad<M, N> {
         models: borrow mut Vector<M>,
         missing: bool,
     ) -> Result<void, DbError> {
-        this.spec.check()?;
+        this.spec.checkLoad()?;
         let held = match (borrow this.kind) {
             AggregateKind.Count => Held.Count,
             AggregateKind.Exists => Held.Exists,
@@ -1064,7 +1269,13 @@ impl<M: ModelRow + Send, N: ModelRow + Send> Loader<M> for AggregateLoad<M, N> {
             let end = (at + CHUNK).min(parents.distinct.length);
             let condition = keysIn(this.keyColumn.view(), parents.distinct.view()[at..end])?;
             var compiler = Compiler.create(db.driver());
-            compiler.select(borrow this.grouped.query, Shape.Filtered(borrow condition))?;
+            if (this.spec.picks()) {
+                let chunk = parents.distinct.view()[at..end];
+                let picked = pickedRows<N>(borrow this.spec, this.grouped.copied()?, N.table(), chunk)?;
+                compiler.select(borrow picked.query, Shape.Filtered(borrow condition))?;
+            } else {
+                compiler.select(borrow this.grouped.query, Shape.Filtered(borrow condition))?;
+            }
             let sql = compiler.finish();
             let rows = await db.selectCompiled(borrow sql)?;
             for (r in 0..rows.count()) {
@@ -1144,13 +1355,13 @@ fn aggregateValue(function: RelationFunction, value: borrow Value) -> Result<Val
 /// Laravel for Rust's `ModelList`, and `load` on a model.
 public struct ModelList {
     /// Loads `relation` into each of `models`, with one query for each level of it. Laravel for Rust's `load`.
-    public async fn load<M: ModelRow + Send, N: ModelRow + Send>(
+    public async fn load<M: ModelRow + Send, R: LoadsInto<M>>(
         db: borrow mut Connection,
         models: borrow mut Vector<M>,
-        relation: Relation<M, N>,
+        relation: R,
     ) -> Result<void, DbError> {
-        let loader = EagerLoad<M, N>.prepare(relation);
-        return await loader.load(db, models, false);
+        let load = relation.intoLoad()?;
+        return await load.loader.load(db, models, false);
     }
 
     /// Loads only the related rows that meet `condition`. Laravel for Rust's `load_where`.
@@ -1159,16 +1370,16 @@ public struct ModelList {
         models: borrow mut Vector<M>,
         relation: Relation<M, N>,
         condition: C,
-    ) -> Result<void, DbError> => await ModelList.load<M, N>(db, models, relation.filter(condition));
+    ) -> Result<void, DbError> => await ModelList.load<M, Relation<M, N>>(db, models, relation.filter(condition));
 
     /// Loads `relation` into the models that don't hold it yet. Laravel for Rust's `load_missing`.
-    public async fn loadMissing<M: ModelRow + Send, N: ModelRow + Send>(
+    public async fn loadMissing<M: ModelRow + Send, R: LoadsInto<M>>(
         db: borrow mut Connection,
         models: borrow mut Vector<M>,
-        relation: Relation<M, N>,
+        relation: R,
     ) -> Result<void, DbError> {
-        let loader = EagerLoad<M, N>.prepare(relation);
-        return await loader.load(db, models, true);
+        let load = relation.intoLoad()?;
+        return await load.loader.load(db, models, true);
     }
 
     /// Counts each model's related rows. Laravel for Rust's `load_count`.
@@ -1206,29 +1417,29 @@ public struct ModelList {
     }
 
     /// Loads `relation` into one model. Laravel for Rust's `load` on a model.
-    public async fn loadInto<M: ModelRow + Send, N: ModelRow + Send>(
+    public async fn loadInto<M: ModelRow + Send, R: LoadsInto<M>>(
         db: borrow mut Connection,
         model: borrow mut M,
-        relation: Relation<M, N>,
+        relation: R,
     ) -> Result<void, DbError> {
         var one = Vector<M>.create();
         one.push(model.copied()?).mapErr(allocFailed)?;
-        await ModelList.load<M, N>(db, mut one, relation)?;
+        await ModelList.load<M, R>(db, mut one, relation)?;
         swap(mut model, mut one[0]);
         return Ok();
     }
 
     /// Loads `relation` into one model unless it holds it already.
-    public async fn loadMissingInto<M: ModelRow + Send, N: ModelRow + Send>(
+    public async fn loadMissingInto<M: ModelRow + Send, R: LoadsInto<M>>(
         db: borrow mut Connection,
         model: borrow mut M,
-        relation: Relation<M, N>,
+        relation: R,
     ) -> Result<void, DbError> {
-        let state = relation.state;
-        if (state(model).isLoaded()) {
-            return Ok();
-        }
-        return await ModelList.loadInto<M, N>(db, model, relation);
+        var one = Vector<M>.create();
+        one.push(model.copied()?).mapErr(allocFailed)?;
+        await ModelList.loadMissing<M, R>(db, mut one, relation)?;
+        swap(mut model, mut one[0]);
+        return Ok();
     }
 
     /// Counts one model's related rows.
@@ -1271,11 +1482,30 @@ public struct RelationQuery {
         match (columnValue<M>(parent, me.spec.parentColumn.view())) {
             Ok(key) => {
                 query = match (key) {
-                    Some(k) => query.filter(me.spec.through(table).eq(k)),
+                    Some(k) => {
+                        if (me.spec.picks()) {
+                            match (copyOfValue(borrow k)) {
+                                Ok(own) => { query = pickedOrFailed<N>(borrow me.spec, query, table, [own][..]); }
+                                Err(e) => { return ModelQuery<N>.failing(allocFailed(e)); }
+                            }
+                        }
+                        query.filter(me.spec.through(table).eq(k))
+                    },
                     null => query.filter(Condition.never()),
                 };
             }
             Err(e) => { return ModelQuery<N>.failing(e); }
+        }
+        if (me.spec.isPart) {
+            match (columnValue<M>(parent, me.spec.morphColumn.view())) {
+                Ok(Some(Value.Text(t))) => {
+                    if (t.view() != me.spec.morphValue.view()) {
+                        query = query.filter(Condition.never());
+                    }
+                }
+                Ok(_) => { query = query.filter(Condition.never()); }
+                Err(e) => { return ModelQuery<N>.failing(e); }
+            }
         }
         return ModelQuery<N>.ofBuilder(query);
     }
@@ -1319,7 +1549,7 @@ fn checkHop(spec: borrow mut RelationSpec, hop: borrow RelationSpec) {
         Some(e) => { spec.fail(copyOfError(e)); }
         null => {}
     }
-    if (hop.kind == RelationKind.HasMany || hop.kind == RelationKind.HasOne) {
+    if ((hop.kind == RelationKind.HasMany || hop.kind == RelationKind.HasOne) && !hop.picks()) {
         return;
     }
     let through = spec.name.view();
@@ -1327,7 +1557,7 @@ fn checkHop(spec: borrow mut RelationSpec, hop: borrow RelationSpec) {
     spec.fail(
         errorOf(
             String.format(
-                $"`{through}` reaches its rows through `{name}`, which must be a has-one or has-many relation",
+                $"`{through}` reaches its rows through `{name}`, which must be a has-one or has-many relation that doesn't pick one of many rows",
             ),
         ),
     );

@@ -1,0 +1,760 @@
+// The relation from a row to one of several models, whose type column names the model and whose key column holds its
+// key: a comment on a post or a video. Laravel for Rust's crates/database/src/model/morph.rs.
+//
+// An application writes an enum with one model in each case and marks it with `impl Morph`; `laravel-gen` writes its
+// `MorphTarget`. A model's field `commentable: MorphTo<Commentable>` holds the loaded model, and
+// `Comment.commentableRelation()` is the relation: `with` loads each type with one query, `has` filters by it, and
+// `of<Post>()` is the relation to one type, a belongs-to relation that also matches the type column.
+import json;
+
+/// Marks an enum as the models that a polymorphic relation may lead to, `enum Commentable { Post(Post), Video(Video) }`.
+/// `laravel-gen` writes the rest. Laravel for Rust's `#[morph]`.
+public interface Morph {}
+
+/// What `laravel-gen` writes for an enum of models.
+public interface MorphTarget: Morph {
+    /// The enum's name, which error messages use.
+    @effects() fn enumName() -> StringView;
+
+    /// How to read each case's model.
+    @effects(alloc) fn morphCases() -> Result<Vector<MorphCase<Self>>, DbError>;
+
+    /// A copy, with the relations that the model loaded.
+    @effects(alloc) fn copied(borrow this) -> Result<Self, DbError>;
+}
+
+/// The name that type columns hold for `N`: its `morphName()`, or its struct's name in snake case.
+@effects(alloc)
+fn morphNameFor<N: ModelRow + Send>() -> Result<String, DbError> {
+    let given = N.morphName();
+    if (given.length > 0) {
+        return String.from(given).mapErr(allocFailed);
+    }
+    return snakeName(N.modelName()).mapErr(allocFailed);
+}
+
+/// The models of one type that a load read, and each one's key.
+struct MorphFound<E> {
+    models: Vector<E>;
+    keys: Vector<Value>;
+}
+
+/// A case of the enum `E`, whatever its model's type. Laravel for Rust's `__MorphVariant`.
+interface MorphReader<E> {
+    /// The type of the case's model.
+    @effects() fn modelType(borrow this) -> TypeId;
+
+    /// The name that the type column holds for it.
+    @effects(alloc) fn morphName(borrow this) -> Result<String, DbError>;
+
+    /// The rows of the case's model.
+    @effects(alloc) fn rows(borrow this) -> Builder;
+
+    /// Whether `nested` loads into the case's model.
+    @effects() fn takes(borrow this, nested: borrow NestedLoad) -> bool;
+
+    /// The model that `values` holds, without relations.
+    @effects(alloc) fn modelOf(borrow this, values: ModelValues) -> Result<E, DbError>;
+
+    /// The condition that a row of `parent` refers to a model of the case that meets `condition`.
+    @effects(alloc) fn presence(
+        borrow this,
+        parent: StringView,
+        typeColumn: StringView,
+        keyColumn: StringView,
+        condition: Condition?,
+    ) -> Condition;
+
+    /// The models of `rows` whose keys are in `keys`, with those relations of `nested` that load into them.
+    async fn read(
+        borrow this,
+        db: borrow mut Connection,
+        rows: borrow Builder,
+        keys: borrow Vector<Value>,
+        nested: borrow Vector<NestedLoad>,
+    ) -> Result<MorphFound<E>, DbError>;
+}
+
+/// A case of an enum of models, as its `morphCases()` lists it.
+public struct MorphCase<E> {
+    reader: Box<dyn MorphReader<E>>;
+}
+
+/// Makes the cases that `laravel-gen`'s code lists.
+public struct MorphCases {
+    /// The case of `E` that holds an `N`, which `wrap` puts in it.
+    @effects(alloc)
+    public fn of<E: MorphTarget + Send, N: ModelRow + Send>(
+        wrap: @effects() fn(N) -> E,
+    ) -> Result<MorphCase<E>, DbError> {
+        let reader: Box<dyn MorphReader<E>> = Box.create(CaseReader<E, N> { wrap: wrap }).mapErr(allocFailed)?;
+        return Ok(MorphCase<E> { reader: reader });
+    }
+}
+
+struct CaseReader<E: MorphTarget + Send, N: ModelRow + Send> {
+    wrap: @effects() fn(N) -> E;
+}
+
+impl<E: MorphTarget + Send, N: ModelRow + Send> MorphReader<E> for CaseReader<E, N> {
+    @effects() fn modelType(borrow this) -> TypeId => typeId<N>();
+
+    @effects(alloc) fn morphName(borrow this) -> Result<String, DbError> => morphNameFor<N>();
+
+    @effects(alloc) fn rows(borrow this) -> Builder => DB.table(N.table());
+
+    @effects() fn takes(borrow this, nested: borrow NestedLoad) -> bool => nested.id == typeId<LoaderBox<N>>();
+
+    @effects(alloc) fn modelOf(borrow this, values: ModelValues) -> Result<E, DbError> {
+        let row = rowsOfValues(values)?;
+        let wrap = this.wrap;
+        return Ok(wrap(N.fromRow(borrow row, 0)?));
+    }
+
+    @effects(alloc) fn presence(
+        borrow this,
+        parent: StringView,
+        typeColumn: StringView,
+        keyColumn: StringView,
+        condition: Condition?,
+    ) -> Condition {
+        let table = N.table();
+        var query = DB.table(table);
+        var related = table;
+        if (table == parent) {
+            related = RESERVED;
+            match (String.format($"{table} as {RESERVED}")) {
+                Ok(source) => { query.query.source = source.view().intoSource(); }
+                Err(_) => { query.query.isFailed = true; }
+            }
+        }
+        match (morphNameFor<N>()) {
+            // The type is a condition of the subquery, so that a null type is false and not null.
+            Ok(name) => { query = query.filter(columnOf(qualifiedText(parent, typeColumn)).eq(name.view())); }
+            Err(_) => { query.query.isFailed = true; }
+        }
+        let key = columnOf(qualifiedText(parent, keyColumn));
+        return Condition.exists(query.filter(condition).filter(columnOf(qualifiedText(related, "id")).eq(key)));
+    }
+
+    async fn read(
+        borrow this,
+        db: borrow mut Connection,
+        rows: borrow Builder,
+        keys: borrow Vector<Value>,
+        nested: borrow Vector<NestedLoad>,
+    ) -> Result<MorphFound<E>, DbError> {
+        var models = Vector<N>.create();
+        var found = Vector<Value>.create();
+        let column = qualifiedText(N.table(), "id").mapErr(allocFailed)?;
+        var at: usize = 0;
+        while (at < keys.length) {
+            let end = (at + CHUNK).min(keys.length);
+            let condition = keysIn(column.view(), keys.view()[at..end])?;
+            var compiler = Compiler.create(db.driver());
+            compiler.readModel(N.table(), N.columns())?;
+            compiler.select(borrow rows.query, Shape.Filtered(borrow condition))?;
+            let sql = compiler.finish();
+            let read = await db.selectCompiled(borrow sql)?;
+            for (r in 0..read.count()) {
+                let model = N.fromRow(borrow read, r)?;
+                found.push(ModelField.keyOf<N>(borrow model, "id")?).mapErr(allocFailed)?;
+                models.push(model).mapErr(allocFailed)?;
+            }
+            at = end;
+        }
+        for (i in 0..nested.length) {
+            match (nested[i].loader<N>()) {
+                Some(held) => {
+                    if (models.length > 0) {
+                        await held.loader.load(db, mut models, false)?;
+                    }
+                }
+                null => {}
+            }
+        }
+        let wrap = this.wrap;
+        var wrapped = Vector<E>.create();
+        for (model in models.drain()) {
+            wrapped.push(wrap(model)).mapErr(allocFailed)?;
+        }
+        return Ok(MorphFound<E> { models: wrapped, keys: found });
+    }
+}
+
+/// `row`'s value of the type column that refers to an `N`, one of `E`'s models: what a row type's setter writes.
+public struct MorphName {
+    /// `N`'s morph name; an error when `E` has no case for it.
+    @effects(alloc)
+    public fn of<E: MorphTarget + Send, N: ModelRow + Send>() -> Result<Value, DbError> {
+        let cases = E.morphCases()?;
+        let _ = caseOf<E, N>(borrow cases) ?? { return Err(notACase<E, N>()); };
+        return Ok(Value.Text(morphNameFor<N>()?));
+    }
+}
+
+/// The place of the case that holds an `N`.
+fn caseOf<E: MorphTarget + Send, N: ModelRow + Send>(cases: borrow Vector<MorphCase<E>>) -> usize? {
+    for (i in 0..cases.length) {
+        if (cases[i].reader.modelType() == typeId<N>()) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+@effects(alloc)
+fn notACase<E: MorphTarget + Send, N: ModelRow + Send>() -> DbError {
+    let given = N.modelName();
+    let name = E.enumName();
+    return errorOf(String.format($"`{given}` isn't one of the models of `{name}`"));
+}
+
+/// The place of the case whose morph name is `name`; an error that lists them when there is none.
+@effects(alloc)
+fn caseNamed<E: MorphTarget + Send>(cases: borrow Vector<MorphCase<E>>, name: StringView) -> Result<usize, DbError> {
+    var listed = String.create();
+    for (i in 0..cases.length) {
+        let known = cases[i].reader.morphName()?;
+        if (known.view() == name) {
+            return Ok(i);
+        }
+        let comma = if (i == 0) "" else ", ";
+        listed.append(String.format($"{comma}`{known}`").mapErr(allocFailed)?.view()).mapErr(allocFailed)?;
+    }
+    let target = E.enumName();
+    return Err(errorOf(String.format($"`{name}` isn't a morph name of `{target}`, which lists {listed}")));
+}
+
+/// What a `MorphTo` field holds, which loading changes.
+public struct MorphState<E: MorphTarget + Send> {
+    /// The loaded model, or none; null when the relation isn't loaded. A list, as the model's own relations may lead
+    /// back to this one's type.
+    loaded: Vector<E>?;
+
+    /// Whether the relation is loaded.
+    public fn isLoaded(borrow this) -> bool => this.loaded.isSome();
+
+    fn fill(borrow mut this, model: E?) -> Result<void, DbError> {
+        var held = Vector<E>.create();
+        match (model) {
+            Some(m) => { held.push(m).mapErr(allocFailed)?; }
+            null => {}
+        }
+        this.loaded = Some(held);
+        return Ok();
+    }
+}
+
+/// A `MorphTo<Commentable>` field: the one model that the row refers to, of any of the enum's types. Laravel for Rust's
+/// `MorphTo`.
+public struct MorphTo<E: MorphTarget + Send> {
+    held: MorphState<E>;
+
+    /// Nothing loaded.
+    public fn empty() -> MorphTo<E> => MorphTo<E> { held: MorphState<E> { loaded: null } };
+
+    /// What the field holds, which loading changes.
+    public fn state(borrow mut this) -> borrow mut MorphState<E> => borrow mut this.held;
+
+    /// Whether the relation is loaded.
+    public fn isLoaded(borrow this) -> bool => this.held.loaded.isSome();
+
+    /// The model, to `match` on. Panics when the relation isn't loaded or found none.
+    public fn get(borrow this) -> borrow(this) E {
+        if (this.held.loaded.isNull()) {
+            panic("the relation isn't loaded; add `.with(..)` for it to the query, or load it");
+        }
+        let model = this.tryGet() ?? {
+            panic("the relation found no model; read it with `tryGet()` when its type and key may be null");
+        };
+        return model;
+    }
+
+    /// The model; null when the relation isn't loaded or found none.
+    public fn tryGet(borrow this) -> borrow(this) E? => match (borrow this.held.loaded) {
+        Some(items) => if (items.length == 0) null else Some(borrow items[0]),
+        null => null,
+    };
+
+    /// A copy, with a copy of the loaded model.
+    @effects(alloc)
+    public fn copied(borrow this) -> Result<MorphTo<E>, DbError> {
+        var copy = MorphTo<E>.empty();
+        if (this.held.loaded.isSome()) {
+            copy.held.fill(
+                match (this.tryGet()) {
+                    Some(m) => Some(m.copied()?),
+                    null => null,
+                },
+            )?;
+        }
+        return Ok(copy);
+    }
+}
+
+/// What `laravel-gen`'s code calls to write a `MorphTo` field into its model's JSON.
+public struct MorphJson {
+    /// Writes the loaded model under `key`, without a tag for its type, or null when the relation found none. Nothing is
+    /// written when the relation isn't loaded.
+    public fn write<E: MorphTarget + ToJson + Send>(
+        w: borrow mut JsonWriter,
+        key: StringView,
+        field: borrow MorphTo<E>,
+    ) -> Result<void, JsonWriteError> {
+        if (!field.isLoaded()) {
+            return Ok();
+        }
+        w.key(key)?;
+        return match (field.tryGet()) {
+            Some(m) => m.toJson(w),
+            null => w.nullValue(),
+        };
+    }
+}
+
+/// The clauses that a relation adds to the rows of one of its types.
+struct MorphClauses {
+    model: TypeId;
+    name: String;
+    rows: Builder;
+}
+
+/// A relation of `M` to one of the models of `E`, as `laravel-gen` declares it for a `MorphTo` field:
+/// `Comment.commentableRelation()`. Laravel for Rust's `Comment::commentable` with `MorphRelation`.
+public struct MorphRelation<M: ModelRow + Send, E: MorphTarget + Send> {
+    name: String;
+    typeColumn: String;
+    keyColumn: String;
+    /// Whether every row must find its model: a relation whose columns aren't optional.
+    required: bool;
+    state: @effects() fn(borrow mut M) -> borrow mut MorphState<E>;
+    clauses: Vector<MorphClauses>;
+    nested: Vector<NestedLoad>;
+    problem: DbError?;
+
+    /// The relation whose `typeColumn` holds a morph name and whose `keyColumn` holds that model's key.
+    public fn create(
+        name: StringView,
+        typeColumn: StringView,
+        keyColumn: StringView,
+        required: bool,
+        state: @effects() fn(borrow mut M) -> borrow mut MorphState<E>,
+    ) -> MorphRelation<M, E> {
+        var failed = false;
+        var me = MorphRelation<M, E> {
+            name: relationText(name, mut failed),
+            typeColumn: relationText(typeColumn, mut failed),
+            keyColumn: relationText(keyColumn, mut failed),
+            required: required,
+            state: state,
+            clauses: Vector<MorphClauses>.create(),
+            nested: Vector<NestedLoad>.create(),
+            problem: null,
+        };
+        if (failed) {
+            me.problem = Some(DbError.outOfMemory());
+        }
+        return me;
+    }
+
+    fn failing(this, error: DbError) -> MorphRelation<M, E> {
+        var me = this;
+        if (me.problem.isNull()) {
+            me.problem = Some(error);
+        }
+        return me;
+    }
+
+    /// Also loads `nested`, a relation of one of the enum's models, into the models of that type:
+    /// `Comment.commentableRelation().with(Post.userRelation())`. Laravel for Rust's `morph_with`.
+    public fn with<R: NestedRelation>(this, nested: R) -> MorphRelation<M, E> {
+        var me = this;
+        if (me.nested.push(nested.intoNested()).isErr()) {
+            return me.failing(DbError.outOfMemory());
+        }
+        return me;
+    }
+
+    /// Adds the query builder's clauses that `clauses` does to the query of the `N` rows. Laravel for Rust's
+    /// `query::<Post>`.
+    public fn query<N: ModelRow + Send>(this, clauses: @effects(alloc) fn(Builder) -> Builder) -> MorphRelation<M, E> {
+        var me = this;
+        for (i in 0..me.clauses.length) {
+            if (me.clauses[i].model == typeId<N>()) {
+                me.clauses[i].rows = clauses(replace(mut me.clauses[i].rows, DB.table("")));
+                return me;
+            }
+        }
+        var failed = false;
+        let added = MorphClauses {
+            model: typeId<N>(),
+            name: relationText(N.modelName(), mut failed),
+            rows: clauses(DB.table(N.table())),
+        };
+        if (failed || me.clauses.push(added).isErr()) {
+            return me.failing(DbError.outOfMemory());
+        }
+        return me;
+    }
+
+    /// The relation to the rows of one type, a belongs-to relation that also matches the type column: for `has`,
+    /// `hasWhere` with a condition on that model's columns, `associate`, and a factory's `forModel` and `forFactory`.
+    /// Load the relation itself, not this one. Laravel for Rust's `Comment::commentable.of::<Post>()`.
+    public fn of<N: ModelRow + Send>(this) -> Relation<M, N> {
+        var me = this;
+        var spec = RelationSpec.create(RelationKind.BelongsTo, me.name.view(), me.keyColumn.view(), "id");
+        spec.holdsOne = true;
+        spec.required = me.required;
+        spec.isPart = true;
+        var failed = false;
+        spec.morphColumn = relationText(me.typeColumn.view(), mut failed);
+        match (MorphName.of<E, N>()) {
+            Ok(Value.Text(name)) => { spec.morphValue = name; }
+            Ok(_) => {}
+            Err(e) => { spec.fail(e); }
+        }
+        spec.failedWhen(failed);
+        match (replace(mut me.problem, null)) {
+            Some(e) => { spec.fail(e); }
+            null => {}
+        }
+        let none: @effects() fn(borrow mut M) -> borrow mut RelationState<N> = noRelationState<M, N>;
+        return Relation<M, N>.of(spec, none);
+    }
+
+    /// The condition that a row refers to `parent`: its type and its key. Laravel for Rust's
+    /// `Comment::commentable.is(&post)`.
+    public fn refersTo<N: ModelRow + Send>(this, parent: borrow N) -> Condition {
+        let typed = columnOf(qualifiedText(M.table(), this.typeColumn.view()));
+        let keyed = columnOf(qualifiedText(M.table(), this.keyColumn.view()));
+        return match (MorphName.of<E, N>()) {
+            Ok(name) => match (ModelField.keyOf<N>(parent, "id")) {
+                Ok(key) => typed.eq(name).and(keyed.eq(key)),
+                Err(_) => failingCondition(),
+            },
+            Err(_) => failingCondition(),
+        };
+    }
+
+    /// The condition that the model that a row refers to exists.
+    public fn exists(this) -> Condition => this.presence(null);
+
+    /// Makes `parent` the model that `child` refers to: writes its morph name and its key, and puts a copy of it,
+    /// without its relations, in the relation's field. Laravel for Rust's `update!(comment { commentable: &post })`.
+    public async fn associate<N: ModelRow + Send>(
+        this,
+        db: borrow mut Connection,
+        child: borrow mut M,
+        parent: borrow N,
+    ) -> Result<void, DbError> {
+        let state = this.state;
+        let cases = E.morphCases()?;
+        let place = caseOf<E, N>(borrow cases) ?? { return Err(notACase<E, N>()); };
+        let held = cases[place].reader.modelOf(parent.values()?)?;
+        await this.of<N>().associate(db, child, parent)?;
+        return state(child).fill(Some(held));
+    }
+
+    /// Clears `child`'s relation: writes null to both columns, which must be optional.
+    public async fn dissociate(this, db: borrow mut Connection, child: borrow mut M) -> Result<void, DbError> {
+        let name = this.name.view();
+        if (this.required) {
+            return Err(
+                errorOf(
+                    String.format(
+                        $"`{name}` can't be cleared, as its columns aren't optional; associate another parent",
+                    ),
+                ),
+            );
+        }
+        let cleared = ModelValues.create()
+            .with(this.typeColumn.view(), Ok(Value.Null))
+            .with(this.keyColumn.view(), Ok(Value.Null));
+        await ModelWriter.update<M>(child, db, cleared)?;
+        let state = this.state;
+        return state(child).fill(null);
+    }
+}
+
+/// The state of a relation that no field holds. Loading checks `isPart` first, so nothing calls it.
+@effects()
+fn noRelationState<M: ModelRow + Send, N: ModelRow + Send>(model: borrow mut M) -> borrow mut RelationState<N> {
+    panic("the relation to one type of a polymorphic relation has no field");
+}
+
+/// A condition whose query reports a failure when it runs.
+@effects(alloc)
+fn failingCondition() -> Condition {
+    var query = DB.table("");
+    query.query.isFailed = true;
+    return Condition.exists(query);
+}
+
+impl<M: ModelRow + Send, E: MorphTarget + Send> RelatedRows<M> for MorphRelation<M, E> {
+    @effects(alloc) fn presence(this, condition: Condition?) -> Condition {
+        if (this.problem.isSome()) {
+            return failingCondition();
+        }
+        let cases = match (E.morphCases()) {
+            Ok(c) => c,
+            Err(_) => { return failingCondition(); },
+        };
+        var any = Condition.never();
+        for (i in 0..cases.length) {
+            var own: Condition? = null;
+            match (borrow condition) {
+                Some(c) => {
+                    match (c.copied()) {
+                        Ok(copy) => { own = Some(copy); }
+                        Err(_) => { return failingCondition(); }
+                    }
+                }
+                null => {}
+            }
+            any = any.or(
+                cases[i].reader.presence(M.table(), this.typeColumn.view(), this.keyColumn.view(), own),
+            );
+        }
+        return any;
+    }
+
+    @effects(alloc) fn absence(this, condition: Condition?) -> Condition => this.presence(condition).negate();
+}
+
+impl<M: ModelRow + Send, E: MorphTarget + Send> LoadsInto<M> for MorphRelation<M, E> {
+    @effects(alloc) fn intoLoad(this) -> Result<ModelLoad<M>, DbError> {
+        let loader: Box<dyn Loader<M>> = Box.create(MorphLoad<M, E> { relation: this }).mapErr(allocFailed)?;
+        return Ok(ModelLoad<M> { loader: loader });
+    }
+}
+
+impl<M: ModelRow + Send, E: MorphTarget + Send> NestedRelation for MorphRelation<M, E> {
+    @effects(alloc) fn intoNested(this) -> NestedLoad => NestedLoad.of<M>(
+        M.modelName(),
+        match (this.intoLoad()) {
+            Ok(l) => Ok(l.loader),
+            Err(e) => Err(e),
+        },
+    );
+}
+
+/// Loads a polymorphic relation, with one query for each type that the parents name. Laravel for Rust's `MorphEager`.
+struct MorphLoad<M: ModelRow + Send, E: MorphTarget + Send> {
+    relation: MorphRelation<M, E>;
+}
+
+/// A parent to load into: its place, and the case and the key that its columns name, or neither when one is null.
+struct MorphParent {
+    place: usize;
+    named: usize?;
+    key: Value;
+}
+
+impl<M: ModelRow + Send, E: MorphTarget + Send> MorphLoad<M, E> {
+    /// Checks that each nested relation and each type's clauses are for a model of the enum.
+    @effects(alloc)
+    fn checkTypes(borrow this, cases: borrow Vector<MorphCase<E>>) -> Result<void, DbError> {
+        let relation = this.relation.name.view();
+        let target = E.enumName();
+        for (i in 0..this.relation.nested.length) {
+            let nested = borrow this.relation.nested[i];
+            match (borrow nested.problem) {
+                Some(e) => { return Err(copyOfError(e)); }
+                null => {}
+            }
+            var taken = false;
+            for (c in 0..cases.length) {
+                taken = taken || cases[c].reader.takes(nested);
+            }
+            if (!taken) {
+                let parent = nested.parent.view();
+                return Err(
+                    errorOf(
+                        String.format(
+                            $"`{relation}` loads the models of `{target}`, and a relation of `{parent}` can't load into them",
+                        ),
+                    ),
+                );
+            }
+        }
+        for (i in 0..this.relation.clauses.length) {
+            var known = false;
+            for (c in 0..cases.length) {
+                known = known || cases[c].reader.modelType() == this.relation.clauses[i].model;
+            }
+            if (!known) {
+                let given = this.relation.clauses[i].name.view();
+                return Err(
+                    errorOf(
+                        String.format(
+                            $"`{relation}` has clauses for `{given}`, which isn't one of the models of `{target}`",
+                        ),
+                    ),
+                );
+            }
+        }
+        return Ok();
+    }
+
+    /// The parents to load into, each with what its columns name.
+    @effects(alloc)
+    fn parentsOf(
+        borrow this,
+        cases: borrow Vector<MorphCase<E>>,
+        models: borrow mut Vector<M>,
+        missing: bool,
+    ) -> Result<Vector<MorphParent>, DbError> {
+        let state = this.relation.state;
+        var parents = Vector<MorphParent>.create();
+        for (i in 0..models.length) {
+            if (missing && state(mut models[i]).isLoaded()) {
+                continue;
+            }
+            let typed = columnValue<M>(borrow models[i], this.relation.typeColumn.view())?;
+            let keyed = columnValue<M>(borrow models[i], this.relation.keyColumn.view())?;
+            var named: usize? = null;
+            var key = Value.Null;
+            match (borrow typed) {
+                Some(Value.Text(name)) => {
+                    match (keyed) {
+                        Some(k) => {
+                            named = Some(caseNamed<E>(cases, name.view())?);
+                            key = k;
+                        }
+                        null => {}
+                    }
+                }
+                _ => {}
+            }
+            parents.push(MorphParent { place: i, named: named, key: key }).mapErr(allocFailed)?;
+        }
+        return Ok(parents);
+    }
+}
+
+impl<M: ModelRow + Send, E: MorphTarget + Send> Loader<M> for MorphLoad<M, E> {
+    async fn load(
+        borrow this,
+        db: borrow mut Connection,
+        models: borrow mut Vector<M>,
+        missing: bool,
+    ) -> Result<void, DbError> {
+        match (borrow this.relation.problem) {
+            Some(e) => { return Err(copyOfError(e)); }
+            null => {}
+        }
+        let cases = E.morphCases()?;
+        this.checkTypes(borrow cases)?;
+        let parents = this.parentsOf(borrow cases, models, missing)?;
+        let state = this.relation.state;
+        for (c in 0..cases.length) {
+            var distinct = Vector<Value>.create();
+            for (p in 0..parents.length) {
+                if (parents[p].named == Some(c) && !holdsKey(borrow distinct, borrow parents[p].key)) {
+                    distinct.push(copyOfValue(borrow parents[p].key).mapErr(allocFailed)?).mapErr(allocFailed)?;
+                }
+            }
+            if (distinct.length == 0) {
+                continue;
+            }
+            var rows = cases[c].reader.rows();
+            for (i in 0..this.relation.clauses.length) {
+                if (this.relation.clauses[i].model == cases[c].reader.modelType()) {
+                    rows = this.relation.clauses[i].rows.copied()?;
+                }
+            }
+            let found = await cases[c].reader.read(db, borrow rows, borrow distinct, borrow this.relation.nested)?;
+            for (p in 0..parents.length) {
+                if (parents[p].named != Some(c)) {
+                    continue;
+                }
+                var model: E? = null;
+                for (i in 0..found.keys.length) {
+                    if (model.isNull() && sameKey(borrow found.keys[i], borrow parents[p].key)) {
+                        model = Some(found.models[i].copied()?);
+                    }
+                }
+                if (model.isNull() && this.relation.required) {
+                    let relation = this.relation.name.view();
+                    let typed = cases[c].reader.morphName()?;
+                    return Err(
+                        errorOf(
+                            String.format(
+                                $"`{relation}` found no row for its type `{typed}` and its key; make both of the relation's columns optional if it may have none",
+                            ),
+                        ),
+                    );
+                }
+                state(mut models[parents[p].place]).fill(model)?;
+            }
+        }
+        for (p in 0..parents.length) {
+            if (parents[p].named.isNull()) {
+                state(mut models[parents[p].place]).fill(null)?;
+            }
+        }
+        return Ok();
+    }
+}
+
+/// The one model that a type and a key name: what `laravel-gen`'s `comment.commentableQuery()` returns. Laravel for
+/// Rust's `MorphQuery`.
+public struct MorphQuery<E: MorphTarget + Send> {
+    typed: Value?;
+    key: Value?;
+    problem: DbError?;
+
+    /// The model of `E` whose morph name is `name` and whose key is `key`, such as those that a form names. A name that
+    /// isn't one of the enum's is an error. Laravel for Rust's `Commentable::find`.
+    public fn to<K: ModelKey>(name: StringView, key: K) -> MorphQuery<E> {
+        var problem: DbError? = null;
+        var typed: Value? = null;
+        var keyed: Value? = null;
+        match (Value.text(name)) {
+            Ok(v) => { typed = Some(v); }
+            Err(e) => { problem = Some(allocFailed(e)); }
+        }
+        match (key.keyValue()) {
+            Ok(v) => { keyed = Some(v); }
+            Err(e) => { problem = Some(e); }
+        }
+        return MorphQuery<E> { typed: typed, key: keyed, problem: problem };
+    }
+
+    /// The model that `relation` leads to from `parent`.
+    public fn of<M: ModelRow + Send>(relation: MorphRelation<M, E>, parent: borrow M) -> MorphQuery<E> {
+        let typed = columnValue<M>(parent, relation.typeColumn.view());
+        let keyed = columnValue<M>(parent, relation.keyColumn.view());
+        return match (typed) {
+            Ok(t) => match (keyed) {
+                Ok(k) => MorphQuery<E> { typed: t, key: k, problem: null },
+                Err(e) => MorphQuery<E> { typed: null, key: null, problem: Some(e) },
+            },
+            Err(e) => MorphQuery<E> { typed: null, key: null, problem: Some(e) },
+        };
+    }
+
+    /// The model; null when its row is gone, or when the type or the key is null.
+    public async fn first(this, db: borrow mut Connection) -> Result<E?, DbError> {
+        match (borrow this.problem) {
+            Some(e) => { return Err(copyOfError(e)); }
+            null => {}
+        }
+        let name = match (borrow this.typed) {
+            Some(Value.Text(t)) => t,
+            _ => { return Ok(null); },
+        };
+        let key = match (borrow this.key) {
+            Some(k) => k,
+            null => { return Ok(null); },
+        };
+        let cases = E.morphCases()?;
+        let place = caseNamed<E>(borrow cases, name.view())?;
+        var keys = Vector<Value>.create();
+        keys.push(copyOfValue(key).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        let rows = cases[place].reader.rows();
+        var found = await cases[place].reader.read(db, borrow rows, borrow keys, borrow Vector<NestedLoad>.create())?;
+        return Ok(found.models.pop());
+    }
+}

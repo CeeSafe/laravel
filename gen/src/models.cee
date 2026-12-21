@@ -30,6 +30,7 @@ enum RelationType {
     HasMany,
     BelongsTo,
     BelongsToMany,
+    MorphTo,
 }
 
 impl RelationType {
@@ -38,6 +39,7 @@ impl RelationType {
         RelationType.HasMany => "HasMany",
         RelationType.BelongsTo => "BelongsTo",
         RelationType.BelongsToMany => "BelongsToMany",
+        RelationType.MorphTo => "MorphTo",
     };
 
     /// The relation's options, as `relations()` takes them.
@@ -45,7 +47,10 @@ impl RelationType {
         RelationType.BelongsTo => "`foreign_key` and `owner_key`",
         RelationType.BelongsToMany =>
             "`table`, `foreign_join_key`, `related_join_key`, `pivot`, `timestamps`, `morph`, `morphed_by` and `morph_name`",
-        _ => "`foreign_key`, `local_key`, `morph` and `through`",
+        RelationType.HasOne =>
+            "`foreign_key`, `local_key`, `morph`, `through`, `latest_of_many`, `oldest_of_many` and `of_many`",
+        RelationType.HasMany => "`foreign_key`, `local_key`, `morph` and `through`",
+        RelationType.MorphTo => "no options",
     };
 }
 
@@ -56,12 +61,13 @@ struct ModelRelation {
     /// The field's name in snake case, its key in the model's JSON.
     key: String;
     kind: RelationType;
-    /// The related model's type.
+    /// The related model's type, or for a morph-to relation the enum of its models.
     related: String;
     /// The expression that makes the relation, as the generated code writes it.
     declaration: String;
     holdsOne: bool;
-    /// For a belongs-to relation, the foreign key column and the related model's column it holds.
+    /// For a belongs-to relation, the foreign key column and the related model's column it holds; for a morph-to one,
+    /// the key column and the type column.
     foreignKey: String;
     ownerKey: String;
 }
@@ -224,6 +230,83 @@ fn modelsOf(unit: borrow Node) -> Result<Vector<ModelInfo>, ModelError> {
         }
     }
     return Ok(models);
+}
+
+/// An enum of models that `impl Morph` marks: Laravel for Rust's `#[morph]`.
+struct MorphInfo {
+    name: String;
+    cases: Vector<MorphVariant>;
+}
+
+struct MorphVariant {
+    name: String;
+    /// The type of the model it holds.
+    model: String;
+}
+
+/// The enums of models of the file whose tree is `unit`, in the order of their `impl Morph`.
+fn morphsOf(unit: borrow Node) -> Result<Vector<MorphInfo>, ModelError> {
+    var morphs = Vector<MorphInfo>.create();
+    for (item in unit.parts()) {
+        let parts = item.parts();
+        // (impl Morph for Commentable)
+        if (!item.isList("impl") || parts.length < 4 || !parts[2].isWord("for")) {
+            continue;
+        }
+        if (unqualified(parts[1].word() ?? "") != "Morph") {
+            continue;
+        }
+        let name = parts[3].word() ?? "";
+        var declared: (borrow Node)? = null;
+        for (other in unit.parts()) {
+            let words = other.parts();
+            // (enum public Commentable (variant Post Post) (variant Video Video))
+            if (other.isList("enum") && words.length >= 3 && words[2].isWord(name)) {
+                declared = Some(other);
+            }
+        }
+        let found = declared ?? {
+            return Err(problem(String.format($"`impl Morph for {name}`: the enum `{name}` isn't in this file")));
+        };
+        morphs.push(morphOf(name, found)?).mapErr(noRoom)?;
+    }
+    return Ok(morphs);
+}
+
+fn morphOf(name: StringView, declared: borrow Node) -> Result<MorphInfo, ModelError> {
+    var cases = Vector<MorphVariant>.create();
+    for (part in declared.parts()) {
+        if (!part.isList("variant")) {
+            continue;
+        }
+        let words = part.parts();
+        let variant = (if (words.length > 1) words[1].word() else null) ?? "";
+        let model = (if (words.length == 3) words[2].word() else null) ?? {
+            return Err(
+                problem(
+                    String.format($"`{name}`: `{variant}` needs one model, such as `{variant}({variant})`"),
+                ),
+            );
+        };
+        for (other in cases.view()) {
+            if (other.model.view() == model) {
+                let first = other.name.view();
+                return Err(
+                    problem(String.format($"`{name}`: `{first}` and `{variant}` both hold a `{model}`; keep one")),
+                );
+            }
+        }
+        cases.push(
+            MorphVariant {
+                name: String.from(variant).mapErr(noRoom)?,
+                model: String.from(model).mapErr(noRoom)?,
+            },
+        ).mapErr(noRoom)?;
+    }
+    if (cases.length == 0) {
+        return Err(problem(String.format($"`{name}`: an enum of models needs a case, such as `Post(Post)`")));
+    }
+    return Ok(MorphInfo { name: String.from(name).mapErr(noRoom)?, cases: cases });
 }
 
 /// The marks of the searchable model `model`, from its `searchMarks()`, which must be a literal: Laravel for Rust's
@@ -725,9 +808,19 @@ fn relationFieldOf(model: StringView, field: borrow Node) -> Result<RelationFiel
         else if (head == "HasMany") RelationType.HasMany
         else if (head == "BelongsTo") RelationType.BelongsTo
         else if (head == "BelongsToMany") RelationType.BelongsToMany
+        else if (head == "MorphTo") RelationType.MorphTo
         else { return Ok(null); };
     let name = parts[2].word() ?? "";
     let related = (if (written.length == 2) written[1].word() else null) ?? {
+        if (kind == RelationType.MorphTo) {
+            return Err(
+                problem(
+                    String.format(
+                        $"`{model}`: `{name}` is a `MorphTo` of an enum of models, such as `MorphTo<Commentable>`",
+                    ),
+                ),
+            );
+        }
         return Err(
             problem(String.format($"`{model}`: `{name}` is a `{head}` of a model, such as `{head}<Post>`")),
         );
@@ -757,6 +850,77 @@ fn optionValue<region r>(options: borrow(r) Vector<RelationOption>, name: String
         }
     }
     return null;
+}
+
+/// The column `wanted` of the morph-to relation `field`, which the model must have.
+fn morphColumn<region r>(
+    model: StringView,
+    field: StringView,
+    wanted: StringView,
+    columns: borrow(r) Vector<ModelColumn>,
+) -> Result<borrow(r) ModelColumn, ModelError> {
+    for (c in columns) {
+        if (c.column.view() == wanted) {
+            return Ok(c);
+        }
+    }
+    return Err(
+        problem(
+            String.format(
+                $"`{model}`: the morph-to relation `{field}` needs the columns `{field}Type` and `{field}Id`; add the field for `{wanted}`",
+            ),
+        ),
+    );
+}
+
+/// The call that makes a has-one relation pick one of many rows, from its `latest_of_many`, `oldest_of_many` or `of_many`
+/// option; empty when it has none.
+fn pickOf(model: StringView, field: StringView, options: borrow Vector<RelationOption>) -> Result<String, ModelError> {
+    var call = String.create();
+    for (o in options) {
+        let name = o.name.view();
+        if (name != "latest_of_many" && name != "oldest_of_many" && name != "of_many") {
+            continue;
+        }
+        if (call.view().length > 0) {
+            return Err(
+                problem(
+                    String.format(
+                        $"`{model}`: `latest_of_many`, `oldest_of_many` and `of_many` each pick the row that `{field}` holds; give one",
+                    ),
+                ),
+            );
+        }
+        var column = o.value.view();
+        var latest = name == "latest_of_many";
+        if (name == "of_many") {
+            let pair = column.splitOnce(" ");
+            let direction = match (pair) {
+                Some(p) => p.right.trim(),
+                null => "",
+            };
+            if (direction != "max" && direction != "min") {
+                return Err(
+                    problem(
+                        String.format(
+                            $"`{model}`: `{field}`'s `of_many` takes a column of the related model and `max` or `min`: `of_many = price max`",
+                        ),
+                    ),
+                );
+            }
+            latest = direction == "max";
+            column = match (pair) {
+                Some(p) => p.left,
+                null => "",
+            };
+        }
+        if (column.length == 0) {
+            column = "id";
+        }
+        let method = if (latest) "latestOfMany" else "oldestOfMany";
+        call = String.format($".{method}(\"{column}\")").mapErr(noRoom)?;
+    }
+    return Ok(call);
 }
 
 /// `name`'s first letter in upper case: `Posts`.
@@ -897,7 +1061,9 @@ fn relationOf(
         RelationType.BelongsTo => "foreign_key owner_key",
         RelationType.BelongsToMany =>
             "table foreign_join_key related_join_key pivot timestamps morph morphed_by morph_name",
-        _ => "foreign_key local_key morph through",
+        RelationType.HasOne => "foreign_key local_key morph through latest_of_many oldest_of_many of_many",
+        RelationType.HasMany => "foreign_key local_key morph through",
+        RelationType.MorphTo => "",
     };
     for (o in options) {
         var known = false;
@@ -951,6 +1117,36 @@ fn relationOf(
             foreignKey = String.from(foreign).mapErr(noRoom)?;
             ownerKey = String.from(owner).mapErr(noRoom)?;
         }
+        RelationType.MorphTo => {
+            let fieldSnake = snakeCase(field).mapErr(noRoom)?;
+            foreignKey = String.format($"{fieldSnake}_id").mapErr(noRoom)?;
+            ownerKey = String.format($"{fieldSnake}_type").mapErr(noRoom)?;
+            let keyColumn = morphColumn(model, field, foreignKey.view(), columns)?;
+            let typeColumn = morphColumn(model, field, ownerKey.view(), columns)?;
+            if (typeColumn.typeName.view() != "String") {
+                let given = typeColumn.typeName.view();
+                return Err(
+                    problem(
+                        String.format(
+                            $"`{model}`: `{ownerKey}` holds the morph name of `{field}`, so it is a `String`, not a `{given}`",
+                        ),
+                    ),
+                );
+            }
+            if (keyColumn.isOptional != typeColumn.isOptional) {
+                return Err(
+                    problem(
+                        String.format(
+                            $"`{model}`: `{ownerKey}` and `{foreignKey}` hold `{field}` together; make both optional or neither",
+                        ),
+                    ),
+                );
+            }
+            let required = if (keyColumn.isOptional) "false" else "true";
+            declaration = String.format(
+                $"MorphRelation<{model}, {related}>.create(\"{name}\", \"{ownerKey}\", \"{foreignKey}\", {required}, {state})",
+            ).mapErr(noRoom)?;
+        },
         RelationType.BelongsToMany => {
             let morphed = optionValue(options, "morph");
             let morphedBy = optionValue(options, "morphed_by");
@@ -1092,6 +1288,9 @@ fn relationOf(
                     }
                 }
             }
+            if (holdsOne) {
+                declaration.append(pickOf(model, field, options)?.view()).mapErr(noRoom)?;
+            }
         }
     }
     return Ok(
@@ -1101,7 +1300,7 @@ fn relationOf(
             kind: kind,
             related: String.from(related).mapErr(noRoom)?,
             declaration: declaration,
-            holdsOne: kind == RelationType.HasOne || kind == RelationType.BelongsTo,
+            holdsOne: kind == RelationType.HasOne || kind == RelationType.BelongsTo || kind == RelationType.MorphTo,
             foreignKey: foreignKey,
             ownerKey: ownerKey,
         },

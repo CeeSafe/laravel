@@ -178,6 +178,22 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `Post.authorRelation().associate(db, mut post, borrow user)` and `dissociate`, and for a many-to-many
     `attach`, `attachWith` (join row values), `detach`, `detachAll`, `sync` (a `SyncChanges`), `attachMissing`,
     `toggle` and `updateJoinRow`. A query a program builds can be copied with `copied()`.
+  - One of many (Laravel for Rust's `latest_of_many`, `oldest_of_many` and `of_many`): a `HasOne` field, through
+    another model or polymorphic too, that holds the row with the largest or smallest key, or value of a column:
+    `"latestOrder(latest_of_many), firstOrder(oldest_of_many = placed_at), largestOrder(of_many = price max)"`. Ties go
+    to the larger or smaller key, a row whose column is null is never picked, and a condition on the relation applies to
+    the row it picked. `relation.latestOfMany("placed_at")` and `oldestOfMany(..)` do the same to a has-one relation in
+    a program.
+  - A relation to one of several models (Laravel for Rust's `#[morph_to]` and `#[morph]`): an enum with a model in each
+    case and `impl Morph for Commentable {}`, and a field `commentable: MorphTo<Commentable>` beside the columns
+    `commentableType: String` and `commentableId: i64`, both optional or neither. `with(Comment.commentableRelation())`
+    loads each type with one query, `.with(Post.userRelation())` on it loads one type's own relations, and
+    `.query<Post>(..)` adds clauses to one type's rows; `comment.commentable.get()` is the enum, to `match` on. `has`
+    and `doesntHave` take the relation or its part for one type, `of<Post>()`, which `hasWhere`, `existsWhere`, and a
+    factory's `forModel` and `forFactory` take too, and `refersTo(borrow post)` is the condition for one model.
+    `Comment.row().commentable(borrow post)`, `associate` and `dissociate` write both columns.
+    `comment.commentableQuery().first(mut db)` reads the model, and `MorphQuery<Commentable>.to(name, key)` the one that
+    a form names. The model's JSON has no tag for its type.
   - Password hashing, with CeeSafeLibs' `bcrypt`: `User.row().password("secret")` hashes the password when the row is
     written, and `passwordHash(hash)` takes one that is hashed already. `app.hasher()` has `make`, `check` and
     `needsRehash`, with `BCRYPT_ROUNDS` rounds (12 by default). The hashes are Laravel's `$2y$`, and those of Laravel
@@ -997,9 +1013,10 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   sub-minute repeats once a second, between them, as a run starts no task at once. A task's clock is UTC, a fixed
   offset, the system's or a named zone of the tz database (`timezone("America/New_York")`), which is read from the
   system: a minimal container image needs its `tzdata` package.
-- Relationships have no inverse polymorphic relation (`morph_to`, a relation to one of several models), no
-  `latest_of_many`, `oldest_of_many` or `of_many`, and no `filter = ..` option in a relation's declaration (a
-  relation's rows are filtered where it is used). A many-to-many's join row is a `JoinRow` read by column, not a
+- Relationships have no `filter = ..` option in a relation's declaration (a relation's rows are filtered where it is
+  used). A morph-to relation's type column is a `String`, not a `MorphType<Commentable>`, so a name that the enum
+  doesn't list is an error when the relation loads, not when the row is read; the relation can't be counted with
+  `withCount`; and a create doesn't put the parent it was given in the field, as `associate` does. A many-to-many's join row is a `JoinRow` read by column, not a
   typed pivot struct (`#[pivot]`). `refresh` keeps the relations a model had loaded rather than loading them again,
   `loadMissing` doesn't reach into relations of models that are loaded already, and a self relation's `has` can't
   nest another `has` of the same table, as there is one reserved alias. A nested load of the wrong model is an error
