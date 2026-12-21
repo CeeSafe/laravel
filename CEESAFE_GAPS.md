@@ -43,7 +43,7 @@ whether this package uses them:
 | httpserver 0733d46 (its ADRs 0001–0005) | fallback routes, an error hook, cron unions and `L`/`W`/`#`, named zones, `ViteAssets`, `Body.load` and `routeWithout` | All but `ViteAssets` (below), `Body.load` and `routeWithout` |
 | sqlite 8b052fc | the pragma's schema argument, shared in-memory databases, an async layer, interrupts | All but interrupts |
 | PostgresClient efb53c2, ab36ce9 | git dependencies, `connectReporting` with the server's SQLSTATE; sha256 and encoding at CeeSafeLibs 4cb2fed, bcrypt's commit (PostgresClient PR #3) | Yes; the `[patch]` is gone |
-| CeeSafeLibs 4cb2fed | bcrypt 0.2.0, json 0.2.0 (`Json.literal`), and new packages: pool, inflect, jinja, mime, smtp, args, fake, sigv4, idna, url, validate, time, tzdata | bcrypt, inflect (`constrained`), fake (`Faker`), validate and url (`email`, `url`), time (the scheduler's zones). Not yet: pool, jinja, args, mime, smtp, sigv4 |
+| CeeSafeLibs 4cb2fed | bcrypt 0.2.0, json 0.2.0 (`Json.literal`), and new packages: pool, inflect, jinja, mime, smtp, args, fake, sigv4, idna, url, validate, time, tzdata | bcrypt, inflect (`constrained`), fake (`Faker`), validate and url (`email`, `url`), time (the scheduler's zones), jinja (views). Not yet: pool, args, mime, smtp, sigv4 |
 
 Still open: the rows below not marked fixed, and the refusals above.
 
@@ -214,9 +214,21 @@ than it should be), **papercut** (small friction), **docs** (the repo says somet
 
 | Gap | Kind | Laravel needs it for | Here |
 |---|---|---|---|
-| **Fixed in json 0.2.0** (`Json.literal`); not used yet. No literal for a JSON value (`json!`). An object of one key is four lines and two error checks. | workaround | Every `assert_json(json!({...}))` in Laravel's tests, and many handlers. | Built by hand with `JsonValue.object()` and `insert`. The generator could turn a JSON literal into this code. |
+| **Fixed in json 0.2.0** (`Json.literal`); the Inertia props' tests use it. No literal for a JSON value (`json!`). An object of one key is four lines and two error checks. | workaround | Every `assert_json(json!({...}))` in Laravel's tests, and many handlers. | Built by hand with `JsonValue.object()` and `insert`. The generator could turn a JSON literal into this code. |
 | `ToJson` and `FromJson` have no impls for `StringView`, `Vector<T>` or optionals, and another package can't add them (N0267, and no blanket impls). | papercut | `cache::put("name", "Taylor", ttl)`, `cache::put("users", vec![...], ttl)` and `cache::get::<Option<User>>`, which go through serde. | A text goes in as a `String`, a list as a type with impls of its own, and a null as `JsonValue.Null`. |
 | No derive for `ToJson` and `FromJson` (no macros, above), so each type's JSON is written by hand: a struct of two fields takes about twenty lines. | workaround | `#[derive(Queueable)]`: every job's data goes into its payload through serde. | Each job implements both by hand, with `Decode.field` and `JsonWriter`. A generator could write them, as `laravel-gen` writes models. |
+
+## jinja (CeeSafe/CeeSafeLibs)
+
+Used since 2026-12-21 for views, the Inertia root view and mail views, at CeeSafeLibs 4cb2fed.
+
+| Gap | Kind | Laravel needs it for | Here |
+|---|---|---|---|
+| No formatter of the host's own (MiniJinja's `set_formatter`): `{{ }}` prints `none` as `None` and a boolean as `True`, and its HTML escape escapes `/`. | missing feature | Laravel for Rust's formatter, which prints nothing for `none`, `true` and `false` for booleans, and escapes strings without slashes. | Views print what the library prints; the README says so. Checks that compare a page with Laravel for Rust's slashes compare it escaped. |
+| A host function, filter or loader is a `Box<dyn Function>`, which can't hold a reference (N0246), and there is no `host: borrow dyn Any` on a call (the README's "not yet"). | workaround | The view helpers, which read the request's session, the route table and the Vite manifest. | `AppViewFunctions` copies what the helpers read (the public directory, an `Arc` of the route table, the origin, a handle of the session) into owned functions for each render. |
+| No objects computed lazily (ADR 0405's `Object`), so a value can't be a map whose items are looked up when read. | missing feature | Laravel for Rust's `errors` and `form_errors` objects, which answer an empty list for a field without errors, and the session object behind `session(..)`. | `error(..)`, `old(..)` and `session(..)` are functions that read the session; there is no `errors` value in a view. |
+| **Bug** at 4cb2fed: a child template with an `{% import %}` at its top level, beside its `{% extends %}`, renders its own blocks without its parent: Laravel for Rust's `laravel::mail.message` and the auth emails come out as their `content` alone. | bug | The framework's mail views, which import `laravel::mail.components` at the top. | The framework's views import the components inside each block that uses them; an application's own view that extends another must do so too. |
+| An environment isn't kept between renders here, as its functions hold the request's copies. | papercut | Laravel for Rust's cached environments, one per application and format. | Each render builds an environment and parses its templates; a template the loader gives is parsed once for that render. |
 
 ## regex (CeeSafe/CeeSafeLibs)
 
@@ -303,7 +315,7 @@ Each is a blocker for the Laravel feature named.
 | **Done:** CeeSafe/AwsClient (799ebad). S3 client | `storage` on S3 |
 | **Done:** CeeSafe/AwsClient (799ebad). SQS client | queues on SQS |
 | **Done:** CeeSafe/AwsClient (799ebad). SES client (the AWS SDK, with SigV4 signing) | mail through SES |
-| Template engine | **`jinja` exists in CeeSafeLibs**; not used yet. Views and mail templates, and the built-in mail layout and components (`laravel::mail.message`, `MAIL_LOGO_URL`), which need `{% extends %}`, `{% import %}` and `{% if %}`: this package has a small step for the root view (`{{ }}` holes, `~`, calls, comments). |
+| **Done:** `jinja` in CeeSafeLibs; views, the Inertia root view and mail views render through it (its gaps are under jinja above). Template engine | Views and mail templates, and the built-in mail layout and components (`laravel::mail.message`, `MAIL_LOGO_URL`). |
 | Server-side rendering for Inertia | `INERTIA_SSR` (needs a Node process to render React) |
 | **Done:** `regex` in CeeSafeLibs (ADR 0369). Regex | validation rules (`regex`), routing constraints |
 | **Done:** `time` and `tzdata` in CeeSafeLibs; the scheduler's zones use them. Time zone database | `Carbon`-style dates in a zone, the scheduler's zones |

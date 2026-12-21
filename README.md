@@ -31,8 +31,9 @@ for tests, and then the rest of the database layer: `truncate`, chunks, cursors 
 with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`.
 Phase 8 so far: the `Throttle` middleware, the cache's `flexible`, `memo`, `rememberForever` and `failover`
 store, events' queued and `at_dispatch` listeners and dispatch within a transaction, the `slack` and `sms`
-notification channels, and Inertia's props: partial reloads, lazy, optional, deferred, `always`, merge, once,
-infinite scroll and live props, and dot keys. Routes and
+notification channels, Inertia's props: partial reloads, lazy, optional, deferred, `always`, merge, once,
+infinite scroll and live props, and dot keys, and views in Jinja's syntax through CeeSafeLibs' `jinja`, with the
+framework's mail layout and components and the auth emails as views. Routes and
 scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`, `schedule.callAsync`,
 `schedule.callOwning`). The plan for the rest is in the porting plan doc.
 
@@ -349,7 +350,17 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
   - Seeders: a struct with `impl Seeder`, registered with `.withSeeders((seeders) => { seeders.addDefault(DatabaseSeeder
     {}); })`. `db:seed`, `db:seed <name>`, and `--seed` and `--seeder=` on `migrate`, `migrate:fresh` and
     `migrate:refresh` run one in a transaction; `await Seeders.call(db, AdminsSeeder {})` runs another from it, once a run.
-  - `View`: the root view's template step (`{{ }}` holes, `~`, calls, comments), escaped as MiniJinja escapes.
+  - `View`: views in Jinja's syntax through CeeSafeLibs' `jinja`, as Laravel for Rust renders them with MiniJinja:
+    `{{ }}` with filters and tests, `{% if %}`, `{% for %}`, `{% set %}`, macros and `call`, `{% extends %}` and
+    blocks, `include` and `import`, with HTML escaping, printing undefined data an error (`SemiStrict`). Views find each
+    other by name (`layouts.app` is `resources/views/layouts/app.html`), and `laravel::mail.message`,
+    `laravel::mail.layout`, `laravel::mail.components`, `laravel::auth.verify-email` and
+    `laravel::auth.reset-password` are the framework's own, which a copy under `resources/views/vendor/laravel`
+    replaces. `View.renderView(base, name, data, functions, out, escape)` renders a view by name; the root view and
+    the error views have the helpers `vite(..)`, `vite_react_refresh()`, `url(path)`, `route(name, ..)`,
+    `csrf_token()`, `csrf_field()`, `session(key)`, `error(field, form=..)` and `old(field, default)`, and the globals
+    `app_name` and `app_url`. An application's own functions and filters are a `ViewFunctions` that adds them to the
+    environment (`env.addFunction("shout", Box.create(Shout {})?)`), as `ViewConfig::minijinja` adds them.
   - Files under `public/` for any GET no route matches.
   - Events: an event is any struct, and a listener a struct with `impl EventListener<OrderPlaced>`, registered with
     `.withEvents((events) => { events.listen<OrderPlaced, SendReceipt>(SendReceipt {}); })`. `await
@@ -774,8 +785,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   Policies are structs with an `impl Policy<User>` whose abilities are methods given to `Gate` as closures, not
   `#[policy]` impls, so an ability can't be async and a user has no `can`/`authorize` (`Authorizable`).
   `MustVerifyEmail` and `CanResetPassword` are implemented by hand, and a verifying type also returns its own
-  `hasVerifiedEmail`, where Laravel for Rust's derive registers it. The verification and reset emails have no layout
-  (the template step has no `{% extends %}`); they are built in code with the views' words. Reset tokens are 64
+  `hasVerifiedEmail`, where Laravel for Rust's derive registers it. Reset tokens are 64
   letters and digits, where Laravel for Rust's are 32 random bytes in Base64. Signed URLs ignore no parameters
   (`signed_url_ignore`). There is no `laravel-gen` writing of `impl Authenticatable` (`#[derive(Authenticatable)]`).
   A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. The check reads
@@ -836,9 +846,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
   a copy read back from its JSON.
 - The `ses` mailer signs with the AWS keys alone, as the `sqs` driver does, and can't send an attachment given by
-  URL, as it takes the contents. There is no SMTP driver, as in Laravel for Rust. There is no built-in layout or components
-  (`laravel::mail.message`, the logo from `MAIL_LOGO_URL`), as the template step has no `{% extends %}`, `{% import %}`
-  or `{% if %}`, and a view's text body is rendered by the same step, escaping off. Mailables are written by hand
+  URL, as it takes the contents. There is no SMTP driver, as in Laravel for Rust. A mail view has the globals
+  `app_name`, `app_url`, `mail_logo` and `mail_text`, but not the request's helpers (`route`, `url`). Mailables are written by hand
   (no `#[derive(Mailable)]` or `#[mail(subject = ..)]`), as is their data's JSON. Attachments come from paths, bytes
   or URLs, not storage disks or uploads, and a URL is handed to Resend to fetch. `sendBackground` sends at once, as
   there are no background tasks (CEESAFE_GAPS.md), and queued mail isn't held until a transaction commits. A custom
@@ -885,8 +894,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   raise the process's open-file limit.
 - Feature flags are structs with `impl Feature` or `RichFeature`, defined with `withFeatures`, not functions that
   `#[flag]` finds; a resolver takes the `AppState` where Laravel for Rust injects services (`Inject<T>`,
-  `Section<T>`). There is no `ShareFeatures` middleware or template `feature()` function (no group middleware, and
-  the template step has no `{% if %}`), no lottery values (Laravel for Rust's `Lottery`), and no blanket
+  `Section<T>`). There is no `ShareFeatures` middleware or template `feature()` function (no group middleware), no
+  lottery values (Laravel for Rust's `Lottery`), and no blanket
   `HasFeatures` for users: a user type implements it, as `ScopeKey.of("User", id)`. `all` checks the store once for
   the flags it hasn't read, but an `all` of many scopes isn't one read. Methods by name and `all` take the scope's
   type (`activeNamed<User>(..)`) (CEESAFE_GAPS.md). `RequireFeature` wraps a route's handler rather than being route
@@ -949,7 +958,14 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   which needs a JavaScript runtime (Laravel for Rust's SSR gateway posts the page to a Node.js server; CeeSafe has no
   JavaScript engine to run one in the process). The version check runs in `render`, not as middleware, and the
   manifest is read on each request.
-- The root view's template step has no `{% %}` statements or filters.
+- Views: CeeSafeLibs' `jinja` has no formatter of the host's own (MiniJinja's `set_formatter`), so `none` prints as
+  `None` rather than nothing and a boolean as `True`, and every string escapes `/` as `&#x2f;`, where Laravel for
+  Rust's formatter prints nothing for `none`, `true` and `false`, and leaves slashes as they are. There are no
+  `date`, `for_humans`, `compact_for_humans` or `js` filters, no `head()`, `attributes(..)`, `feature()`, `csp_nonce()`
+  or `vendor_asset(..)` helpers, and `route(..)` takes its parameters in order, not by name or from a model. A
+  template's error names its kind and line, without Laravel for Rust's hints about data that hides a helper. Views
+  have no namespaces of the application's own (`billing::invoice`), other engines by extension, or cache of
+  environments: each render makes its environment, and reads its templates from the disk (CEESAFE_GAPS.md).
 - The scheduler runs its tasks one after another in the program's process, and has no scheduled jobs, `exec` or
   `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (the scheduler doesn't take cache locks yet: a task
   that asks for them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed

@@ -9,6 +9,12 @@ import httpserver.Handler;
 import httpserver.Context;
 import httpserver.Reply;
 import json;
+import jinja.Environment;
+import jinja.Function;
+import jinja.State;
+import jinja.Arguments;
+import jinja.TemplateError;
+import jinja.ErrorKind;
 
 /// What an application shares with every page: Laravel for Rust's `inertia::Middleware`, such as the skeleton's
 /// `HandleInertiaRequests`. Give it to `ApplicationBuilder.withInertia`.
@@ -276,11 +282,9 @@ fn prepare(
     memory(data.insert("page", memoryOr(page.clone())?))?;
     memory(data.insertHtml("inertia", body.view()))?;
     memory(data.insertHtml("inertia_head", head.view()))?;
-    let publicPath = memoryOr(state.publicPath())?;
-    let functions = AppViewFunctions { vite: memoryOr(Vite.withPublicDir(publicPath.view()))?, state: state };
-    let path = memoryOr(state.path("resources/views/app.html"))?;
+    let functions = memoryOr(AppViewFunctions.create(state))?;
     var html = Vector<u8>.create();
-    View.renderFile(path.view(), borrow data, borrow functions, mut html)?;
+    View.renderView(state.basePath(), "app", borrow data, borrow functions, mut html, true)?;
     return Ok(html);
 }
 
@@ -347,96 +351,221 @@ fn htmlSafeJson(out: borrow mut Vector<u8>, json: Slice<u8>) -> Result<void, All
     return Ok();
 }
 
-/// The functions an application's views call: `vite(...)`, `vite_react_refresh()`, and in a `web` route's page
-/// `csrf_token()` and `csrf_field()`, the hidden `_token` field of a form, and `error(field)` and `old(field)`, a field's
-/// message and its input when the form didn't validate, and `route(name, ..)`, the URL of a named route with its
-/// parameters in order.
-struct AppViewFunctions<region r> {
-    vite: Vite;
-    state: borrow(r) AppState;
+/// The functions and globals an application's views have, Laravel for Rust's view helpers: `vite(..)`,
+/// `vite_react_refresh()`, `url(path)`, `route(name, ..)`, the URL of a named route with its parameters in order, and
+/// in a `web` route's page `csrf_token()`, `csrf_field()`, the hidden `_token` field of a form, `session(key)`,
+/// `error(field)` or `error(field, form="login")` (or `error(field, "login")`), a field's first message when the
+/// form didn't validate, and
+/// `old(field, default)`, its input then; and the globals `app_name` and `app_url`. What they read is copied when
+/// the view renders, as the template engine keeps its functions.
+struct AppViewFunctions {
+    publicDir: String;
+    routes: Arc<RouteTable>;
+    origin: String;
+    appName: String;
+    appUrl: String;
+    session: Session?;
+
+    fn create(state: borrow AppState) -> Result<AppViewFunctions, AllocError> => Ok(AppViewFunctions {
+        publicDir: state.publicPath()?,
+        routes: state.routeTable.clone(),
+        origin: currentOrigin(state)?,
+        appName: String.from(state.name())?,
+        appUrl: String.from(state.settings.get().app.url.view())?,
+        session: Session.current(),
+    });
 }
 
-impl<region r> ViewFunctions for AppViewFunctions<r> {
-    fn call(
-        borrow this,
-        name: StringView,
-        arguments: Slice<String>,
-        out: borrow mut Vector<u8>,
-    ) -> Result<bool, ViewError> {
-        if (name == "vite") {
-            memory(this.vite.tags(arguments, out))?;
-            return Ok(true);
+impl ViewFunctions for AppViewFunctions {
+    fn addTo(borrow this, env: borrow mut Environment) -> Result<void, AllocError> {
+        env.addGlobal("app_name", jinja.Value.string(this.appName.view())?)?;
+        env.addGlobal("app_url", jinja.Value.string(this.appUrl.view())?)?;
+        env.addFunction(
+            "vite",
+            Box.create(ViteHelper { publicDir: String.from(this.publicDir.view())?, refresh: false })?,
+        )?;
+        env.addFunction(
+            "vite_react_refresh",
+            Box.create(ViteHelper { publicDir: String.from(this.publicDir.view())?, refresh: true })?,
+        )?;
+        env.addFunction("url", Box.create(UrlHelper { origin: String.from(this.origin.view())?, routes: null })?)?;
+        env.addFunction(
+            "route",
+            Box.create(UrlHelper { origin: String.from(this.origin.view())?, routes: Some(this.routes.clone()) })?,
+        )?;
+        for (name in ["csrf_token", "csrf_field", "session", "error", "old"]) {
+            env.addFunction(
+                name,
+                Box.create(SessionHelper { name: String.from(name)?, session: copiedSession(borrow this.session) })?,
+            )?;
         }
-        if (name == "route") {
-            // `route("users.show", "1")`: Laravel for Rust's template `route(..)`.
-            if (arguments.length == 0) {
-                return Ok(false);
+        return Ok();
+    }
+}
+
+fn copiedSession(session: borrow Session?) -> Session? => match (session) {
+    Some(s) => Some(s.clone()),
+    null => null,
+};
+
+/// The default a helper was given as its argument at `index`, or nothing.
+fn defaultArgument(args: borrow Arguments, index: usize) -> jinja.Value => match (args.at(index)) {
+    Some(d) => d.clone(),
+    null => nothing(),
+};
+
+/// What a helper gives when it finds nothing: an empty text, which prints nothing and is false in an `if`, where
+/// Laravel for Rust gives `none`, which its formatter prints as nothing (CeeSafeLibs' `jinja` prints `None`).
+fn nothing() -> jinja.Value => jinja.Value.string("").ok() ?? jinja.Value.None;
+
+/// A helper's failure, as the template engine reports it.
+fn helperFailed(message: StringView) -> TemplateError => TemplateError.create(ErrorKind.InvalidOperation, message);
+
+fn helperMemory(e: AllocError) -> TemplateError => TemplateError.create(ErrorKind.OutOfMemory, "out of memory");
+
+/// The texts of a helper's arguments: each a string, or a list of strings.
+fn textArguments(args: borrow Arguments) -> Result<Vector<String>, TemplateError> {
+    var texts = Vector<String>.create();
+    for (i in 0..args.count()) {
+        let arg = args.at(i) ?? { continue; };
+        match (arg.text()) {
+            Some(t) => { texts.push(String.from(t).mapErr(helperMemory)?).mapErr(helperMemory)?; }
+            null => {
+                var written = String.create();
+                arg.writeTo(mut written).mapErr(helperMemory)?;
+                texts.push(written).mapErr(helperMemory)?;
             }
-            var params = RouteParams.create();
-            for (i in 1..arguments.length) {
-                params = params.and(arguments[i].view());
-            }
-            match (Url.route(this.state, arguments[0].view(), params)) {
-                Ok(url) => {
-                    escapeHtml(out, url.view().bytes())?;
-                    return Ok(true);
+        }
+    }
+    return Ok(texts);
+}
+
+/// `vite(entries..)` and `vite_react_refresh()`: Laravel for Rust's `laravel-vite-rust` tags, as markup.
+struct ViteHelper {
+    publicDir: String;
+    refresh: bool;
+}
+
+impl Function for ViteHelper {
+    fn call(borrow this, state: borrow State, args: borrow Arguments) -> Result<jinja.Value, TemplateError> {
+        let vite = Vite.withPublicDir(this.publicDir.view()).mapErr(helperMemory)?;
+        var out = Vector<u8>.create();
+        if (this.refresh) {
+            vite.reactRefresh(mut out).mapErr(helperMemory)?;
+        } else {
+            let entries = textArguments(args)?;
+            vite.tags(entries.view(), mut out).mapErr(helperMemory)?;
+        }
+        return jinja.Value.safeString(StringView.fromUtf8(out.view()) ?? "").mapErr(helperMemory);
+    }
+}
+
+/// `url(path)`, the absolute URL of a path, and `route(name, params..)`, the URL of a named route: Laravel for Rust's
+/// `url::to` and template `route(..)`.
+struct UrlHelper {
+    origin: String;
+    routes: Arc<RouteTable>?;
+}
+
+impl Function for UrlHelper {
+    fn call(borrow this, state: borrow State, args: borrow Arguments) -> Result<jinja.Value, TemplateError> {
+        let texts = textArguments(args)?;
+        if (texts.length == 0) {
+            return Err(TemplateError.create(ErrorKind.MissingArgument, "the helper needs a path or a route's name"));
+        }
+        let path = match (borrow this.routes) {
+            Some(table) => {
+                var params = RouteParams.create();
+                for (i in 1..texts.length) {
+                    params = params.and(texts[i].view());
                 }
-                Err(UrlError.OutOfMemory) => { return Err(ViewError.OutOfMemory); }
-                Err(_) => { return Ok(false); }
+                match (table.get().path(texts[0].view(), params)) {
+                    Ok(p) => p,
+                    Err(UrlError.OutOfMemory) => { return Err(helperMemory(AllocError.OutOfMemory)); },
+                    Err(e) => {
+                        let why = e.describe().mapErr(helperMemory)?;
+                        return Err(helperFailed(why.view()));
+                    },
+                }
             }
-        }
-        if (name == "vite_react_refresh") {
-            memory(this.vite.reactRefresh(out))?;
-            return Ok(true);
-        }
-        if (name == "csrf_token" || name == "csrf_field") {
-            // Only a `web` route has a session, and so a token.
-            let session = Session.current() ?? { return Ok(false); };
-            let token = session.token();
-            if (name == "csrf_token") {
-                escapeHtml(out, token.view().bytes())?;
-                return Ok(true);
-            }
-            memory(out.extend("<input type=\"hidden\" name=\"_token\" value=\"".bytes()))?;
-            escapeHtml(out, token.view().bytes())?;
-            memory(out.extend("\" autocomplete=\"off\">".bytes()))?;
-            return Ok(true);
-        }
-        if (name == "error") {
-            // `error("email")`, or `error("email", "login")` for a named form: the field's first message.
-            if (arguments.length == 0) {
-                return Ok(false);
-            }
-            let form = if (arguments.length > 1) arguments[1].view() else "default";
-            let session = Session.current() ?? { return Ok(true); };
-            let bags = session.get<JsonValue>("errors") ?? { return Ok(true); };
-            let messages = bags.get(form) ?? { return Ok(true); };
-            let field = messages.get(arguments[0].view()) ?? { return Ok(true); };
-            let first = field.at(0) ?? { return Ok(true); };
-            escapeHtml(out, (first.asStr() ?? "").bytes())?;
-            return Ok(true);
-        }
-        if (name == "old") {
-            // `old("email")`: the field as the last request flashed it, when its form didn't validate.
-            if (arguments.length == 0) {
-                return Ok(false);
-            }
-            let session = Session.current() ?? { return Ok(true); };
-            let value = session.old<JsonValue>(arguments[0].view()) ?? { return Ok(true); };
-            var text = String.create();
-            match (value.asStr()) {
-                Some(t) => { memory(text.append(t))?; }
+            null => String.from(texts[0].view()).mapErr(helperMemory)?,
+        };
+        let url = if (path.view().startsWith("http://") || path.view().startsWith("https://")) path
+            else joinedUrl(this.origin.view(), path.view()).mapErr(helperMemory)?;
+        return jinja.Value.string(url.view()).mapErr(helperMemory);
+    }
+}
+
+/// The helpers that read the request's session: `csrf_token()`, `csrf_field()`, `session(key)`, `error(field)` and
+/// `old(field, default)`.
+struct SessionHelper {
+    name: String;
+    session: Session?;
+}
+
+impl Function for SessionHelper {
+    fn call(borrow this, state: borrow State, args: borrow Arguments) -> Result<jinja.Value, TemplateError> {
+        let name = this.name.view();
+        let first = match (args.at(0)) {
+            Some(a) => a.text() ?? "",
+            null => "",
+        };
+        if (name == "error" || name == "old") {
+            let session = match (borrow this.session) {
+                Some(s) => s,
                 null => {
-                    match (value.asI64()) {
-                        Some(n) => { memory(text.appendNumber(n))?; }
-                        null => {}
-                    }
-                }
+                    return if (name == "old") Ok(defaultArgument(args, 1))
+                        else Ok(nothing());
+                },
+            };
+            if (name == "error") {
+                // `error("email")`, or `error("email", form="login")` for a named form: the field's first message.
+                let form = match (args.named("form")) {
+                    Some(f) => f.text() ?? "default",
+                    null => match (args.at(1)) {
+                        Some(f) => f.text() ?? "default",
+                        null => "default",
+                    },
+                };
+                let bags = session.get<JsonValue>("errors") ?? { return Ok(nothing()); };
+                let messages = bags.get(form) ?? { return Ok(nothing()); };
+                let field = messages.get(first) ?? { return Ok(nothing()); };
+                let message = field.at(0) ?? { return Ok(nothing()); };
+                return jinja.Value.fromJson(message).mapErr(helperMemory);
             }
-            escapeHtml(out, text.view().bytes())?;
-            return Ok(true);
+            match (session.old<JsonValue>(first)) {
+                Some(value) => { return jinja.Value.fromJson(borrow value).mapErr(helperMemory); }
+                null => { return Ok(defaultArgument(args, 1)); }
+            }
         }
-        return Ok(false);
+        // Only a `web` route has a session, and so a token.
+        let session = match (borrow this.session) {
+            Some(s) => s,
+            null => {
+                let why = String.format(
+                    $"`{name}()` needs a session: use it in routes of the `web` group, which start one",
+                )
+                    .mapErr(helperMemory)?;
+                return Err(helperFailed(why.view()));
+            },
+        };
+        if (name == "session") {
+            match (session.get<JsonValue>(first)) {
+                Some(value) => { return jinja.Value.fromJson(borrow value).mapErr(helperMemory); }
+                null => { return Ok(nothing()); }
+            }
+        }
+        let token = session.token();
+        if (name == "csrf_token") {
+            return jinja.Value.string(token.view()).mapErr(helperMemory);
+        }
+        var field = Vector<u8>.create();
+        field.extend("<input type=\"hidden\" name=\"_token\" value=\"".bytes()).mapErr(helperMemory)?;
+        if (escapeHtml(mut field, token.view().bytes()).isErr()) {
+            return Err(helperMemory(AllocError.OutOfMemory));
+        }
+        field.extend("\" autocomplete=\"off\">".bytes()).mapErr(helperMemory)?;
+        return jinja.Value.safeString(StringView.fromUtf8(field.view()) ?? "").mapErr(helperMemory);
     }
 }
 

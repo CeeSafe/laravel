@@ -3,6 +3,7 @@
 // option, `TransportOption`, is JSON written by hand.
 import json;
 import encoding.Base64;
+import jinja.Environment;
 
 // ---- Errors
 
@@ -831,22 +832,19 @@ public struct MailView {
     fn clone(borrow this) -> Result<MailView, AllocError> =>
         Ok(MailView { viewName: this.viewName.clone()?, data: this.data.clone()? });
 
-    /// The view rendered from the application's views under `base`, HTML-escaped when `escape`.
-    fn render(borrow this, base: StringView, escape: bool) -> Result<String, MailError> {
-        var path = String.create();
-        path.append(base).mapErr(mailMemory)?;
-        path.append("/resources/views/").mapErr(mailMemory)?;
-        for (b in this.viewName.view().bytes()) {
-            pushAscii(mut path, if (b == '.') '/' else b).mapErr(mailMemory)?;
-        }
-        path.append(".html").mapErr(mailMemory)?;
+    /// The view rendered from the application's views, or the framework's (`laravel::mail.message`), in `format`.
+    fn render(borrow this, views: borrow MailViews, format: MailFormat) -> Result<String, MailError> {
+        let escape = format != MailFormat.PlainText;
+        let globals = MailGlobals { views: views, text: format == MailFormat.TextVersion };
         var out = Vector<u8>.create();
-        let rendered = if (escape) {
-            View.renderFile(path.view(), borrow this.data, borrow NoViewFunctions {}, mut out)
-        } else {
-            View.renderFileAsText(path.view(), borrow this.data, borrow NoViewFunctions {}, mut out)
-        };
-        match (rendered) {
+        match (View.renderView(
+            views.base.view(),
+            this.viewName.view(),
+            borrow this.data,
+            borrow globals,
+            mut out,
+            escape,
+        )) {
             Ok() => {}
             Err(e) => {
                 let name = this.viewName.view();
@@ -855,6 +853,58 @@ public struct MailView {
             }
         }
         return String.from(StringView.fromUtf8(out.view()) ?? "").mapErr(mailMemory);
+    }
+}
+
+/// How a mail view renders: Laravel for Rust's `Format`.
+enum MailFormat {
+    /// The HTML body.
+    Html,
+    /// A text body from a view of its own, unescaped.
+    PlainText,
+    /// The markup that becomes the text version of an HTML view, with `mail_text` true.
+    TextVersion,
+}
+
+/// What a mail's views see: the application's views under `base`, and its name, URL and mail logo
+/// (`MAIL_LOGO_URL`) as the globals `app_name`, `app_url` and `mail_logo`.
+struct MailViews {
+    base: String;
+    appName: String;
+    appUrl: String;
+    logo: String?;
+
+    fn of(app: borrow AppState) -> Result<MailViews, AllocError> {
+        let logo = match (borrow app.settings.get().mail.logo) {
+            Some(l) => Some(String.from(l.view())?),
+            null => null,
+        };
+        return Ok(MailViews {
+            base: String.from(app.basePath())?,
+            appName: String.from(app.name())?,
+            appUrl: String.from(app.settings.get().app.url.view())?,
+            logo: logo,
+        });
+    }
+}
+
+/// The globals of a mail view, with `mail_text`, true while the text version renders.
+struct MailGlobals<region r> {
+    views: borrow(r) MailViews;
+    text: bool;
+}
+
+impl<region r> ViewFunctions for MailGlobals<r> {
+    fn addTo(borrow this, env: borrow mut Environment) -> Result<void, AllocError> {
+        env.addGlobal("app_name", jinja.Value.string(this.views.appName.view())?)?;
+        env.addGlobal("app_url", jinja.Value.string(this.views.appUrl.view())?)?;
+        let logo = match (borrow this.views.logo) {
+            Some(l) => jinja.Value.string(l.view())?,
+            null => jinja.Value.None,
+        };
+        env.addGlobal("mail_logo", logo)?;
+        env.addGlobal("mail_text", jinja.Value.Bool(this.text))?;
+        return Ok();
     }
 }
 
@@ -894,19 +944,19 @@ public struct Body {
     }
 
     /// The body as HTML.
-    fn renderHtml(this, base: StringView) -> Result<String, MailError> => match (this.kind) {
-        MailBodyKind.View(v) => v.render(base, true),
-        MailBodyKind.TextVersion(v) => v.render(base, true),
+    fn renderHtml(this, views: borrow MailViews) -> Result<String, MailError> => match (this.kind) {
+        MailBodyKind.View(v) => v.render(views, MailFormat.Html),
+        MailBodyKind.TextVersion(v) => v.render(views, MailFormat.Html),
         MailBodyKind.Text(t) => Ok(t),
     };
 
     /// The body as text: a view without escaping, and the text version of an HTML view.
-    fn renderText(this, base: StringView) -> Result<String, MailError> {
+    fn renderText(this, views: borrow MailViews) -> Result<String, MailError> {
         match (this.kind) {
-            MailBodyKind.View(v) => { return v.render(base, false); }
+            MailBodyKind.View(v) => { return v.render(views, MailFormat.PlainText); }
             MailBodyKind.Text(t) => { return Ok(t); }
             MailBodyKind.TextVersion(v) => {
-                let html = v.render(base, true)?;
+                let html = v.render(views, MailFormat.TextVersion)?;
                 return htmlToText(html.view()).mapErr(mailMemory);
             }
         }
@@ -1191,13 +1241,13 @@ public struct Message {
     }
 
     /// The email the message renders to, with `envelope`'s recipients added, the ID `id`, and `defaultFrom` when it
-    /// names no sender; its views are read from under `base`. Laravel for Rust's `Message::render`.
+    /// names no sender; its views are the application's in `views`. Laravel for Rust's `Message::render`.
     fn render(
         this,
         envelope: Envelope,
         id: String,
         defaultFrom: borrow Address,
-        base: StringView,
+        views: borrow MailViews,
     ) -> Result<Email, MailError> {
         var message = this;
         match (borrow message.failure) {
@@ -1242,11 +1292,11 @@ public struct Message {
         checkTags(message.tagList.view())?;
         checkAttachments(message.attachmentList.view())?;
         let html = match (message.htmlPart) {
-            Some(b) => Some(b.renderHtml(base)?),
+            Some(b) => Some(b.renderHtml(views)?),
             null => null,
         };
         let text = match (message.textPart) {
-            Some(b) => Some(b.renderText(base)?),
+            Some(b) => Some(b.renderText(views)?),
             null => null,
         };
         return Ok(Email {
