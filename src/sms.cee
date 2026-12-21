@@ -1,0 +1,287 @@
+// Text messages: the `sms` notification channel and `Sms.send`, through the `telnyx` sender (Telnyx's `POST
+// /v2/messages`) or the `log` sender, and the `sms` section of the configuration. Laravel for Rust's `laravel::sms`,
+// without its fake and its own queue (a notification's SMS is queued as a notification is).
+import json;
+
+/// The `telnyx` sender's settings: Laravel for Rust's `config::sms::Telnyx`.
+public struct TelnyxConfig {
+    /// `TELNYX_KEY`, else `TELNYX_API_KEY`.
+    public key: String;
+    /// `TELNYX_MESSAGING_PROFILE_ID`: the profile that sends, which then chooses the number.
+    public messagingProfileId: String?;
+    /// The number it sends from, unless the message names one.
+    public from: String?;
+    /// Where Telnyx's API is: `https://api.telnyx.com`. A test points it at a server of its own.
+    public endpoint: String;
+    /// How long a request may take: ten seconds.
+    public timeout: Span;
+}
+
+/// The `sms` section of the configuration: Laravel for Rust's `config::sms::Sms`, with its two senders.
+public struct SmsConfig {
+    /// `SMS_SENDER`, else `log`: the sender, `telnyx` or `log`.
+    public default: String;
+    /// `SMS_FROM`: the number messages come from, unless a message or the sender names one.
+    public from: String?;
+    /// The `telnyx` sender.
+    public telnyx: TelnyxConfig;
+
+    /// The section from `env`.
+    public fn fromEnv(env: borrow mut Env) -> Result<SmsConfig, AllocError> => Ok(SmsConfig {
+        default: String.from(env.text("SMS_SENDER") ?? "log")?,
+        from: optionalConfigText(env.text("SMS_FROM"))?,
+        telnyx: TelnyxConfig {
+            key: String.from(env.text("TELNYX_KEY") ?? env.text("TELNYX_API_KEY") ?? "")?,
+            messagingProfileId: optionalConfigText(env.text("TELNYX_MESSAGING_PROFILE_ID"))?,
+            from: null,
+            endpoint: String.from("https://api.telnyx.com")?,
+            timeout: Span.seconds(10),
+        },
+    });
+}
+
+/// A text message's text and sender: Laravel for Rust's `sms::Message`. A notification's `message("sms", ..)` returns
+/// its JSON (`toJson()`), which carries an ID of its own, the `Idempotency-Key` Telnyx gets, so that a queued message
+/// sent again after a lost answer is sent once.
+public struct SmsMessage {
+    text: String;
+    sender: String?;
+    messageId: String;
+
+    /// A message with `text`.
+    public fn create(text: StringView) -> Result<SmsMessage, AllocError> {
+        let id = newJobId(Clock.now()).mapErr((e) => AllocError.OutOfMemory)?;
+        return Ok(SmsMessage { text: String.from(text)?, sender: null, messageId: id });
+    }
+
+    /// Sends it from `number`, rather than the sender's or `SMS_FROM`.
+    public fn from(this, number: StringView) -> Result<SmsMessage, AllocError> {
+        var message = this;
+        message.sender = Some(String.from(number)?);
+        return Ok(message);
+    }
+
+    /// The message's ID.
+    public fn id(borrow this) -> StringView => this.messageId.view();
+
+    /// The message as JSON: `{"id": .., "text": .., "from": ..}`.
+    public fn toJson(borrow this) -> Result<JsonValue, AllocError> {
+        var object = JsonValue.object();
+        object.insert("id", JsonValue.string(this.messageId.view())?)?;
+        object.insert("text", JsonValue.string(this.text.view())?)?;
+        match (borrow this.sender) {
+            Some(f) => { object.insert("from", JsonValue.string(f.view())?)?; }
+            null => {}
+        }
+        return Ok(object);
+    }
+}
+
+/// A sent text message: the provider's ID for it, which the `log` sender has none of. Laravel for Rust's `SentSms`.
+public struct SentSms {
+    providerId: String?;
+
+    /// The provider's ID.
+    public fn id(borrow this) -> StringView? => labelOf(borrow this.providerId);
+}
+
+/// `number` in E.164 form, without the spaces, dashes, dots and parentheses it may have: `+1 (555) 555-0123` is
+/// `+15555550123`. A `+`, then 7 to 15 digits, the first not `0`. Laravel for Rust's `PhoneNumber::normalized`.
+fn normalizedPhone(number: StringView) -> Result<String, MailError> {
+    var kept = String.create();
+    for (c in number.chars()) {
+        let v = c.value;
+        if (v == 32 || v == 45 || v == 46 || v == 40 || v == 41) {
+            continue;
+        }
+        kept.appendChar(v).mapErr(mailMemory)?;
+    }
+    let text = kept.view();
+    var valid = text.startsWith("+");
+    let digits = if (valid) text[1..] else text;
+    valid = valid && digits.length >= 7 && digits.length <= 15 && !digits.startsWith("0");
+    for (b in digits.bytes()) {
+        if (b < 48 || b > 57) {
+            valid = false;
+        }
+    }
+    if (!valid) {
+        return Err(MailError.ownedRefusal(
+            String.format($"phone number `{number}` must be in E.164 form, such as `+15555550123`"),
+            500,
+        ));
+    }
+    return Ok(kept);
+}
+
+/// Sending text messages outside notifications: Laravel for Rust's `sms::to(number).send(message)`.
+public struct Sms {
+    /// Sends `message` to `number` through the default sender (`SMS_SENDER`).
+    public async fn send(
+        app: borrow AppState,
+        number: StringView,
+        message: borrow SmsMessage,
+    ) -> Result<SentSms, MailError> {
+        let json = message.toJson().mapErr(mailMemory)?;
+        return await deliverSms(app, number, borrow json);
+    }
+}
+
+/// Sends the message whose JSON is `message` to `number` through the default sender.
+async fn deliverSms(app: borrow AppState, number: StringView, message: borrow JsonValue) -> Result<SentSms, MailError> {
+    let config = borrow app.settings.get().sms;
+    let to = normalizedPhone(number)?;
+    let text = jsonTextAt(message, "/text");
+    if (text.length == 0) {
+        return Err(MailError.refused("a text message needs text"));
+    }
+    let id = jsonTextAt(message, "/id");
+    let from = match (message.get("from")) {
+        Some(f) => f.asStr(),
+        null => null,
+    } ?? labelOf(borrow config.telnyx.from) ?? labelOf(borrow config.from);
+    let sender = config.default.view();
+    if (sender == "log") {
+        await Log.info("SMS logged")
+            .target("laravel::sms")
+            .text("id", id)
+            .text("from", from ?? "")
+            .text("to", to.view())
+            .write();
+        await Log.debug("SMS logged text").target("laravel::sms").text("id", id).text("text", text).write();
+        return Ok(SentSms { providerId: null });
+    }
+    if (sender == "telnyx") {
+        return await sendWithTelnyx(borrow config.telnyx, id, to.view(), from, text);
+    }
+    return Err(MailError.owned(String.format($"the SMS sender `{sender}` isn't defined; use `telnyx` or `log`")));
+}
+
+/// Sends the message with Telnyx's `POST /v2/messages`: Laravel for Rust's `telnyx::send`. A 4xx answer other than
+/// 408, 409 and 429 refuses the message for good, as does a 409 that isn't a request with the same ID still running.
+async fn sendWithTelnyx(
+    settings: borrow TelnyxConfig,
+    id: StringView,
+    to: StringView,
+    from: StringView?,
+    text: StringView,
+) -> Result<SentSms, MailError> {
+    if (settings.key.length == 0) {
+        return Err(MailError.create("the Telnyx sender has no API key; set `TELNYX_KEY` or `TELNYX_API_KEY`"));
+    }
+    var body = JsonValue.object();
+    body.insert("to", JsonValue.string(to).mapErr(mailMemory)?).mapErr(mailMemory)?;
+    body.insert("text", JsonValue.string(text).mapErr(mailMemory)?).mapErr(mailMemory)?;
+    match (from) {
+        Some(f) => { body.insert("from", JsonValue.string(f).mapErr(mailMemory)?).mapErr(mailMemory)?; }
+        null => {}
+    }
+    match (borrow settings.messagingProfileId) {
+        Some(profile) => {
+            body.insert("messaging_profile_id", JsonValue.string(profile.view()).mapErr(mailMemory)?)
+                .mapErr(mailMemory)?;
+        }
+        null => {
+            if (from.isNull()) {
+                return Err(MailError.create(
+                    "the Telnyx sender needs a `from` number or a messaging profile; set `SMS_FROM` or `TELNYX_MESSAGING_PROFILE_ID`",
+                ));
+            }
+        }
+    }
+    var bytes = Vector<u8>.create();
+    body.write(mut bytes).mapErr((e) => MailError.outOfMemory())?;
+    var endpoint = settings.endpoint.view();
+    while (endpoint.endsWith("/")) {
+        endpoint = endpoint[0..endpoint.length - 1];
+    }
+    let url = String.format($"{endpoint}/v2/messages").mapErr(mailMemory)?;
+    let answer = match (await postProviderJson(
+        url.view(),
+        Some(settings.key.view()),
+        Some(id),
+        bytes.view(),
+        settings.timeout,
+        true,
+    )) {
+        Ok(a) => a,
+        Err(reason) => {
+            let why = reason.view();
+            return Err(MailError.owned(String.format($"couldn't send the SMS to Telnyx: {why}")));
+        },
+    };
+    let status = answer.status;
+    let reply = Json.parse(answer.body.view()).ok();
+    if (status < 200 || status >= 300) {
+        let detail = match (borrow reply) {
+            Some(r) => {
+                let first = r.pointer("/errors/0/detail") ?? r.pointer("/errors/0/title");
+                match (first) {
+                    Some(d) => d.asStr(),
+                    null => null,
+                }
+            },
+            null => null,
+        } ?? StringView.fromUtf8(answer.body.view()) ?? "";
+        let reason = String.format($"Telnyx rejected the SMS with HTTP {status}: {detail}");
+        let inProgress = status == 409 && match (borrow reply) {
+            Some(r) => telnyxInProgress(r),
+            null => false,
+        };
+        let refused = if (status == 409) !inProgress else isPermanentStatus(status);
+        if (refused) {
+            return Err(MailError.ownedRefusal(reason, 500));
+        }
+        return Err(MailError.owned(reason));
+    }
+    let created = match (borrow reply) {
+        Some(r) => jsonTextAt(r, "/data/id"),
+        null => "",
+    };
+    if (created.length == 0) {
+        return Err(MailError.create("Telnyx's answer has no message ID"));
+    }
+    return Ok(SentSms { providerId: Some(String.from(created).mapErr(mailMemory)?) });
+}
+
+/// Whether a 409 from Telnyx says a request with the same idempotency key is still running (error `10036`), which a
+/// retry can wait out.
+fn telnyxInProgress(body: borrow JsonValue) -> bool {
+    let errors = match (body.get("errors")) {
+        Some(e) => e.asArray(),
+        null => null,
+    };
+    let list = errors ?? { return false; };
+    for (i in 0..list.length) {
+        if (jsonTextAt(borrow list[i], "/code") == "10036") {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The `sms` notification channel, which every application has: a notifiable's `route("sms")` is its phone number,
+/// a JSON string, and the notification's `message("sms", ..)` an `SmsMessage`'s JSON. Laravel for Rust's SMS channel.
+struct SmsChannel {}
+
+impl NotificationChannel for SmsChannel {
+    async fn send(
+        borrow this,
+        route: borrow JsonValue,
+        message: borrow JsonValue,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let number = route.asStr() ?? {
+            return Err(MailError.refused("an SMS route is a phone number, a JSON string"));
+        };
+        let _ = await deliverSms(app, number, message)?;
+        return Ok();
+    }
+
+    fn check(borrow this, message: borrow JsonValue) -> Result<void, MailError> {
+        if (jsonTextAt(message, "/text").length == 0) {
+            return Err(MailError.refused("a text message needs text"));
+        }
+        return Ok();
+    }
+}

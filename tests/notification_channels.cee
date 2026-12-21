@@ -1,0 +1,395 @@
+// The `slack` and `sms` notification channels, against Laravel for Rust's tests/slack.rs
+// (`notifications_post_block_kit_messages_with_the_routes_token`, `routes_without_a_token_use_the_bot_token_and_
+// webhooks_use_none`, `messages_over_slacks_limits_fail_before_any_is_sent`, `failures_never_show_the_webhook_url`)
+// and tests/sms.rs. Slack and Telnyx are servers of the test's own on 127.0.0.1 (`answerRequests` of
+// tests/mail.cee), which the configuration's endpoints point at.
+import web_core;
+import web_transport;
+import json;
+
+/// A team, which receives Slack messages on its route and text messages at its number.
+struct Team {
+    slack: SlackRoute?;
+    phone: String?;
+}
+
+impl Notifiable for Team {
+    fn route(borrow this, channel: StringView) -> Result<JsonValue?, AllocError> {
+        if (channel == "slack") {
+            return match (borrow this.slack) {
+                Some(r) => Ok(Some(r.toJson()?)),
+                null => Ok(null),
+            };
+        }
+        if (channel == "sms") {
+            return match (borrow this.phone) {
+                Some(p) => Ok(Some(JsonValue.string(p.view())?)),
+                null => Ok(null),
+            };
+        }
+        return Ok(null);
+    }
+}
+
+fn teamOn(route: SlackRoute) -> Team => Team { slack: Some(route), phone: null };
+
+fn channelMemory(e: AllocError) -> MailError => MailError.create("out of memory");
+
+/// Laravel for Rust's `InvoicePaid`, on Slack: a header, a section with a field and an image, a divider, a link
+/// button, a context line, in a thread.
+struct SlackInvoicePaid {
+    customer: String;
+}
+
+impl Notification<Team> for SlackInvoicePaid {
+    fn channels(borrow this, team: borrow Team, selected: borrow mut Channels) {
+        selected.add("slack");
+    }
+
+    fn message(borrow this, channel: StringView, team: borrow Team) -> Result<JsonValue, MailError> {
+        let name = this.customer.view();
+        let text = String.format($"{name} paid invoice #42").mapErr(channelMemory)?;
+        let customer = [name];
+        let marked = Slack.markdown("*{}* paid ", customer[..]).mapErr(channelMemory)?;
+        let link = Slack.link("https://forge.test/invoices/42", "invoice #42").mapErr(channelMemory)?;
+        let section = SlackSection.markdown(marked.append(borrow link).mapErr(channelMemory)?)
+            .field("Amount", "$1,200 & tax")
+            .mapErr(channelMemory)?
+            .image("https://forge.test/logo.png", "Forge")
+            .mapErr(channelMemory)?;
+        let buttons = [SlackButton.link("View", "https://forge.test/invoices/42").mapErr(channelMemory)?.primary()];
+        let message = SlackMessage.create(text.view())
+            .header("Invoice paid")
+            .section(borrow section)
+            .divider()
+            .actions(buttons[..])
+            .context(["Sent by Forge"][..])
+            .thread("1700000000.000100");
+        return message.toJson().mapErr(channelMemory);
+    }
+}
+
+/// A header longer than Slack's 150 characters.
+struct TooLong {}
+
+impl Notification<Team> for TooLong {
+    fn channels(borrow this, team: borrow Team, selected: borrow mut Channels) {
+        selected.add("slack");
+    }
+
+    fn message(borrow this, channel: StringView, team: borrow Team) -> Result<JsonValue, MailError> {
+        var long = String.create();
+        for (i in 0..151) {
+            long.append("x").mapErr(channelMemory)?;
+        }
+        return SlackMessage.create("Long").header(long.view()).toJson().mapErr(channelMemory);
+    }
+}
+
+/// An application whose Slack API and Telnyx are at `endpoint`, with a default bot token, on the sync queue.
+fn channelApp(endpoint: StringView, sender: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("SLACK_BOT_TOKEN", "xoxb-default").isOk() && env.set("QUEUE_CONNECTION", "sync").isOk() &&
+        env.set("SMS_SENDER", sender).isOk() && env.set("TELNYX_KEY", "KEY0123").isOk() &&
+        env.set("SMS_FROM", "+15555550100").isOk();
+    Check.isTrue(set, "the environment")?;
+    let pointed = String.from(endpoint).mapErr(notifyMemory)?;
+    return Application.configure()
+        .withEnv(env)
+        .withConfig((config) => {
+            config.slack.endpoint = pointed.clone().ok() ?? String.create();
+            config.sms.telnyx.endpoint = pointed.clone().ok() ?? String.create();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+/// Sends `notification` to each of `teams` while the server on `listener` answers `statuses` with `answer`.
+async fn notifyServed<T: Notification<Team> + Any + Send + Share>(
+    listener: borrow Listener,
+    statuses: Slice<u16>,
+    answer: StringView,
+    teams: Slice<Team>,
+    notification: T,
+    app: borrow AppState,
+    seen: borrow mut Vector<SeenRequest>,
+    outcomes: borrow mut Vector<Result<void, MailError>>,
+) -> Result<void, TestFailure> =>
+    await Async.scope(mailFailure("out of memory"), (s) => {
+        s.spawn(async () => await answerRequests(listener, statuses, answer, seen));
+        s.spawn(async move () => {
+            outcomes.push(await Notify.sendAll(teams, notification, app)).mapErr(mailMemoryFailure)?;
+            let _ = listener.stopAccepting();
+            return Ok();
+        });
+    });
+
+/// The JSON body of a request the server saw.
+fn bodyJson(seen: borrow SeenRequest) -> Result<JsonValue, TestFailure> =>
+    Json.parse(seen.body.view().bytes()).mapErr((e) => TestFailure.create("the body isn't JSON"));
+
+const SLACK_ACCEPTS: StringView = "{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1.2\"}";
+
+/// Laravel for Rust's `notifications_post_block_kit_messages_with_the_routes_token`.
+@test
+fn slackPostsBlockKitMessagesWithTheRoutesToken() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = channelApp(endpoint.view(), "log")?;
+    var teams = Vector<Team>.create();
+    teams.push(teamOn(SlackRoute.channel("C0123").mapErr(notifyMemory)?.token("xoxb-team").mapErr(notifyMemory)?)).mapErr(
+        notifyMemory,
+    )?;
+    var seen = Vector<SeenRequest>.create();
+    var outcomes = Vector<Result<void, MailError>>.create();
+    let notification = SlackInvoicePaid { customer: String.from("<!channel>").mapErr(notifyMemory)? };
+    Async.run(notifyServed(
+        borrow listener,
+        [200u16][..],
+        SLACK_ACCEPTS,
+        teams.view(),
+        notification,
+        app.app.state(),
+        mut seen,
+        mut outcomes,
+    ))?;
+    let outcome = outcomes.pop() ?? { return Check.fail("the notification was sent"); };
+    outcome.mapErr(notifyFailure)?;
+    Check.equalU64(1, seen.length as u64)?;
+    Check.isTrue(seen[0].head.view().startsWith("post /chat.postmessage "), seen[0].head.view())?;
+    Check.isTrue(seen[0].head.view().contains("authorization: bearer xoxb-team"), seen[0].head.view())?;
+    let body = bodyJson(borrow seen[0])?;
+    let expected = Json.parse("""
+        {
+            "text": "&lt;!channel&gt; paid invoice #42",
+            "blocks": [
+                {"type": "header", "text": {"type": "plain_text", "text": "Invoice paid"}},
+                {
+                    "type": "section",
+                    "text": {"type": "mrkdwn", "text": "*&lt;!channel&gt;* paid <https://forge.test/invoices/42|invoice #42>"},
+                    "fields": [{"type": "mrkdwn", "text": "*Amount*\n$1,200 &amp; tax"}],
+                    "accessory": {"type": "image", "image_url": "https://forge.test/logo.png", "alt_text": "Forge"}
+                },
+                {"type": "divider"},
+                {
+                    "type": "actions",
+                    "elements": [
+                        {"type": "button", "text": {"type": "plain_text", "text": "View"}, "url": "https://forge.test/invoices/42", "style": "primary"}
+                    ]
+                },
+                {"type": "context", "elements": [{"type": "mrkdwn", "text": "Sent by Forge"}]}
+            ],
+            "thread_ts": "1700000000.000100",
+            "channel": "C0123"
+        }
+        """.bytes()).mapErr((e) => TestFailure.create("the expected JSON"))?;
+    return Check.isTrue(body.equals(borrow expected), seen[0].body.view());
+}
+
+/// Laravel for Rust's `routes_without_a_token_use_the_bot_token_and_webhooks_use_none`.
+@test
+fn slackRoutesWithoutATokenUseTheBotsAndWebhooksNone() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = channelApp(endpoint.view(), "log")?;
+    let hook = String.format($"{endpoint}/services/T0/B0/X").mapErr(notifyMemory)?;
+    var teams = Vector<Team>.create();
+    teams.push(teamOn(SlackRoute.of("#ops").mapErr(notifyMemory)?)).mapErr(notifyMemory)?;
+    teams.push(teamOn(SlackRoute.webhook(hook.view()).mapErr(notifyMemory)?)).mapErr(notifyMemory)?;
+    teams.push(Team { slack: null, phone: null }).mapErr(notifyMemory)?;
+    var seen = Vector<SeenRequest>.create();
+    var outcomes = Vector<Result<void, MailError>>.create();
+    let notification = SlackInvoicePaid { customer: String.from("Taylor").mapErr(notifyMemory)? };
+    Async.run(notifyServed(
+        borrow listener,
+        [200u16, 200u16][..],
+        SLACK_ACCEPTS,
+        teams.view(),
+        notification,
+        app.app.state(),
+        mut seen,
+        mut outcomes,
+    ))?;
+    let outcome = outcomes.pop() ?? { return Check.fail("the notification was sent"); };
+    outcome.mapErr(notifyFailure)?;
+    Check.equalU64(2, seen.length as u64)?;
+    Check.isTrue(seen[0].head.view().contains("authorization: bearer xoxb-default"), seen[0].head.view())?;
+    Check.equalText("#ops", jsonTextAt(borrow bodyJson(borrow seen[0])?, "/channel"))?;
+    Check.isTrue(seen[1].head.view().startsWith("post /services/t0/b0/x "), seen[1].head.view())?;
+    Check.isFalse(seen[1].head.view().contains("authorization"), seen[1].head.view())?;
+    return Check.equalText("Taylor paid invoice #42", jsonTextAt(borrow bodyJson(borrow seen[1])?, "/text"));
+}
+
+/// Laravel for Rust's `messages_over_slacks_limits_fail_before_any_is_sent`.
+@test
+fn slackMessagesOverTheLimitsFailBeforeAnyIsSent() -> Result<void, TestFailure> {
+    let app = channelApp("http://127.0.0.1:9", "log")?;
+    var teams = Vector<Team>.create();
+    teams.push(teamOn(SlackRoute.of("C1").mapErr(notifyMemory)?)).mapErr(notifyMemory)?;
+    teams.push(teamOn(SlackRoute.of("C2").mapErr(notifyMemory)?)).mapErr(notifyMemory)?;
+    match (Async.run(Notify.sendAll(teams.view(), TooLong {}, app.app.state()))) {
+        Ok() => { return Check.fail("the header is too long"); }
+        Err(e) => {
+            return Check.isTrue(
+                e.message().contains("block 1 (header): text has 151 characters; Slack allows 150"),
+                e.message(),
+            );
+        }
+    }
+}
+
+/// Laravel for Rust's `failures_never_show_the_webhook_url`, and Slack's refusals: an `ok: false` answer refuses the
+/// message for good unless it can pass.
+@test
+fn slackFailuresNeverShowTheWebhookUrl() -> Result<void, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = channelApp(endpoint.view(), "log")?;
+    let hook = String.format($"{endpoint}/services/T0/B0/SECRET").mapErr(notifyMemory)?;
+    var teams = Vector<Team>.create();
+    teams.push(teamOn(SlackRoute.webhook(hook.view()).mapErr(notifyMemory)?)).mapErr(notifyMemory)?;
+    var seen = Vector<SeenRequest>.create();
+    var outcomes = Vector<Result<void, MailError>>.create();
+    let notification = SlackInvoicePaid { customer: String.from("Taylor").mapErr(notifyMemory)? };
+    Async.run(notifyServed(
+        borrow listener,
+        [404u16][..],
+        "{\"error\":\"no_service\"}",
+        teams.view(),
+        notification,
+        app.app.state(),
+        mut seen,
+        mut outcomes,
+    ))?;
+    let outcome = outcomes.pop() ?? { return Check.fail("the notification was sent"); };
+    match (outcome) {
+        Ok() => { return Check.fail("the webhook refused the message"); }
+        Err(e) => {
+            Check.isTrue(e.isRefused(), "a 404 refuses it for good")?;
+            Check.isTrue(e.message().contains("HTTP 404"), e.message())?;
+            Check.isFalse(e.message().contains("SECRET"), e.message())?;
+        }
+    }
+    let refusing = listening()?;
+    let api = endpointOf(borrow refusing)?;
+    let refusedApp = channelApp(api.view(), "log")?;
+    var channelTeams = Vector<Team>.create();
+    channelTeams.push(teamOn(SlackRoute.of("C1").mapErr(notifyMemory)?)).mapErr(notifyMemory)?;
+    var refusedSeen = Vector<SeenRequest>.create();
+    var refusedOutcomes = Vector<Result<void, MailError>>.create();
+    Async.run(notifyServed(
+        borrow refusing,
+        [200u16][..],
+        "{\"ok\":false,\"error\":\"channel_not_found\"}",
+        channelTeams.view(),
+        SlackInvoicePaid { customer: String.from("Taylor").mapErr(notifyMemory)? },
+        refusedApp.app.state(),
+        mut refusedSeen,
+        mut refusedOutcomes,
+    ))?;
+    let refused = refusedOutcomes.pop() ?? { return Check.fail("the notification was sent"); };
+    match (refused) {
+        Ok() => { return Check.fail("Slack refused the message"); }
+        Err(e) => {
+            Check.isTrue(e.isRefused(), "an unknown channel refuses it for good")?;
+            return Check.equalText("Slack refused the message: channel_not_found", e.message());
+        }
+    }
+}
+
+// ---- SMS
+
+/// A text message to the team's number.
+struct TableReady {}
+
+impl Notification<Team> for TableReady {
+    fn channels(borrow this, team: borrow Team, selected: borrow mut Channels) {
+        selected.add("sms");
+    }
+
+    fn message(borrow this, channel: StringView, team: borrow Team) -> Result<JsonValue, MailError> =>
+        SmsMessage.create("Your table is ready.").mapErr(channelMemory)?.toJson().mapErr(channelMemory);
+}
+
+/// Sends `TableReady` to a team at `phone` through Telnyx while the server answers `statuses` with `answer`.
+fn smsServed(statuses: Slice<u16>, answer: StringView, phone: StringView) -> Result<Served2, TestFailure> {
+    let listener = listening()?;
+    let endpoint = endpointOf(borrow listener)?;
+    let app = channelApp(endpoint.view(), "telnyx")?;
+    var teams = Vector<Team>.create();
+    teams.push(Team { slack: null, phone: Some(String.from(phone).mapErr(notifyMemory)?) }).mapErr(notifyMemory)?;
+    var seen = Vector<SeenRequest>.create();
+    var outcomes = Vector<Result<void, MailError>>.create();
+    Async.run(notifyServed(
+        borrow listener,
+        statuses,
+        answer,
+        teams.view(),
+        TableReady {},
+        app.app.state(),
+        mut seen,
+        mut outcomes,
+    ))?;
+    let outcome = outcomes.pop() ?? { return Err(TestFailure.create("the notification was sent")); };
+    return Ok(Served2 { seen: seen, outcome: outcome });
+}
+
+struct Served2 {
+    seen: Vector<SeenRequest>;
+    outcome: Result<void, MailError>;
+}
+
+/// The SMS channel sends through Telnyx's `POST /v2/messages` with the key, the message's ID as the
+/// `Idempotency-Key`, the number in E.164 form and `SMS_FROM`.
+@test
+fn smsGoesThroughTelnyx() -> Result<void, TestFailure> {
+    let served = smsServed([200u16][..], "{\"data\":{\"id\":\"40385f64\"}}", "+1 (555) 555-0123")?;
+    served.outcome.mapErr(notifyFailure)?;
+    Check.equalU64(1, served.seen.length as u64)?;
+    let head = served.seen[0].head.view();
+    Check.isTrue(head.startsWith("post /v2/messages "), head)?;
+    Check.isTrue(head.contains("authorization: bearer key0123"), head)?;
+    Check.isTrue(head.contains("idempotency-key: "), head)?;
+    let body = bodyJson(borrow served.seen[0])?;
+    Check.equalText("+15555550123", jsonTextAt(borrow body, "/to"))?;
+    Check.equalText("Your table is ready.", jsonTextAt(borrow body, "/text"))?;
+    return Check.equalText("+15555550100", jsonTextAt(borrow body, "/from"));
+}
+
+/// Telnyx's refusals: a 422 refuses the message for good with Telnyx's own detail, and a 409 for a request still
+/// running can be retried.
+@test
+fn smsRefusalsSayWhy() -> Result<void, TestFailure> {
+    let refused = smsServed([422u16][..], "{\"errors\":[{\"code\":\"40310\",\"detail\":\"The 'to' number is invalid.\"}]}", "+15555550123")?;
+    match (borrow refused.outcome) {
+        Ok() => { return Check.fail("Telnyx refused the message"); }
+        Err(e) => {
+            Check.isTrue(e.isRefused(), "a 422 refuses it for good")?;
+            Check.isTrue(e.message().contains("The 'to' number is invalid."), e.message())?;
+        }
+    }
+    let running = smsServed([409u16][..], "{\"errors\":[{\"code\":\"10036\",\"title\":\"In progress\"}]}", "+15555550123")?;
+    match (borrow running.outcome) {
+        Ok() => { return Check.fail("the request is still running"); }
+        Err(e) => { return Check.isFalse(e.isRefused(), "a request still running can be retried"); }
+    }
+}
+
+/// A number that isn't in E.164 form fails before anything is sent; the `log` sender writes the message to the log.
+@test
+fn smsNumbersAreCheckedAndTheLogSenderLogs() -> Result<void, TestFailure> {
+    let app = channelApp("http://127.0.0.1:9", "log")?;
+    let message = SmsMessage.create("Your table is ready.").mapErr(notifyMemory)?;
+    match (Async.run(Sms.send(app.app.state(), "555-0123", borrow message))) {
+        Ok(_) => { return Check.fail("a national number is refused"); }
+        Err(e) => {
+            Check.isTrue(e.message().contains("must be in E.164 form, such as `+15555550123`"), e.message())?;
+        }
+    }
+    let lines = Log.capture().mapErr(notifyMemory)?;
+    let sent = Async.run(Sms.send(app.app.state(), "+15555550123", borrow message)).mapErr(notifyFailure)?;
+    Check.isTrue(sent.id().isNull(), "the log sender has no provider ID")?;
+    let line = lines.find("SMS logged").mapErr(notifyMemory)? ?? { return Check.fail("the message was logged"); };
+    Check.equalText("laravel::sms", jsonTextAt(borrow line, "/target"))?;
+    return Check.equalText("+15555550123", jsonTextAt(borrow line, "/fields/to"));
+}

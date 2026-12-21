@@ -30,7 +30,8 @@ pattern, password, file, conditional and database rules, `bail` and messages of 
 for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, transactions
 with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`.
 Phase 8 so far: the `Throttle` middleware, the cache's `flexible`, `memo`, `rememberForever` and `failover`
-store, and events' queued and `at_dispatch` listeners and dispatch within a transaction. Routes and
+store, events' queued and `at_dispatch` listeners and dispatch within a transaction, and the `slack` and `sms`
+notification channels. Routes and
 scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`, `schedule.callAsync`,
 `schedule.callOwning`). The plan for the rest is in the porting plan doc.
 
@@ -489,6 +490,31 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     queued), with `sentNotifications`, `sentCount` and Laravel for Rust's assertions and messages (`assertSent`,
     `assertSentWhere`, `assertSentTo`, `assertSentToWhere`, `assertNotSentTo`, `assertSentTimes`, `assertNotSent`,
     `assertNothingSent`), telling notifiables apart by where each channel reaches them.
+  - The `slack` notification channel, which every application has, Laravel for Rust's `laravel::slack`: a notifiable's
+    `route("slack")` is a `SlackRoute`'s JSON (`SlackRoute.channel("C0123")`, with `.token("xoxb-..")` for a
+    workspace's own bot token, `SlackRoute.webhook(url)`, or `SlackRoute.of(text)`, a webhook for `https://` text),
+    and a notification's `message("slack", ..)` a `SlackMessage`'s JSON: its text (escaped), `header`, `section`
+    (`SlackSection` with markdown text, `field(label, value)` and an `image`), `divider`, `image`, `context`, `actions`
+    of link buttons (`SlackButton.link(label, url).primary()` or `.danger()`), `block` for JSON of the application's
+    own, and `thread`, `replyBroadcast`, `username`, `iconEmoji`, `iconUrl`, `unfurlLinks` and `unfurlMedia`.
+    `Slack.markdown("*{}* paid {}", values)` escapes each value into markdown of the application's own (Laravel for
+    Rust's `slack::markdown!`), with `Slack.link(url, label)` and `Slack.mention(userId)`. A channel route posts with
+    `chat.postMessage` and the route's token, else `SLACK_BOT_TOKEN` (or `SLACK_BOT_USER_OAUTH_TOKEN`); a webhook
+    route posts to its URL with no token, and no error shows the URL. A message is checked against Slack's limits
+    (text, 50 blocks, a header's 150 characters, a section's 3,000 and 10 fields, a context's 1 to 10 elements, an
+    actions block's 1 to 25) before anything is sent. Slack's `ok: false` answers and a webhook's 4xx (other than
+    408, 409 and 429) refuse a queued delivery for good, except Slack's errors that pass (rate limits, its own
+    failures). `config.slack` holds the tokens, the signing secret and client credentials (`SLACK_SIGNING_SECRET`,
+    `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`), the timeout and the API's `endpoint`.
+  - The `sms` notification channel, which every application has, and `Sms.send(app, number, message)`, Laravel for
+    Rust's `laravel::sms`: a notifiable's `route("sms")` is its phone number as a JSON string, and a notification's
+    `message("sms", ..)` an `SmsMessage`'s JSON (`SmsMessage.create(text).from(number)`), with an ID of its own that
+    is Telnyx's `Idempotency-Key`. The `sms` section (`SMS_SENDER`, `log` by default, or `telnyx`; `SMS_FROM`;
+    `TELNYX_KEY` or `TELNYX_API_KEY` and `TELNYX_MESSAGING_PROFILE_ID`) chooses the sender: `telnyx` posts to
+    Telnyx's `POST /v2/messages` and gives its message ID, and `log` writes `SMS logged` on `laravel::sms` (the text
+    only at `debug`). A number is put in E.164 form (`+1 (555) 555-0123` is `+15555550123`), and one that isn't is
+    refused before it's sent. A 4xx from Telnyx other than 408 and 429 refuses the message for good, as does a 409
+    unless Telnyx says a request with the same key is still running, with Telnyx's own detail.
   - Broadcasting: an event implements `Broadcast` (`broadcastOn(channels)`, where `channels.publicChannel("updates")`
     or `channels.add(ChannelKind.Private, String.format($"orders.{id}"))` adds a channel, and `broadcastAs`,
     `broadcastWith` and `broadcastWhen`, which default to the type's name, its `ToJson` and true) and is registered
@@ -820,7 +846,13 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   A Laravel Cloud bucket without a URL gets its endpoint's path-style one. A fake's temporary directory is
   removed when it drops, which does I/O, so a test that fakes a disk is a sync test that runs its async part with
   `Async.run` (CEESAFE_GAPS.md). There is no `storage:link`, as in Laravel for Rust.
-- Notifications have no `slack` or `sms` (Telnyx) channels yet, and no database channel (Laravel for Rust has none).
+- Notifications have no database channel (Laravel for Rust has none). Slack has no interactive parts: buttons that
+  run an action, menus (`Select`, `UsersSelect`), confirmations, the signed interactions route
+  (`slack::interactions`), or the OAuth installation (`authorize_url`, `install`), and markdown has no `slack::date`.
+  SMS has no fake of its own (`sms::fake`; a notification fake records a notification's SMS), no queue of its own
+  (`SMS_QUEUE_CONNECTION`, `SMS_QUEUE`: a notification's SMS is queued as a notification is) and no senders other
+  than `telnyx` and `log`, and a number is checked when it is sent, not when the notification is built. Each send
+  opens an HTTP client.
   A notification names its channels in `channels`, which has no default, as there are no associated types or
   macros (`#[notification]`, `#[via]`), and a package channel's route and message are JSON rather than types of its
   own. Every package channel's queued message is the one job `laravel.notification.deliver.v1`, where Laravel for
