@@ -254,14 +254,15 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     number), `decimal`/`decimalBetween`, `multipleOf("0.05")`, `email`, `url`/`urlWith(schemes)`,
     `confirmed`, `same`, `different`, `oneOf`, `notOneOf`, `startsWith`, `endsWith`, `doesntStartWith`,
     `doesntEndWith`, `alpha`, `alphaNum`, `alphaDash`, `ascii`, `lowercase`, `uppercase`, `digits`, `digitsBetween`,
-    `uuid`/`uuidVersion(n)`, `ulid`, `ip`, `ipv4`, `ipv6`, `macAddress`, `hexColor`, `json`, `regex` and `notRegex`
-    (through CeeSafeLibs' `regex`); the date rules `date` (`YYYY-MM-DD`), `datetime` (RFC 3339), `after`,
+    `minDigits`, `maxDigits`, `base64`, `uuid`/`uuidVersion(n)`, `ulid`, `ip`, `ipv4`, `ipv6`, `macAddress`, `hexColor`,
+    `json`, `regex` and `notRegex` (through CeeSafeLibs' `regex`); the date rules `date` (`YYYY-MM-DD`), `datetime` (RFC 3339), `after`,
     `afterOrEqual`, `before`, `beforeOrEqual`, `dateEquals` (against another field) and `afterToday`,
     `todayOrAfter`, `beforeToday`, `todayOrBefore` (in UTC, on the clock `rules.at(now)` gives); the conditional
     rules `requiredIf`, `requiredUnless`, `prohibitedIf`, `prohibitedUnless`, `acceptedIf`, `declinedIf` (with a
     `RuleValue`: `text`, `integer`, `Boolean`, `Null`, `anyOf`), `requiredIfAccepted`, `requiredIfDeclined`,
     `prohibitedIfAccepted`, `prohibitedIfDeclined`, `requiredWith`, `requiredWithAll`, `requiredWithout`,
-    `requiredWithoutAll` and `prohibits`; the list rules `array`, `list`, `minItems`, `maxItems`, `distinct`,
+    `requiredWithoutAll`, `prohibits`, and `presentIf`, `presentUnless`, `presentWith`, `presentWithAll` and their
+    `missing…` kin; the list rules `array`, `list`, `minItems`, `maxItems`, `distinct`,
     `contains`, `doesntContain`, `allowedKeys` and `requiredKeys`, and `rules.each("tags", rule)` for each item
     (`tags.*`, with `:index` and `:position`); `password(PasswordRule.min(12).letters().mixedCase().numbers()
     .symbols())`, with a message for each requirement missed; the file rules `file`, `image`, `mimes`, `extensions`,
@@ -805,7 +806,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `multipleOf` compare the digits sent; `multipleOf` takes its step as text, of at most a `u64`'s digits, and a JSON
   number beyond an `f64`'s precision is rounded before any rule sees it.
   Validation has no custom rules of the application's own (`ValidationRule`, closures), `current_password`,
-  `uncompromised`, `date_format`, `timezone`, `present_if`/`missing_if` and their kin, `exclude` rules,
+  `uncompromised`, `date_format`, `timezone`, `exclude` rules,
   `nested`/`each` with a form request's own type, item labels (`item_label`, `item_invalid`), `invalid` messages for a type, Precognition or
   query input (`Query<T>`). A form request is decoded after its rules pass, so a field of the wrong type takes its
   type's empty value rather than failing as Laravel for Rust's decoding does; its rules are a function, not
@@ -818,7 +819,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   what isn't a letter, a number or a control character, where Laravel for Rust's regex counts Unicode's punctuation,
   symbols and spaces. The file rules see the files uploaded as the field's name or with brackets after it, not
   items reached by a dotted path. `email` and `url` are CeeSafeLibs' `validate` and `url` (the WHATWG parser), as
-  Laravel for Rust's are the crates', and `alpha` counts Unicode's Alphabetic characters as letters. Old input leaves out passwords found by the field's rules only when `InvalidInput.respond`
+  Laravel for Rust's are the crates'. Old input leaves out passwords found by the field's rules only when `InvalidInput.respond`
   flashes it after validation, not in `Redirect.withInput`.
   `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
 - A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. The `database` session
@@ -984,7 +985,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   and read the process's output whole before writing it to the output file; there is no Laravel Cloud socket for
   a task's output. `withoutOverlappingFor` takes seconds, not a calendar span. `schedule:interrupt` is read by a run's
   sub-minute repeats once a second, between them, as a run starts no task at once. A task's clock is UTC, a fixed
-  offset, the system's or a named zone of the tz database (`timezone("America/New_York")`).
+  offset, the system's or a named zone of the tz database (`timezone("America/New_York")`), which is read from the
+  system: a minimal container image needs its `tzdata` package.
 - Relationships have no inverse polymorphic relation (`morph_to`, a relation to one of several models), no
   `latest_of_many`, `oldest_of_many` or `of_many`, and no `filter = ..` option in a relation's declaration (a
   relation's rows are filtered where it is used). A many-to-many's join row is a `JoinRow` read by column, not a
