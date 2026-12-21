@@ -1,0 +1,524 @@
+// The scheduler's jobs, processes, hooks, events and locks: Laravel for Rust's `schedule.job`, `exec` and `shell`,
+// `before`, `after`, `on_success` and `on_failure`, the `ScheduledTask*` events, `without_overlapping` and
+// `on_one_runner` through the cache store's locks, and the `schedule:clear-cache` and `schedule:interrupt` commands.
+import json;
+
+// ---- Jobs
+
+/// Where a scheduled job is dispatched: the task's `onConnection` and `onQueue`, else the job's own.
+struct JobRoute {
+    connection: String?;
+    queue: String?;
+}
+
+/// A job that `schedule.job` dispatches on each run: its name, and the dispatch of a fresh copy.
+struct ScheduledJob {
+    name: String;
+    dispatch: Box<dyn async fn(borrow AppState, borrow JobRoute) -> Result<void, JobError> + Send + Share>;
+}
+
+/// Dispatches the job `text` holds, read back as a `J`, to `route`.
+async fn dispatchScheduled<J: Job + ToJson + FromJson + Send + Share>(
+    app: borrow AppState,
+    text: StringView,
+    route: borrow JobRoute,
+) -> Result<void, JobError> {
+    let job = match (Json.decode<J>(text.bytes())) {
+        Ok(j) => j,
+        Err(_) => { return Err(JobError.create("the scheduled job couldn't be read back from its JSON")); },
+    };
+    var pending = Queue.dispatch(job);
+    match (borrow route.connection) {
+        Some(c) => { pending = pending.onConnection(c.view()); }
+        null => {}
+    }
+    match (borrow route.queue) {
+        Some(q) => { pending = pending.onQueue(q.view()); }
+        null => {}
+    }
+    let _ = await pending.send(app)?;
+    return Ok();
+}
+
+/// Runs a scheduled job's dispatch.
+async fn dispatchJob(job: borrow ScheduledJob, app: borrow AppState, route: borrow JobRoute) -> Result<void, JobError> {
+    let dispatch = borrow job.dispatch;
+    return await dispatch(app, route);
+}
+
+// ---- Results and hooks
+
+/// What a scheduled task runs, as the events and `TaskResult` report it: Laravel for Rust's `TaskInfo`.
+public struct TaskInfo {
+    /// The task's description: its name, command line, program or `Closure at: ..`.
+    public name: String;
+    /// The command line of a command, program or shell command; null for a callback or a job.
+    public command: String?;
+    /// The arguments `args` gave.
+    public arguments: Vector<String>;
+    /// The five-field cron expression.
+    public expression: String;
+
+    fn copied(borrow this) -> Result<TaskInfo, AllocError> {
+        var arguments = Vector<String>.create();
+        for (a in this.arguments.view()) {
+            arguments.push(String.from(a.view())?)?;
+        }
+        return Ok(TaskInfo {
+            name: String.from(this.name.view())?,
+            command: copiedText(borrow this.command)?,
+            arguments: arguments,
+            expression: String.from(this.expression.view())?,
+        });
+    }
+}
+
+/// How a scheduled task ended, which its hooks and the `ScheduledTaskFinished` and `ScheduledTaskFailed` events get:
+/// Laravel for Rust's `TaskResult`.
+public struct TaskResult {
+    /// The task.
+    public task: TaskInfo;
+    /// A command's or process's exit status; 0 for a callback or a job that succeeded; null when it didn't finish.
+    public exitCode: i32?;
+    /// Why it failed, a hook's error included; null when it succeeded.
+    public error: String?;
+    /// How long it ran, in nanoseconds.
+    public durationNanos: u64;
+
+    /// Whether it succeeded.
+    public fn succeeded(borrow this) -> bool => this.error.isNull();
+
+    /// Why it failed, or nothing.
+    public fn message(borrow this) -> StringView => match (borrow this.error) {
+        Some(e) => e.view(),
+        null => "",
+    };
+
+    fn copied(borrow this) -> Result<TaskResult, AllocError> => Ok(TaskResult {
+        task: this.task.copied()?,
+        exitCode: this.exitCode,
+        error: copiedText(borrow this.error)?,
+        durationNanos: this.durationNanos,
+    });
+}
+
+/// After which runs a hook runs.
+enum HookOn {
+    Completion,
+    Success,
+    Failure,
+}
+
+impl HookOn {
+    fn admits(this, succeeded: bool) -> bool => match (this) {
+        HookOn.Completion => true,
+        HookOn.Success => succeeded,
+        HookOn.Failure => !succeeded,
+    };
+}
+
+/// A hook of `after`, `onSuccess` or `onFailure`.
+struct TaskHook {
+    on: HookOn;
+    run: fn(borrow Application, borrow TaskResult) -> Result<void, TaskError>;
+}
+
+// ---- Events
+
+/// A scheduled task is about to run: Laravel for Rust's `ScheduledTaskStarting`.
+public struct ScheduledTaskStarting {
+    public task: TaskInfo;
+}
+
+/// A scheduled task ran, successfully or not, its hooks included: Laravel for Rust's `ScheduledTaskFinished`.
+public struct ScheduledTaskFinished {
+    public result: TaskResult;
+}
+
+/// A scheduled task was due but didn't run: its constraints, its overlap lock or another server's claim skipped it.
+/// Laravel for Rust's `ScheduledTaskSkipped`.
+public struct ScheduledTaskSkipped {
+    public task: TaskInfo;
+}
+
+/// A scheduled task failed: Laravel for Rust's `ScheduledTaskFailed`.
+public struct ScheduledTaskFailed {
+    public result: TaskResult;
+}
+
+impl Task {
+    /// What the events and hooks say the task is.
+    fn info(borrow this) -> Result<TaskInfo, AllocError> {
+        var arguments = Vector<String>.create();
+        for (a in this.arguments.view()) {
+            arguments.push(String.from(a.view())?)?;
+        }
+        let command = match (borrow this.action) {
+            Action.Command(n) => Some(String.from(n.view())?),
+            Action.Exec(p) => Some(String.from(p.view())?),
+            Action.Shell(c) => Some(String.from(c.view())?),
+            _ => null,
+        };
+        return Ok(TaskInfo {
+            name: String.from(this.label.view())?,
+            command: command,
+            arguments: arguments,
+            expression: this.expression()?,
+        });
+    }
+
+    /// The name of the task's locks: `framework/schedule-` and the SHA-256 of its expression, repeat, name, action
+    /// and arguments, as Laravel for Rust's `mutex_name`.
+    fn mutexName(borrow this) -> Result<String, AllocError> {
+        var hash = Sha256.create();
+        let expression = this.expression()?;
+        hashField(mut hash, expression.view().bytes());
+        hashField(mut hash, [truncate<u8>(this.repeat)][..]);
+        hashField(mut hash, (match (borrow this.given) {
+            Some(g) => g.view(),
+            null => "",
+        }).bytes());
+        match (borrow this.action) {
+            Action.Call(_) => { hashField(mut hash, "callback".bytes()); }
+            Action.Job(job) => {
+                hashField(mut hash, "job".bytes());
+                hashField(mut hash, job.name.view().bytes());
+                hashField(mut hash, (labelOf(borrow this.connectionName) ?? "").bytes());
+                hashField(mut hash, (labelOf(borrow this.queueName) ?? "").bytes());
+            }
+            Action.Command(name) => {
+                hashField(mut hash, "command".bytes());
+                hashField(mut hash, name.view().bytes());
+            }
+            Action.Exec(program) => {
+                hashField(mut hash, "exec".bytes());
+                hashField(mut hash, program.view().bytes());
+            }
+            Action.Shell(script) => {
+                hashField(mut hash, "shell".bytes());
+                hashField(mut hash, script.view().bytes());
+            }
+        }
+        for (a in this.arguments.view()) {
+            hashField(mut hash, a.view().bytes());
+        }
+        let sum = hash.finish();
+        let digits = hex(sum[..])?;
+        var name = String.from("framework/schedule-")?;
+        name.append(digits.view())?;
+        return Ok(name);
+    }
+}
+
+/// Feeds `value` to `hash` after its length, as eight big-endian bytes.
+fn hashField(hash: borrow mut Sha256, value: Slice<u8>) {
+    let n = value.length as u64;
+    var length = [0u8; 8];
+    for (i in 0..8) {
+        length[i] = truncate<u8>(n >> ((7 - i) * 8) as u64);
+    }
+    hash.update(length[..]);
+    hash.update(value);
+}
+
+// ---- Locks
+
+/// Whether a due task runs.
+enum Admission {
+    /// Its constraints, its overlap lock or another server's claim skip it.
+    Skipped,
+    /// It runs, holding its overlap lock if it has one.
+    Admitted(CacheLock?),
+    /// The cache failed: the task fails rather than run without its lock.
+    Refused(String),
+}
+
+/// The scheduler's cache store: `Schedule.useCache`'s, else the default.
+fn scheduleCache(app: borrow Application) -> Result<Repository, CacheError> => match (borrow app.schedule().cacheName) {
+    Some(name) => app.app.state().cacheStore(name.view()),
+    null => Ok(app.cache()),
+};
+
+/// Whether `task` runs in the minute starting at `minute`: its constraints, then its overlap lock, then, for a task
+/// on one server, the claim of its minute, which a sub-minute task's repeats share through `election`.
+fn admit(
+    app: borrow Application,
+    task: borrow Task,
+    minute: i64,
+    election: borrow mut u8,
+) -> Result<Admission, AllocError> {
+    if (!task.filtersPass(app, minute)) {
+        return Ok(Admission.Skipped);
+    }
+    if (task.overlapSeconds.isNull() && !task.oneServer) {
+        return Ok(Admission.Admitted(null));
+    }
+    let failed = (e: CacheError) => match (String.from(e.message())) {
+        Ok(m) => Admission.Refused(m),
+        Err(_) => Admission.Refused(String.create()),
+    };
+    let cache = match (scheduleCache(app)) {
+        Ok(c) => c,
+        Err(e) => { return Ok(failed(e)); },
+    };
+    let mutex = task.mutexName()?;
+    var overlap: CacheLock? = null;
+    match (task.overlapSeconds) {
+        Some(seconds) => {
+            let name = String.format($"{mutex}:overlap")?;
+            let lock = match (cache.lock(name.view(), Span.seconds(seconds))) {
+                Ok(l) => l,
+                Err(e) => { return Ok(failed(e)); },
+            };
+            match (Async.run(lock.isLocked())) {
+                Ok(true) => { return Ok(Admission.Skipped); }
+                Ok(false) => {}
+                Err(e) => { return Ok(failed(e)); }
+            }
+            overlap = Some(lock);
+        }
+        null => {}
+    }
+    if (task.oneServer) {
+        if (*election == 0) {
+            let number = minute / 60;
+            let name = String.format($"{mutex}:{number}")?;
+            // The claim is kept after the run, so that a late server can't win the same minute.
+            let claim = match (cache.lock(name.view(), Span.hours(1))) {
+                Ok(l) => l,
+                Err(e) => { return Ok(failed(e)); },
+            };
+            match (Async.run(claim.acquire())) {
+                Ok(won) => { *election = if (won) 1 else 2; }
+                Err(e) => { return Ok(failed(e)); }
+            }
+        }
+        if (*election != 1) {
+            return Ok(Admission.Skipped);
+        }
+    }
+    match (overlap) {
+        Some(lock) => {
+            match (Async.run(lock.acquire())) {
+                Ok(true) => { return Ok(Admission.Admitted(Some(lock))); }
+                Ok(false) => { return Ok(Admission.Skipped); }
+                Err(e) => { return Ok(failed(e)); }
+            }
+        }
+        null => { return Ok(Admission.Admitted(null)); }
+    }
+}
+
+/// Whether the overlap lock of `task` is held, for `schedule:list`; false when it has none or the cache can't say.
+fn overlapHeld(app: borrow Application, task: borrow Task) -> Result<bool, AllocError> {
+    let seconds = task.overlapSeconds ?? { return Ok(false); };
+    let cache = scheduleCache(app).ok() ?? { return Ok(false); };
+    let mutex = task.mutexName()?;
+    let name = String.format($"{mutex}:overlap")?;
+    let lock = cache.lock(name.view(), Span.seconds(seconds)).ok() ?? { return Ok(false); };
+    return Ok(Async.run(lock.isLocked()).ok() ?? false);
+}
+
+// ---- Processes
+
+/// Runs a program (`exec`) with the task's arguments, or a shell command (`shell`), in the base path with no input,
+/// and writes what it printed to the task's output file, if it has one; otherwise its output is discarded.
+fn runProcess(
+    app: borrow Application,
+    task: borrow Task,
+    line: StringView,
+    shell: bool,
+) -> Result<ActionRun, AllocError> {
+    // `sh` moves to the base path, then runs the program itself, or `sh -c` with the command line.
+    var arguments = Vector<StringView>.create();
+    arguments.push("-c")?;
+    arguments.push(
+        if (shell) "cd -- \"$1\" || exit 127; exec sh -c \"$2\"" else "cd -- \"$1\" || exit 127; shift; exec \"$@\"",
+    )?;
+    arguments.push("sh")?;
+    arguments.push(app.basePath())?;
+    arguments.push(line)?;
+    for (a in task.arguments.view()) {
+        arguments.push(a.view())?;
+    }
+    let ran = match (Process.capture("sh", borrow arguments, null)) {
+        Ok(r) => r,
+        Err(IoError.OutOfMemory) => { return Err(AllocError.OutOfMemory); },
+        Err(_) => {
+            let shown = task.commandLine()? ?? String.from(line)?;
+            let s = shown.view();
+            return Ok(ActionRun { exitCode: null, error: Some(String.format($"failed to start `{s}`")?) });
+        },
+    };
+    var error: String? = null;
+    match (borrow task.output) {
+        Some(file) => {
+            let output = StringView.fromUtf8(ran.stdout.view()) ?? "";
+            let errorOutput = StringView.fromUtf8(ran.stderr.view()) ?? "";
+            error = writeOutput(app, file, output, errorOutput)?;
+        }
+        null => {}
+    }
+    let code = ran.status;
+    if (code != 0 && error.isNull()) {
+        error = Some(String.format($"the process exited with status {code}")?);
+    }
+    return Ok(ActionRun { exitCode: Some(code), error: error });
+}
+
+// ---- schedule:interrupt and schedule:clear-cache
+
+/// The cache key of the interrupt signal.
+const INTERRUPT_KEY: StringView = "laravel:schedule-interrupt";
+
+/// The interrupt signal as it is now: null when there is none, or the cache can't be read.
+fn interruptSignal(app: borrow Application) -> Result<String?, AllocError> {
+    let cache = scheduleCache(app).ok() ?? { return Ok(null); };
+    match (Async.run(cache.get<String>(INTERRUPT_KEY))) {
+        Ok(value) => { return Ok(value); }
+        Err(_) => { return Ok(null); }
+    }
+}
+
+/// Whether a new interrupt signal has come since the run started with `started`: one that expired or was removed
+/// doesn't interrupt.
+fn interrupted(app: borrow Application, started: borrow String?) -> Result<bool, AllocError> {
+    let now = interruptSignal(app)? ?? { return Ok(false); };
+    return Ok(match (started) {
+        Some(s) => s.view() != now.view(),
+        null => true,
+    });
+}
+
+/// `schedule:interrupt`: tells a running `schedule:run` to start no more repeats of its sub-minute tasks, through the
+/// scheduler's cache store. Laravel for Rust's `schedule:interrupt`.
+struct ScheduleInterruptCommand {}
+
+impl Command for ScheduleInterruptCommand {
+    fn signature(borrow this) -> StringView => "schedule:interrupt";
+
+    fn description(borrow this) -> StringView => "Interrupt the current schedule run.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        let config = borrow app.config().cache;
+        let name = match (borrow app.schedule().cacheName) {
+            Some(n) => n.view(),
+            null => config.default.view(),
+        };
+        match (config.store(name)) {
+            Some(store) => {
+                match (borrow store.kind) {
+                    CacheStoreKind.Discard => {
+                        match (String.format(
+                            $"the cache store `{name}` keeps nothing, so no scheduler would see this; set `CACHE_STORE` to a shared store, such as `database` or `redis`, or call `useCache` with one",
+                        )) {
+                            Ok(m) => { out.error(m.view()); }
+                            Err(_) => { out.error("out of memory"); }
+                        }
+                        return 1;
+                    }
+                    CacheStoreKind.Memory => {
+                        match (String.format(
+                            $"Cache store `{name}` only reaches this process. Set `CACHE_STORE` to a shared store, such as `database`, or call `useCache` with one.",
+                        )) {
+                            Ok(m) => { out.warn(m.view()); }
+                            Err(_) => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            null => {}
+        }
+        let cache = match (scheduleCache(app)) {
+            Ok(c) => c,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        let token = match (newJobId(app.now())) {
+            Ok(t) => t,
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            },
+        };
+        match (Async.run(cache.put(INTERRUPT_KEY, borrow token, Span.hours(1)))) {
+            Ok(_) => {}
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            }
+        }
+        out.success("Interrupt signal sent.");
+        return 0;
+    }
+}
+
+/// `schedule:clear-cache`: releases the overlap locks that a scheduler which stopped while a task ran left behind.
+/// Laravel for Rust's `schedule:clear-cache`.
+struct ScheduleClearCacheCommand {}
+
+impl Command for ScheduleClearCacheCommand {
+    fn signature(borrow this) -> StringView => "schedule:clear-cache";
+
+    fn description(borrow this) -> StringView => "Delete the cached mutex files created by scheduler.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        match (clearOverlapLocks(app, out)) {
+            Ok(code) => { return code; }
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            }
+        }
+    }
+}
+
+fn clearOverlapLocks(app: borrow Application, out: borrow mut Output) -> Result<i32, AllocError> {
+    let cache = match (scheduleCache(app)) {
+        Ok(c) => c,
+        Err(e) => {
+            out.error(e.message());
+            return Ok(1);
+        },
+    };
+    var cleared = false;
+    let tasks = app.schedule().tasks();
+    for (i in 0..tasks.length) {
+        let task = borrow tasks[i];
+        let seconds = task.overlapSeconds ?? { continue; };
+        let mutex = task.mutexName()?;
+        let name = String.format($"{mutex}:overlap")?;
+        let lock = match (cache.lock(name.view(), Span.seconds(seconds))) {
+            Ok(l) => l,
+            Err(e) => {
+                out.error(e.message());
+                return Ok(1);
+            },
+        };
+        match (Async.run(lock.isLocked())) {
+            Ok(true) => {}
+            Ok(false) => { continue; }
+            Err(e) => {
+                out.error(e.message());
+                return Ok(1);
+            }
+        }
+        match (Async.run(lock.forceRelease())) {
+            Ok() => {}
+            Err(e) => {
+                out.error(e.message());
+                return Ok(1);
+            }
+        }
+        let d = task.label.view();
+        out.success(String.format($"Overlap lock cleared for `{d}`.")?.view());
+        cleared = true;
+    }
+    if (!cleared) {
+        out.info("No overlap locks found.");
+    }
+    return Ok(0);
+}

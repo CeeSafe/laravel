@@ -32,8 +32,10 @@ with savepoints, retries and after-commit work, models' hooks, events, casts and
 Phase 8 so far: the `Throttle` middleware, the cache's `flexible`, `memo`, `rememberForever` and `failover`
 store, events' queued and `at_dispatch` listeners and dispatch within a transaction, the `slack` and `sms`
 notification channels, Inertia's props: partial reloads, lazy, optional, deferred, `always`, merge, once,
-infinite scroll and live props, and dot keys, and views in Jinja's syntax through CeeSafeLibs' `jinja`, with the
-framework's mail layout and components and the auth emails as views. Routes and
+infinite scroll and live props, and dot keys, views in Jinja's syntax through CeeSafeLibs' `jinja`, with the
+framework's mail layout and components and the auth emails as views, and the rest of the scheduler: scheduled jobs,
+programs and shell commands, hooks, events, `withoutOverlapping`, `onOneServer`, `schedule:clear-cache` and
+`schedule:interrupt`. Routes and
 scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`, `schedule.callAsync`,
 `schedule.callOwning`). The plan for the rest is in the porting plan doc.
 
@@ -73,7 +75,13 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `sendOutputTo`, `schedule.call(f)` for a function, and for an async one `schedule.callAsync(f)` (a named
     `async fn` or a literal) or `schedule.callOwning(Box.create(async move (app, out) => …))` (a closure that keeps
     what it captures; one that can't be boxed fails `create` with `RouteError.OutOfMemory`), which write to a
-    `TaskOutput`; the `schedule:list [--json]`, `schedule:run` and `schedule:work` commands;
+    `TaskOutput`; `schedule.job(borrow job)` with `onQueue` and `onConnection` (a queued job, dispatched afresh from
+    its JSON on each run), `schedule.exec(program)` with `args` and `schedule.shell(line)` (run in the base path, their
+    output discarded unless `sendOutputTo` keeps it); `withoutOverlapping`, `withoutOverlappingFor(seconds)` and
+    `onOneServer` through the cache store's locks (`schedule.useCache(store)` picks the store); `before`, `after`,
+    `onSuccess` and `onFailure` hooks with a `TaskResult`; the `ScheduledTaskStarting`, `ScheduledTaskFinished`,
+    `ScheduledTaskSkipped` and `ScheduledTaskFailed` events; the `schedule:list [--json]` (with the held overlap
+    locks), `schedule:run`, `schedule:work`, `schedule:clear-cache` and `schedule:interrupt` commands;
     `app.travelTo(timestamp("..."))` to test them at a given time.
   - The `database` section of the configuration (`DatabaseConfig`: `DB_CONNECTION`, `DATABASE_URL`,
     `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`), `.withDatabase(f)` for
@@ -966,9 +974,14 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   template's error names its kind and line, without Laravel for Rust's hints about data that hides a helper. Views
   have no namespaces of the application's own (`billing::invoice`), other engines by extension, or cache of
   environments: each render makes its environment, and reads its templates from the disk (CEESAFE_GAPS.md).
-- The scheduler runs its tasks one after another in the program's process, and has no scheduled jobs, `exec` or
-  `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (the scheduler doesn't take cache locks yet: a task
-  that asks for them stops the application), `schedule:clear-cache` or `schedule:interrupt`. A task's clock is UTC, a fixed
+- The scheduler runs its tasks one after another in the program's process, where Laravel for Rust runs them at once
+  unless they're `blocking`, and an application command runs in the same process rather than a new one of the
+  program. Hooks and `before` callbacks are functions that run to the end, not async callbacks with injected services,
+  and `when` and `skip` filters too. A scheduled job needs `FromJson`, as it is kept as JSON and read back for each
+  dispatch. `exec` and `shell` run through `sh` (`cd` to the base path, then the program), so they need a POSIX shell,
+  and read the process's output whole before writing it to the output file; there is no Laravel Cloud socket for
+  a task's output. `withoutOverlappingFor` takes seconds, not a calendar span. `schedule:interrupt` is read by a run's
+  sub-minute repeats once a second, between them, as a run starts no task at once. A task's clock is UTC, a fixed
   offset, the system's or a named zone of the tz database (`timezone("America/New_York")`).
 - Relationships have no inverse polymorphic relation (`morph_to`, a relation to one of several models), no
   `latest_of_many`, `oldest_of_many` or `of_many`, and no `filter = ..` option in a relation's declaration (a

@@ -625,11 +625,18 @@ fn invalidTasksStopTheApplication() -> Result<void, TestFailure> {
     let window = configured((schedule) => { schedule.call(prune).between("00:00", "12:60"); })?;
     Check.isTrue(problemOf(window)?.view().contains("the minute must be from 0 to 59"), "12:60")?;
     let output = configured((schedule) => { schedule.call(prune).sendOutputTo("out.txt"); })?;
-    Check.isTrue(problemOf(output)?.view().contains("output files are only supported for commands"), "output")?;
-    let overlap = configured((schedule) => { schedule.call(prune).name("sync").withoutOverlapping(); })?;
-    Check.isTrue(problemOf(overlap)?.view().contains("needs a cache store"), "withoutOverlapping")?;
-    let oneServer = configured((schedule) => { schedule.command("greet x").onOneServer(); })?;
-    Check.isTrue(problemOf(oneServer)?.view().contains("needs a shared cache store"), "onOneServer")?;
+    Check.isTrue(problemOf(output)?.view().contains("output files are only supported for processes"), "output")?;
+    let unnamed = configured((schedule) => { schedule.call(prune).withoutOverlapping(); })?;
+    Check.isTrue(
+        problemOf(unnamed)?.view().contains("coordinated callbacks require a nonempty explicit name"),
+        "withoutOverlapping",
+    )?;
+    let zero = configured((schedule) => { schedule.command("greet x").withoutOverlappingFor(0); })?;
+    Check.isTrue(problemOf(zero)?.view().contains("must be longer than zero"), "withoutOverlappingFor")?;
+    let queued = configured((schedule) => { schedule.command("greet x").onQueue("emails"); })?;
+    Check.isTrue(problemOf(queued)?.view().contains("only supported for scheduled jobs"), "onQueue")?;
+    let shellArgs = configured((schedule) => { schedule.shell("echo").args(["x"][..]); })?;
+    Check.isTrue(problemOf(shellArgs)?.view().contains("`args` is only supported"), "shell args")?;
     for (line in ["schedule:run", "schedule:list", "schedule:work"]) {
         let itself = configured((schedule) => { schedule.command(line); })?;
         Check.isTrue(problemOf(itself)?.view().endsWith("scheduler commands can't schedule themselves"), line)?;
@@ -810,4 +817,185 @@ fn asyncTasksAndOwningClosuresRun() -> Result<void, TestFailure> {
         ["awaited", "literal", "Hello, Taylor!", "Hello, Abigail!"][..],
         app.command("schedule:run").output.view(),
     );
+}
+
+// ---- Jobs, processes, hooks, events and locks
+
+/// A scheduled job is dispatched afresh on each run, to the queue `onQueue` names (scheduled_jobs_dispatch_each_run).
+@test
+fn schedulerJobsAreDispatchedOnEachRun() -> Result<void, TestFailure> {
+    var app = configured((schedule) => { schedule.job(borrow ProcessPodcast.create(42)).onQueue("urgent").hourly(); })?;
+    at(mut app, "2026-10-05T09:00:00Z")?;
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    let first = app.command("schedule:run");
+    Check.equalI64(0, first.exitCode as i64)?;
+    Check.isTrue(first.errorOutput.view().startsWith("podcasts.process  "), first.errorOutput.view())?;
+    queue.assertPushedWhere<ProcessPodcast>((job) => job.job().podcastId == 42 && job.queue() == "urgent")?;
+    let _ = app.command("schedule:run");
+    queue.assertPushedTimes<ProcessPodcast>(2)?;
+    return Check.equalText("podcasts.process", app.schedule().tasks()[0].description());
+}
+
+fn fileText(path: StringView) -> Result<String, TestFailure> {
+    var written = Vector<u8>.create();
+    match (File.open(path)) {
+        Ok(f) => {
+            var file = f;
+            var buffer = [0u8; 256];
+            loop {
+                let n = file.read(mut buffer[..]).mapErr((e) => TestFailure.create("read"))?;
+                if (n == 0) {
+                    break;
+                }
+                written.extend(buffer[..n]).mapErr((e) => TestFailure.create("out of memory"))?;
+            }
+        }
+        Err(_) => { return Err(TestFailure.create("the output file was not written")); }
+    }
+    return String.from(StringView.fromUtf8(written.view()) ?? "").mapErr((e) => TestFailure.create("out of memory"));
+}
+
+/// `exec` runs a program without a shell, its arguments as given; `shell` runs a command line through `sh -c`; a
+/// failing status fails the task (external_programs_and_shell_commands_run_in_the_base_path).
+@test
+fn schedulerProgramsAndShellCommandsRun() -> Result<void, TestFailure> {
+    let path = "/tmp/laravel-ceesafe-schedule-processes.txt";
+    let _ = File.remove(path);
+    let app = configured((schedule) => {
+        schedule.exec("printf").args(["%s|", "a b", "$HOME"][..]).sendOutputTo(path);
+        schedule.shell("printf 'shell\\n'; exit 4").appendOutputTo(path);
+    })?;
+    let run = app.command("schedule:run");
+    Check.equalI64(1, run.exitCode as i64)?;
+    let errors = lines(run.errorOutput.view())?;
+    Check.isTrue(errors[0].startsWith("printf  "), errors[0])?;
+    Check.isTrue(errors[1].startsWith("printf 'shell\\n'; exit 4 failed  "), errors[1])?;
+    Check.equalText("the process exited with status 4", errors[2])?;
+    let written = fileText(path)?;
+    let _ = File.remove(path);
+    Check.equalText("a b|$HOME|shell\n", written.view())?;
+    let rows = listed(app)?;
+    Check.equalText("printf '%s|' 'a b' '$HOME'", field(rows, 0, "command")?.view())?;
+    return Check.equalText("printf 'shell\\n'; exit 4", field(rows, 1, "command")?.view());
+}
+
+fn syncTask(app: borrow Application, out: borrow mut Output) -> Result<void, TaskError> {
+    out.line("synced");
+    return Ok();
+}
+
+/// The lock that `withoutOverlapping` takes for the first task of `app`.
+fn overlapLock(app: borrow Application) -> Result<CacheLock, TestFailure> {
+    let mutex = app.schedule().tasks()[0].mutexName().mapErr((e) => TestFailure.create("out of memory"))?;
+    let name = String.format($"{mutex}:overlap").mapErr((e) => TestFailure.create("out of memory"))?;
+    return app.cache().lock(name.view(), Span.hours(1)).mapErr((e) => TestFailure.create(e.message()));
+}
+
+/// A run skips a task while an earlier run holds its overlap lock, and `schedule:clear-cache` releases a lock left
+/// behind (overlapping_runs_are_skipped, clear_cache_releases_overlap_locks).
+@test
+fn schedulerOverlappingRunsAreSkipped() -> Result<void, TestFailure> {
+    let app = configured((schedule) => { schedule.call(syncTask).name("sync").withoutOverlapping(); })?;
+    let events = app.fakeEvents().mapErr((e) => TestFailure.create("out of memory"))?;
+    let held = overlapLock(app)?;
+    Check.isTrue(Async.run(held.acquire()).ok() ?? false, "the earlier run's lock")?;
+    let skipped = app.command("schedule:run");
+    Check.equalI64(0, skipped.exitCode as i64)?;
+    Check.equalText("", skipped.output.view())?;
+    events.assertDispatchedTimes<ScheduledTaskSkipped>(1)?;
+
+    let cleared = app.command("schedule:clear-cache");
+    Check.equalI64(0, cleared.exitCode as i64)?;
+    Check.isTrue(cleared.errorOutput.view().contains("Overlap lock cleared for `sync`."), cleared.errorOutput.view())?;
+    let ran = app.command("schedule:run");
+    Check.equalText("synced\n", ran.output.view())?;
+    events.assertDispatchedTimes<ScheduledTaskStarting>(1)?;
+    events.assertDispatchedTimes<ScheduledTaskFinished>(1)?;
+    // The run released its lock when it ended.
+    Check.isFalse(Async.run(overlapLock(app)?.isLocked()).ok() ?? true, "the lock after the run")?;
+    let none = app.command("schedule:clear-cache");
+    return Check.isTrue(none.errorOutput.view().contains("No overlap locks found."), none.errorOutput.view());
+}
+
+/// A task on one server runs only where its minute's claim is won (on_one_runner_claims_each_minute).
+@test
+fn schedulerOneServerClaimsTheMinute() -> Result<void, TestFailure> {
+    var app = configured((schedule) => { schedule.call(syncTask).name("report").onOneServer(); })?;
+    at(mut app, "2026-10-05T09:00:00Z")?;
+    let mutex = app.schedule().tasks()[0].mutexName().mapErr((e) => TestFailure.create("out of memory"))?;
+    let minute = secondsOf("2026-10-05T09:00:00Z") / 60;
+    let key = String.format($"{mutex}:{minute}").mapErr((e) => TestFailure.create("out of memory"))?;
+    // Another server claimed this minute.
+    let claim = app.cache().lock(key.view(), Span.hours(1)).mapErr((e) => TestFailure.create(e.message()))?;
+    Check.isTrue(Async.run(claim.acquire()).ok() ?? false, "the other server's claim")?;
+    Check.equalText("", app.command("schedule:run").output.view())?;
+    at(mut app, "2026-10-05T09:01:00Z")?;
+    Check.equalText("synced\n", app.command("schedule:run").output.view())?;
+    // A later run in the same minute finds the claim taken, by this server's earlier run.
+    return Check.equalText("", app.command("schedule:run").output.view());
+}
+
+fn beforeFails(app: borrow Application) -> Result<void, TaskError> => Err(TaskError.create("not ready"));
+
+fn successHook(app: borrow Application, result: borrow TaskResult) -> Result<void, TaskError> =>
+    if (result.succeeded() && result.exitCode == Some(0)) Err(TaskError.create("the success hook ran"))
+        else Err(TaskError.create("the success hook saw a failure"));
+
+fn failureHook(app: borrow Application, result: borrow TaskResult) -> Result<void, TaskError> {
+    let message = String.from(result.message()).ok() ?? String.create();
+    let _ = Async.run(app.cache().put("failure-hook", borrow message, Span.hours(1)));
+    return Ok();
+}
+
+fn afterHook(app: borrow Application, result: borrow TaskResult) -> Result<void, TaskError> {
+    let name = String.from(result.task.name.view()).ok() ?? String.create();
+    let _ = Async.run(app.cache().put("after-hook", borrow name, Span.hours(1)));
+    return Ok();
+}
+
+fn textOr(text: borrow String?) -> StringView => match (text) {
+    Some(t) => t.view(),
+    null => "",
+};
+
+/// `before` callbacks run first, and their failure fails the task; `after`, `onSuccess` and `onFailure` hooks run
+/// with the task's result, and a hook's error fails a task that succeeded (hooks_run_after_the_task).
+@test
+fn schedulerHooksRunWithTheTasksResult() -> Result<void, TestFailure> {
+    let app = configured((schedule) => {
+        schedule.call(syncTask).name("ok").onSuccess(successHook).onFailure(failureHook);
+        schedule.call(syncTask).name("guarded").before(beforeFails).onFailure(failureHook).after(afterHook);
+    })?;
+    let events = app.fakeEvents().mapErr((e) => TestFailure.create("out of memory"))?;
+    let run = app.command("schedule:run");
+    Check.equalI64(1, run.exitCode as i64)?;
+    // The guarded task's callback never ran.
+    Check.equalText("synced\n", run.output.view())?;
+    let errors = lines(run.errorOutput.view())?;
+    Check.isTrue(errors[0].startsWith("ok failed  "), errors[0])?;
+    Check.equalText("the success hook ran", errors[1])?;
+    Check.isTrue(errors[2].startsWith("guarded failed  "), errors[2])?;
+    Check.equalText("not ready", errors[3])?;
+    let failure = Async.run(app.cache().get<String>("failure-hook")).ok() ?? null;
+    Check.equalText("not ready", textOr(borrow failure))?;
+    let after = Async.run(app.cache().get<String>("after-hook")).ok() ?? null;
+    Check.equalText("guarded", textOr(borrow after))?;
+    events.assertDispatchedTimes<ScheduledTaskStarting>(2)?;
+    events.assertDispatchedTimes<ScheduledTaskFinished>(2)?;
+    return events.assertDispatchedTimes<ScheduledTaskFailed>(2);
+}
+
+/// `schedule:interrupt` puts a signal in the cache that a run with sub-minute repeats reads; with a store that
+/// keeps nothing, it refuses.
+@test
+fn schedulerInterruptSendsTheSignal() -> Result<void, TestFailure> {
+    let app = configured((schedule) => { schedule.call(syncTask).name("tick").everyTenSeconds(); })?;
+    let sent = app.command("schedule:interrupt");
+    Check.equalI64(0, sent.exitCode as i64)?;
+    Check.isTrue(sent.errorOutput.view().contains("Interrupt signal sent."), sent.errorOutput.view())?;
+    let signal = Async.run(app.cache().get<String>("laravel:schedule-interrupt")).ok() ?? null;
+    Check.isTrue(signal.isSome(), "the signal")?;
+    Check.isFalse(interrupted(app, borrow signal).ok() ?? true, "the same signal interrupts nothing")?;
+    let none: String? = null;
+    return Check.isTrue(interrupted(app, borrow none).ok() ?? false, "a new signal interrupts");
 }
