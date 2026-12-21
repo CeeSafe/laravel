@@ -1,0 +1,275 @@
+// The cache's memo, `flexible`, `rememberForever` and async callbacks: against Laravel for Rust's
+// tests/cache_extensions.rs (`memoized_reads_reach_the_store_once_per_scope`,
+// `writes_through_any_repository_forget_memoized_values`, `memoized_many_reads_only_what_it_hasnt_seen`) and the
+// `flexible` part of tests/cache.rs. A memo lasts a request here, where Laravel for Rust's lasts a context's scope.
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+
+/// A memory store that records each key it reads.
+struct ReadCountingStore {
+    inner: MemoryCacheStore;
+    reads: Arc<Mutex<Vector<String>>>;
+
+    fn record(borrow this, key: StringView) -> Result<void, CacheError> {
+        let copy = String.from(key).mapErr((e) => CacheError.create("out of memory"))?;
+        var guard = locked(this.reads.get());
+        guard.data().push(copy).mapErr((e) => CacheError.create("out of memory"))?;
+        return Ok();
+    }
+}
+
+impl CacheStore for ReadCountingStore {
+    async fn get(borrow this, key: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        this.record(key)?;
+        return await this.inner.get(key, now);
+    }
+
+    async fn put(borrow this, key: StringView, value: StringView, ttl: Span, now: UnixTime) -> Result<void, CacheError> =>
+        await this.inner.put(key, value, ttl, now);
+
+    async fn add(borrow this, key: StringView, value: StringView, ttl: Span, now: UnixTime) -> Result<bool, CacheError> =>
+        await this.inner.add(key, value, ttl, now);
+
+    async fn increment(borrow this, key: StringView, by: i64, now: UnixTime) -> Result<i64?, CacheError> =>
+        await this.inner.increment(key, by, now);
+
+    async fn forget(borrow this, key: StringView, now: UnixTime) -> Result<bool, CacheError> =>
+        await this.inner.forget(key, now);
+
+    async fn flush(borrow this) -> Result<void, CacheError> => await this.inner.flush();
+}
+
+/// The keys a store read, without the prefix, separated by spaces.
+fn readKeys(reads: borrow Arc<Mutex<Vector<String>>>) -> Result<String, TestFailure> {
+    var text = String.create();
+    var guard = locked(reads.get());
+    let keys = guard.data();
+    for (i in 0..keys.length) {
+        if (i > 0) {
+            text.append(" ").mapErr(cacheOutOfMemory)?;
+        }
+        let key = keys[i].view();
+        text.append(if (key.startsWith("laravel_cache_")) key["laravel_cache_".length..] else key).mapErr(cacheOutOfMemory)?;
+    }
+    return Ok(text);
+}
+
+/// What a memo route does.
+enum MemoWork {
+    /// Reads `user` twice, whether it has one, and the missing `missing` twice.
+    Reads,
+    /// Writes through the default repository between a memo's reads of `count`.
+    Writes,
+    /// Reads `a`, then `a`, `b` and `c` twice with `many`.
+    Many,
+}
+
+/// Does its work in a request and answers what the memo read, one value a line.
+struct MemoRoute {
+    work: MemoWork;
+}
+
+fn shownCount(value: i64?) -> Result<String, HandlerError> => match (value) {
+    Some(v) => String.format($"{v}").mapErr((e) => HandlerError.Internal),
+    null => String.from("none").mapErr((e) => HandlerError.Internal),
+};
+
+fn line(out: borrow mut String, text: StringView) -> Result<void, HandlerError> {
+    out.append(text).mapErr((e) => HandlerError.Internal)?;
+    out.append("\n").mapErr((e) => HandlerError.Internal)?;
+    return Ok();
+}
+
+fn memoFailed(e: CacheError) -> HandlerError => e.httpError();
+
+impl Handler<AppState> for MemoRoute {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let cache = ctx.state().cache();
+        let memo = cache.memo();
+        var out = String.create();
+        match (this.work) {
+            MemoWork.Reads => {
+                for (i in 0..2) {
+                    let user = (await memo.get<String>("user")).mapErr(memoFailed)? ?? String.from("none").mapErr((e) => HandlerError.Internal)?;
+                    line(mut out, user.view())?;
+                }
+                line(mut out, if ((await memo.has("user")).mapErr(memoFailed)?) "has" else "hasn't")?;
+                for (i in 0..2) {
+                    line(mut out, if ((await memo.get<String>("missing")).mapErr(memoFailed)?.isNull()) "none" else "some")?;
+                }
+            }
+            MemoWork.Writes => {
+                line(mut out, shownCount((await memo.get<i64>("count")).mapErr(memoFailed)?)?.view())?;
+                let one: i64 = 1;
+                (await cache.put("count", borrow one, Span.minutes(1))).mapErr(memoFailed)?;
+                line(mut out, shownCount((await memo.get<i64>("count")).mapErr(memoFailed)?)?.view())?;
+                let _ = (await cache.increment("count", 1)).mapErr(memoFailed)?;
+                line(mut out, shownCount((await memo.get<i64>("count")).mapErr(memoFailed)?)?.view())?;
+                let _ = (await memo.forget("count")).mapErr(memoFailed)?;
+                line(mut out, shownCount((await memo.get<i64>("count")).mapErr(memoFailed)?)?.view())?;
+                let three: i64 = 3;
+                (await cache.put("count", borrow three, Span.minutes(1))).mapErr(memoFailed)?;
+                let _ = (await memo.get<i64>("count")).mapErr(memoFailed)?;
+                (await cache.flush()).mapErr(memoFailed)?;
+                line(mut out, shownCount((await memo.get<i64>("count")).mapErr(memoFailed)?)?.view())?;
+            }
+            MemoWork.Many => {
+                let values: [i64; 2] = [1, 2];
+                (await cache.putMany(["a", "b"][..], values[..], Span.minutes(1))).mapErr(memoFailed)?;
+                let _ = (await memo.get<i64>("a")).mapErr(memoFailed)?;
+                for (i in 0..2) {
+                    let found = (await memo.many<i64>(["a", "b", "c"][..])).mapErr(memoFailed)?;
+                    for (k in 0..found.length) {
+                        line(mut out, shownCount(found[k])?.view())?;
+                    }
+                }
+            }
+        }
+        return await Reply.text(exchange, Status.ok(), out.view());
+    }
+}
+
+fn memoRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/reads", MemoRoute { work: MemoWork.Reads })?;
+    route.get("/writes", MemoRoute { work: MemoWork.Writes })?;
+    route.get("/many", MemoRoute { work: MemoWork.Many })?;
+    return Ok();
+}
+
+/// An application whose default store records its reads, and the record.
+fn memoApp() -> Result<(Application, Arc<Mutex<Vector<String>>>), TestFailure> {
+    let lines = Mutex<Vector<String>>.create(Vector<String>.create()).mapErr(cacheOutOfMemory)?;
+    let reads = Arc<Mutex<Vector<String>>>.create(lines).mapErr(cacheOutOfMemory)?;
+    let store = ReadCountingStore { inner: MemoryCacheStore.create().mapErr(cacheOutOfMemory)?, reads: reads.clone() };
+    var env = Env.create();
+    Check.isTrue(env.set("CACHE_STORE", "stub").isOk(), "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withCacheStore("stub", store)
+        .withRouting((routing) => { routing.api(memoRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    return Ok((app, reads));
+}
+
+/// Laravel for Rust's `memoized_reads_reach_the_store_once_per_scope`: once a request here.
+@test
+async fn memoizedReadsReachTheStoreOncePerRequest() -> Result<void, TestFailure> {
+    let (app, reads) = memoApp()?;
+    let taylor = cacheText("Taylor")?;
+    cached(await app.cache().put("user", borrow taylor, Span.minutes(1)))?;
+    let response = await app.get("/api/reads")?;
+    response.assertOk()?;
+    Check.equalText("Taylor\nTaylor\nhas\nnone\nnone\n", StringView.fromUtf8(response.body()) ?? "")?;
+    // Misses are remembered too.
+    Check.equalText("user missing", readKeys(reads)?.view())?;
+    // Another request reads the store again, and outside a request nothing is remembered.
+    (await app.get("/api/reads"))?.assertOk()?;
+    let _ = cached(await app.cache().memo().get<String>("user"))?;
+    let _ = cached(await app.cache().memo().get<String>("user"))?;
+    return Check.equalText("user missing user missing user user", readKeys(reads)?.view());
+}
+
+/// Laravel for Rust's `writes_through_any_repository_forget_memoized_values`.
+@test
+async fn writesThroughAnyRepositoryForgetMemoizedValues() -> Result<void, TestFailure> {
+    let (app, reads) = memoApp()?;
+    let response = await app.get("/api/writes")?;
+    response.assertOk()?;
+    Check.equalText("none\n1\n2\nnone\nnone\n", StringView.fromUtf8(response.body()) ?? "")?;
+    // Every read after a write went to the store.
+    return Check.equalText("count count count count count count", readKeys(reads)?.view());
+}
+
+/// Laravel for Rust's `memoized_many_reads_only_what_it_hasnt_seen`.
+@test
+async fn memoizedManyReadsOnlyWhatItHasntSeen() -> Result<void, TestFailure> {
+    let (app, reads) = memoApp()?;
+    let response = await app.get("/api/many")?;
+    response.assertOk()?;
+    Check.equalText("1\n2\nnone\n1\n2\nnone\n", StringView.fromUtf8(response.body()) ?? "")?;
+    return Check.equalText("a b c", readKeys(reads)?.view());
+}
+
+/// How many times `flexibleCount` computed.
+static FLEXIBLE_CALLS: AtomicU64 = AtomicU64.constant(0);
+
+async fn flexibleCount(cache: borrow Repository) -> Result<u64, CacheError> =>
+    await cache.flexible<u64>("stats", Span.seconds(5), Span.seconds(10), async () => Ok(FLEXIBLE_CALLS.fetchAdd(1) + 1));
+
+/// The `flexible` part of Laravel for Rust's `the_memory_store_keeps_the_store_contract`.
+@test
+fn flexibleServesAStaleValueWhileItRefreshes() -> Result<void, TestFailure> {
+    var app = cacheApp()?;
+    app.travelTo(cacheAt(0));
+    FLEXIBLE_CALLS.store(0);
+    // A miss computes the value.
+    Check.equalU64(1, cached(Async.run(flexibleCount(app.cache())))?)?;
+    app.travelTo(cacheAt(4));
+    // A fresh value is served.
+    Check.equalU64(1, cached(Async.run(flexibleCount(app.cache())))?)?;
+    Check.equalU64(1, FLEXIBLE_CALLS.load())?;
+    app.travelTo(cacheAt(6));
+    // A stale value is served, and refreshed before the call returns, as there are no background tasks.
+    Check.equalU64(1, cached(Async.run(flexibleCount(app.cache())))?)?;
+    Check.isTrue(cached(Async.run(app.cache().get<u64>("stats")))? == Some(2), "the value was refreshed")?;
+    // The refreshed value is fresh again.
+    Check.equalU64(2, cached(Async.run(flexibleCount(app.cache())))?)?;
+    app.travelTo(cacheAt(17));
+    // An expired value is computed before returning.
+    return Check.equalU64(3, cached(Async.run(flexibleCount(app.cache())))?);
+}
+
+/// Laravel for Rust's `remember_and_flexible_replace_a_value_cached_as_another_type`, for `flexible`.
+@test
+async fn flexibleReplacesAValueCachedAsAnotherType() -> Result<void, TestFailure> {
+    let app = cacheApp()?;
+    let cache = app.cache();
+    let name = cached(await cache.flexible<String>("stats", Span.minutes(1), Span.hours(1), async () => String.from("Taylor").mapErr((e) => CacheError.create("out of memory"))))?;
+    Check.equalText("Taylor", name.view())?;
+    let count = cached(await cache.flexible<i64>("stats", Span.minutes(1), Span.hours(1), async () => Ok(42)))?;
+    return Check.equalI64(42, count);
+}
+
+static FOREVER_CALLS: AtomicU64 = AtomicU64.constant(0);
+
+/// `rememberForever` keeps its value past any lifetime a test would wait, and computes it once.
+@test
+fn rememberForeverKeepsTheValue() -> Result<void, TestFailure> {
+    var app = cacheApp()?;
+    app.travelTo(cacheAt(0));
+    FOREVER_CALLS.store(0);
+    let first = cached(Async.run(app.cache().rememberForever<u64>("settings", async () => Ok(FOREVER_CALLS.fetchAdd(1) + 7))))?;
+    Check.equalU64(7, first)?;
+    app.travelTo(cacheAt(9 * 365 * 86400));
+    let later = cached(Async.run(app.cache().rememberForever<u64>("settings", async () => Ok(FOREVER_CALLS.fetchAdd(1) + 7))))?;
+    Check.equalU64(7, later)?;
+    let kept: i64 = 1;
+    cached(Async.run(app.cache().forever("flag", borrow kept)))?;
+    app.travelTo(cacheAt(18 * 365 * 86400));
+    Check.isTrue(cached(Async.run(app.cache().get<i64>("flag")))? == Some(1), "a value kept for good is kept")?;
+    return Check.equalU64(1, FOREVER_CALLS.load());
+}
+
+/// `remember` and a lock's `get` take async callbacks that capture what they use, as Laravel for Rust's
+/// `remember(key, ttl, async || ...)` does: the callback here reads another store.
+@test
+async fn rememberAndLocksTakeAsyncCallbacks() -> Result<void, TestFailure> {
+    let app = cacheApp()?;
+    let other = cached(app.cacheStore("other"))?;
+    let users: i64 = 12;
+    cached(await other.put("users", borrow users, Span.minutes(1)))?;
+    let counted = cached(await app.cache().remember<i64>("count", Span.minutes(1), async () => Ok(await other.get<i64>("users")? ?? 0)))?;
+    Check.equalI64(12, counted)?;
+    let lock = cached(app.cache().lock("reports", Span.minutes(1)))?;
+    let read = cached(await lock.get<i64>(async () => Ok(await other.get<i64>("users")? ?? 0)))?;
+    return Check.isTrue(read == Some(12), "the lock's callback awaited the store");
+}

@@ -29,7 +29,8 @@ pattern, password, file, conditional and database rules, `bail` and messages of 
 (`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`, and request guards with `acting_as`
 for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, transactions
 with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`.
-Phase 8 so far: the `Throttle` middleware. Routes and
+Phase 8 so far: the `Throttle` middleware, and the cache's `flexible`, `memo`, `rememberForever` and `failover`
+store. Routes and
 scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`, `schedule.callAsync`,
 `schedule.callOwning`). The plan for the rest is in the porting plan doc.
 
@@ -364,7 +365,15 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     (`REDIS_CACHE_CONNECTION`) and locks on `default` (`REDIS_CACHE_LOCK_CONNECTION`), each expiring by Redis's clock,
     with Laravel for Rust's Lua scripts for counters, compare-and-swap and lock releases. `.withCacheStore(name, store)` adds a store of the application's own (an
     `impl CacheStore` needs `get`, `put`, `add`, `increment`, `forget` and `flush`; the rest have defaults).
-    `cache:clear [store]` and `cache:prune [store]`.
+    `cache:clear [store]` and `cache:prune [store]`. `remember` and a lock's `get` take callbacks that may be async and
+    capture what they use (`async () => Ok(await countUsers(mut db)?)`), as they run before the call returns;
+    `rememberForever` and `forever` keep a value for ten years, as Laravel's database store does; `flexible(key,
+    fresh, stale, compute)` serves a stale value while it refreshes it (stale-while-revalidate); `cache.memo()`
+    remembers what it reads, misses too, for the rest of the request, and a write through any repository, or a flush,
+    forgets it. The `failover` store (`database`, then `memory`, by default) sends each operation to the first of its
+    stores that works, skips one that failed for ten seconds, logs `The cache failed over to its next store` on
+    `laravel::cache` when one starts failing, returns the last error when all fail, keeps its locks in its first
+    store, and stops the application when it names a store that isn't defined, names none or fails over to itself.
   - Rate limiting: `ctx.state().rateLimiter()` with `attempt(key, Limit.perMinute(60))`, `check`, `hit` and `clear`,
     Laravel for Rust's generic cell rate algorithm on the default cache store: attempts come back one at a time, and
     a refused one says how long to wait (`TooManyAttempts.retryAfter()`; `respond(ctx, request, exchange)` answers
@@ -756,8 +765,10 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits (models' events
   have it, through `db.afterCommit`) or background dispatch (`dispatch_background`), and listeners aren't discovered: each is registered with `withEvents`, and
   a type listens for one event. `event:list` has no `-v` columns.
-- The cache has no `failover` store: it is configured, and fails each operation saying so. There is no `flexible` (stale-while-revalidate), `memo` or `remember_forever`, and
-  `remember` and a lock's `get` take a callback that isn't async (CEESAFE_GAPS.md). The `database` store prunes during
+- The cache's `flexible` refreshes a stale value in the call that finds it stale, holding a lock, before it returns
+  the stale value, where Laravel for Rust refreshes in a background task (there are none: CEESAFE_GAPS.md); a memo
+  lasts a request, and remembers nothing outside one, where Laravel for Rust's lasts a context's scope; and a
+  `failover` store flattens a nested `failover` store's stores into its own list. The `database` store prunes during
   a write, not in a background task, and doesn't join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,

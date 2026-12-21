@@ -1,0 +1,348 @@
+// The `failover` cache store, against Laravel for Rust's tests/cache_failover.rs: the first store that works is used,
+// a store that starts failing is logged once and skipped for ten seconds, values a store can't use aren't outages,
+// the last error is returned when every store fails, locks stay in the first store, and invalid failover stores stop
+// the application. The application's clock is `cacheAt`'s.
+import json;
+
+/// A memory store that fails each operation, with 503, while it is down, and counts its calls.
+struct FlakyStore {
+    values: MemoryCacheStore;
+    down: Arc<AtomicU64>;
+    calls: Arc<AtomicU64>;
+
+    fn check(borrow this) -> Result<void, CacheError> {
+        let _ = this.calls.get().fetchAdd(1);
+        if (this.down.get().load() != 0) {
+            return Err(CacheError.withStatus(503, "The flaky store is down"));
+        }
+        return Ok();
+    }
+}
+
+impl CacheStore for FlakyStore {
+    async fn get(borrow this, key: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        this.check()?;
+        return await this.values.get(key, now);
+    }
+
+    async fn put(borrow this, key: StringView, value: StringView, ttl: Span, now: UnixTime) -> Result<void, CacheError> {
+        this.check()?;
+        return await this.values.put(key, value, ttl, now);
+    }
+
+    async fn add(borrow this, key: StringView, value: StringView, ttl: Span, now: UnixTime) -> Result<bool, CacheError> {
+        this.check()?;
+        return await this.values.add(key, value, ttl, now);
+    }
+
+    async fn increment(borrow this, key: StringView, by: i64, now: UnixTime) -> Result<i64?, CacheError> {
+        this.check()?;
+        return await this.values.increment(key, by, now);
+    }
+
+    async fn forget(borrow this, key: StringView, now: UnixTime) -> Result<bool, CacheError> {
+        this.check()?;
+        return await this.values.forget(key, now);
+    }
+
+    async fn flush(borrow this) -> Result<void, CacheError> {
+        this.check()?;
+        return await this.values.flush();
+    }
+
+    async fn acquireLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        this.check()?;
+        return await this.values.acquireLock(name, owner, ttl, now);
+    }
+
+    async fn releaseLock(borrow this, name: StringView, owner: StringView, now: UnixTime) -> Result<bool, CacheError> {
+        this.check()?;
+        return await this.values.releaseLock(name, owner, now);
+    }
+
+    async fn forceReleaseLock(borrow this, name: StringView) -> Result<void, CacheError> {
+        this.check()?;
+        return await this.values.forceReleaseLock(name);
+    }
+
+    async fn refreshLock(
+        borrow this,
+        name: StringView,
+        owner: StringView,
+        ttl: Span,
+        now: UnixTime,
+    ) -> Result<bool, CacheError> {
+        this.check()?;
+        return await this.values.refreshLock(name, owner, ttl, now);
+    }
+
+    async fn lockOwner(borrow this, name: StringView, now: UnixTime) -> Result<String?, CacheError> {
+        this.check()?;
+        return await this.values.lockOwner(name, now);
+    }
+}
+
+/// A flaky store's switch and count, which the test keeps.
+struct FlakySwitch {
+    down: Arc<AtomicU64>;
+    calls: Arc<AtomicU64>;
+
+    fn setDown(borrow this, down: bool) {
+        this.down.get().store(if (down) 1 else 0);
+    }
+
+    fn callCount(borrow this) -> u64 => this.calls.get().load();
+}
+
+fn flakyStore() -> Result<(FlakyStore, FlakySwitch), TestFailure> {
+    let down = Arc<AtomicU64>.create(AtomicU64.create(0)).mapErr(cacheOutOfMemory)?;
+    let calls = Arc<AtomicU64>.create(AtomicU64.create(0)).mapErr(cacheOutOfMemory)?;
+    let store = FlakyStore {
+        values: MemoryCacheStore.create().mapErr(cacheOutOfMemory)?,
+        down: down.clone(),
+        calls: calls.clone(),
+    };
+    return Ok((store, FlakySwitch { down: down, calls: calls }));
+}
+
+fn primaryThenBackup(config: borrow mut Config) {
+    var stores = Vector<String>.create();
+    let _ = stores.push(String.from("primary").ok() ?? String.create());
+    let _ = stores.push(String.from("backup").ok() ?? String.create());
+    let _ = config.cache.addStore("failover", CacheStoreKind.Failover(stores));
+}
+
+/// An application whose default store is `failover`, over the flaky stores `primary` and `backup`.
+fn failoverApp() -> Result<(Application, FlakySwitch, FlakySwitch), TestFailure> {
+    let (primary, primaryFlaky) = flakyStore()?;
+    let (backup, backupFlaky) = flakyStore()?;
+    var env = Env.create();
+    Check.isTrue(env.set("CACHE_STORE", "failover").isOk(), "the environment")?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withConfig(primaryThenBackup)
+        .withCacheStore("primary", primary)
+        .withCacheStore("backup", backup)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    app.travelTo(cacheAt(0));
+    return Ok((app, primaryFlaky, backupFlaky));
+}
+
+fn storedText(value: String?) -> Result<String, TestFailure> => match (value) {
+    Some(v) => Ok(v),
+    null => cacheText("(none)"),
+};
+
+/// Laravel for Rust's `the_first_store_that_works_is_used`.
+@test
+fn theFirstStoreThatWorksIsUsed() -> Result<void, TestFailure> {
+    let (built, primary, backup) = failoverApp()?;
+    var app = built;
+    let taylor = cacheText("Taylor")?;
+    let abigail = cacheText("Abigail")?;
+    cached(Async.run(app.cache().put("user", borrow taylor, Span.minutes(1))))?;
+    let first = cached(app.cacheStore("primary"))?;
+    let second = cached(app.cacheStore("backup"))?;
+    Check.equalText("Taylor", storedText(cached(Async.run(first.get<String>("user")))?)?.view())?;
+    Check.isTrue(cached(Async.run(second.get<String>("user")))?.isNull(), "the backup wasn't written")?;
+
+    primary.setDown(true);
+    cached(Async.run(app.cache().put("user", borrow abigail, Span.minutes(1))))?;
+    Check.equalText("Abigail", storedText(cached(Async.run(app.cache().get<String>("user")))?)?.view())?;
+    Check.equalText("Abigail", storedText(cached(Async.run(second.get<String>("user")))?)?.view())?;
+
+    primary.setDown(false);
+    app.travelTo(cacheAt(10));
+    // The first store is used again once it works.
+    Check.equalText("Taylor", storedText(cached(Async.run(app.cache().get<String>("user")))?)?.view())?;
+    return Ok();
+}
+
+/// The warnings the capture holds that a store failed over.
+fn failedOver(lines: borrow LogCapture) -> Result<Vector<JsonValue>, TestFailure> {
+    var found = Vector<JsonValue>.create();
+    for (line in lines.json().mapErr(cacheOutOfMemory)?.drain()) {
+        let message = match (line.get("message")) {
+            Some(m) => m.asStr() ?? "",
+            null => "",
+        };
+        if (message == "The cache failed over to its next store") {
+            found.push(line).mapErr(cacheOutOfMemory)?;
+        }
+    }
+    return Ok(found);
+}
+
+fn pointerText<region r>(value: borrow(r) JsonValue, pointer: StringView) -> StringView<r> {
+    let found = value.pointer(pointer) ?? { return ""; };
+    return found.asStr() ?? "";
+}
+
+/// Laravel for Rust's `a_store_that_starts_failing_is_logged_once`.
+@test
+fn aStoreThatStartsFailingIsLoggedOnce() -> Result<void, TestFailure> {
+    let lines = Log.capture().mapErr(cacheOutOfMemory)?;
+    let (built, primary, backup) = failoverApp()?;
+    var app = built;
+    primary.setDown(true);
+    let one: i64 = 1;
+    cached(Async.run(app.cache().put("a", borrow one, Span.minutes(1))))?;
+    let _ = cached(Async.run(app.cache().get<i64>("a")))?;
+    let _ = cached(Async.run(app.cache().forget("a")))?;
+    let logged = failedOver(lines)?;
+    Check.equalU64(1, logged.length as u64)?;
+    Check.equalText("warning", pointerText(logged[0], "/level"))?;
+    Check.equalText("laravel::cache", pointerText(logged[0], "/target"))?;
+    Check.equalText("failover", pointerText(logged[0], "/fields/store"))?;
+    Check.equalText("primary", pointerText(logged[0], "/fields/failed_store"))?;
+    Check.isTrue(pointerText(logged[0], "/fields/error").contains("down"), "the error says why")?;
+
+    primary.setDown(false);
+    app.travelTo(cacheAt(10));
+    let _ = cached(Async.run(app.cache().get<i64>("a")))?;
+    primary.setDown(true);
+    let _ = cached(Async.run(app.cache().get<i64>("a")))?;
+    // A store that recovered and fails again is logged again.
+    return Check.equalU64(2, failedOver(lines)?.length as u64);
+}
+
+/// Laravel for Rust's `a_failed_store_is_skipped_until_its_cooldown_passes`.
+@test
+fn aFailedStoreIsSkippedUntilItsCooldownPasses() -> Result<void, TestFailure> {
+    let (built, primary, backup) = failoverApp()?;
+    var app = built;
+    primary.setDown(true);
+    let taylor = cacheText("Taylor")?;
+    let abigail = cacheText("Abigail")?;
+    for (i in 0..3) {
+        cached(Async.run(app.cache().put("user", borrow taylor, Span.minutes(1))))?;
+    }
+    // An outage costs one attempt, not one an operation.
+    Check.equalU64(1, primary.callCount())?;
+    primary.setDown(false);
+    app.travelTo(cacheAt(9));
+    cached(Async.run(app.cache().put("user", borrow abigail, Span.minutes(1))))?;
+    Check.equalU64(1, primary.callCount())?;
+    app.travelTo(cacheAt(10));
+    cached(Async.run(app.cache().put("user", borrow taylor, Span.minutes(1))))?;
+    Check.equalU64(2, primary.callCount())?;
+    let first = cached(app.cacheStore("primary"))?;
+    return Check.equalText("Taylor", storedText(cached(Async.run(first.get<String>("user")))?)?.view());
+}
+
+/// Laravel for Rust's `values_a_store_cant_use_are_errors_rather_than_outages`.
+@test
+fn valuesAStoreCantUseAreErrorsNotOutages() -> Result<void, TestFailure> {
+    let lines = Log.capture().mapErr(cacheOutOfMemory)?;
+    let (app, primary, backup) = failoverApp()?;
+    let many = cacheText("many")?;
+    cached(Async.run(app.cache().put("visits", borrow many, Span.minutes(1))))?;
+    match (Async.run(app.cache().increment("visits", 1))) {
+        Ok(_) => { return Check.fail("text isn't an integer"); }
+        Err(e) => { Check.isTrue(e.message().contains("isn't an integer"), e.message())?; }
+    }
+    Check.isTrue(Async.run(app.cache().incrementOrAdd("visits", 1, Span.minutes(1))).isErr(), "text isn't counted")?;
+    let most: i64 = 0x7FFF_FFFF_FFFF_FFFF;
+    cached(Async.run(app.cache().put("visits", borrow most, Span.minutes(1))))?;
+    match (Async.run(app.cache().increment("visits", 1))) {
+        Ok(_) => { return Check.fail("the largest integer overflows"); }
+        Err(e) => { Check.isTrue(e.message().contains("overflows"), e.message())?; }
+    }
+    // The backup store wasn't used.
+    Check.equalU64(0, backup.callCount())?;
+    return Check.equalU64(0, failedOver(lines)?.length as u64);
+}
+
+/// Laravel for Rust's `when_every_store_fails_the_last_error_is_returned`.
+@test
+fn whenEveryStoreFailsTheLastErrorIsReturned() -> Result<void, TestFailure> {
+    let (app, primary, backup) = failoverApp()?;
+    primary.setDown(true);
+    backup.setDown(true);
+    match (Async.run(app.cache().get<i64>("a"))) {
+        Ok(_) => { return Check.fail("every store is down"); }
+        Err(e) => {
+            Check.equalU64(503, e.status() as u64)?;
+            return Check.isTrue(e.message().contains("The flaky store is down"), e.message());
+        }
+    }
+}
+
+/// Laravel for Rust's `locks_always_use_the_first_store`.
+@test
+fn locksAlwaysUseTheFirstStore() -> Result<void, TestFailure> {
+    let (app, primary, backup) = failoverApp()?;
+    primary.setDown(true);
+    let lock = cached(app.cache().lock("reports", Span.minutes(1)))?;
+    match (Async.run(lock.acquire())) {
+        Ok(_) => { return Check.fail("the first store is down"); }
+        Err(e) => { Check.equalU64(503, e.status() as u64)?; }
+    }
+    Check.isTrue(Async.run(lock.isLocked()).isErr(), "a lock's state is the first store's")?;
+    let second = cached(app.cacheStore("backup"))?;
+    let backupLock = cached(second.lock("reports", Span.minutes(1)))?;
+    Check.isTrue(!cached(Async.run(backupLock.isLocked()))?, "the backup has no lock")?;
+    // Values still fail over.
+    let claim = true;
+    Check.isTrue(cached(Async.run(app.cache().add("claim", borrow claim, Span.minutes(1))))?, "a value is added")?;
+
+    primary.setDown(false);
+    Check.isTrue(cached(Async.run(lock.acquire()))?, "the lock is taken")?;
+    let other = cached(app.cache().lock("reports", Span.minutes(1)))?;
+    Check.isTrue(!cached(Async.run(other.acquire()))?, "the lock is held")?;
+    let first = cached(app.cacheStore("primary"))?;
+    let firstLock = cached(first.lock("reports", Span.minutes(1)))?;
+    Check.isTrue(cached(Async.run(firstLock.isLocked()))?, "the first store holds the lock")?;
+    return Check.isTrue(cached(Async.run(lock.release()))?, "the lock is released");
+}
+
+fn failoverOf(config: borrow mut Config, name: StringView, members: Slice<StringView>) {
+    var stores = Vector<String>.create();
+    for (m in members) {
+        let _ = stores.push(String.from(m).ok() ?? String.create());
+    }
+    let _ = config.cache.addStore(name, CacheStoreKind.Failover(stores));
+}
+
+fn missingMember(config: borrow mut Config) {
+    failoverOf(config, "failover", ["missing"][..]);
+}
+
+fn cycle(config: borrow mut Config) {
+    failoverOf(config, "a", ["memory", "b"][..]);
+    failoverOf(config, "b", ["a"][..]);
+}
+
+fn noMembers(config: borrow mut Config) {
+    let _ = config.cache.addStore("failover", CacheStoreKind.Failover(Vector<String>.create()));
+}
+
+fn invalidCacheOf(configure: borrow @effects(alloc) fn(borrow mut Config)) -> Result<String, TestFailure> {
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withConfig(configure)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    return cacheText(app.invalidCache() ?? "");
+}
+
+/// Laravel for Rust's `invalid_failover_stores_stop_the_application_from_starting`.
+@test
+fn invalidFailoverStoresStopTheApplication() -> Result<void, TestFailure> {
+    let unknown = invalidCacheOf(missingMember)?;
+    Check.isTrue(
+        unknown.view().contains("failover cache store `failover` uses store `missing`, which isn't defined"),
+        unknown.view(),
+    )?;
+    let looped = invalidCacheOf(cycle)?;
+    Check.isTrue(looped.view().contains("fails over to itself"), looped.view())?;
+    let empty = invalidCacheOf(noMembers)?;
+    return Check.isTrue(empty.view().contains("failover cache store `failover` has no stores"), empty.view());
+}
