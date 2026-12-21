@@ -1,0 +1,330 @@
+// Redis Pub / Sub: `publish` on a named connection, and `subscribe` and `psubscribe`, which open a connection of
+// their own and give the messages as they come. Laravel for Rust's `redis::Connection::publish`, `subscribe`,
+// `psubscribe`, `Subscription` and `Message`.
+import json;
+
+/// How long a subscription that lost its connection tries to get it back: Laravel for Rust's `RECONNECT_WINDOW`.
+const SUBSCRIPTION_RECONNECT_MS: u64 = 30000;
+
+/// The wait before the second attempt to reconnect, which doubles up to `SUBSCRIPTION_LONGEST_DELAY_MS`.
+const SUBSCRIPTION_FIRST_DELAY_MS: u64 = 100;
+const SUBSCRIPTION_LONGEST_DELAY_MS: u64 = 5000;
+
+/// A message a subscription received: Laravel for Rust's `redis::Message`.
+public struct PublishedMessage {
+    channelName: String;
+    matched: String?;
+    payload: Vector<u8>;
+
+    /// The channel the message was published on.
+    public fn channel(borrow this) -> StringView => this.channelName.view();
+
+    /// The pattern it matched, for a `psubscribe`; null for a `subscribe`.
+    public fn pattern(borrow this) -> StringView? => labelOf(borrow this.matched);
+
+    /// The message's bytes as published.
+    public fn body(borrow this) -> Slice<u8> => this.payload.view();
+
+    /// The message as text; bytes that aren't UTF-8 become U+FFFD.
+    public fn text(borrow this) -> Result<String, AllocError> {
+        let bytes = this.payload.view();
+        match (StringView.fromUtf8(bytes)) {
+            Some(text) => { return String.from(text); }
+            null => {}
+        }
+        var out = String.create();
+        var at: usize = 0;
+        while (at < bytes.length) {
+            var taken: usize = 0;
+            for (length in [1usize, 2, 3, 4]) {
+                if (taken == 0 && at + length <= bytes.length) {
+                    match (StringView.fromUtf8(bytes[at..at + length])) {
+                        Some(character) => {
+                            out.append(character)?;
+                            taken = length;
+                        }
+                        null => {}
+                    }
+                }
+            }
+            if (taken == 0) {
+                out.append("\u{FFFD}")?;
+                taken = 1;
+            }
+            at += taken;
+        }
+        return Ok(out);
+    }
+
+    /// The message decoded from JSON.
+    public fn json<T: FromJson>(borrow this) -> Result<T, RedisFailure> => match (Json.decode<T>(this.payload.view())) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            let why = e.message().ok() ?? String.create();
+            Err(redisFailure(String.format($"the Redis message isn't the JSON expected: {why}")))
+        },
+    };
+}
+
+/// What `publish` sends for `message`: a text as it is, anything else as JSON. Laravel for Rust's `message::body`.
+fn publishedBody<T: ToJson>(message: borrow T) -> Result<String, RedisFailure> {
+    let bytes = match (Json.encode(message)) {
+        Ok(b) => b,
+        Err(e) => {
+            let why = e.message();
+            return Err(redisFailure(String.format($"the message can't be published: {why}")));
+        },
+    };
+    if (bytes.length > 0 && bytes[0] == '"') {
+        match (Json.parse(bytes.view())) {
+            Ok(value) => {
+                match (value.asStr()) {
+                    Some(text) => { return Ok(String.from(text).mapErr(redisNoMemory)?); }
+                    null => {}
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "null").mapErr(redisNoMemory);
+}
+
+fn redisNoMemory(e: AllocError) -> RedisFailure => RedisFailure.create("out of memory");
+
+/// A new connection that listens to `topics`: channels, or patterns.
+async fn openSubscriber(
+    config: borrow redis.RedisConfig,
+    topics: Slice<String>,
+    patterns: bool,
+) -> Result<redis.RedisSubscriber, redis.RedisError> {
+    var subscriber = await redis.RedisSubscriber.connect(config)?;
+    var names = Vector<StringView>.create();
+    for (i in 0..topics.length) {
+        names.push(topics[i].view()).mapErr((e) => redis.RedisError.OutOfMemory)?;
+    }
+    if (patterns) {
+        await subscriber.psubscribe(names.view())?;
+    } else {
+        await subscriber.subscribe(names.view())?;
+    }
+    return Ok(subscriber);
+}
+
+/// The messages of the channels or patterns a connection subscribed to: Laravel for Rust's `redis::Subscription`.
+///
+/// ```ceesafe
+/// var messages = await app.redis().subscribe("default", ["orders"][..])?;
+/// loop {
+///     let message = await messages.next() ?? { break; };
+///     let order = message.json<OrderShipped>()?;
+/// }
+/// ```
+///
+/// It has a connection of its own, which closes when the subscription is dropped. When the connection is lost, `next`
+/// reconnects and subscribes again, for up to 30 seconds, and then ends: it gives null from then on. Redis keeps no
+/// message for a subscriber that is away, so those published meanwhile are lost; a queue delivers for certain.
+/// A `next` whose task is cancelled, as when an `Async.timeout` around it runs out, gives null too, loses no message,
+/// and leaves the subscription open: `ended()` tells the two apart.
+public struct RedisSubscription {
+    name: String;
+    config: redis.RedisConfig;
+    topics: Vector<String>;
+    patterns: bool;
+    subscriber: redis.RedisSubscriber?;
+    /// How long to try to reconnect, and how long opening may take; 0 for no limit.
+    reconnectMs: u64;
+    openMs: u64;
+    finished: bool;
+
+    /// Whether the connection is lost for good, so `next` gives null from now on.
+    public fn ended(borrow this) -> bool => this.finished;
+
+    /// The next message; null once the connection is lost for good, or when the task is cancelled.
+    public async fn next(borrow mut this) -> PublishedMessage? {
+        loop {
+            if (this.finished || Async.isCancelled()) {
+                return null;
+            }
+            if (this.subscriber.isNull()) {
+                // Lost before, perhaps in a `next` that was cancelled while it reconnected.
+                if (!await this.resubscribe()) {
+                    this.finished = !Async.isCancelled();
+                    return null;
+                }
+            }
+            var message = redis.RedisMessage.create();
+            let received = match (borrow mut this.subscriber) {
+                Some(subscriber) => await subscriber.next(mut message),
+                null => Err(redis.RedisError.Closed),
+            };
+            match (received) {
+                Ok() => {
+                    return Some(PublishedMessage {
+                        channelName: message.channel,
+                        matched: if (message.matched) Some(message.pattern) else null,
+                        payload: message.payload,
+                    });
+                }
+                Err(e) => {
+                    if (Async.isCancelled()) {
+                        // The wait was cancelled, not the connection lost: the subscriber took nothing from it.
+                        return null;
+                    }
+                    this.subscriber = null;
+                    await Log.warn("The Redis subscription's connection was lost, so it's reconnecting")
+                        .target("laravel::redis")
+                        .text("connection", this.name.view())
+                        .text("error", redis.RedisErrors.describe(e))
+                        .write();
+                }
+            }
+        }
+    }
+
+    /// Opens a connection and subscribes, within the connection's timeout.
+    async fn open(borrow mut this) -> Result<void, RedisFailure> {
+        let opened = if (this.openMs == 0) await openSubscriber(borrow this.config, this.topics.view(), this.patterns)
+            else await Async.timeout(
+                this.openMs,
+                redis.RedisError.Timeout,
+                async () => await openSubscriber(borrow this.config, this.topics.view(), this.patterns),
+            );
+        match (opened) {
+            Ok(subscriber) => {
+                this.subscriber = Some(subscriber);
+                return Ok();
+            }
+            Err(redis.RedisError.Timeout) => {
+                return Err(RedisFailure.create("opening a Redis subscription timed out"));
+            }
+            Err(e) => { return Err(redisConnectionFailed(this.name.view(), e)); }
+        }
+    }
+
+    /// Tries to subscribe again until it does, the time to reconnect is over, or the task is cancelled: whether it did.
+    async fn resubscribe(borrow mut this) -> bool {
+        let started = Clock.monotonicNanos();
+        var delay = SUBSCRIPTION_FIRST_DELAY_MS;
+        loop {
+            match (await this.open()) {
+                Ok() => {
+                    await Log.info("The Redis subscription reconnected")
+                        .target("laravel::redis")
+                        .text("connection", this.name.view())
+                        .write();
+                    return true;
+                }
+                Err(e) => {
+                    if (Async.isCancelled()) {
+                        return false;
+                    }
+                    await Log.warn("The Redis subscription couldn't reconnect")
+                        .target("laravel::redis")
+                        .text("connection", this.name.view())
+                        .text("error", e.message())
+                        .write();
+                }
+            }
+            let waited = (Clock.monotonicNanos() - started) / 1000000;
+            if (waited >= this.reconnectMs) {
+                await Log.error("The Redis subscription stopped, since it couldn't reconnect in time")
+                    .target("laravel::redis")
+                    .text("connection", this.name.view())
+                    .write();
+                return false;
+            }
+            let left = this.reconnectMs - waited;
+            match (await Timer.sleep(if (delay < left) delay else left)) {
+                Ok() => {}
+                Err(_) => { return false; }
+            }
+            delay = if (delay * 2 < SUBSCRIPTION_LONGEST_DELAY_MS) delay * 2 else SUBSCRIPTION_LONGEST_DELAY_MS;
+        }
+    }
+}
+
+impl RedisManager {
+    /// Publishes `message` on `channel` through the connection `name`, and gives how many subscribers received it: a
+    /// `String` or a number as it is, anything else as JSON. `await redis.publish("default", "orders", borrow shipped)?`.
+    /// Laravel for Rust's `publish`.
+    public async fn publish<T: ToJson>(
+        borrow this,
+        name: StringView,
+        channel: StringView,
+        message: borrow T,
+    ) -> Result<u64, RedisFailure> {
+        let body = publishedBody<T>(message)?;
+        return await this.publishText(name, channel, body.view());
+    }
+
+    /// Publishes the text `message` as it is: `await redis.publishText("default", "news", "We're open")?`.
+    public async fn publishText(
+        borrow this,
+        name: StringView,
+        channel: StringView,
+        message: StringView,
+    ) -> Result<u64, RedisFailure> {
+        var lease = await this.acquire(name)?;
+        let c = lease.connection();
+        let span = startRedisSpan("PUBLISH");
+        let answer = await c.publish(channel, message);
+        endRedisSpan(borrow span, borrow answer, c);
+        return match (answer) {
+            Ok(count) => Ok(count),
+            Err(e) => Err(redisCommandFailed(name, c, e)),
+        };
+    }
+
+    /// Subscribes to `channels` on a new connection to the server of the connection `name`: Laravel for Rust's
+    /// `subscribe`. Because a subscriber listens until it is stopped, a console command is the place for one.
+    public async fn subscribe(
+        borrow this,
+        name: StringView,
+        channels: Slice<StringView>,
+    ) -> Result<RedisSubscription, RedisFailure> => await this.listen(name, channels, false);
+
+    /// Subscribes to every channel that matches one of `patterns`, such as `users.*`: Laravel for Rust's `psubscribe`.
+    public async fn psubscribe(
+        borrow this,
+        name: StringView,
+        patterns: Slice<StringView>,
+    ) -> Result<RedisSubscription, RedisFailure> => await this.listen(name, patterns, true);
+
+    async fn listen(
+        borrow this,
+        name: StringView,
+        topics: Slice<StringView>,
+        patterns: bool,
+    ) -> Result<RedisSubscription, RedisFailure> {
+        let _ = this.connection(name)?;
+        var settings: redis.RedisConfig? = null;
+        for (i in 0..this.slots.length) {
+            if (this.slots[i].name.view() == name) {
+                match (borrow this.slots[i].settings) {
+                    Some(s) => { settings = Some(s.clone().mapErr((e) => redisConnectionFailed(name, e))?); }
+                    null => {}
+                }
+            }
+        }
+        var config = settings ?? { return Err(RedisFailure.create("out of memory")); };
+        let openMs = config.connectMillisecond();
+        // A subscriber waits for its next message as long as it takes.
+        config.commandTimeout(0);
+        var owned = Vector<String>.create();
+        for (topic in topics) {
+            owned.push(String.from(topic).mapErr(redisNoMemory)?).mapErr(redisNoMemory)?;
+        }
+        var subscription = RedisSubscription {
+            name: String.from(name).mapErr(redisNoMemory)?,
+            config: config,
+            topics: owned,
+            patterns: patterns,
+            subscriber: null,
+            reconnectMs: SUBSCRIPTION_RECONNECT_MS,
+            openMs: openMs,
+            finished: false,
+        };
+        await subscription.open()?;
+        return Ok(subscription);
+    }
+}

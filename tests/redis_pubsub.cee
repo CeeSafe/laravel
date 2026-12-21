@@ -1,0 +1,176 @@
+// Redis Pub / Sub, against Laravel for Rust's tests/redis.rs (`subscriptions_*`) and the tests of
+// crates/redis/src/redis/message.rs. The tests with a server run when redis-server is installed.
+import json;
+
+struct PublishedOrder {
+    id: u64;
+}
+
+impl ToJson for PublishedOrder {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.u64(this.id)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for PublishedOrder {
+    fn fromJson(value: borrow JsonValue) -> Result<PublishedOrder, DecodeError> =>
+        Ok(PublishedOrder { id: Decode.field<u64>(value, "id")? });
+}
+
+/// `publishes_primitives_as_they_are_and_structs_as_json`.
+@test
+fn publishedMessagesAreTextOrJson() -> Result<void, TestFailure> {
+    let quoted = String.from("a \"quoted\" word").mapErr(redisTestMemory)?;
+    Check.equalText("a \"quoted\" word", publishedBody<String>(borrow quoted).mapErr(redisTestFailed)?.view())?;
+    Check.equalText("42", publishedBody<i64>(borrow 42).mapErr(redisTestFailed)?.view())?;
+    Check.equalText("true", publishedBody<bool>(borrow true).mapErr(redisTestFailed)?.view())?;
+    let order = PublishedOrder { id: 7 };
+    Check.equalText("{\"id\":7}", publishedBody<PublishedOrder>(borrow order).mapErr(redisTestFailed)?.view())?;
+    let names = Names.of(["a", "b"][..])?;
+    return Check.equalText("[\"a\",\"b\"]", publishedBody<Names>(borrow names).mapErr(redisTestFailed)?.view());
+}
+
+/// The next message within five seconds.
+async fn nextPublished(messages: borrow mut RedisSubscription) -> Result<PublishedMessage, TestFailure> {
+    let waited: Result<PublishedMessage?, TestFailure> = await Async.timeout(
+        5000,
+        TestFailure.create("no message within 5 seconds"),
+        async () => Ok(await messages.next()),
+    );
+    let message = waited? ?? { return Err(TestFailure.create("no message within 5 seconds")); };
+    return Ok(message);
+}
+
+fn pubsubApp(url: StringView) -> Result<Application, TestFailure> {
+    let line = String.format($"REDIS_URL={url}").mapErr(redisTestMemory)?;
+    return Application.configure().withEnv(redisEnv([line.view()][..])?).create().mapErr(
+        (e) => TestFailure.create("the application could not be created"),
+    );
+}
+
+async fn publishedAndReceived(app: borrow Application) -> Result<void, TestFailure> {
+    let manager = app.redis();
+    var messages = (await manager.subscribe("default", ["orders", "refunds"][..])).mapErr(redisTestFailed)?;
+    var matching = (await manager.psubscribe("default", ["ord*"][..])).mapErr(redisTestFailed)?;
+    let order = PublishedOrder { id: 42 };
+    Check.equalU64(2, (await manager.publish<PublishedOrder>("default", "orders", borrow order)).mapErr(redisTestFailed)?)?;
+    Check.equalU64(1, (await manager.publishText("default", "refunds", "refunded")).mapErr(redisTestFailed)?)?;
+    Check.equalU64(0, (await manager.publish<i64>("default", "nobody", borrow 1)).mapErr(redisTestFailed)?)?;
+
+    let first = await nextPublished(mut messages)?;
+    Check.equalText("orders", first.channel())?;
+    Check.isTrue(first.pattern().isNull(), "no pattern")?;
+    Check.equalU64(42, first.json<PublishedOrder>().mapErr(redisTestFailed)?.id)?;
+    Check.equalText("{\"id\":42}", first.text().mapErr(redisTestMemory)?.view())?;
+    Check.isTrue(first.json<Names>().isErr(), "not a list")?;
+    let second = await nextPublished(mut messages)?;
+    Check.equalText("refunds", second.channel())?;
+    Check.isTrue(second.body() == "refunded".bytes(), "the bytes as published")?;
+    let matched = await nextPublished(mut matching)?;
+    Check.equalText("orders", matched.channel())?;
+    Check.equalText("ord*", matched.pattern() ?? "")?;
+    Check.isTrue((await manager.subscribe("missing", ["orders"][..])).isErr(), "an undefined connection")?;
+    return Ok();
+}
+
+/// `subscriptions_receive_published_messages`.
+@test
+fn subscriptionsReceivePublishedMessages() -> Result<void, TestFailure> {
+    let server = RedisTestServer.start()? ?? { return Ok(); };
+    let app = pubsubApp(server.url()?.view())?;
+    return Async.run(publishedAndReceived(borrow app));
+}
+
+async fn lostAndResubscribed(app: borrow Application) -> Result<void, TestFailure> {
+    let manager = app.redis();
+    var messages = (await manager.subscribe("default", ["orders"][..])).mapErr(redisTestFailed)?;
+    var matching = (await manager.psubscribe("default", ["users.*"][..])).mapErr(redisTestFailed)?;
+    {
+        var lease = (await manager.acquire("default")).mapErr(redisTestFailed)?;
+        let kill = redis.RedisCommand.of(["CLIENT", "KILL", "TYPE", "pubsub"][..]).mapErr(redisClientFailed)?;
+        let _ = (await lease.connection().command(borrow kill)).mapErr(redisClientFailed)?;
+    }
+    Check.equalU64(0, (await manager.publishText("default", "orders", "lost")).mapErr(redisTestFailed)?)?;
+    // Each notices the loss in `next` and subscribes again; nothing is published yet, so the wait runs out.
+    let quiet: Result<PublishedMessage?, TestFailure> = await Async.timeout(
+        1500,
+        TestFailure.create("quiet"),
+        async () => Ok(await messages.next()),
+    );
+    Check.isTrue(quiet?.isNull() && !messages.ended(), "nothing was published, and it stays open")?;
+    let still: Result<PublishedMessage?, TestFailure> = await Async.timeout(
+        1500,
+        TestFailure.create("quiet"),
+        async () => Ok(await matching.next()),
+    );
+    Check.isTrue(still?.isNull() && !matching.ended(), "nothing was published, and it stays open")?;
+    Check.equalU64(1, (await manager.publishText("default", "orders", "shipped")).mapErr(redisTestFailed)?)?;
+    Check.equalU64(1, (await manager.publishText("default", "users.42", "joined")).mapErr(redisTestFailed)?)?;
+    let order = await nextPublished(mut messages)?;
+    Check.equalText("shipped", order.text().mapErr(redisTestMemory)?.view())?;
+    let user = await nextPublished(mut matching)?;
+    Check.equalText("users.42", user.channel())?;
+    return Check.equalText("users.*", user.pattern() ?? "");
+}
+
+/// `subscriptions_resubscribe_after_a_lost_connection`: the server closes the subscribers' connections.
+@test
+fn subscriptionsResubscribeAfterALostConnection() -> Result<void, TestFailure> {
+    let server = RedisTestServer.start()? ?? { return Ok(); };
+    let app = pubsubApp(server.url()?.view())?;
+    return Async.run(lostAndResubscribed(borrow app));
+}
+
+async fn openedSubscription(app: borrow Application) -> Result<RedisSubscription, TestFailure> =>
+    (await app.redis().subscribe("default", ["orders"][..])).mapErr(redisTestFailed);
+
+async fn endedAfter(messages: borrow mut RedisSubscription) -> Result<u64, TestFailure> {
+    let started = Clock.monotonicNanos();
+    let waited: Result<PublishedMessage?, TestFailure> = await Async.timeout(
+        20000,
+        TestFailure.create("the subscription didn't end"),
+        async () => Ok(await messages.next()),
+    );
+    Check.isTrue(waited?.isNull(), "the subscription received a message")?;
+    Check.isTrue(messages.ended() && (await messages.next()).isNull(), "it stays ended")?;
+    return Ok((Clock.monotonicNanos() - started) / 1000000);
+}
+
+/// `subscriptions_end_when_they_cant_reconnect_within_30_seconds`, with a second and a half in place of the thirty.
+@test
+fn subscriptionsEndWhenTheyCantReconnectInTime() -> Result<void, TestFailure> {
+    let server = RedisTestServer.start()? ?? { return Ok(); };
+    let app = pubsubApp(server.url()?.view())?;
+    var messages = Async.run(openedSubscription(borrow app))?;
+    messages.reconnectMs = 1500;
+    let _ = server; // stops the server
+    let took = Async.run(endedAfter(mut messages))?;
+    return Check.isTrue(took >= 1500 && took < 15000, "it ended after the time to reconnect");
+}
+
+/// `opening_a_subscription_times_out_when_the_server_never_answers`.
+@test
+fn openingASubscriptionTimesOut() -> Result<void, TestFailure> {
+    let listener = TcpListener.bind("127.0.0.1", 0).mapErr((e) => TestFailure.create("no free port"))?;
+    let port = listener.port().mapErr((e) => TestFailure.create("no free port"))?;
+    let url = String.format($"redis://127.0.0.1:{port}").mapErr(redisTestMemory)?;
+    let line = String.format($"REDIS_URL={url}").mapErr(redisTestMemory)?;
+    let app = Application.configure()
+        .withEnv(redisEnv([line.view()][..])?)
+        .withConfig((config) => {
+            for (i in 0..config.redis.connections.length) {
+                config.redis.connections[i].config.connectTimeout = Span.milliseconds(200);
+            }
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let opened = Async.run(openedSubscription(borrow app));
+    let _ = listener;
+    return match (opened) {
+        Ok(_) => Check.fail("the subscription opened"),
+        Err(e) => Check.equalText("opening a Redis subscription timed out", failureText(borrow e)),
+    };
+}

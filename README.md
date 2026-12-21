@@ -452,6 +452,15 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     package's (CeeSafe/RedisClient) connections to one server, opened when a command first needs one
     (`var lease = await app.redis().acquire("default")?;`). Failures read as Laravel for Rust's ("Redis connection
     `cache` failed: ...").
+  - Redis Pub / Sub: `await app.redis().publish("default", "orders", borrow shipped)?` publishes a `String` or a
+    number as it is and any other `ToJson` value as JSON, `publishText` a text, and each gives how many subscribers
+    received it. `subscribe(name, channels)` and `psubscribe(name, patterns)` open a connection of their own and give
+    a `RedisSubscription`: `await messages.next()` is the next `PublishedMessage` (`channel()`, `pattern()`, `body()`,
+    `text()`, `json<T>()`), and dropping it closes the connection. A subscription that loses its connection
+    reconnects and subscribes again for up to 30 seconds, and then ends (`next` gives null, and `ended()` is true);
+    messages published meanwhile are lost, as Redis keeps none. A `next` under an `Async.timeout` that runs out gives
+    null too, and the subscription stays open. It is a value with `next`, not Laravel for Rust's `Stream`, and the
+    connection's loss is noticed in `next`, not between calls.
   - The cache: the `cache` section of the configuration (`CACHE_STORE`, `CACHE_PREFIX`, else the app's name and
     `_cache_`, and the `database` store's `DB_CACHE_CONNECTION`, `DB_CACHE_TABLE`, `DB_CACHE_LOCK_CONNECTION` and
     `DB_CACHE_LOCK_TABLE`), with Laravel for Rust's stores: `memory` (the default), `database`, `discard`, `redis` and
@@ -1078,7 +1087,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   has-one, has-many or many-to-many relation (no join row values, Laravel for Rust's `has_attached`); their closures capture nothing, so a value from outside goes in with `with`. `Faker` wraps CeeSafeLibs'
   `fake`, so a seed gives Laravel for Rust's values; it has no decimals, dates or ULIDs. Seeders' lines are
   written when the run ends, not as each finishes. Tests have no `seed`, `seed_once` or `refresh_database`.
-- Redis has no clusters, Sentinel, subscriptions (`laravel::redis`'s pub/sub) or typed command helpers: a lease is
+- Redis has no clusters, Sentinel or typed command helpers: a lease is
   the `redis` package's connection, which runs any command. Connections can't be added or removed while the
   application runs (`add_connection`, `remove_connection`, `purge`).
 - Schema dumps are compiled in one by one, `dumps.add("postgres", embedText(..))`, where Laravel for Rust's `schema!`
