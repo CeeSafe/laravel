@@ -1,0 +1,197 @@
+// A multipart form read as it arrives: its text fields into memory, its files to disk. CSRF protection reads the fields
+// before the first file, and whoever loads the input next goes on from there, so a refused request writes no file.
+// Laravel for Rust's `upload::read` and `peek_field`.
+import web_http;
+import json;
+import httpserver.Multipart;
+import httpserver.Upload;
+
+/// The buffer a form is read through: a part's header must fit in it.
+const FORM_BUFFER: usize = 65536;
+
+/// How much of a file is kept before it is written, so that small reads don't make a write each.
+const UPLOAD_WRITE: usize = 262144;
+
+/// The least a part's header holds beside its names: `content-disposition: form-data; name=""`.
+const PART_HEAD: usize = 40;
+
+/// How much a form may hold.
+struct FormLimits {
+    /// The whole form's bytes, and its text fields' together.
+    total: u64;
+    text: u64;
+    /// How many files and text fields.
+    files: u64;
+    fields: u64;
+}
+
+/// A form being read.
+struct FormReader {
+    upload: Upload;
+    limits: FormLimits;
+    started: bool;
+    /// The current part is a file whose contents aren't read yet.
+    atFile: bool;
+    finished: bool;
+    /// What has been read of each limit. Boundaries aren't counted, and a part's header only in part.
+    total: u64;
+    text: u64;
+    fields: u64;
+    values: JsonObject;
+    files: Vector<UploadedFile>;
+
+    fn create(request: borrow Request, limits: FormLimits) -> Result<FormReader, HandlerError> {
+        let contentType = request.headers().getNamed("content-type") ?? "".bytes();
+        let boundary = Multipart.boundary(contentType) ?? { return Err(HandlerError.Status(Status.badRequest())); };
+        return Ok(FormReader {
+            upload: Upload.create(boundary, FORM_BUFFER).mapErr(inputMemory)?,
+            limits: limits,
+            started: false,
+            atFile: false,
+            finished: false,
+            total: 0,
+            text: 0,
+            fields: 0,
+            values: JsonObject.create(),
+            files: Vector<UploadedFile>.create(),
+        });
+    }
+
+    /// Reads on: to the form's end or, with `beforeFiles`, to its first file. A form that isn't well formed is a `400`,
+    /// one over a limit a `413`.
+    async fn advance(
+        borrow mut this,
+        exchange: borrow mut Exchange,
+        beforeFiles: bool,
+    ) -> Result<void, HandlerError> {
+        if (!this.started) {
+            this.started = true;
+            await this.skipPart(exchange)?; // what comes before the first boundary
+        }
+        while (!this.finished) {
+            if (!this.atFile) {
+                if (!await this.upload.next(exchange)?) {
+                    this.finished = true;
+                    break;
+                }
+                let named = this.upload.name().length + this.upload.contentType().length;
+                this.count(PART_HEAD + named)?;
+                match (this.upload.filename()) {
+                    Some(_) => { this.atFile = true; }
+                    null => {
+                        await this.readText(exchange)?;
+                        continue;
+                    }
+                }
+            }
+            if (beforeFiles) {
+                break;
+            }
+            this.atFile = false;
+            await this.readFile(exchange)?;
+        }
+        return Ok();
+    }
+
+    /// Counts `n` more bytes of the form.
+    fn count(borrow mut this, n: usize) -> Result<void, HandlerError> {
+        this.total += n as u64;
+        return if (this.total > this.limits.total) Err(bodyTooLarge()) else Ok();
+    }
+
+    /// Reads the next piece of the current part, `this.upload.piece()`: its length, 0 at the part's end.
+    async fn piece(borrow mut this, exchange: borrow mut Exchange) -> Result<usize, HandlerError> {
+        let n = await this.upload.read(exchange)?;
+        this.count(n)?;
+        return Ok(n);
+    }
+
+    async fn skipPart(borrow mut this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        while (await this.piece(exchange)? > 0) {}
+        return Ok();
+    }
+
+    async fn readText(borrow mut this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        if (this.fields >= this.limits.fields) {
+            return Err(bodyTooLarge());
+        }
+        this.fields += 1;
+        let key = partText(this.upload.name()).mapErr(inputMemory)?;
+        var data = Vector<u8>.create();
+        loop {
+            let n = await this.piece(exchange)?;
+            if (n == 0) {
+                break;
+            }
+            this.text += n as u64;
+            if (this.text > this.limits.text) {
+                return Err(bodyTooLarge());
+            }
+            data.extend(this.upload.piece()).mapErr(inputMemory)?;
+        }
+        let field = key ?? { return Ok(); };
+        let value = StringView.fromUtf8(data.view()) ?? { return Ok(); };
+        return insertField(mut this.values, field.view(), value).mapErr(inputMemory);
+    }
+
+    /// Writes the current part to a temporary file. A file input left empty, without a name or contents, and a file
+    /// whose field has no name, such as `[x]`, are left out.
+    async fn readFile(borrow mut this, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+        let key = partText(this.upload.name()).mapErr(inputMemory)? ?? String.create();
+        let sent = partText(this.upload.filename() ?? "".bytes()).mapErr(inputMemory)? ?? String.create();
+        let kind = this.upload.contentType();
+        let clientType = if (kind.length > 0) partText(kind).mapErr(inputMemory)? else null;
+        if (key.length == 0 || key.view().startsWith("[")) {
+            return await this.skipPart(exchange);
+        }
+        var n = await this.piece(exchange)?;
+        if (sent.length == 0 && n == 0) {
+            return Ok();
+        }
+        // Counted before it is written, so that many tiny files can't fill the disk.
+        if (this.files.length as u64 >= this.limits.files) {
+            return Err(bodyTooLarge());
+        }
+        var open = match (await Async.blocking(() => OpenUpload.create())) {
+            Ok(o) => o,
+            Err(e) => { return Err(await uploadFailed(e)); },
+        };
+        var pending = Vector<u8>.create();
+        while (n > 0) {
+            pending.extend(this.upload.piece()).mapErr(inputMemory)?;
+            if (pending.length >= UPLOAD_WRITE) {
+                await open.write(pending.view())?;
+                pending.clear();
+            }
+            n = await this.piece(exchange)?;
+        }
+        await open.write(pending.view())?;
+        let file = UploadedFile {
+            fieldName: key,
+            clientFileName: String.from(clientFileName(sent.view())).mapErr(inputMemory)?,
+            clientType: clientType,
+            stored: Arc<StoredUpload>.create(open.stored).mapErr(inputMemory)?,
+        };
+        return this.files.push(file).mapErr(inputMemory);
+    }
+
+    /// The input read so far. Its files are the same ones, not copies of them.
+    fn input(borrow this) -> Result<RequestInput, AllocError> {
+        var files = Vector<UploadedFile>.create();
+        for (i in 0..this.files.length) {
+            files.push(this.files[i].clone()?)?;
+        }
+        return Ok(RequestInput {
+            content: Vector<u8>.create(),
+            bodyKind: BodyKind.Multipart,
+            values: this.values.clone()?,
+            fileList: files,
+        });
+    }
+}
+
+/// A part's `bytes` as text, or null when they aren't UTF-8.
+fn partText(bytes: Slice<u8>) -> Result<String?, AllocError> => match (StringView.fromUtf8(bytes)) {
+    Some(text) => Ok(Some(String.from(text)?)),
+    null => Ok(null),
+};

@@ -3,12 +3,7 @@
 import web_core;
 import web_http;
 import json;
-import httpserver.Multipart;
 import httpserver.percentDecode;
-
-/// The most a body may hold that is read as input: Laravel for Rust's default `LimitBody`, 2 MB. A longer body is a
-/// `413`.
-const INPUT_LIMIT: usize = 2097152;
 
 /// What a body holds, by its `Content-Type`.
 public enum BodyKind {
@@ -48,10 +43,10 @@ impl BodyKind {
 /// The body is read from the exchange once, and kept: CSRF protection may have read it first, to find `_token`, and
 /// the handler gets the same bytes. A form's fields are texts, with lists and objects for names with brackets
 /// (`tags[]`, `address[city]`); a JSON object's members are as they were sent; a
-/// multipart form's fields are its parts without a file name, and its files are `UploadedFile`s, `file(name)`. A
-/// multipart form may hold 16 MB, its text fields 2 MB and its files `SERVER_MAX_FILE_UPLOADS` (20) at most; more is
-/// a `413`, as Laravel for Rust's `LimitUploads` and `LimitBody` answer. `bytes()` is the body as sent, for anything
-/// else.
+/// multipart form's fields are its parts without a file name, and its files, written to disk as they arrive, are
+/// `UploadedFile`s, `file(name)`. A body may hold 2 MB (`LimitBody`), a multipart form 16 MB (`LimitUploads`) with
+/// 2 MB of text fields, and a form `SERVER_MAX_INPUT_VARS` (1000) fields and `SERVER_MAX_FILE_UPLOADS` (20) files; more
+/// is a `413`. A multipart form that isn't well formed is a `400`. `bytes()` is the body as sent, for anything else.
 public struct RequestInput {
     content: Vector<u8>;
     bodyKind: BodyKind;
@@ -61,18 +56,17 @@ public struct RequestInput {
     /// The request's body, read now or kept from an earlier read in this request.
     public async fn load(request: borrow Request, exchange: borrow mut Exchange) -> Result<RequestInput, HandlerError> {
         let kind = BodyKind.of(request);
-        let body = await loadedBody(request, exchange)?;
         if (kind == BodyKind.Multipart) {
-            let contentType = request.headers().getNamed("content-type") ?? "".bytes();
-            let maxFiles = WEB_REQUEST.with((web) => web.services.get().maxFileUploads) ?? 20;
-            let form = multipartForm(body.view(), contentType, maxFiles).mapErr(inputMemory)?;
-            if (form.tooLarge) {
-                let tooLarge = StatusCode.of(413) ?? { return Err(HandlerError.Internal); };
-                return Err(HandlerError.Status(tooLarge));
-            }
-            return Ok(RequestInput { content: body, bodyKind: kind, values: form.values, fileList: form.files });
+            let form = await readForm(request, exchange, false)?;
+            let input = form.input().mapErr(inputMemory)?;
+            keepForm(form);
+            return Ok(input);
         }
-        let values = fieldsOf(kind, body.view(), request).mapErr(inputMemory)?;
+        let body = await loadedBody(request, exchange)?;
+        if (kind == BodyKind.Form && formFieldCount(body.view()) > formLimits().fields) {
+            return Err(bodyTooLarge());
+        }
+        let values = fieldsOf(kind, body.view()).mapErr(inputMemory)?;
         return Ok(
             RequestInput { content: body, bodyKind: kind, values: values, fileList: Vector<UploadedFile>.create() },
         );
@@ -117,7 +111,7 @@ public struct RequestInput {
     /// Every uploaded file, in the form's order; `field()` says which input each came in, for `name[]` inputs.
     public fn files(borrow this) -> Slice<UploadedFile> => this.fileList.view();
 
-    /// The body as sent.
+    /// The body as sent; empty for a multipart form, whose files are on disk.
     public fn bytes(borrow this) -> Slice<u8> => this.content.view();
 
     /// What the body holds, by its `Content-Type`.
@@ -141,6 +135,48 @@ public struct RequestInput {
 
 fn inputMemory(e: AllocError) -> HandlerError => HandlerError.Internal;
 
+/// What a form of the running request may hold.
+fn formLimits() -> FormLimits {
+    let limits = currentLimits();
+    return FormLimits {
+        total: limits.mostUploaded(),
+        text: limits.mostRead(),
+        files: WEB_REQUEST.with((web) => web.services.get().maxFileUploads) ?? 20,
+        fields: WEB_REQUEST.with((web) => web.services.get().maxInputVars) ?? 1000,
+    };
+}
+
+/// The request's multipart form, read to its end or, with `beforeFiles`, at least to its first file: from where the
+/// last read of it stopped. `keepForm` keeps it for the next.
+async fn readForm(
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+    beforeFiles: bool,
+) -> Result<FormReader, HandlerError> {
+    var kept: FormReader? = null;
+    match (WEB_REQUEST.with((web) => web.body.clone())) {
+        Some(slot) => {
+            var guard = locked(slot.get());
+            let body = guard.data();
+            kept = replace(mut body.form, null);
+        }
+        null => {}
+    }
+    var form = kept ?? FormReader.create(request, formLimits())?;
+    await form.advance(exchange, beforeFiles)?;
+    return Ok(form);
+}
+
+fn keepForm(form: FormReader) {
+    match (WEB_REQUEST.with((web) => web.body.clone())) {
+        Some(slot) => {
+            var guard = locked(slot.get());
+            guard.data().form = Some(form);
+        }
+        null => {}
+    }
+}
+
 /// The body, read from the exchange the first time and kept in the request for the next. Outside a route, read.
 async fn loadedBody(request: borrow Request, exchange: borrow mut Exchange) -> Result<Vector<u8>, HandlerError> {
     let kept = WEB_REQUEST.with((web) => web.keptBody()) ?? Ok(null);
@@ -148,8 +184,7 @@ async fn loadedBody(request: borrow Request, exchange: borrow mut Exchange) -> R
         Some(body) => { return Ok(body); }
         null => {}
     }
-    let limit = if (BodyKind.of(request) == BodyKind.Multipart) UPLOAD_LIMIT else INPUT_LIMIT;
-    let body = await readBodyUpTo(request, exchange, limit)?;
+    let body = await readBody(request, exchange)?;
     let bytes = body.view();
     if (!(WEB_REQUEST.with((web) => web.keepBody(bytes)) ?? true)) {
         return Err(HandlerError.Internal);
@@ -157,27 +192,29 @@ async fn loadedBody(request: borrow Request, exchange: borrow mut Exchange) -> R
     return Ok(body);
 }
 
-/// The rest of the body, up to `INPUT_LIMIT` bytes: room for what `Content-Length` says, else for the limit.
-async fn readBody(request: borrow Request, exchange: borrow mut Exchange) -> Result<Vector<u8>, HandlerError> =>
-    await readBodyUpTo(request, exchange, INPUT_LIMIT);
+/// The most room made for a body before it arrives, whatever length it says it has.
+const BODY_RESERVE: u64 = 1048576;
 
-/// The rest of the body, up to `limit` bytes; more is a `413`.
-async fn readBodyUpTo(
-    request: borrow Request,
-    exchange: borrow mut Exchange,
-    limit: usize,
-) -> Result<Vector<u8>, HandlerError> {
-    let declared = match (request.headers().getNamed("content-length")) {
-        Some(text) => Ascii.parseDecimal(trim(text)),
-        null => null,
-    };
-    let room = match (declared) {
-        Some(n) => if (n < limit as u64) truncate<usize>(n) + 1 else limit,
-        null => limit,
-    };
-    var buffer = OwnedBuffer.create(room).mapErr(inputMemory)?;
-    await exchange.readToEnd(mut buffer)?;
-    return copyBytes(buffer.readable()).mapErr(inputMemory);
+/// The rest of the body, up to the route's `LimitBody`; more is a `413`.
+async fn readBody(request: borrow Request, exchange: borrow mut Exchange) -> Result<Vector<u8>, HandlerError> {
+    let limit = currentLimits().mostRead();
+    let declared = declaredLength(request) ?? 0;
+    if (declared > limit) {
+        return Err(bodyTooLarge());
+    }
+    var body = Vector<u8>.create();
+    body.reserve(truncate<usize>(if (declared < BODY_RESERVE) declared else BODY_RESERVE)).mapErr(inputMemory)?;
+    var buffer = [0u8; 4096];
+    loop {
+        let n = await exchange.read(mut buffer[..])?;
+        if (n == 0) {
+            return Ok(body);
+        }
+        if ((body.length + n) as u64 > limit) {
+            return Err(bodyTooLarge());
+        }
+        body.extend(buffer[0..n]).mapErr(inputMemory)?;
+    }
 }
 
 fn copyBytes(bytes: Slice<u8>) -> Result<Vector<u8>, AllocError> {
@@ -187,7 +224,7 @@ fn copyBytes(bytes: Slice<u8>) -> Result<Vector<u8>, AllocError> {
 }
 
 /// The fields of a body of `kind`.
-fn fieldsOf(kind: BodyKind, body: Slice<u8>, request: borrow Request) -> Result<JsonObject, AllocError> {
+fn fieldsOf(kind: BodyKind, body: Slice<u8>) -> Result<JsonObject, AllocError> {
     match (kind) {
         BodyKind.Json => {
             match (Json.parse(body)) {
@@ -196,12 +233,24 @@ fn fieldsOf(kind: BodyKind, body: Slice<u8>, request: borrow Request) -> Result<
             }
         }
         BodyKind.Form => { return formFields(body); }
-        BodyKind.Multipart => {
-            let contentType = request.headers().getNamed("content-type") ?? "".bytes();
-            return multipartFields(body, contentType, false);
-        }
+        BodyKind.Multipart => { return Ok(JsonObject.create()); } // `FormReader` reads them
         BodyKind.Other => { return Ok(JsonObject.create()); }
     }
+}
+
+/// How many fields a URL-encoded form has.
+fn formFieldCount(body: Slice<u8>) -> u64 {
+    var count: u64 = 0;
+    var inField = false;
+    for (b in body) {
+        if (b == '&') {
+            inField = false;
+        } else if (!inField) {
+            inField = true;
+            count += 1;
+        }
+    }
+    return count;
 }
 
 /// A URL-encoded form's fields: texts, and lists and objects for names with brackets (`tags[]`).
@@ -302,85 +351,4 @@ fn insertInside(
     }
     let fields = target.asObjectMut() ?? { return Ok(); };
     return insertMember(fields, segment, segments, value);
-}
-
-/// A multipart form's fields: its parts without a file name, as texts. With `beforeFiles`, only those before the
-/// first file.
-fn multipartFields(body: Slice<u8>, contentType: Slice<u8>, beforeFiles: bool) -> Result<JsonObject, AllocError> {
-    var values = JsonObject.create();
-    let boundary = Multipart.boundary(contentType) ?? { return Ok(values); };
-    var parts = Multipart.of(body, boundary);
-    while (true) {
-        let part = parts.next() ?? { break; };
-        if (part.filename.isSome()) {
-            if (beforeFiles) {
-                break;
-            }
-            continue;
-        }
-        let key = StringView.fromUtf8(part.name) ?? { continue; };
-        let text = StringView.fromUtf8(part.data) ?? { continue; };
-        insertField(mut values, key, text)?;
-    }
-    let _ = parts.failed();
-    return Ok(values);
-}
-
-/// A multipart form's text fields and files, and whether it is over a limit.
-struct MultipartForm {
-    values: JsonObject;
-    files: Vector<UploadedFile>;
-    tooLarge: bool;
-}
-
-/// A multipart form's fields, as `multipartFields` reads them, and its files: the parts with a file name that hold
-/// something (a file input left empty sends a part with an empty name and no bytes). Its text fields may hold
-/// `INPUT_LIMIT` bytes together, and it may hold `maxFiles` files.
-fn multipartForm(body: Slice<u8>, contentType: Slice<u8>, maxFiles: u64) -> Result<MultipartForm, AllocError> {
-    var form = MultipartForm { values: JsonObject.create(), files: Vector<UploadedFile>.create(), tooLarge: false };
-    let boundary = Multipart.boundary(contentType) ?? { return Ok(form); };
-    var parts = Multipart.of(body, boundary);
-    var text: usize = 0;
-    while (true) {
-        let part = parts.next() ?? { break; };
-        let key = StringView.fromUtf8(part.name) ?? { continue; };
-        match (part.filename) {
-            Some(filename) => {
-                let name = StringView.fromUtf8(filename) ?? "";
-                if (name.length == 0 && part.data.length == 0) {
-                    continue;
-                }
-                if (form.files.length as u64 >= maxFiles) {
-                    form.tooLarge = true;
-                    break;
-                }
-                var contents = Vector<u8>.create();
-                contents.extend(part.data)?;
-                let clientType = match (part.contentType) {
-                    Some(t) => match (StringView.fromUtf8(t)) {
-                        Some(v) => Some(String.from(v)?),
-                        null => null,
-                    },
-                    null => null,
-                };
-                form.files.push(UploadedFile {
-                    fieldName: String.from(key)?,
-                    clientFileName: String.from(clientFileName(name))?,
-                    clientType: clientType,
-                    contents: contents,
-                })?;
-            }
-            null => {
-                text += part.data.length;
-                if (text > INPUT_LIMIT) {
-                    form.tooLarge = true;
-                    break;
-                }
-                let value = StringView.fromUtf8(part.data) ?? { continue; };
-                insertField(mut form.values, key, value)?;
-            }
-        }
-    }
-    let _ = parts.failed();
-    return Ok(form);
 }

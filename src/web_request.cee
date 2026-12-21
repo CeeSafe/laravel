@@ -88,6 +88,10 @@ struct WebServices {
     forgery: PreventRequestForgery;
     /// `SERVER_MAX_FILE_UPLOADS`: the most files a multipart form may hold.
     maxFileUploads: u64;
+    /// `SERVER_MAX_INPUT_VARS`: the most fields a form may have.
+    maxInputVars: u64;
+    /// The body limits of a route that sets none.
+    limits: BodyLimits;
 
     fn create(
         config: borrow Config,
@@ -97,6 +101,7 @@ struct WebServices {
         dontFlash: Vector<String>,
         clock: Arc<AppClock>,
         forgery: PreventRequestForgery,
+        limits: BodyLimits,
         redisManager: borrow Arc<RedisManager>,
     ) -> Result<WebServices, AllocError> {
         let session = borrow config.session;
@@ -123,6 +128,8 @@ struct WebServices {
             clock: clock,
             forgery: forgery,
             maxFileUploads: config.server.maxFileUploads,
+            maxInputVars: config.server.maxInputVars,
+            limits: limits,
         });
     }
 
@@ -468,9 +475,10 @@ fn cookieHeader(cookie: borrow Cookie, value: StringView) -> Result<String, Sess
     }
 }
 
-/// The body that `RequestInput.load` read.
+/// The body that `RequestInput.load` read: its bytes, or a multipart form, which may be read only to its first file.
 struct KeptBody {
     bytes: Vector<u8>?;
+    form: FormReader?;
 }
 
 /// A request being served: its cookies, and in the `web` group its session.
@@ -486,7 +494,9 @@ struct WebRequest {
     /// 1 once the session is saved and the cookies are taken for the response's head.
     finished: AtomicU32;
     /// The body, once `RequestInput.load` has read it.
-    body: Mutex<KeptBody>;
+    body: Arc<Mutex<KeptBody>>;
+    /// How large the body may be: the route's limits, else the application's.
+    limits: BodyLimits;
     /// 1 when the response sets the `XSRF-TOKEN` cookie: the request passed CSRF protection, which sets one.
     sendsXsrf: AtomicU32;
     /// The columns the route's parameters bind their models by, as `{post:slug}` names them.
@@ -520,7 +530,7 @@ struct WebRequest {
 
     /// A copy of the body that `RequestInput.load` read, or null.
     fn keptBody(borrow this) -> Result<Vector<u8>?, AllocError> {
-        var guard = locked(borrow this.body);
+        var guard = locked(this.body.get());
         match (borrow guard.data().bytes) {
             Some(bytes) => { return Ok(Some(copyBytes(bytes.view())?)); }
             null => { return Ok(null); }
@@ -530,7 +540,7 @@ struct WebRequest {
     /// Keeps a copy of `bytes` as the body. False when there is no memory for it.
     fn keepBody(borrow this, bytes: Slice<u8>) -> bool {
         let copy = copyBytes(bytes).ok() ?? { return false; };
-        var guard = locked(borrow this.body);
+        var guard = locked(this.body.get());
         guard.data().bytes = Some(copy);
         return true;
     }
@@ -663,7 +673,10 @@ struct WebRequest {
             identity: identity,
             url: url,
             finished: AtomicU32.create(0),
-            body: Mutex<KeptBody>.create(KeptBody { bytes: null }).mapErr(sessionMemory)?,
+            body: Arc<Mutex<KeptBody>>.create(
+                Mutex<KeptBody>.create(KeptBody { bytes: null, form: null }).mapErr(sessionMemory)?,
+            ).mapErr(sessionMemory)?,
+            limits: BodyLimits.unset(),
             sendsXsrf: AtomicU32.create(0),
             boundFields: Vector<BoundField>.create(),
             features: Arc<FeatureMemo>.create(FeatureMemo.create().mapErr(sessionMemory)?).mapErr(sessionMemory)?,
@@ -842,6 +855,8 @@ struct WebRoute<H: Handler<AppState> + Send + Share> {
     fields: Vector<BoundField>;
     /// Its middleware, its groups' first.
     middleware: Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>;
+    /// The body limits its middleware set.
+    limits: BodyLimits;
 }
 
 /// A route parameter that binds its model by a column other than the model's route key: `{post:slug}`.
@@ -870,6 +885,7 @@ impl<H: Handler<AppState> + Send + Share> Handler<AppState> for WebRoute<H> {
             Ok(started) => started,
             Err(e) => { return Err(await requestFailed(e)); },
         };
+        web.limits = this.limits.or(ctx.state().web.get().limits);
         for (i in 0..this.fields.length) {
             match (this.fields[i].clone()) {
                 Ok(field) => {
@@ -880,7 +896,9 @@ impl<H: Handler<AppState> + Send + Share> Handler<AppState> for WebRoute<H> {
                 Err(_) => { return Err(await requestFailed(noRoom())); }
             }
         }
-        return await WEB_REQUEST.scope(web, async () => await this.serve(ctx, request, exchange));
+        let served = await WEB_REQUEST.scope(web, async () => await this.serve(ctx, request, exchange));
+        await removeDroppedUploads();
+        return served;
     }
 }
 
@@ -923,13 +941,17 @@ impl<H: Handler<AppState> + Send + Share> WebRoute<H> {
 }
 
 impl<H: Handler<AppState> + Send + Share> WebRoute<H> {
-    /// Runs the handler of a `web` route once the request passes CSRF protection; an API route's at once.
+    /// Runs the handler of a `web` route once the request passes CSRF protection; an API route's at once. A body whose
+    /// declared length is over the route's limit is refused before either.
     async fn guarded(
         borrow this,
         ctx: borrow mut Context<AppState>,
         request: borrow Request,
         exchange: borrow mut Exchange,
     ) -> Result<void, HandlerError> {
+        if ((declaredLength(request) ?? 0) > currentLimits().of(BodyKind.of(request))) {
+            return Err(bodyTooLarge());
+        }
         let session = Session.current() ?? { return await this.run(ctx, request, exchange); };
         let services = ctx.state().web.clone();
         let settings = services.get();

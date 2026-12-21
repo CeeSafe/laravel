@@ -40,7 +40,7 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
 - ceesafec **0.95.113** (`ceesafec = ">=0.95.113"` in every manifest).
 - `ceesafec check`, `ceesafec fmt --check`, and
   `ceesafec test --jobs 4 --cc clang --cflag -O0` in the library, `skeleton/`, `gen/` and `gen/fixture/`.
-- Counts on `main`: library 752, skeleton 24, gen 20, gen/fixture 14, all passing.
+- Counts on `main`: library 760, skeleton 24, gen 20, gen/fixture 14, all passing.
 - Builds are slow: a library check takes 5 to 7 minutes and a full library test build 20 to 25. A build reads the
   sources during its first minutes, so don't edit files while one starts.
 - Run the library's tests with the `AWS_*` variables unset. Once, an SES test sent a request to the real AWS with keys
@@ -64,7 +64,6 @@ larger items:
 - Full-text search and vectors in the query builder.
 - Redis clusters, Sentinel and pub/sub in `laravel::redis`; Redis and Pusher broadcasting connections.
 - Inertia server-side rendering (needs a JavaScript runtime).
-- Streaming uploads to disk, and per-route body limits.
 - Background tasks (`dispatch_background`, a background span exporter), which CeeSafe doesn't have.
 - Using the stored async closures of 0.95.108 and later in the places CEESAFE_GAPS.md still lists as workarounds.
 - `differential/`'s `compare.py` hasn't been run since the merge, so the 405 and OPTIONS answers aren't yet

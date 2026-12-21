@@ -387,11 +387,20 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
   - Uploads, Laravel for Rust's `UploadedFile`: a multipart form's files are `input.file("avatar")` (`hasFile`,
     `files()`), with `clientName` (after the last `/` or `\`), `clientExtension`, `clientContentType`, `contentType`
     and `extension` detected from the first bytes (PNG, JPEG, GIF, WebP, AVIF, ICO, PDF, ZIP, gzip, MP3, WAV, MP4,
-    WebM), `size` and `bytes`. `await file.store(borrow disk, "avatars")` and `disk.putFile("avatars", borrow file)`
+    WebM), `size`, `path` and `await file.bytes()`. Each file is written to a temporary file as it arrives, never held
+    in memory whole, and removed at the end of the request (`clone()` keeps one longer). `await file.store(borrow disk, "avatars")` and `disk.putFile("avatars", borrow file)`
     store it under 40 random letters and digits with the detected extension, `storeAs` and `putFileAs` under a name
-    of the caller's; each gives the path. `UploadedFile.fake(field, name, bytes)` makes one for a test. A form may
-    hold 16 MB (`LimitUploads`' default), its text fields 2 MB (`LimitBody`'s) and its files
-    `SERVER_MAX_FILE_UPLOADS` (20); more is a `413`. A file input left empty sends no file.
+    of the caller's; each gives the path. `UploadedFile.fake(field, name, bytes)` makes one for a test. An S3
+    disk gets a large upload in 8 MiB parts, one in memory at a time. A form may hold `SERVER_MAX_FILE_UPLOADS` (20)
+    files and `SERVER_MAX_INPUT_VARS` (1000) fields; more is a `413`. A form that isn't well formed is a `400`. A file
+    input left empty sends no file.
+  - Body limits, Laravel for Rust's `LimitUploads` and `LimitBody`: a multipart form may hold 16 MB and any other body,
+    or a form's text fields together, 2 MB. `route.middleware(LimitUploads.megabytes(500)).post("/videos", ..)` and
+    `LimitBody.megabytes(10)` set a route's, on a `RouteGroup` a group's, and `.withUploadLimit(..)` and
+    `.withBodyLimit(..)` every route's; the closest to the route holds. A larger body is a `413` before CSRF protection,
+    middleware and the handler when its `Content-Length` says so, else once it is read past the limit. `none()` is for a
+    route that reads its body from the exchange itself: CSRF protection then takes the token from the headers only.
+    It reads a form's `_token` before the first file, so a refused request writes no file.
   - Factories: a model's file with `impl UserFactory { public fn definition(fake: borrow mut Faker) -> UserRow … }` gets
     `User.factory()` from `laravel-gen`, with `state`, `with(User.row().name("Taylor"))` for Laravel for Rust's
     `create!(User::factory() { .. })`, `count(3)`, `sequence`, `create` and `insert`. `Post.factory().forModel(
@@ -851,10 +860,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `hasVerifiedEmail`, where Laravel for Rust's derive registers it. Reset tokens are 64
   letters and digits, where Laravel for Rust's are 32 random bytes in Base64. Signed URLs ignore no parameters
   (`signed_url_ignore`). There is no `laravel-gen` writing of `impl Authenticatable` (`#[derive(Authenticatable)]`).
-  A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. The check reads
-  bodies up to 2 MB, with no per-route `LimitBody`. A form's
-  fields are texts, the last of a name that repeats, or lists and objects for bracketed names; a form has no
-  limit on its fields (`SERVER_MAX_INPUT_VARS`).
+  A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. A form's
+  fields are texts, the last of a name that repeats, or lists and objects for bracketed names. A JSON body's keys have
+  no limit of their own.
   `minValue`, `maxValue` and `between` take whole limits and compare as `f64`, where `gt` and its kin, `decimal` and
   `multipleOf` compare the digits sent; `multipleOf` takes its step as text, of at most a `u64`'s digits, and a JSON
   number beyond an `f64`'s precision is rounded before any rule sees it.
@@ -920,12 +928,14 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   there are no background tasks (CEESAFE_GAPS.md), and queued mail isn't held until a transaction commits. A custom
   driver is one registered instance, not a factory per mailer, and reads its mailer's settings as JSON. The `resend`
   mailer opens a client for each send. A domain beyond ASCII is encoded without IDNA's mapping (CEESAFE_GAPS.md).
-- Uploads are kept in memory with the request's body, which is read whole (up to 16 MB), where Laravel for Rust
-  writes each file to a temporary file as it arrives (httpserver's `Upload` could read them so), so there is no
-  `path()` and the limits aren't per route (`LimitUploads`, `LimitBody`). A file is a part with a file name; there is
+- An upload that outlives its request, or whose request was cancelled, is removed at the end of a later one, or when the
+  server stops: a value destroyed in a task may not wait for the disk (CEESAFE_GAPS.md). A route's body limit holds for
+  what `RequestInput` reads and for any body that declares its length; a handler that reads a chunked body from the
+  exchange itself has only the largest limit of all routes, which is the server's. A form of more than 1,000 parts is a
+  `400`, whatever `SERVER_MAX_INPUT_VARS` allows (CEESAFE_GAPS.md). A `413`'s message doesn't name the limit. A file is a part with a file name; there is
   no `name[]` grouping beyond `field()`, and a typed form request can't hold an `UploadedFile`. The
   formats are detected by a short list of signatures of this package's own, not the `infer` crate's. There are no
-  temporary upload URLs or PUTs at a mount. Reads and writes hold the whole file in memory, with no streams, and a
+  temporary upload URLs or PUTs at a mount. Reads and writes, but an upload's, hold the whole file in memory, with no streams, and a
   copy or move between disks reads and writes it. S3 disks have no profile, SSO or role credentials, and make a client
   for each operation. Signed URLs are checked against `APP_URL`, not the request's
   origin. A download's file name falls back to `_` for each character beyond ASCII, where Laravel for Rust

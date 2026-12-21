@@ -2,6 +2,7 @@
 // buckets). Laravel for Rust's `storage::s3` and `storage::bucket`. Each operation makes its own client: the AWS
 // clients belong to the thread that made them, and a disk is shared by every request.
 
+import web_core;
 import aws.AwsError;
 import aws.S3Client;
 import aws.S3CompletedPart;
@@ -132,6 +133,34 @@ struct S3Store {
             Ok() => { return Ok(); }
             Err(e) => {
                 // An upload that didn't complete is aborted, so that the bucket doesn't keep its parts.
+                let _ = await s3.abortMultipartUpload(bucket, key.view(), id.view());
+                return Err(e);
+            }
+        }
+    }
+
+    /// Writes the file `source` of this machine, of `size` bytes, to `path`: 8 MiB or more in parts, with one part in
+    /// memory at a time.
+    async fn putFrom(borrow this, path: StringView, source: StringView, size: u64) -> Result<void, StorageError> {
+        if (size < S3_STORAGE_PART as u64) {
+            let contents = (await AsyncFiles.readBytes(source)).mapErr(uploadUnreadable)?;
+            return await this.put(path, contents.view());
+        }
+        if (size > (S3_STORAGE_PART * S3_STORAGE_MAX_PARTS) as u64) {
+            return Err(StorageError.unsupported("writes to a bucket are limited to 10,000 eight-MiB parts"));
+        }
+        let s3 = await this.client()?;
+        let key = this.key(path)?;
+        var options = S3PutOptions.none();
+        match (storageMimeType(path)) {
+            Some(m) => { options.contentType(m).mapErr(storageMemory)?; }
+            null => {}
+        }
+        let bucket = this.config.bucket.view();
+        let id = (await s3.createMultipartUpload(bucket, key.view(), options)).mapErr(s3Failure)?;
+        match (await s3FileParts(s3, bucket, key.view(), id.view(), source)) {
+            Ok() => { return Ok(); }
+            Err(e) => {
                 let _ = await s3.abortMultipartUpload(bucket, key.view(), id.view());
                 return Err(e);
             }
@@ -351,6 +380,41 @@ async fn s3StorageParts(
         let etag = (await s3.uploadPart(bucket, key, id, number, contents[start..end])).mapErr(s3Failure)?;
         parts.push(S3CompletedPart.of(number, etag.view()).mapErr(storageMemory)?).mapErr(storageMemory)?;
         start = end;
+    }
+    let _ = (await s3.completeMultipartUpload(bucket, key, id, parts.view())).mapErr(s3Failure)?;
+    return Ok();
+}
+
+/// Uploads the file `source` as the parts of the multipart upload `id`, then completes it.
+async fn s3FileParts(
+    s3: borrow S3Client,
+    bucket: StringView,
+    key: StringView,
+    id: StringView,
+    source: StringView,
+) -> Result<void, StorageError> {
+    var parts = Vector<S3CompletedPart>.create();
+    var file = (await AsyncFiles.open(source)).mapErr(uploadUnreadable)?;
+    var part = OwnedBuffer.create(S3_STORAGE_PART).mapErr(storageMemory)?;
+    var ended = false;
+    while (!ended) {
+        part.clear();
+        while (part.spareLength() > 0) {
+            let n = (await AsyncFiles.read(mut file, part.spare())).mapErr(uploadUnreadable)?;
+            if (n == 0) {
+                ended = true;
+                break;
+            }
+            if (part.commit(n).isErr()) {
+                return Err(StorageError.create("reading the upload was interrupted"));
+            }
+        }
+        if (part.length() == 0) {
+            break;
+        }
+        let number = truncate<u32>(parts.length + 1);
+        let etag = (await s3.uploadPart(bucket, key, id, number, part.readable())).mapErr(s3Failure)?;
+        parts.push(S3CompletedPart.of(number, etag.view()).mapErr(storageMemory)?).mapErr(storageMemory)?;
     }
     let _ = (await s3.completeMultipartUpload(bucket, key, id, parts.view())).mapErr(s3Failure)?;
     return Ok();

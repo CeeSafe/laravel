@@ -1,20 +1,126 @@
 // Uploads: the files of a `multipart/form-data` form, as `RequestInput.file(name)` gives them, and storing them on a
-// disk. Laravel for Rust's `UploadedFile`, `Disk::put_file` and `put_file_as`, with its limits: `LimitUploads`' 16 MB
-// for the whole form, `LimitBody`'s 2 MB for its text fields, and `SERVER_MAX_FILE_UPLOADS` files.
+// disk. Laravel for Rust's `UploadedFile`, `Disk::put_file` and `put_file_as`. `FormReader` writes each to a temporary
+// file as it arrives.
 
-/// The most a multipart form may hold, files included: Laravel for Rust's default `LimitUploads`, 16 MB.
-const UPLOAD_LIMIT: usize = 16777216;
+import web_http;
 
 /// The length of the random names `putFile` gives files, before their extension.
 const HASH_NAME_LENGTH: usize = 40;
 
-/// A file uploaded with a `multipart/form-data` form: `input.file("avatar")`. Laravel for Rust's `UploadedFile`. It is
-/// kept in memory with the request's input, where Laravel for Rust writes it to a temporary file as it arrives.
+/// How much of a file's start is kept, to detect its format.
+const SNIFFED_BYTES: usize = 16;
+
+/// The directories of uploads that nothing refers to anymore, still to be removed: a value destroyed in a task may not
+/// wait for the disk, so the end of each request removes them (`removeDroppedUploads`).
+static DROPPED_UPLOADS: Mutex<Vector<String>> = Mutex<Vector<String>>.constant(Vector<String>.empty());
+
+/// An upload's temporary file, alone in a directory that only this user can enter.
+struct StoredUpload {
+    directory: String;
+    path: String;
+    size: u64;
+    /// Its format, an index of `SNIFFED_TYPES`.
+    format: usize?;
+
+    drop {
+        match (String.from(this.directory.view())) {
+            Ok(directory) => {
+                var guard = locked(borrow DROPPED_UPLOADS);
+                let _ = guard.data().push(directory);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// The name of an upload's file in its directory.
+const UPLOAD_FILE: StringView = "upload";
+
+/// An upload being written.
+struct OpenUpload {
+    stored: StoredUpload;
+    file: File;
+    start: Vector<u8>;
+
+    fn create() -> Result<OpenUpload, IoError> {
+        let directory = Directory.temporary()?;
+        let path = String.format($"{directory}/{UPLOAD_FILE}").mapErr((e) => IoError.OutOfMemory)?;
+        let stored = StoredUpload { directory: directory, path: path, size: 0, format: null };
+        let file = File.createNew(stored.path.view())?;
+        File.setPermissions(stored.path.view(), 0o600)?;
+        return Ok(OpenUpload { stored: stored, file: file, start: Vector<u8>.create() });
+    }
+
+    /// Counts `bytes`, which are written next, and detects the format from the first ones.
+    fn note(borrow mut this, bytes: Slice<u8>) -> Result<void, AllocError> {
+        this.stored.size += bytes.length as u64;
+        if (this.start.length < SNIFFED_BYTES) {
+            let wanted = SNIFFED_BYTES - this.start.length;
+            this.start.extend(bytes[..if (bytes.length < wanted) bytes.length else wanted])?;
+            this.stored.format = sniffedFormat(this.start.view());
+        }
+        return Ok();
+    }
+
+    async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, HandlerError> {
+        if (bytes.length == 0) {
+            return Ok();
+        }
+        this.note(bytes).mapErr(inputMemory)?;
+        match (await AsyncFiles.write(mut this.file, bytes)) {
+            Ok() => { return Ok(); }
+            Err(AsyncError.Io(e)) => { return Err(await uploadFailed(e)); }
+            Err(_) => { return Err(HandlerError.Internal); }
+        }
+    }
+}
+
+/// Reports why an upload couldn't be kept, such as a full disk: the request gets a `500`.
+async fn uploadFailed(e: IoError) -> HandlerError {
+    await report("an upload couldn't be stored", e.message());
+    return HandlerError.Internal;
+}
+
+/// The directories waiting to be removed.
+fn droppedUploads() -> Vector<String> {
+    var guard = locked(borrow DROPPED_UPLOADS);
+    var taken = Vector<String>.create();
+    for (directory in guard.data().drain()) {
+        let _ = taken.push(directory);
+    }
+    return taken;
+}
+
+fn removeUploads(directories: Slice<String>) {
+    for (i in 0..directories.length) {
+        let directory = borrow directories[i];
+        match (String.format($"{directory}/{UPLOAD_FILE}")) {
+            Ok(path) => { let _ = File.remove(path.view()); }
+            Err(_) => {}
+        }
+        let _ = Directory.remove(directory.view());
+    }
+}
+
+/// Removes the temporary files of uploads that nothing refers to anymore.
+async fn removeDroppedUploads() {
+    let directories = droppedUploads();
+    if (directories.length > 0) {
+        await Async.blocking(() => removeUploads(directories.view()));
+    }
+}
+
+/// A file uploaded with a `multipart/form-data` form: `input.file("avatar")`. Laravel for Rust's `UploadedFile`.
+///
+/// It is written to a temporary file as it arrives, never held in memory whole. Clones share that file, which is
+/// removed at the end of the request, or of the first request after every clone is gone. `store` keeps the upload on a
+/// disk. The file is in the system's temporary directory, which the `TMPDIR` environment variable names; it needs room
+/// for the largest uploads.
 public struct UploadedFile {
     fieldName: String;
     clientFileName: String;
     clientType: String?;
-    contents: Vector<u8>;
+    stored: Arc<StoredUpload>;
 
     /// The form field the file came in.
     public fn field(borrow this) -> StringView => this.fieldName.view();
@@ -39,22 +145,35 @@ public struct UploadedFile {
 
     /// The file's content type, detected from its first bytes, such as `image/png`; null unless they are a known
     /// format (images, PDF, archives, audio and video). Plain text isn't one.
-    public fn contentType(borrow this) -> StringView? => match (sniffedFormat(this.contents.view())) {
+    public fn contentType(borrow this) -> StringView? => match (this.stored.get().format) {
         Some(format) => Some(SNIFFED_TYPES[format]),
         null => null,
     };
 
     /// The extension for the file's content, detected from its bytes, such as `png`, whatever the user named the file.
-    public fn extension(borrow this) -> StringView? => match (sniffedFormat(this.contents.view())) {
+    public fn extension(borrow this) -> StringView? => match (this.stored.get().format) {
         Some(format) => Some(SNIFFED_EXTENSIONS[format]),
         null => null,
     };
 
     /// The file's size, in bytes.
-    public fn size(borrow this) -> u64 => this.contents.length as u64;
+    public fn size(borrow this) -> u64 => this.stored.get().size;
 
-    /// The file's contents.
-    public fn bytes(borrow this) -> Slice<u8> => this.contents.view();
+    /// The temporary file's path, for a library that reads the file itself. It is gone once the request, and every
+    /// clone, is done with it.
+    public fn path(borrow this) -> StringView => this.stored.get().path.view();
+
+    /// The file's contents, all in memory; for a large file, read `path()` in pieces.
+    public async fn bytes(borrow this) -> Result<Vector<u8>, StorageError> =>
+        (await AsyncFiles.readBytes(this.path())).mapErr(uploadUnreadable);
+
+    /// Another handle to the same file, to keep it beyond the request.
+    public fn clone(borrow this) -> Result<UploadedFile, AllocError> => Ok(UploadedFile {
+        fieldName: this.fieldName.clone()?,
+        clientFileName: this.clientFileName.clone()?,
+        clientType: copiedText(borrow this.clientType)?,
+        stored: this.stored.clone(),
+    });
 
     /// Copies the upload into `directory` of `disk` under a random name, with the detected extension, and gives its
     /// path on the disk: `await avatar.store(borrow disk, "avatars")?` is `avatars/7kQ2...x9.png`. Laravel for
@@ -72,17 +191,30 @@ public struct UploadedFile {
         await disk.putFileAs(directory, this, name);
 
     /// An upload made by a test, as a browser would send it: `UploadedFile.fake("avatar", "me.png", bytes)`.
-    public fn fake(field: StringView, clientName: StringView, contents: Slice<u8>) -> Result<UploadedFile, AllocError> {
-        var copy = Vector<u8>.create();
-        copy.extend(contents)?;
-        return Ok(UploadedFile {
+    /// It is a temporary file too, removed when a request or another fake follows; a test's last ones stay in the
+    /// system's temporary directory.
+    public fn fake(field: StringView, clientName: StringView, contents: Slice<u8>) -> Result<UploadedFile, IoError> {
+        let dropped = droppedUploads();
+        removeUploads(dropped.view());
+        var open = OpenUpload.create()?;
+        open.note(contents).mapErr((e) => IoError.OutOfMemory)?;
+        open.file.write(contents)?;
+        return UploadedFile.kept(field, clientName, open.stored).mapErr((e) => IoError.OutOfMemory);
+    }
+
+    fn kept(field: StringView, clientName: StringView, stored: StoredUpload) -> Result<UploadedFile, AllocError> =>
+        Ok(UploadedFile {
             fieldName: String.from(field)?,
             clientFileName: String.from(clientName)?,
             clientType: null,
-            contents: copy,
+            stored: Arc<StoredUpload>.create(stored)?,
         });
-    }
 }
+
+fn uploadUnreadable(e: AsyncError) -> StorageError => match (e) {
+    AsyncError.Io(why) => StorageError.create(why.message()),
+    _ => StorageError.create("reading the upload was interrupted"),
+};
 
 impl Disk {
     /// Stores `file` in `directory` under 40 random letters and digits, with the extension its bytes show, and gives
@@ -103,6 +235,13 @@ impl Disk {
         return await this.putFileAs(directory, file, name.view());
     }
 
+    /// Writes the file `source` of this machine, of `size` bytes, to `path`, a piece at a time.
+    async fn putFrom(borrow this, path: StringView, source: StringView, size: u64) -> Result<void, StorageError> =>
+        match (borrow this.store) {
+            DiskStore.Local(l) => await l.putFrom(path, source),
+            DiskStore.S3(s) => await s.putFrom(path, source, size),
+        };
+
     /// Stores `file` as `directory/name` and gives its path: Laravel for Rust's `put_file_as`. An invalid directory
     /// or name fails as `put` does.
     public async fn putFileAs(
@@ -122,7 +261,7 @@ impl Disk {
             path.append("/").mapErr(storageMemory)?;
         }
         path.append(leaf.view()).mapErr(storageMemory)?;
-        await this.put(path.view(), file.bytes())?;
+        await this.putFrom(path.view(), file.path(), file.size())?;
         return Ok(path);
     }
 }

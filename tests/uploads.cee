@@ -46,8 +46,46 @@ impl Handler<AppState> for StoreAvatar {
     }
 }
 
+/// Answers what the form holds: `path|its contents|clone's contents|files|the text field title's length`, or, for a form
+/// without a file or another body, `no file|the length of note or of the body`.
+struct SeeUpload {}
+
+impl Handler<AppState> for SeeUpload {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let input = await RequestInput.load(request, exchange)?;
+        // Loaded again, it is the same input: middleware and handlers may both load it.
+        let again = await RequestInput.load(request, exchange)?;
+        let file = input.file("file") ?? {
+            let length = (input.text("note") ?? "").length + input.bytes().length;
+            let none = String.format($"no file|{length}").mapErr((e) => HandlerError.Internal)?;
+            return await Reply.text(exchange, Status.ok(), none.view());
+        };
+        let copy = file.clone().mapErr((e) => HandlerError.Internal)?;
+        let bytes = (await copy.bytes()).mapErr((e) => HandlerError.Internal)?;
+        let size = bytes.length;
+        let same = (again.file("file") ?? file).path() == file.path();
+        let path = file.path();
+        let count = input.files().length;
+        let title = (input.text("title") ?? "").length;
+        let text = String.format($"{path}|{size}|{same}|{count}|{title}").mapErr((e) => HandlerError.Internal)?;
+        return await Reply.text(exchange, Status.ok(), text.view());
+    }
+}
+
 fn uploadRoutes(route: borrow mut Router) -> Result<void, RouteError> {
     route.post("/avatars", StoreAvatar {})?;
+    route.post("/seen", SeeUpload {})?;
+    route.middleware(LimitUploads.bytes(400)).post("/small", SeeUpload {})?;
+    route.middleware(LimitUploads.bytes(10000)).middleware(LimitBody.bytes(100)).post("/notes", SeeUpload {})?;
+    route.group(RouteGroup.prefix("/large").middleware(LimitUploads.none()).middleware(LimitBody.megabytes(3)), (large) => {
+        large.post("/any", SeeUpload {})?;
+        return large.middleware(LimitUploads.bytes(400)).post("/one", SeeUpload {});
+    })?;
     return Ok();
 }
 
@@ -140,7 +178,157 @@ fn uploadedFilesDetectTheirFormat() -> Result<void, TestFailure> {
     Check.equalText("application/pdf", pdf.contentType() ?? "")?;
     Check.equalText("pdf", pdf.extension() ?? "")?;
     Check.isTrue(pdf.clientExtension().isNull(), "no client extension")?;
+    Check.isTrue(!isMissing(pdf.path())?, "a fake is a file too")?;
+    let copy = pdf.clone().mapErr(noMemory)?;
+    let contents = Async.run(copy.bytes()).mapErr(storageFailed)?;
+    Check.equalText("%PDF-1.7", StringView.fromUtf8(contents.view()) ?? "")?;
     let text = UploadedFile.fake("doc", "notes.txt", "plain words".bytes()).mapErr((e) => testFailure("out of memory"))?;
     Check.isTrue(text.contentType().isNull(), "plain text isn't a recognized format")?;
     return Check.equalU64(11, text.size());
+}
+
+/// A form's `file` of `size` bytes, after the text field `title` of `title` bytes.
+fn sizedForm(size: usize, title: usize) -> Result<Vector<u8>, TestFailure> {
+    var body = Vector<u8>.create();
+    if (title > 0) {
+        body.extend("--XyZ\r\ncontent-disposition: form-data; name=\"title\"\r\n\r\n".bytes()).mapErr(noMemory)?;
+        for (i in 0..title) {
+            body.push('t').mapErr(noMemory)?;
+        }
+        body.extend("\r\n".bytes()).mapErr(noMemory)?;
+    }
+    body.extend("--XyZ\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n".bytes())
+        .mapErr(noMemory)?;
+    for (i in 0..size) {
+        body.push(truncate<u8>(i)).mapErr(noMemory)?;
+    }
+    body.extend("\r\n--XyZ--\r\n".bytes()).mapErr(noMemory)?;
+    return Ok(body);
+}
+
+/// Posts `body` to `path` as a form.
+fn postUpload(app: borrow Application, path: StringView, body: Slice<u8>) -> Result<TestResponse, TestFailure> =>
+    Async.run(app.callWith("POST", path, UPLOAD_FORM, body));
+
+/// Whether nothing is at `path`.
+fn isMissing(path: StringView) -> Result<bool, TestFailure> =>
+    Ok(File.kind(path).mapErr((e) => TestFailure.create(e.message()))?.isNull());
+
+/// Laravel for Rust's `uploads_are_deleted_when_the_request_is_done`: a file larger than any buffer is on disk whole
+/// while the request runs, and gone after it.
+@test
+fn uploadsAreTemporaryFilesOfTheirRequest() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = uploadApp(temp.root.view())?;
+    let body = sizedForm(700001, 5)?;
+    let response = postUpload(borrow app, "/api/seen", body.view())?;
+    response.assertOk()?;
+    let text = StringView.fromUtf8(response.body()) ?? "";
+    let bar = text.indexOf("|") ?? { return Check.fail(text); };
+    Check.equalText("|700001|true|1|5", text[bar..])?;
+    Check.isTrue(bar > 0 && isMissing(text[..bar])?, "the temporary file is removed")?;
+    let folder = text[..text[..bar].lastIndexOf("/") ?? 0];
+    return Check.isTrue(folder.length > 0 && isMissing(folder)?, "and its directory");
+}
+
+/// `uploads_are_held_to_the_routes_upload_limit`: the route's limit holds over its group's, a group's over the
+/// default, with a `Content-Length` and without one.
+@test
+fn formsAreHeldToTheClosestUploadLimit() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = uploadApp(temp.root.view())?;
+    let small = sizedForm(100, 0)?;
+    let big = sizedForm(1000, 0)?;
+    for (path in ["/api/small", "/api/large/one"]) {
+        postUpload(borrow app, path, small.view())?.assertOk()?;
+        postUpload(borrow app, path, big.view())?.assertStatus(413)?;
+        var chunked = String.format("3e8\r\n").mapErr(noMemory)?.intoBytes();
+        chunked.extend(big.view()[..1000]).mapErr(noMemory)?;
+        chunked.extend("\r\n0\r\n\r\n".bytes()).mapErr(noMemory)?;
+        let request = "content-type: multipart/form-data; boundary=XyZ\ntransfer-encoding: chunked";
+        let refused = Async.run(app.callWithoutLength("POST", path, request, chunked.view()))?;
+        refused.assertStatus(413)?;
+    }
+    postUpload(borrow app, "/api/seen", big.view())?.assertSee("|1000|")?;
+    let huge = sizedForm(16777217, 0)?;
+    postUpload(borrow app, "/api/seen", huge.view())?.assertStatus(413)?;
+    return postUpload(borrow app, "/api/large/any", huge.view())?.assertSee("|16777217|");
+}
+
+/// `text_fields_are_held_to_the_body_limit_and_files_to_the_upload_limit`, and other bodies to the body limit.
+@test
+fn textFieldsAreHeldToTheBodyLimit() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = uploadApp(temp.root.view())?;
+    let short = sizedForm(5000, 60)?;
+    postUpload(borrow app, "/api/notes", short.view())?.assertSee("|5000|true|1|60")?;
+    let long = sizedForm(5000, 101)?;
+    postUpload(borrow app, "/api/notes", long.view())?.assertStatus(413)?;
+    var plain = Vector<u8>.create();
+    for (i in 0..100usize) {
+        plain.push('x').mapErr(noMemory)?;
+    }
+    let text = "content-type: text/plain";
+    Async.run(app.callWith("POST", "/api/notes", text, plain.view()))?.assertSee("no file|100")?;
+    plain.push('x').mapErr(noMemory)?;
+    Async.run(app.callWith("POST", "/api/notes", text, plain.view()))?.assertStatus(413)?;
+    return Async.run(app.callWith("POST", "/api/seen", text, plain.view()))?.assertSee("no file|101");
+}
+
+/// `withBodyLimit` and `withUploadLimit` hold for each route that sets none, and lower the default too.
+@test
+fn theApplicationsLimitsHoldWithoutARoutes() -> Result<void, TestFailure> {
+    let app = Application.configure()
+        .withRouting((routing) => { routing.api(uploadRoutes); })
+        .withBodyLimit(LimitBody.bytes(50))
+        .withUploadLimit(LimitUploads.bytes(2000))
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let within = sizedForm(1000, 50)?;
+    postUpload(borrow app, "/api/seen", within.view())?.assertSee("|1000|true|1|50")?;
+    let title = sizedForm(1000, 51)?;
+    postUpload(borrow app, "/api/seen", title.view())?.assertStatus(413)?;
+    let over = sizedForm(2000, 0)?;
+    postUpload(borrow app, "/api/seen", over.view())?.assertStatus(413)?;
+    return postUpload(borrow app, "/api/notes", over.view())?.assertSee("|2000|");
+}
+
+/// `forms_may_upload_only_so_many_files_and_fields` and `file_inputs_left_empty_dont_count_toward_the_limit`.
+@test
+fn formsHoldOnlySoManyFilesAndFields() -> Result<void, TestFailure> {
+    let app = Application.configure()
+        .withConfig((config) => {
+            config.server.maxFileUploads = 2;
+            config.server.maxInputVars = 2;
+        })
+        .withRouting((routing) => { routing.api(uploadRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let file = "--XyZ\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n";
+    let none = "--XyZ\r\ncontent-disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\n\r\n";
+    let nameless = "--XyZ\r\ncontent-disposition: form-data; name=\"[x]\"; filename=\"a.txt\"\r\n\r\nx\r\n";
+    let field = "--XyZ\r\ncontent-disposition: form-data; name=\"title\"\r\n\r\nab\r\n";
+    let cases = [
+        String.format($"{file}{none}{nameless}{file}{field}{field}--XyZ--\r\n").mapErr(noMemory)?,
+        String.format($"{file}{file}{file}--XyZ--\r\n").mapErr(noMemory)?,
+        String.format($"{field}{field}{field}--XyZ--\r\n").mapErr(noMemory)?,
+    ];
+    postUpload(borrow app, "/api/seen", cases[0].view().bytes())?.assertSee("|1|true|2|2")?;
+    postUpload(borrow app, "/api/seen", cases[1].view().bytes())?.assertStatus(413)?;
+    postUpload(borrow app, "/api/seen", cases[2].view().bytes())?.assertStatus(413)?;
+    let encoded = "content-type: application/x-www-form-urlencoded";
+    Async.run(app.callWith("POST", "/api/seen", encoded, "a=1&&b=2&".bytes()))?.assertOk()?;
+    return Async.run(app.callWith("POST", "/api/seen", encoded, "a=1&b=2&c=3".bytes()))?.assertStatus(413);
+}
+
+/// `malformed_multipart_bodies_are_bad_requests`: also one that is cut short, whose files are removed.
+@test
+fn malformedFormsAreBadRequests() -> Result<void, TestFailure> {
+    let temp = storageTemp()?;
+    let app = uploadApp(temp.root.view())?;
+    postUpload(borrow app, "/api/seen", "not=multipart".bytes())?.assertStatus(400)?;
+    let whole = sizedForm(1000, 0)?;
+    postUpload(borrow app, "/api/seen", whole.view()[..500])?.assertStatus(400)?;
+    return Async.run(app.callWith("POST", "/api/seen", "content-type: multipart/form-data", whole.view()))?
+        .assertStatus(400);
 }

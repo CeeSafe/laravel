@@ -1,0 +1,137 @@
+// How large a request's body may be: `LimitBody` for a body read into memory and `LimitUploads` for a multipart form,
+// on one route, on a group or on every route. Laravel for Rust's `http::middleware::limits`.
+import web_core;
+import web_http;
+import httpserver.Context;
+import httpserver.Flow;
+
+/// No limit.
+const UNLIMITED: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// Laravel for Rust's default `LimitBody`, 2 MB.
+const DEFAULT_BODY_LIMIT: u64 = 2097152;
+
+/// Laravel for Rust's default `LimitUploads`, 16 MB.
+const DEFAULT_UPLOAD_LIMIT: u64 = 16777216;
+
+const MEGABYTE: u64 = 1048576;
+
+/// The body limits a route middleware sets, `RouteMiddleware.limits`: none, unless it is a `LimitBody` or a
+/// `LimitUploads`.
+public struct BodyLimits {
+    body: u64?;
+    uploads: u64?;
+
+    /// No limits of its own: the enclosing group's, or the application's, hold.
+    @effects() public fn unset() -> BodyLimits => BodyLimits { body: null, uploads: null };
+
+    /// These limits, or `outer`'s where these are unset: the limit closest to the route wins.
+    @effects() fn or(this, outer: BodyLimits) -> BodyLimits =>
+        BodyLimits { body: this.body ?? outer.body, uploads: this.uploads ?? outer.uploads };
+
+    /// The most bytes a body of `kind` may have.
+    @effects() fn of(this, kind: BodyKind) -> u64 =>
+        if (kind == BodyKind.Multipart) this.mostUploaded() else this.mostRead();
+
+    /// The most bytes a body, or a multipart form's text fields together, may have in memory.
+    @effects() fn mostRead(this) -> u64 => this.body ?? DEFAULT_BODY_LIMIT;
+
+    /// The most bytes a multipart form may have.
+    @effects() fn mostUploaded(this) -> u64 => this.uploads ?? DEFAULT_UPLOAD_LIMIT;
+
+    /// The most bytes any body may have.
+    @effects() fn most(this) -> u64 {
+        let body = this.mostRead();
+        let uploads = this.mostUploaded();
+        return if (body > uploads) body else uploads;
+    }
+}
+
+/// The largest request body that is read into memory: JSON, a URL-encoded form, or another body, and a multipart
+/// form's text fields together. The default is 2 MB. `route.middleware(LimitBody.megabytes(10)).post("/imports",
+/// Imports {})?`, a group's `RouteGroup.create().middleware(..)`, or every route's, `withBodyLimit`; the one closest to
+/// the route holds, wherever it stands among the middleware. A larger body is a `413`: before the route's CSRF
+/// protection, middleware and handler run when its `Content-Length` says so, else once it is read past the limit.
+/// Laravel for Rust's `LimitBody`.
+public struct LimitBody {
+    most: u64;
+
+    /// Bodies of up to `count` bytes.
+    public fn bytes(count: u64) -> LimitBody => LimitBody { most: count };
+
+    /// Bodies of up to `count` megabytes, of 1,048,576 bytes each.
+    public fn megabytes(count: u64) -> LimitBody => LimitBody { most: count.saturatingMul(MEGABYTE) };
+
+    /// Bodies of any size, for a route that reads its body from the exchange as it arrives. CSRF protection then takes
+    /// the token from the headers only, and leaves the body alone.
+    public fn none() -> LimitBody => LimitBody { most: UNLIMITED };
+}
+
+impl RouteMiddleware for LimitBody {
+    @effects() fn name(borrow this) -> StringView => "laravel::http::middleware::LimitBody";
+
+    @effects() fn limits(borrow this) -> BodyLimits => BodyLimits { body: Some(this.most), uploads: null };
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> => Ok(Flow.Continue);
+}
+
+/// The largest multipart form, with the files that are written to disk as they arrive. The default is 16 MB:
+/// `route.middleware(LimitUploads.megabytes(500)).post("/videos", Videos {})?`. It is set and held as `LimitBody` is,
+/// and `withUploadLimit` sets every route's. Laravel for Rust's `LimitUploads`.
+public struct LimitUploads {
+    most: u64;
+
+    /// Forms of up to `count` bytes.
+    public fn bytes(count: u64) -> LimitUploads => LimitUploads { most: count };
+
+    /// Forms of up to `count` megabytes, of 1,048,576 bytes each.
+    public fn megabytes(count: u64) -> LimitUploads => LimitUploads { most: count.saturatingMul(MEGABYTE) };
+
+    /// Forms of any size. CSRF protection then takes the token from the headers only, as with `LimitBody.none()`.
+    public fn none() -> LimitUploads => LimitUploads { most: UNLIMITED };
+}
+
+impl RouteMiddleware for LimitUploads {
+    @effects() fn name(borrow this) -> StringView => "laravel::http::middleware::LimitUploads";
+
+    @effects() fn limits(borrow this) -> BodyLimits => BodyLimits { body: null, uploads: Some(this.most) };
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> => Ok(Flow.Continue);
+}
+
+/// The limits the middleware of a route set, its groups' first, or `outer`'s.
+@effects() fn limitsOf(
+    middleware: borrow Vector<Arc<Box<dyn RouteMiddleware + Send + Share>>>,
+    outer: BodyLimits,
+) -> BodyLimits {
+    var limits = outer;
+    for (i in 0..middleware.length) {
+        limits = middleware[i].get().limits().or(limits);
+    }
+    return limits;
+}
+
+/// The running request's limits; the defaults outside a route.
+fn currentLimits() -> BodyLimits => WEB_REQUEST.with((web) => web.limits) ?? BodyLimits.unset();
+
+/// The length `request` says its body has.
+fn declaredLength(request: borrow Request) -> u64? => match (request.headers().getNamed("content-length")) {
+    Some(text) => Ascii.parseDecimal(trim(text)),
+    null => null,
+};
+
+/// The `413` for a body over its limit.
+fn bodyTooLarge() -> HandlerError => match (StatusCode.of(413)) {
+    Some(status) => HandlerError.Status(status),
+    null => HandlerError.Internal,
+};
