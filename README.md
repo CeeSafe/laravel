@@ -29,8 +29,8 @@ pattern, password, file, conditional and database rules, `bail` and messages of 
 (`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`, and request guards with `acting_as`
 for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, transactions
 with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`.
-Phase 8 so far: the `Throttle` middleware, and the cache's `flexible`, `memo`, `rememberForever` and `failover`
-store. Routes and
+Phase 8 so far: the `Throttle` middleware, the cache's `flexible`, `memo`, `rememberForever` and `failover`
+store, and events' queued and `at_dispatch` listeners and dispatch within a transaction. Routes and
 scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`, `schedule.callAsync`,
 `schedule.callOwning`). The plan for the rest is in the porting plan doc.
 
@@ -105,8 +105,10 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `transactionWithAttempts(3, ..)` runs it again when the database cancels it for a deadlock, a serialization
     failure or a lock (`isRetryable`: SQLite's busy, MySQL's 1020, 1205 and 1213, PostgreSQL's `40P01` and `40001`),
     once inside another transaction. `await db.afterCommit(SendReceipt { orderId: id })` runs a value's `impl
-    AfterCommit` once the outermost transaction commits (or now outside one); a rollback drops it, a released
-    savepoint hands it up, and a failure after the commit is `isAfterCommitError`.
+    AfterCommit` once the outermost transaction commits (or now outside one), as `await
+    db.afterCommitOwning(Box.create(async move (db) => ..))` runs an owning async closure (Laravel for Rust's
+    `db::after_commit(async move { .. })`); a rollback drops it, a released savepoint hands it up, and a failure after
+    the commit is `isAfterCommitError`.
   - Models' columns: a struct with `impl Model for User { @effects() fn table() -> StringView => "users"; }`, for
     which `laravel-gen` writes `User.columns()`, `User.fromRow(rows, row)`, `user.values()` and its JSON. A field is an
     `i32`, `i64`, `u64`, `f64`, `bool`, `String`, `UnixTime`, `PasswordHash` or `RememberToken`, or one of them with
@@ -344,7 +346,19 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     records events instead while it lives, with `only<E>()`, `except<E>()`, `dispatched<E, T>(read)` and Laravel for
     Rust's assertions and messages (`assertDispatched`, `assertDispatchedWhere`, `assertDispatchedTimes`,
     `assertNotDispatched`, `assertNotDispatchedWhere`, `assertNothingDispatched`); fakes nest. `event:list
-    [--event=] [--json]` lists the listeners.
+    [--event=] [--json]` lists the listeners, with whether each runs at dispatch and is queued.
+    `await ctx.state().dispatchIn(tx, OrderShipped { id: 7 })` inside `db.transaction(async (tx) => ..)` dispatches
+    within the transaction, as Laravel for Rust's `dispatch` does inside one: listeners registered with
+    `events.listenAtDispatch<E, L>(..)` (`#[listener(at_dispatch)]`), and every listener of an event marked
+    `events.atDispatch<E>()` (`#[event(at_dispatch)]`), run at once, inside it; the broadcast and the other listeners
+    wait until the outermost transaction commits (a released savepoint hands them up), a rollback drops them, and an
+    event fake records the event at the commit. Models' events do the same. Queued listeners, Laravel for Rust's
+    `#[listener(queued)]`: a type with `impl QueuedListener<OrderPlaced>` (`name`, `options`, `connection`, `delay`,
+    `shouldQueue`, `handle`, `failed`, functions of the type), registered with
+    `events.listenQueued<OrderPlaced, SendReceipt>()`, which also registers its job, `Queued<OrderPlaced,
+    SendReceipt>`, holding the event as JSON (the event needs `ToJson` and `FromJson`); on the `sync` connection it
+    runs during the dispatch and its error fails the dispatch, inside a transaction the job waits for the commit, and
+    a queue fake records it.
   - Redis: the `redis` section of the configuration (`REDIS_URL`, else PHP Laravel's `REDIS_HOST`, `REDIS_PORT`,
     `REDIS_USERNAME` and `REDIS_PASSWORD`; `REDIS_DB` for the `default` connection and `REDIS_CACHE_DB` for `cache`),
     and `ctx.state().redis()`, Laravel for Rust's `RedisManager`: each named connection is a pool of the `redis`
@@ -762,9 +776,12 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   fallback, the `404` page is an error view or the built-in page, never the Inertia `errorPage()` component, as what
   no route matches has no session. There are no routes outside the `web` and `api` groups (`routing.routes`).
 - The health route always reports the application up.
-- Events have no queued listeners, `at_dispatch` listeners, dispatch after a transaction commits (models' events
-  have it, through `db.afterCommit`) or background dispatch (`dispatch_background`), and listeners aren't discovered: each is registered with `withEvents`, and
-  a type listens for one event. `event:list` has no `-v` columns.
+- Events have no background dispatch (`dispatch_background`), as there are no background tasks, and listeners aren't
+  discovered: each is registered with `withEvents`, and a type listens for one event. A dispatch within a
+  transaction names its connection (`dispatchIn(tx, event)`), where Laravel for Rust finds the task's transaction,
+  so a plain `dispatch` inside a transaction runs every listener at once. Queued listeners have no middleware,
+  debouncing or `Inject<T>` services (`app` reaches them), and their event is copied through its JSON when it is
+  queued, so it has no model fields stored as keys (`Queueable`). `event:list` has no `-v` columns.
 - The cache's `flexible` refreshes a stale value in the call that finds it stale, holding a lock, before it returns
   the stale value, where Laravel for Rust refreshes in a background task (there are none: CEESAFE_GAPS.md); a memo
   lasts a request, and remembers nothing outside one, where Laravel for Rust's lasts a context's scope; and a
@@ -897,9 +914,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   can't share a field's name.
 - Models' hooks are a model's `impl ModelHooks`, which `laravel-gen` finds in its file, and get the connection; a
   draft is the create's `ModelValues`, and `ModelChanges` holds the values the database stores, not typed columns
-  (`changes.old(User::email)`). Model events can't be queued (`#[listener(queued)]`), there is no `quietly()` on one
-  write (`db.withoutEvents()` holds for the connection) and no `at_dispatch` listeners: a listener runs after the
-  commit. A cast is a type with `impl ColumnValue`; there are no `Encrypted<T>` columns, as a column's type can't reach
+  (`changes.old(User::email)`). Model events can be queued only by an application whose model has `ToJson` and
+  `FromJson`, and there is no `quietly()` on one write (`db.withoutEvents()` holds for the connection). A cast is a type with `impl ColumnValue`; there are no `Encrypted<T>` columns, as a column's type can't reach
   the application's key, no `Decimal`, dates without times, UUIDs, IP addresses, bytes or vectors, and no values over
   several columns (`#[embed]`). `FromJson` is written for every model whose JSON has its required columns, where
   Laravel for Rust leaves `Deserialize` to the application. A create made with `row()` rather than `draft(..)` that
@@ -921,8 +937,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   and there are no other `make:*` commands, as Laravel for Rust has none. A transaction's
   work gets the connection, not a `Transaction` value: there is no `begin()` handle that rolls back when dropped,
   no `scope`, no observers (`TransactionObserver`), and queries on another handle of the same connection don't join
-  it, as a connection here is one handle. After-commit work is a value with `impl AfterCommit`, not an async closure
-  (CEESAFE_GAPS.md). Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, but for
+  it, as a connection here is one handle. After-commit work is a value with `impl AfterCommit`, or an owning async
+  closure through `db.afterCommitOwning(Box.create(async move (db) => ..))`. Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, but for
   `sqlite::memory:`, one database that a configuration's connections share through a pool. SQLite changes that rebuild a table (changing a column, dropping a primary
   key or foreign key) aren't ported. `migrate` creates a missing PostgreSQL database, but not a missing MySQL or MariaDB one. On MySQL
   and MariaDB, a change to a table's definition commits as it runs, so a failed migration keeps the tables it made

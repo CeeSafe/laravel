@@ -1,0 +1,366 @@
+// Events in transactions and queued listeners, against Laravel for Rust's tests/event_transactions.rs
+// (`at_dispatch_listeners_run_during_dispatch_while_the_others_wait`, `at_dispatch_events_run_every_listener_during_
+// dispatch`, `fakes_record_events_when_the_transaction_commits`, `savepoint_events_wait_for_the_root_and_rolled_back_
+// savepoints_discard_theirs`) and tests/queue_listeners.rs (`queued_listeners_push_their_event_with_their_options`,
+// `queued_listeners_on_the_sync_connection_run_and_fail_the_dispatch`, `faked_events_queue_no_listeners`). The
+// listeners write to `EventLog`, of tests/events.cee; the queued ones to the cache.
+import json;
+
+struct ShipmentLeft {
+    id: u64;
+}
+
+/// An event whose every listener runs at dispatch.
+struct StockCounted {
+    id: u64;
+}
+
+/// Writes `what` and the event's ID.
+struct Notes {
+    log: EventLog;
+    what: u32;
+}
+
+fn shipNote(what: u32) -> StringView => match (what) {
+    0 => "notified",
+    1 => "shipped",
+    _ => "counted",
+};
+
+impl EventListener<ShipmentLeft> for Notes {
+    async fn handle(borrow this, event: borrow ShipmentLeft, app: borrow AppState) -> Result<void, EventError> =>
+        this.log.add(shipNote(this.what), event.id);
+}
+
+/// Writes `counted` and the event's ID.
+struct StockNotes {
+    log: EventLog;
+}
+
+impl EventListener<StockCounted> for StockNotes {
+    async fn handle(borrow this, event: borrow StockCounted, app: borrow AppState) -> Result<void, EventError> =>
+        this.log.add("counted", event.id);
+}
+
+fn shippingApp(declare: borrow @effects(alloc) fn(borrow mut Events)) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", "sqlite::memory:").isOk();
+    Check.isTrue(set, "the environment")?;
+    return Application.configure()
+        .withEnv(env)
+        .withEvents(declare)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+/// Ships order `id` in a transaction that commits, or rolls back when `rejected`.
+async fn ship(app: borrow Application, id: u64, rejected: bool) -> Result<void, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let result = await db.transaction<void>(async (tx) => {
+        (await app.dispatchIn(tx, ShipmentLeft { id: id })).mapErr((e) => DbError.create(e.message()))?;
+        if (rejected) {
+            return Err(DbError.create("Shipment rejected"));
+        }
+        return Ok();
+    });
+    let _ = await db.close();
+    return result;
+}
+
+/// Laravel for Rust's `at_dispatch_listeners_run_during_dispatch_while_the_others_wait`.
+@test
+async fn atDispatchListenersRunDuringDispatchWhileTheOthersWait() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = shippingApp((events) => {
+        events.listen<ShipmentLeft, Notes>(Notes { log: log.share(), what: 0 });
+        events.listenAtDispatch<ShipmentLeft, Notes>(Notes { log: log.share(), what: 1 });
+    })?;
+    Check.isTrue((await ship(app, 1, true)).isErr(), "the shipment was rejected")?;
+    Check.equalText("shipped 1", log.text()?.view())?;
+    (await ship(app, 2, false)).mapErr(dbFailed)?;
+    Check.equalText("shipped 1, shipped 2, notified 2", log.text()?.view())?;
+    // Outside a transaction, the listeners run in the order they were registered.
+    (await app.dispatch(ShipmentLeft { id: 3 })).mapErr(eventFailed)?;
+    return Check.equalText("shipped 1, shipped 2, notified 2, notified 3, shipped 3", log.text()?.view());
+}
+
+/// Laravel for Rust's `at_dispatch_events_run_every_listener_during_dispatch`.
+@test
+async fn atDispatchEventsRunEveryListenerDuringDispatch() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = shippingApp((events) => {
+        events.atDispatch<StockCounted>();
+        events.listen<StockCounted, StockNotes>(StockNotes { log: log.share() });
+    })?;
+    let manager = app.database().mapErr(eventsOutOfMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let rolledBack = await db.transaction<void>(async (tx) => {
+        (await app.dispatchIn(tx, StockCounted { id: 7 })).mapErr((e) => DbError.create(e.message()))?;
+        return Err(DbError.create("Roll back"));
+    });
+    let _ = await db.close();
+    Check.isTrue(rolledBack.isErr(), "the transaction rolled back")?;
+    return Check.equalText("counted 7", log.text()?.view());
+}
+
+/// Laravel for Rust's `savepoint_events_wait_for_the_root_and_rolled_back_savepoints_discard_theirs`.
+@test
+async fn savepointEventsWaitForTheRootAndRolledBackOnesAreDropped() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = shippingApp((events) => { events.listen<ShipmentLeft, Notes>(Notes { log: log.share(), what: 0 }); })?;
+    let manager = app.database().mapErr(eventsOutOfMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let result = await db.transaction<void>(async (tx) => {
+        await tx.transaction<void>(async (savepoint) => {
+            (await app.dispatchIn(savepoint, ShipmentLeft { id: 4 })).mapErr((e) => DbError.create(e.message()))?;
+            return Ok();
+        })?;
+        let rolledBack = await tx.transaction<void>(async (savepoint) => {
+            (await app.dispatchIn(savepoint, ShipmentLeft { id: 5 })).mapErr((e) => DbError.create(e.message()))?;
+            return Err(DbError.create("Roll back the savepoint"));
+        });
+        if (rolledBack.isOk()) {
+            return Err(DbError.create("the savepoint should have rolled back"));
+        }
+        // The committed savepoint's event waits for the root.
+        match (log.text()) {
+            Ok(text) => {
+                if (text.view().length != 0) {
+                    return Err(DbError.create("an event ran before the root committed"));
+                }
+            }
+            Err(_) => {}
+        }
+        return Ok();
+    });
+    let _ = await db.close();
+    result.mapErr(dbFailed)?;
+    return Check.equalText("notified 4", log.text()?.view());
+}
+
+/// Laravel for Rust's `fakes_record_events_when_the_transaction_commits`.
+@test
+fn fakesRecordEventsWhenTheTransactionCommits() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = shippingApp((events) => { events.listen<ShipmentLeft, Notes>(Notes { log: log.share(), what: 0 }); })?;
+    let events = app.fakeEvents().mapErr(eventsOutOfMemory)?;
+    Check.isTrue(Async.run(ship(app, 9, true)).isErr(), "the shipment was rejected")?;
+    events.assertNothingDispatched()?;
+    Async.run(ship(app, 11, false)).mapErr(dbFailed)?;
+    let ids = events.dispatched<ShipmentLeft, u64>((event) => event.id).mapErr(eventsOutOfMemory)?;
+    Check.equalU64(1, ids.length as u64)?;
+    Check.equalU64(11, ids[0])?;
+    return Check.equalText("", log.text()?.view());
+}
+
+// ---- Queued listeners
+
+/// An order, which a queued listener's job keeps as JSON.
+struct OrderPaid {
+    id: i64;
+    total: i64;
+}
+
+impl ToJson for OrderPaid {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("order_id")?;
+        w.i64(this.id)?;
+        w.key("total")?;
+        w.i64(this.total)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for OrderPaid {
+    fn fromJson(value: borrow JsonValue) -> Result<OrderPaid, DecodeError> =>
+        Ok(OrderPaid { id: Decode.field<i64>(value, "order_id")?, total: Decode.field<i64>(value, "total")? });
+}
+
+/// Laravel for Rust's `send_receipt`: on the `emails` queue, ten minutes later, three tries; fails for order 0, and
+/// otherwise writes where it ran to the cache.
+struct SendReceipt {}
+
+impl QueuedListener<OrderPaid> for SendReceipt {
+    @effects() fn name() -> StringView => "tests.send-receipt";
+
+    fn options(options: borrow mut JobOptions) {
+        options.onQueue("emails").tries(3);
+    }
+
+    @effects() fn delay() -> Span? => Some(Span.minutes(10));
+
+    async fn handle(event: borrow OrderPaid, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        if (event.id == 0) {
+            return Err(JobError.create("the order has no ID"));
+        }
+        let id = event.id;
+        let connection = attempt.connection();
+        let queue = attempt.queue();
+        let number = attempt.number();
+        let line = String.format($"receipt for {id} on {connection}/{queue} as attempt {number}").mapErr(
+            (e) => JobError.create("out of memory"),
+        )?;
+        (await app.cache().put("receipt", borrow line, Span.minutes(1))).mapErr((e) => JobError.create(e.message()))?;
+        return Ok();
+    }
+}
+
+/// Laravel for Rust's `RewardGiftCard`: on the `database` connection, only for orders of 5000 or more.
+struct RewardGiftCard {}
+
+impl QueuedListener<OrderPaid> for RewardGiftCard {
+    @effects() fn name() -> StringView => "orders.gift-card";
+
+    @effects() fn connection() -> StringView? => Some("database");
+
+    fn shouldQueue(event: borrow OrderPaid) -> bool => event.total >= 5000;
+
+    async fn handle(event: borrow OrderPaid, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        Err(JobError.create("the gift card service is down"));
+}
+
+fn queuedApp() -> Result<Application, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("QUEUE_CONNECTION", "sync").isOk(), "the environment")?;
+    return Application.configure()
+        .withEnv(env)
+        .withEvents((events) => {
+            events.listenQueued<OrderPaid, SendReceipt>();
+            events.listenQueued<OrderPaid, RewardGiftCard>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+/// Laravel for Rust's `queued_listeners_push_their_event_with_their_options`.
+@test
+async fn queuedListenersPushTheirEventWithTheirOptions() -> Result<void, TestFailure> {
+    let app = queuedApp()?;
+    let queue = app.fakeQueue().mapErr(eventsOutOfMemory)?;
+    (await app.dispatch(OrderPaid { id: 1, total: 100 })).mapErr(eventFailed)?;
+    (await app.dispatch(OrderPaid { id: 2, total: 6000 })).mapErr(eventFailed)?;
+    queue.assertPushedTimes<Queued<OrderPaid, SendReceipt>>(2)?;
+    let receipts = queue.pushed<Queued<OrderPaid, SendReceipt>>()?;
+    Check.equalI64(2, receipts[1].job().event.id)?;
+    Check.equalText("sync", receipts[1].connection())?;
+    Check.equalText("emails", receipts[1].queue())?;
+    Check.equalI64(600000, receipts[1].delay().inMilliseconds())?;
+    queue.assertPushedTimes<Queued<OrderPaid, RewardGiftCard>>(1)?;
+    let cards = queue.pushed<Queued<OrderPaid, RewardGiftCard>>()?;
+    Check.equalI64(2, cards[0].job().event.id)?;
+    Check.equalText("database", cards[0].connection())?;
+    Check.equalText("default", cards[0].queue())?;
+    return Check.isTrue(cached(await app.cache().get<String>("receipt"))?.isNull(), "nothing ran");
+}
+
+/// Laravel for Rust's `queued_listeners_on_the_sync_connection_run_and_fail_the_dispatch`.
+@test
+fn queuedListenersOnTheSyncConnectionRunAndFailTheDispatch() -> Result<void, TestFailure> {
+    let app = queuedApp()?;
+    Async.run(app.dispatch(OrderPaid { id: 42, total: 100 })).mapErr(eventFailed)?;
+    let line = cached(Async.run(app.cache().get<String>("receipt")))? ?? { return Check.fail("the receipt ran"); };
+    Check.equalText("receipt for 42 on sync/emails as attempt 1", line.view())?;
+    match (Async.run(app.dispatch(OrderPaid { id: 0, total: 100 }))) {
+        Ok() => { return Check.fail("the listener failed"); }
+        Err(e) => { Check.isTrue(e.message().contains("the order has no ID"), e.message())?; }
+    }
+    return app.runJob(Queued<OrderPaid, SendReceipt> { event: OrderPaid { id: 0, total: 100 } }).assertFailed();
+}
+
+/// Laravel for Rust's `faked_events_queue_no_listeners`.
+@test
+async fn fakedEventsQueueNoListeners() -> Result<void, TestFailure> {
+    let app = queuedApp()?;
+    let queue = app.fakeQueue().mapErr(eventsOutOfMemory)?;
+    let events = app.fakeEvents().mapErr(eventsOutOfMemory)?;
+    (await app.dispatch(OrderPaid { id: 7, total: 6000 })).mapErr(eventFailed)?;
+    events.assertDispatched<OrderPaid>()?;
+    return queue.assertNothingPushed();
+}
+
+/// A queued listener's job waits for the transaction's commit, and a rollback drops it.
+@test
+async fn queuedListenersWaitForTheCommit() -> Result<void, TestFailure> {
+    var env = Env.create();
+    let set = env.set("QUEUE_CONNECTION", "sync").isOk() && env.set("DB_CONNECTION", "primary").isOk() &&
+        env.set("DATABASE_URL", "sqlite::memory:").isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withEvents((events) => { events.listenQueued<OrderPaid, SendReceipt>(); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let queue = app.fakeQueue().mapErr(eventsOutOfMemory)?;
+    let manager = app.database().mapErr(eventsOutOfMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let rolledBack = await db.transaction<void>(async (tx) => {
+        (await app.dispatchIn(tx, OrderPaid { id: 3, total: 10 })).mapErr((e) => DbError.create(e.message()))?;
+        return Err(DbError.create("Roll back"));
+    });
+    Check.isTrue(rolledBack.isErr(), "the transaction rolled back")?;
+    queue.assertNothingPushed()?;
+    let committed = await db.transaction<void>(async (tx) => {
+        (await app.dispatchIn(tx, OrderPaid { id: 4, total: 10 })).mapErr((e) => DbError.create(e.message()))?;
+        if (queue.pushedCount<Queued<OrderPaid, SendReceipt>>() != 0) {
+            return Err(DbError.create("the job was pushed before the commit"));
+        }
+        return Ok();
+    });
+    let _ = await db.close();
+    committed.mapErr(dbFailed)?;
+    return queue.assertPushedTimes<Queued<OrderPaid, SendReceipt>>(1);
+}
+
+/// `event:list --json` says which listeners run at dispatch and which are queued.
+@test
+fn eventListShowsTheListenersTiming() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withEvents((events) => {
+            events.listenAtDispatch<ShipmentLeft, Notes>(Notes { log: log.share(), what: 1 });
+            events.atDispatch<StockCounted>();
+            events.listen<StockCounted, StockNotes>(StockNotes { log: log.share() });
+            events.listenQueued<OrderPaid, SendReceipt>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let listed = app.command("event:list --json");
+    Check.isTrue(listed.exitCode == 0, listed.errorOutput.view())?;
+    let output = listed.output.view();
+    Check.isTrue(output.contains("\"at_dispatch\":false,\"queued\":true"), output)?;
+    Check.isFalse(output.contains("\"at_dispatch\":false,\"queued\":false"), output)?;
+    return Check.isTrue(output.contains("SendReceipt"), output);
+}
+
+/// After-commit work may be an owning async closure, Laravel for Rust's `db::after_commit(async move { .. })`: it
+/// runs once the transaction commits, and a rollback drops it.
+@test
+async fn afterCommitTakesAnOwningAsyncClosure() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = shippingApp((events) => {})?;
+    let manager = app.database().mapErr(eventsOutOfMemory)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let rolledBack = await db.transaction<void>(async (tx) => {
+        let kept = log.share();
+        await tx.afterCommitOwning(Box.create(async move (connection) => {
+            kept.add("rolled back", 1).mapErr((e) => DbError.create(e.message()))?;
+            return Ok();
+        }))?;
+        return Err(DbError.create("Roll back"));
+    });
+    Check.isTrue(rolledBack.isErr(), "the transaction rolled back")?;
+    let committed = await db.transaction<void>(async (tx) => {
+        let kept = log.share();
+        await tx.afterCommitOwning(Box.create(async move (connection) => {
+            kept.add("committed", 2).mapErr((e) => DbError.create(e.message()))?;
+            return Ok();
+        }))?;
+        return Ok();
+    });
+    let _ = await db.close();
+    committed.mapErr(dbFailed)?;
+    return Check.equalText("committed 2", log.text()?.view());
+}

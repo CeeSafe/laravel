@@ -99,6 +99,127 @@ struct ListenerEntry {
     eventName: String;
     listenerName: String;
     listener: Box<dyn ErasedListener + Send + Share>;
+    /// Whether it runs during the dispatch, inside the dispatching transaction (`listenAtDispatch`).
+    atDispatch: bool;
+    /// Whether it pushes a queued job (`listenQueued`).
+    queued: bool;
+}
+
+/// A listener that a queue worker runs, rather than the dispatch: Laravel for Rust's `QueuedListener`, which
+/// `#[listener(queued)]` implements. Dispatching the event pushes a `Queued<E, L>` job that holds the event as JSON,
+/// and a worker later runs `handle` with a copy of the event read back. `events.listenQueued<OrderPlaced, SendReceipt>()`
+/// registers it, and its job, so that a worker finds the job by `name()`. On the `sync` connection the listener runs
+/// during the dispatch, and its error fails the dispatch; inside a transaction (`dispatchIn`), the job waits for the
+/// commit. Its functions are the type's, as Laravel for Rust's are: a queued listener keeps no fields.
+///
+/// ```ceesafe
+/// struct SendReceipt {}
+///
+/// impl QueuedListener<OrderPlaced> for SendReceipt {
+///     @effects() fn name() -> StringView => "app.send-receipt";
+///     fn options(options: borrow mut JobOptions) { options.onQueue("emails").tries(3); }
+///     async fn handle(event: borrow OrderPlaced, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+///         // ...
+///         return Ok();
+///     }
+/// }
+/// ```
+public interface QueuedListener<E> {
+    /// The name the queue keeps the listener's job under: Laravel for Rust's `NAME`.
+    @effects() fn name() -> StringView;
+
+    /// The job's queue, tries, backoff and timeout; none by default. Laravel for Rust's `options()`.
+    fn options(options: borrow mut JobOptions) {}
+
+    /// The connection to push the job to; null for the default one. Laravel for Rust's `connection()`.
+    @effects() fn connection() -> StringView? => null;
+
+    /// How long the job waits before a worker may run it; null to run it once a worker is free. Laravel for Rust's
+    /// `delay()`.
+    @effects() fn delay() -> Span? => null;
+
+    /// Whether to queue the listener for `event`; when false, it doesn't run. Inside a transaction it is asked once the
+    /// transaction commits. Laravel for Rust's `should_queue`.
+    fn shouldQueue(event: borrow E) -> bool => true;
+
+    /// Handles the event on the worker. An error fails the attempt, which the worker retries or fails for good, as for
+    /// any other job.
+    async fn handle(event: borrow E, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError>;
+
+    /// Cleans up once the job has failed for good, with a copy of the event read back from the queue.
+    async fn failed(
+        event: borrow E,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        return Ok();
+    }
+}
+
+/// The job a queued listener pushes, which holds the event until a worker runs the listener: Laravel for Rust's
+/// `Queued<L>`. Its data is the event's JSON. A test runs one with `app.runJob(Queued<OrderPlaced, SendReceipt>
+/// { event: .. })`, and a queue fake records it under its listener's name.
+public struct Queued<E, L> {
+    /// The event.
+    public event: E;
+}
+
+impl<E: ToJson + FromJson + Send + Share, L: QueuedListener<E>> Job for Queued<E, L> {
+    @effects() fn name() -> StringView => L.name();
+
+    fn options(options: borrow mut JobOptions) {
+        L.options(options);
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        await L.handle(borrow this.event, attempt, app);
+
+    async fn failed(
+        borrow this,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> => await L.failed(borrow this.event, error, attempt, app);
+}
+
+impl<E: ToJson, L> ToJson for Queued<E, L> {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => this.event.toJson(w);
+}
+
+impl<E: FromJson, L> FromJson for Queued<E, L> {
+    fn fromJson(value: borrow JsonValue) -> Result<Queued<E, L>, DecodeError> =>
+        Ok(Queued<E, L> { event: E.fromJson(value)? });
+}
+
+/// The listener `listenQueued` registers: it pushes the event's `Queued<E, L>` job.
+struct QueuedPush<E, L> {}
+
+impl<E: Any + ToJson + FromJson + Send + Share, L: QueuedListener<E> + Send + Share> ErasedListener for QueuedPush<E, L> {
+    async fn call(borrow this, event: borrow EventPayload, app: borrow AppState) -> Result<void, EventError> {
+        let typed = event.read<E>() ?? { return Ok(); };
+        if (!L.shouldQueue(typed)) {
+            return Ok();
+        }
+        // The job owns a copy of the event, made through its JSON as the queue keeps it.
+        let encoded = Json.encode(typed).mapErr((e) => EventError.create(e.message()))?;
+        let copy = Json.decode<E>(encoded.view()).mapErr(
+            (e) => EventError.create("the event couldn't be read back from its JSON for its queued listener"),
+        )?;
+        var pending = Queue.dispatch(Queued<E, L> { event: copy });
+        match (L.connection()) {
+            Some(name) => { pending = pending.onConnection(name); }
+            null => {}
+        }
+        match (L.delay()) {
+            Some(span) => { pending = pending.delay(span); }
+            null => {}
+        }
+        match (await pending.send(app)) {
+            Ok(_) => { return Ok(); }
+            Err(e) => { return Err(EventError.create(e.message())); }
+        }
+    }
 }
 
 /// The application's listeners, which `ApplicationBuilder.withEvents` registers. Laravel for Rust's
@@ -106,12 +227,18 @@ struct ListenerEntry {
 public struct Events {
     list: Vector<ListenerEntry>;
     broadcasts: Vector<BroadcastRegistration>;
+    /// The event types whose every listener runs at dispatch (`atDispatch`).
+    atDispatchEvents: Vector<TypeId>;
+    /// The jobs of the queued listeners, which `withEvents` adds to the application's.
+    jobs: Jobs;
     failed: bool;
 
     fn create() -> Events =>
         Events {
             list: Vector<ListenerEntry>.create(),
             broadcasts: Vector<BroadcastRegistration>.create(),
+            atDispatchEvents: Vector<TypeId>.create(),
+            jobs: Jobs.create(),
             failed: false,
         };
 
@@ -150,14 +277,66 @@ public struct Events {
     /// Runs `listener` for each event of its type, after the listeners registered before it.
     /// `events.listen(SendReceipt {})`. Laravel for Rust's `Dispatcher::listen`.
     public fn listen<E: Any + Send + Share, L: EventListener<E> + Send + Share>(borrow mut this, listener: L) {
-        if (this.adding<E, L>(listener).isErr()) {
+        if (this.adding<E, L>(listener, false).isErr()) {
             this.failed = true;
         }
+    }
+
+    /// Runs `listener` during the dispatch of each event of its type, inside the transaction that `dispatchIn` names:
+    /// its writes commit or roll back with the transaction, and its error is the dispatch's. Outside a transaction it
+    /// runs in registration order like any other. Laravel for Rust's `Dispatcher::listen_at_dispatch` and
+    /// `#[listener(at_dispatch)]`.
+    public fn listenAtDispatch<E: Any + Send + Share, L: EventListener<E> + Send + Share>(
+        borrow mut this,
+        listener: L,
+    ) {
+        if (this.adding<E, L>(listener, true).isErr()) {
+            this.failed = true;
+        }
+    }
+
+    /// Runs every listener of events of type `E` during the dispatch, inside the transaction, as if each were registered
+    /// with `listenAtDispatch`. Laravel for Rust's `#[event(at_dispatch)]`.
+    public fn atDispatch<E: Any>(borrow mut this) {
+        if (!hasType(this.atDispatchEvents.view(), typeId<E>()) && this.atDispatchEvents.push(typeId<E>()).isErr()) {
+            this.failed = true;
+        }
+    }
+
+    /// Pushes the queued listener `L`'s job for each event of type `E`, after the listeners registered before it, and
+    /// registers the job so that a worker can run it: Laravel for Rust's `#[listener(queued)]`.
+    /// `events.listenQueued<OrderPlaced, SendReceipt>()`.
+    public fn listenQueued<E: Any + ToJson + FromJson + Send + Share, L: QueuedListener<E> + Send + Share>(
+        borrow mut this,
+    ) {
+        if (this.addingQueued<E, L>().isErr()) {
+            this.failed = true;
+        }
+        this.jobs.register<Queued<E, L>>();
+        if (this.jobs.failed) {
+            this.failed = true;
+        }
+    }
+
+    fn addingQueued<E: Any + ToJson + FromJson + Send + Share, L: QueuedListener<E> + Send + Share>(
+        borrow mut this,
+    ) -> Result<void, AllocError> {
+        let erased: Box<dyn ErasedListener + Send + Share> = Box.create(QueuedPush<E, L> {})?;
+        this.list.push(ListenerEntry {
+            event: typeId<E>(),
+            eventName: String.from(typeName<E>())?,
+            listenerName: String.from(typeName<L>())?,
+            listener: erased,
+            atDispatch: false,
+            queued: true,
+        })?;
+        return Ok();
     }
 
     fn adding<E: Any + Send + Share, L: EventListener<E> + Send + Share>(
         borrow mut this,
         listener: L,
+        atDispatch: bool,
     ) -> Result<void, AllocError> {
         let erased: Box<dyn ErasedListener + Send + Share> = Box.create(TypedListener<E, L> { listener: listener })?;
         this.list.push(ListenerEntry {
@@ -165,12 +344,56 @@ public struct Events {
             eventName: String.from(typeName<E>())?,
             listenerName: String.from(typeName<L>())?,
             listener: erased,
+            atDispatch: atDispatch,
+            queued: false,
         })?;
         return Ok();
     }
 
     /// The number of listeners.
     public fn count(borrow this) -> usize => this.list.length;
+}
+
+/// Which of an event's listeners to run.
+enum ListenerChoice {
+    All,
+    /// Those that run inside the dispatching transaction.
+    AtDispatch,
+    /// Those that wait for the commit.
+    Held,
+}
+
+/// An event dispatched in a transaction, which waits for the commit: its held listeners, or the whole dispatch when a
+/// fake records it.
+struct HeldEvent<E> {
+    app: AppState;
+    /// The event, until it is dispatched.
+    payload: Vector<EventPayload>;
+    whole: bool;
+}
+
+impl<E: Any + Send + Share> AfterCommit for HeldEvent<E> {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let payload = this.payload.pop() ?? { return Ok(); };
+        let app = borrow this.app;
+        let dispatcher = app.events.get();
+        let options = BroadcastOptions.create();
+        let delivered = if (this.whole) await dispatcher.run<E>(
+            app,
+            payload,
+            borrow options,
+        ) else await dispatcher.deliver(
+            app,
+            typeId<E>(),
+            borrow payload,
+            borrow options,
+            ListenerChoice.Held,
+        );
+        return match (delivered) {
+            Ok() => Ok(),
+            Err(e) => Err(DbError.create(e.message())),
+        };
+    }
 }
 
 /// A fake's events and the event types it fakes.
@@ -211,6 +434,8 @@ fn hasType(ids: Slice<TypeId>, id: TypeId) -> bool {
 /// Runs the listeners of each event an application dispatches, unless a test fakes the event.
 struct Dispatcher {
     listeners: Vector<ListenerEntry>;
+    /// The event types whose every listener runs at dispatch.
+    atDispatchEvents: Vector<TypeId>;
     /// The active fakes, the newest last: it decides which events are faked.
     fakes: Mutex<Vector<Arc<Recording>>>;
     nextFake: AtomicU64;
@@ -219,6 +444,7 @@ struct Dispatcher {
 
     fn create(events: Events, settings: borrow Config) -> Result<Dispatcher, AllocError> => Ok(Dispatcher {
         listeners: events.list,
+        atDispatchEvents: events.atDispatchEvents,
         fakes: Mutex<Vector<Arc<Recording>>>.create(Vector<Arc<Recording>>.create())?,
         nextFake: AtomicU64.create(1),
         broadcasts: Broadcaster.create(events.broadcasts, settings)?,
@@ -260,28 +486,96 @@ struct Dispatcher {
         event: E,
         options: BroadcastOptions,
     ) -> Result<void, EventError> {
+        let payload = EventPayload.of(event).mapErr(eventMemory)?;
+        return await this.run<E>(app, payload, borrow options);
+    }
+
+    /// `dispatchWith` for an event already in its payload.
+    async fn run<E: Any + Send + Share>(
+        borrow this,
+        app: borrow AppState,
+        payload: EventPayload,
+        options: borrow BroadcastOptions,
+    ) -> Result<void, EventError> {
         let id = typeId<E>();
         match (this.fakeFor(id)) {
             Some(recording) => {
-                let recorded = Recorded {
-                    name: String.from(typeName<E>()).mapErr(eventMemory)?,
-                    event: EventPayload.of(event).mapErr(eventMemory)?,
-                };
+                let recorded = Recorded { name: String.from(typeName<E>()).mapErr(eventMemory)?, event: payload };
                 var state = locked(borrow recording.get().state);
                 state.data().events.push(recorded).mapErr(eventMemory)?;
                 return Ok();
             }
             null => {}
         }
-        let payload = EventPayload.of(event).mapErr(eventMemory)?;
-        (await this.broadcasts.dispatch(app, id, borrow payload, borrow options)).mapErr((e) => e.toEvent())?;
+        return await this.deliver(app, id, borrow payload, options, ListenerChoice.All);
+    }
+
+    /// Broadcasts the event, then runs the listeners `choice` picks.
+    async fn deliver(
+        borrow this,
+        app: borrow AppState,
+        id: TypeId,
+        payload: borrow EventPayload,
+        options: borrow BroadcastOptions,
+        choice: ListenerChoice,
+    ) -> Result<void, EventError> {
+        (await this.broadcasts.dispatch(app, id, payload, options)).mapErr((e) => e.toEvent())?;
+        return await this.runListeners(app, id, payload, choice);
+    }
+
+    async fn runListeners(
+        borrow this,
+        app: borrow AppState,
+        id: TypeId,
+        payload: borrow EventPayload,
+        choice: ListenerChoice,
+    ) -> Result<void, EventError> {
         for (i in 0..this.listeners.length) {
             let entry = borrow this.listeners[i];
-            if (entry.event == id) {
-                await entry.listener.call(borrow payload, app)?;
+            if (entry.event != id) {
+                continue;
+            }
+            let picked = match (choice) {
+                ListenerChoice.All => true,
+                ListenerChoice.AtDispatch => entry.atDispatch,
+                ListenerChoice.Held => !entry.atDispatch,
+            };
+            if (picked) {
+                await entry.listener.call(payload, app)?;
             }
         }
         return Ok();
+    }
+
+    /// Whether every listener of events of type `id` runs at dispatch.
+    fn runsAtDispatch(borrow this, id: TypeId) -> bool => hasType(this.atDispatchEvents.view(), id);
+
+    /// Dispatches `event` within `db`'s open transaction: Laravel for Rust's `event::dispatch` inside a transaction.
+    /// The `listenAtDispatch` listeners run now; the broadcast and the other listeners wait until the outermost
+    /// transaction commits, and a rollback drops them. A faked event is recorded at the commit. Outside a transaction,
+    /// and for an `atDispatch` event, it is `dispatch`.
+    async fn dispatchIn<E: Any + Send + Share>(
+        borrow this,
+        app: borrow AppState,
+        db: borrow mut Connection,
+        event: E,
+    ) -> Result<void, EventError> {
+        let id = typeId<E>();
+        if (!db.inTransaction() || this.runsAtDispatch(id)) {
+            return await this.dispatch(app, event);
+        }
+        let payload = EventPayload.of(event).mapErr(eventMemory)?;
+        let whole = this.fakeFor(id).isSome();
+        if (!whole) {
+            await this.runListeners(app, id, borrow payload, ListenerChoice.AtDispatch)?;
+        }
+        var held = Vector<EventPayload>.create();
+        held.push(payload).mapErr(eventMemory)?;
+        let work = HeldEvent<E> { app: app.copied().mapErr(eventMemory)?, payload: held, whole: whole };
+        return match (await db.afterCommit(work)) {
+            Ok() => Ok(),
+            Err(e) => Err(EventError.create(e.message())),
+        };
     }
 
     fn startFake(borrow this) -> Result<Arc<Recording>, AllocError> {
@@ -507,7 +801,8 @@ impl Command for EventListCommand {
 }
 
 fn eventList(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, AllocError> {
-    let listeners = borrow app.app.state().events.get().listeners;
+    let dispatcher = app.app.state().events.get();
+    let listeners = borrow dispatcher.listeners;
     var shown = Vector<usize>.create();
     for (i in 0..listeners.length) {
         match (input.option("event")) {
@@ -536,7 +831,7 @@ fn eventList(app: borrow Application, input: borrow Input, out: borrow mut Outpu
         k += 1;
     }
     if (input.flag("json")) {
-        match (listenersJson(listeners.view(), shown.view())) {
+        match (listenersJson(listeners.view(), shown.view(), dispatcher.atDispatchEvents.view())) {
             Ok(bytes) => { out.line(StringView.fromUtf8(bytes.view()) ?? "[]"); }
             Err(_) => {
                 out.error("out of memory");
@@ -567,7 +862,11 @@ fn eventList(app: borrow Application, input: borrow Input, out: borrow mut Outpu
     return Ok(0);
 }
 
-fn listenersJson(listeners: Slice<ListenerEntry>, shown: Slice<usize>) -> Result<Vector<u8>, JsonWriteError> {
+fn listenersJson(
+    listeners: Slice<ListenerEntry>,
+    shown: Slice<usize>,
+    atDispatchEvents: Slice<TypeId>,
+) -> Result<Vector<u8>, JsonWriteError> {
     var w = JsonWriter.compact();
     w.beginArray()?;
     for (k in shown) {
@@ -578,9 +877,9 @@ fn listenersJson(listeners: Slice<ListenerEntry>, shown: Slice<usize>) -> Result
         w.key("listener")?;
         w.string(entry.listenerName.view())?;
         w.key("at_dispatch")?;
-        w.bool(false)?;
+        w.bool(entry.atDispatch || hasType(atDispatchEvents, entry.event))?;
         w.key("queued")?;
-        w.bool(false)?;
+        w.bool(entry.queued)?;
         w.endObject()?;
     }
     w.endArray()?;
