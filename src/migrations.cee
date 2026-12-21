@@ -401,6 +401,7 @@ fn migrationCommands(commands: borrow mut Commands) {
     commands.add(MigrateResetCommand {});
     commands.add(MigrateRefreshCommand {});
     commands.add(SeedCommand {});
+    commands.add(SchemaDumpCommand {});
 }
 
 /// What a migration command does once it has a connection.
@@ -413,6 +414,14 @@ enum Work {
     Refresh(usize),
     /// Only the seeder.
     Seed,
+}
+
+/// The schema dump options of `migrate` and `migrate:fresh`. Laravel for Rust's `SchemaOptions`.
+struct SchemaChoice<region r> {
+    /// The dump to load instead of the connection's: `--schema-path`.
+    path: StringView<r>?;
+    /// Whether to load the dump without running any migration: `--schema-only`.
+    only: bool;
 }
 
 /// Asks before a destructive command runs in production, unless `--force` was given: Laravel for Rust's
@@ -471,7 +480,8 @@ fn runWork(
         },
     };
     let force = input.flag("force");
-    match (Async.run(onConnection(borrow manager, input.option("database"), app, out, work, seeder, force))) {
+    let schema = SchemaChoice { path: input.option("schema-path"), only: input.flag("schema-only") };
+    match (Async.run(onConnection(borrow manager, input.option("database"), app, out, work, schema, seeder, force))) {
         Ok(succeeded) => { return if (succeeded) 0 else 1; }
         Err(e) => {
             out.error(e.message());
@@ -486,6 +496,7 @@ async fn onConnection(
     app: borrow Application,
     out: borrow mut Output,
     work: Work,
+    schema: SchemaChoice,
     seeder: usize?,
     force: bool,
 ) -> Result<bool, DbError> {
@@ -517,7 +528,7 @@ async fn onConnection(
             }
         },
     };
-    let result = await performAndSeed(mut db, app, out, work, seeder);
+    let result = await performAndSeed(manager, name, mut db, app, out, work, schema, seeder);
     let closed = await db.close();
     let succeeded = result?;
     closed?;
@@ -558,49 +569,91 @@ async fn createMissingDatabase(
 
 /// Whether the seeder succeeded, if there is one; when it didn't, its error is written.
 async fn performAndSeed(
+    manager: borrow DatabaseManager,
+    name: StringView,
     db: borrow mut Connection,
     app: borrow Application,
     out: borrow mut Output,
     work: Work,
+    schema: SchemaChoice,
     seeder: usize?,
 ) -> Result<bool, DbError> {
-    await perform(db, app.migrations(), out, work)?;
+    await perform(manager, name, db, app, out, work, schema)?;
     let index = seeder ?? { return Ok(true); };
     let seeders = app.seeders();
     return await seed(db, borrow seeders.list[index].seeder, out);
 }
 
 async fn perform(
+    manager: borrow DatabaseManager,
+    name: StringView,
     db: borrow mut Connection,
-    migrations: borrow Migrations,
+    app: borrow Application,
     out: borrow mut Output,
     work: Work,
+    schema: SchemaChoice,
 ) -> Result<void, DbError> {
+    let migrations = app.migrations();
     match (work) {
-        Work.Migrate => { return await migrate(db, migrations, out); }
+        Work.Migrate => {}
         Work.Fresh => {
             await say(out, "◇", "Dropping all tables...");
             await dropAllTables(db)?;
-            return await migrate(db, migrations, out);
         }
-        Work.Status => { return await status(db, migrations, out); }
+        Work.Status => {
+            let squashing = (await dumpToLoad(app, name, null)?).isSome();
+            return await status(db, migrations, squashing, out);
+        }
         Work.Rollback(steps) => { return await rollBack(db, migrations, out, steps, false); }
         Work.Reset => { return await rollBack(db, migrations, out, 0, true); }
-        Work.Refresh(steps) => {
-            await rollBack(db, migrations, out, steps, steps == 0)?;
-            return await migrate(db, migrations, out);
-        }
+        Work.Refresh(steps) => { await rollBack(db, migrations, out, steps, steps == 0)?; }
         Work.Seed => { return Ok(); }
     }
+    return await migrate(manager, name, db, app, out, schema);
 }
 
-/// `migrate`'s work: runs what is pending, then says how many ran. Laravel for Rust's `migrate`.
+/// The dump at `path`, or else the connection `name`'s, if there is one.
+async fn dumpToLoad(app: borrow Application, name: StringView, path: StringView?) -> Result<SchemaFile?, DbError> {
+    let dumps = app.schemaDumps();
+    let base = app.basePath();
+    return await Async.blocking(() => match (path) {
+        Some(p) => SchemaFile.read(base, p),
+        null => dumps.forConnection(name, base),
+    });
+}
+
+/// `migrate`'s work: loads the schema dump into a database no migration has run on, then runs what is pending, unless
+/// `schema` says not to, and says how many ran. Laravel for Rust's `migrate`.
 async fn migrate(
+    manager: borrow DatabaseManager,
+    name: StringView,
     db: borrow mut Connection,
-    migrations: borrow Migrations,
+    app: borrow Application,
     out: borrow mut Output,
+    schema: SchemaChoice,
 ) -> Result<void, DbError> {
-    let ran = await runPending(db, migrations, out)?;
+    let found = await dumpToLoad(app, name, schema.path)?;
+    match (borrow found) {
+        Some(dump) => {
+            if ((await ranMigrations(db)?).length == 0) {
+                await say(out, "◇", joined(["Loading schema dump `", dump.path.view(), "`..."][..]).view());
+                // The dump creates the `migrations` table and records the migrations it squashed.
+                await Schema.dropIfExists(db, "migrations")?;
+                match (await loadSchema(manager, name, db, app.basePath(), dump)) {
+                    Ok() => {}
+                    Err(e) => {
+                        let context = joined(["loading the schema dump `", dump.path.view(), "` failed"][..]);
+                        return Err(e.within(context.view()));
+                    }
+                }
+            }
+        }
+        null => {}
+    }
+    if (schema.only) {
+        return Ok();
+    }
+    let ran = await runPending(db, app.migrations(), out)?;
     if (ran == 0) {
         await say(out, "●", "No pending migrations found.");
     } else {
@@ -633,10 +686,12 @@ async fn rollBack(
 }
 
 /// `migrate:status`'s work: every registered and recorded migration, in name order, with its batch and whether
-/// it ran. Laravel for Rust's `Status`.
+/// it ran. With a schema dump (`squashing`), a recorded migration that isn't registered is one the dump squashed, and
+/// those are only counted. Laravel for Rust's `Status`.
 async fn status(
     db: borrow mut Connection,
     migrations: borrow Migrations,
+    squashing: bool,
     out: borrow mut Output,
 ) -> Result<void, DbError> {
     let ran = await ranMigrations(db)?;
@@ -668,9 +723,14 @@ async fn status(
         batches.push(batch).mapErr(allocFailed)?;
         statuses.push(state).mapErr(allocFailed)?;
     }
+    var squashed: usize = 0;
     for (i in 0..ran.length) {
         let name = ran[i].name.view();
         if (migrations.find(name).isSome()) {
+            continue;
+        }
+        if (squashing) {
+            squashed += 1;
             continue;
         }
         var at: usize = 0;
@@ -682,8 +742,10 @@ async fn status(
         batches.insert(at, batch.toString().mapErr(allocFailed)?).mapErr(allocFailed)?;
         statuses.insert(at, "ran, not registered").mapErr(allocFailed)?;
     }
+    let verb = if (squashed == 1) " is" else " are";
+    let counted = joined([migrationCount(squashed).view(), verb, " squashed into the schema dump."][..]);
     if (names.length == 0) {
-        await say(out, "●", "No migrations found.");
+        await say(out, "●", if (squashed > 0) counted.view() else "No migrations found.");
         return Ok();
     }
     var rows = Vector<Vector<String>>.create();
@@ -695,6 +757,11 @@ async fn status(
         rows.push(row).mapErr(allocFailed)?;
     }
     await Async.blocking(() => out.table(["Migration", "Batch", "Status"][..], borrow rows));
+    if (squashed > 0) {
+        // A blank line sets the count apart from the listing.
+        await say(out, "", "");
+        await say(out, "●", counted.view());
+    }
     return Ok();
 }
 
@@ -702,7 +769,7 @@ struct MigrateCommand {}
 
 impl Command for MigrateCommand {
     fn signature(borrow this) -> StringView =>
-        "migrate {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--seed : Run the default seeder after migrating.} {--seeder= : Run this seeder after migrating, instead of the default.}";
+        "migrate {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--seed : Run the default seeder after migrating.} {--seeder= : Run this seeder after migrating, instead of the default.} {--schema-path= : Load this schema dump instead of the connection's.} {--schema-only : Load the schema dump without running any migrations.}";
 
     fn description(borrow this) -> StringView => "Run the database migrations.";
 
@@ -722,7 +789,7 @@ struct MigrateFreshCommand {}
 
 impl Command for MigrateFreshCommand {
     fn signature(borrow this) -> StringView =>
-        "migrate:fresh {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--seed : Run the default seeder after migrating.} {--seeder= : Run this seeder after migrating, instead of the default.}";
+        "migrate:fresh {--database= : The database connection to use.} {--force : Run without asking for confirmation in production.} {--seed : Run the default seeder after migrating.} {--seeder= : Run this seeder after migrating, instead of the default.} {--schema-path= : Load this schema dump instead of the connection's.} {--schema-only : Load the schema dump without running any migrations.}";
 
     fn description(borrow this) -> StringView => "Drop all tables and run every migration.";
 

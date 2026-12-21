@@ -1,0 +1,328 @@
+// `schema:dump` and the dumps that `migrate` loads, against Laravel for Rust's tests/schema_dump.rs. The databases' own
+// clients do the work: without `sqlite3`, the tests that need it pass without running. The PostgreSQL and MySQL round
+// trips run from tests/migrations.cee, whose databases they share.
+
+const FIXTURE: StringView = embedText("schema/primary-schema.sql");
+
+/// What the fixture's dump records, and then the migration that is still pending.
+const SQUASHED: StringView = "2026_01_01_000000_create_users_table:1 2026_01_02_000000_index_users_email:1";
+const SQUASHED_THEN_AUDITS: StringView =
+    "2026_01_01_000000_create_users_table:1 2026_01_02_000000_index_users_email:1 2026_01_01_120000_create_audits_table:2";
+
+/// The migrations a dump's application registers.
+enum Registered {
+    Nothing,
+    UsersAndIndex,
+    /// The one that the dump doesn't have.
+    Audits,
+}
+
+/// An application under `dir` whose default connection, "primary", is `url`, compiled with the fixture when `embedded`.
+fn dumpApp(
+    dir: StringView,
+    url: StringView,
+    registered: Registered,
+    embedded: bool,
+) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    for (pair in [
+        ["DB_CONNECTION", "primary"],
+        ["DATABASE_URL", url],
+        ["APP_ENV", "testing"],
+        ["APP_BASE_PATH", dir],
+    ]) {
+        Check.isTrue(env.set(pair[0], pair[1]).isOk(), "the environment")?;
+    }
+    var builder = Application.configure().withEnv(env);
+    if (embedded) {
+        builder = builder.withSchema((dumps) => { dumps.add("primary", FIXTURE); });
+    }
+    let built = match (registered) {
+        Registered.Nothing => builder.create(),
+        Registered.UsersAndIndex => builder.withMigrations((migrations) => {
+            migrations.add(CreateUsersTable {});
+            migrations.add(IndexUsersEmail {});
+        }).create(),
+        Registered.Audits => builder.withMigrations((migrations) => { migrations.add(CreateAuditsTable {}); }).create(),
+    };
+    return built.mapErr((e) => testFailure("the application could not be created"));
+}
+
+/// Runs `body` with a new temporary directory and the URL of a SQLite database in it, when `sqlite3` is installed.
+fn withSqliteShell(body: fn(StringView, StringView) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    var arguments = Vector<StringView>.create();
+    arguments.push("--version").mapErr((e) => testFailure("out of memory"))?;
+    if (Process.capture("sqlite3", borrow arguments, null).isErr()) {
+        Console.writeLine("skipped: sqlite3 is not installed");
+        return Ok();
+    }
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = body(temp.dir.view(), url.view());
+    removeTree(temp.dir.view());
+    return result;
+}
+
+/// Runs `sql` in the database of `withSqliteShell` with the shell.
+fn shell(dir: StringView, sql: StringView) -> Result<void, TestFailure> {
+    let database = String.format($"{dir}/database.sqlite").mapErr((e) => testFailure("out of memory"))?;
+    var arguments = Vector<StringView>.create();
+    arguments.push(database.view()).mapErr((e) => testFailure("out of memory"))?;
+    arguments.push(sql).mapErr((e) => testFailure("out of memory"))?;
+    let ran = Process.capture("sqlite3", borrow arguments, null).mapErr((e) => testFailure("sqlite3 could not run"))?;
+    return Check.equalText("", StringView.fromUtf8(ran.stderr.view()) ?? "?");
+}
+
+fn writeUnder(dir: StringView, path: StringView, contents: StringView) -> Result<void, TestFailure> {
+    let file = String.format($"{dir}/{path}").mapErr((e) => testFailure("out of memory"))?;
+    let parent = file.view()[..file.view().lastIndexOf("/") ?? 0];
+    makeDirectories(parent).mapErr((e) => testFailure("the directory could not be made"))?;
+    var opened = File.create(file.view()).mapErr((e) => testFailure("the file could not be made"))?;
+    return opened.write(contents.bytes()).mapErr((e) => testFailure("the file could not be written"));
+}
+
+fn readUnder(dir: StringView, path: StringView) -> Result<String, TestFailure> {
+    let file = String.format($"{dir}/{path}").mapErr((e) => testFailure("out of memory"))?;
+    let bytes = readFile(file.view()).mapErr((e) => testFailure("the file could not be read"))?;
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "?").mapErr((e) => testFailure("out of memory"));
+}
+
+fn lacks(text: StringView, part: StringView) -> Result<void, TestFailure> => Check.isTrue(!text.contains(part), text);
+
+/// Passes when the command failed, saying `part`.
+fn commandFailed(result: borrow CommandResult, part: StringView) -> Result<void, TestFailure> {
+    Check.isTrue(result.exitCode != 0, "the command should fail")?;
+    return expectContains(result.errorOutput.view(), part);
+}
+
+/// Runs `command`, which has to succeed, and returns its messages.
+fn saidBy(app: borrow Application, command: StringView) -> Result<String, TestFailure> {
+    let result = app.command(command);
+    commandSucceeded(borrow result)?;
+    return String.from(result.errorOutput.view()).mapErr((e) => testFailure("out of memory"));
+}
+
+@test
+fn schemaDumpWritesTheSqliteSchemaWithTheMigrationsRows() -> Result<void, TestFailure> =>
+    withSqliteShell((dir, url) => {
+        let app = dumpApp(dir, url, Registered.UsersAndIndex, false)?;
+        saidBy(app, "migrate")?;
+        // The application's own engine has no virtual tables, but a database made elsewhere may.
+        shell(dir, "CREATE VIRTUAL TABLE users_search USING fts5(email)")?;
+
+        let said = saidBy(app, "schema:dump")?;
+        Check.equalText("Database schema dumped to `database/schema/primary-schema.sql`.\n", said.view())?;
+        let dump = readUnder(dir, "database/schema/primary-schema.sql")?;
+        expectContains(dump.view(), "users_email_index")?;
+        expectContains(dump.view(), "CREATE VIRTUAL TABLE users_search")?;
+        lacks(dump.view(), "users_search_data")?;
+        lacks(dump.view(), "sqlite_sequence")?;
+        expectContains(dump.view(), "INSERT INTO migrations VALUES(1,'2026_01_01_000000_create_users_table',1);")?;
+        expectContains(dump.view(), "INSERT INTO migrations VALUES(2,'2026_01_02_000000_index_users_email',1);")?;
+
+        let elsewhere = saidBy(app, "schema:dump --without-migration-data --path=dumps/schema.sql")?;
+        Check.equalText("Database schema dumped to `dumps/schema.sql`.\n", elsewhere.view())?;
+        let bare = readUnder(dir, "dumps/schema.sql")?;
+        expectContains(bare.view(), "users_email_index")?;
+        lacks(bare.view(), "INSERT")?;
+
+        // What was dumped builds the same tables again.
+        let database = String.format($"{dir}/database.sqlite").mapErr((e) => testFailure("out of memory"))?;
+        File.remove(database.view()).mapErr((e) => testFailure("the database could not be removed"))?;
+        let fresh = saidBy(app, "migrate")?;
+        expectContains(fresh.view(), "Loading schema dump `database/schema/primary-schema.sql`...")?;
+        expectContains(fresh.view(), "No pending migrations found.")?;
+        return Check.equalText(SQUASHED, recorded(app)?.view());
+    });
+
+@test
+fn pruneDeletesTheMigrationFilesAndKeepsTheDirectory() -> Result<void, TestFailure> => withSqliteShell((dir, url) => {
+    for (file in [
+        "2026_01_01_000000_a.cee",
+        "2026_01_02_000000_b.cee",
+        "README.md",
+        "nested/2026_01_03_000000_kept.cee",
+    ]) {
+        let path = String.format($"src/database/migrations/{file}").mapErr((e) => testFailure("out of memory"))?;
+        writeUnder(dir, path.view(), "// kept or not")?;
+    }
+    let app = dumpApp(dir, url, Registered.UsersAndIndex, false)?;
+    saidBy(app, "migrate")?;
+    let said = saidBy(app, "schema:dump --prune")?;
+    expectContains(said.view(), "Database schema dumped to `database/schema/primary-schema.sql`.")?;
+    expectContains(said.view(), "2 migrations pruned.")?;
+    readUnder(dir, "src/database/migrations/.gitkeep")?;
+    readUnder(dir, "src/database/migrations/README.md")?;
+    readUnder(dir, "src/database/migrations/nested/2026_01_03_000000_kept.cee")?;
+    return Check.isTrue(
+        readUnder(dir, "src/database/migrations/2026_01_01_000000_a.cee").isErr(),
+        "it should be deleted",
+    );
+});
+
+@test
+fn migrateLoadsTheDumpFromDiskThenRunsPendingMigrations() -> Result<void, TestFailure> =>
+    withSqliteShell((dir, url) => {
+        writeUnder(dir, "database/schema/primary-schema.sql", FIXTURE)?;
+        let app = dumpApp(dir, url, Registered.Audits, false)?;
+        let said = saidBy(app, "migrate")?;
+        Check.equalText(
+            "Loading schema dump `database/schema/primary-schema.sql`...\nMigrating `2026_01_01_120000_create_audits_table`...\n1 migration ran.\n",
+            said.view(),
+        )?;
+        Check.equalText(SQUASHED_THEN_AUDITS, recorded(app)?.view())?;
+        Check.equalText("audits migrations users", tables(app)?.view())?;
+        Check.equalText("No pending migrations found.\n", saidBy(app, "migrate")?.view())?;
+
+        let status = app.command("migrate:status");
+        commandSucceeded(borrow status)?;
+        expectLine(status.output.view(), AUDITS, "2026_01_01_120000_create_audits_table 2 ran")?;
+        lacks(status.output.view(), USERS)?;
+        // A blank line sets the count apart from the listing.
+        Check.equalText("\n2 migrations are squashed into the schema dump.\n", status.errorOutput.view())?;
+
+        let fresh = saidBy(app, "migrate:fresh")?;
+        expectContains(fresh.view(), "Loading schema dump `")?;
+        return Check.equalText(SQUASHED_THEN_AUDITS, recorded(app)?.view());
+    });
+
+@test
+fn aFailingDumpFailsMigrate() -> Result<void, TestFailure> => withSqliteShell((dir, url) => {
+    writeUnder(dir, "database/schema/primary-schema.sql", "CREATE TABLE (;\nCREATE TABLE after_error (id INT);\n")?;
+    let app = dumpApp(dir, url, Registered.Audits, false)?;
+    commandFailed(
+        app.command("migrate"),
+        "loading the schema dump `database/schema/primary-schema.sql` failed: `sqlite3` failed: ",
+    )?;
+    return Check.equalText("", tables(app)?.view());
+});
+
+@test
+fn anEmbeddedDumpLoadsIntoAnInMemoryDatabase() -> Result<void, TestFailure> {
+    let app = dumpApp("/nonexistent", "sqlite::memory:", Registered.Audits, true)?;
+    let said = saidBy(app, "migrate --schema-only")?;
+    Check.equalText("Loading schema dump `database/schema/primary-schema.sql`...\n", said.view())?;
+    Check.equalText(SQUASHED, recorded(app)?.view())?;
+    Check.equalText("migrations users", tables(app)?.view())?;
+    let status = app.command("migrate:status");
+    expectLine(status.output.view(), AUDITS, "2026_01_01_120000_create_audits_table pending, out of order")?;
+    Check.equalText("\n2 migrations are squashed into the schema dump.\n", status.errorOutput.view())?;
+    return commandFailed(app.command("schema:dump"), "an in-memory SQLite database can't be dumped");
+}
+
+@test
+fn statusWithOnlySquashedMigrationsSaysHowMany() -> Result<void, TestFailure> {
+    let app = dumpApp("/nonexistent", "sqlite::memory:", Registered.Nothing, true)?;
+    saidBy(app, "migrate")?;
+    run(app, "DELETE FROM migrations WHERE migration = '2026_01_02_000000_index_users_email'")?;
+    return Check.equalText(
+        "1 migration is squashed into the schema dump.\n",
+        saidBy(app, "migrate:status")?.view(),
+    );
+}
+
+@test
+fn schemaPathLoadsAnotherDumpAndAMissingOneJustMigrates() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let result = schemaPathIn(temp.dir.view());
+    removeTree(temp.dir.view());
+    return result;
+}
+
+fn schemaPathIn(dir: StringView) -> Result<void, TestFailure> {
+    writeUnder(dir, "dumps/users.sql", FIXTURE)?;
+    let app = dumpApp(dir, "sqlite::memory:", Registered.Audits, false)?;
+    let missing = saidBy(app, "migrate --schema-path=dumps/missing.sql")?;
+    lacks(missing.view(), "Loading schema dump")?;
+    Check.equalText("2026_01_01_120000_create_audits_table:1", recorded(app)?.view())?;
+    let fresh = saidBy(app, "migrate:fresh --schema-path=dumps/users.sql")?;
+    expectContains(fresh.view(), "Loading schema dump `dumps/users.sql`...")?;
+    return Check.equalText(SQUASHED_THEN_AUDITS, recorded(app)?.view());
+}
+
+/// MySQL's option file and PostgreSQL's environment carry the password as it is.
+@test
+fn passwordsReachTheClientsUnchanged() -> Result<void, TestFailure> {
+    let password = passwordIn("mysql://me:p%22%23%5Cw@localhost:3307/shop?sslmode=disable").mapErr(
+        (e) => testFailure("out of memory"),
+    )?;
+    Check.equalText("p\"#\\w", (borrow password ?? { return Check.fail("no password"); }).view())?;
+    let none = passwordIn("postgres://me@localhost/shop").mapErr((e) => testFailure("out of memory"))?;
+    Check.isTrue(none.isNull(), "a URL without a password")?;
+    let settings = mysql.MySqlConfig.parse("mysql://me:x@localhost:3307/shop").mapErr((e) => testFailure("the URL"))?;
+    let options = optionFile(borrow settings, password).mapErr((e) => testFailure("out of memory"))?;
+    return Check.equalText(
+        "[client]\nprotocol=tcp\nhost=\"localhost\"\nport=3307\nuser=\"me\"\npassword=\"p\\\"#\\\\w\"\n",
+        options.view(),
+    );
+}
+
+/// Dumps the emptied database at `url`, then builds it from the dump, again after `migrate:fresh`, and from a dump
+/// that fails. `parts` are in the dump, apart by `|`. The database is left empty but for `migrations`.
+fn schemaRoundTrip(
+    url: StringView,
+    client: StringView,
+    parts: StringView,
+    setup: StringView,
+) -> Result<void, TestFailure> {
+    var arguments = Vector<StringView>.create();
+    arguments.push("--version").mapErr((e) => testFailure("out of memory"))?;
+    if (Process.capture(client, borrow arguments, null).isErr()) {
+        Console.writeLine($"skipped: {client} is not installed");
+        return Ok();
+    }
+    let temp = TempDir.create()?;
+    let result = roundTripIn(temp.dir.view(), url, client, parts, setup);
+    removeTree(temp.dir.view());
+    return result;
+}
+
+fn roundTripIn(
+    dir: StringView,
+    url: StringView,
+    client: StringView,
+    parts: StringView,
+    setup: StringView,
+) -> Result<void, TestFailure> {
+    let path = "database/schema/primary-schema.sql";
+    let source = dumpApp(dir, url, Registered.UsersAndIndex, false)?;
+    saidBy(source, "migrate:fresh")?;
+    for (statement in setup.split("; ")) {
+        if (statement.length > 0) {
+            run(source, statement)?;
+        }
+    }
+    saidBy(source, "schema:dump")?;
+    let dump = readUnder(dir, path)?;
+    for (part in parts.split("|")) {
+        expectContains(dump.view(), part)?;
+    }
+    expectContains(dump.view(), USERS)?;
+    lacks(dump.view(), "AUTO_INCREMENT=")?;
+
+    let target = dumpApp(dir, url, Registered.Audits, false)?;
+    for (round in 0..2) {
+        let fresh = saidBy(target, "migrate:fresh")?;
+        expectContains(fresh.view(), "Loading schema dump `database/schema/primary-schema.sql`...")?;
+        Check.equalText(SQUASHED_THEN_AUDITS, recorded(target)?.view())?;
+    }
+
+    // A dump from elsewhere may give `migrations` another shape, after the connection has read the empty table.
+    writeUnder(
+        dir,
+        "replaced.sql",
+        "CREATE TABLE migrations (id BIGINT NOT NULL PRIMARY KEY, migration VARCHAR(255) NOT NULL, batch BIGINT NOT NULL);\nINSERT INTO migrations (id, migration, batch) VALUES (1, '2026_01_01_000000_create_users_table', 1);\n",
+    )?;
+    let empty = dumpApp(dir, url, Registered.Nothing, false)?;
+    saidBy(empty, "migrate:fresh --schema-path=missing.sql")?;
+    saidBy(empty, "migrate --schema-path=replaced.sql")?;
+    Check.equalText("2026_01_01_000000_create_users_table:1", recorded(empty)?.view())?;
+
+    writeUnder(dir, path, "CREATE TABLE broken (;\nCREATE TABLE after_error (id INT);\n")?;
+    let failure = String.format($"loading the schema dump `{path}` failed: `").mapErr(
+        (e) => testFailure("out of memory"),
+    )?;
+    commandFailed(target.command("migrate:fresh"), failure.view())?;
+    lacks(tables(target)?.view(), "after_error")?;
+    return Check.isTrue(saidBy(empty, "migrate:fresh --schema-path=missing.sql").isOk(), client);
+}

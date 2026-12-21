@@ -40,7 +40,7 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
 - ceesafec **0.95.113** (`ceesafec = ">=0.95.113"` in every manifest).
 - `ceesafec check`, `ceesafec fmt --check`, and
   `ceesafec test --jobs 4 --cc clang --cflag -O0` in the library, `skeleton/`, `gen/` and `gen/fixture/`.
-- Counts on `main`: library 734, skeleton 24, gen 18, gen/fixture 11, all passing.
+- Counts on `main`: library 742, skeleton 24, gen 18, gen/fixture 11, all passing.
 - Builds are slow: a library check takes 5 to 7 minutes and a full library test build 20 to 25. A build reads the
   sources during its first minutes, so don't edit files while one starts.
 - Run the library's tests with the `AWS_*` variables unset. Once, an SES test sent a request to the real AWS with keys
@@ -49,6 +49,8 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
 - Redis tests start their own `redis-server`. MySQL and PostgreSQL tests are skipped unless
   `LARAVEL_TEST_MYSQL_URL` or `LARAVEL_TEST_POSTGRES_URL` is set. The MySQL database must be called `laravel_test`, and
   each package needs a PostgreSQL database of its own when their tests run at once, as the tests empty it.
+- The schema dump tests need `sqlite3`, `pg_dump` and `psql` (as new as the server), and `mysqldump` and `mysql`;
+  without them they are skipped.
 - A skipped live test counts as passed, so a run without the servers says nothing about those drivers.
 - The named time zone test needs the system's tz database (Debian's and Ubuntu's `tzdata`).
 - The root `ceesafe.toml` has a `[patch]` so that one build has one ceetls, web_core, web_transport, json and
@@ -59,7 +61,6 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
 README.md's "Not yet" section is the full list, and CEESAFE_GAPS.md lists the CeeSafe gaps behind most of it. The
 larger items:
 
-- Schema dumps (`schema:dump`, `--schema-path`, `--schema-only`).
 - Typed pivots, and the `filter` option of a relation's declaration.
 - Full-text search and vectors in the query builder.
 - Redis clusters, Sentinel and pub/sub in `laravel::redis`; Redis and Pusher broadcasting connections.

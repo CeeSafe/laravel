@@ -103,6 +103,12 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     does nothing to the table its name or option gives, for the application's `migrations` to add. Each
     migration runs in a transaction that records it, on SQLite with foreign key checks off and checked before it
     commits.
+  - Schema dumps: `schema:dump` (`--database=`, `--path=`, `--without-migration-data`, and `--prune`, which deletes
+    the migration files) writes `database/schema/<connection>-schema.sql` with the database's own client, which has
+    to be installed: `sqlite3`, `pg_dump` or `mysqldump`. `migrate` and `migrate:fresh` load it into a database that
+    no migration has run on, then run the pending migrations; `--schema-path=` names another dump and `--schema-only`
+    stops after the load. `migrate:status` counts the migrations the dump squashed. `.withSchema((dumps) => {
+    dumps.add("postgres", embedText("../database/schema/postgres-schema.sql")); })` compiles a dump into the program.
   - The query builder: `DB.table("users").filter(col("votes").gt(100)).orderBy(col("created_at").desc()).limit(10)`,
     run with `get`, `first`, `find`, `sole`, `value`, `pluck`, `exists`, `count`, `min`, `max`, `sum`, `avg`, `insert`,
     `insertAll`, `insertGetId`, `insertOrIgnore`, `insertUsing`, `upsert`, `update`, `updateOrInsert`, `increment`,
@@ -1040,11 +1046,10 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - Redis has no clusters, Sentinel, subscriptions (`laravel::redis`'s pub/sub) or typed command helpers: a lease is
   the `redis` package's connection, which runs any command. Connections can't be added or removed while the
   application runs (`add_connection`, `remove_connection`, `purge`).
-- The database layer has no schema dumps (`schema:dump`, `--schema-path`, `--schema-only`, `migrate:status`'s
-  squashed migrations): they run the databases' own clients (`sqlite3`, `pg_dump` and `psql`, `mysqldump` and
-  `mysql`) with the connection's credentials, which `Process.captureWith` could do, but the SQLite shell isn't
-  installed where this was built and Laravel for Rust's `schema!` embeds the dumps as it compiles, so they are left
-  for later. `make:migration` writes a struct to add by hand, as no directory is read as the application compiles,
+- Schema dumps are compiled in one by one, `dumps.add("postgres", embedText(..))`, where Laravel for Rust's `schema!`
+  embeds every file of `database/schema`; and `schema:dump --prune` leaves the pruned migrations' `migrations.add(..)`
+  lines for you to remove. The SQLite engine has no virtual tables: `schema:dump` keeps those that another program
+  made, and `migrate` loads them into a file, but `migrate:fresh` leaves their shadow tables behind. `make:migration` writes a struct to add by hand, as no directory is read as the application compiles,
   and there are no other `make:*` commands, as Laravel for Rust has none. A transaction's
   work gets the connection, not a `Transaction` value: there is no `begin()` handle that rolls back when dropped,
   no `scope`, no observers (`TransactionObserver`), and queries on another handle of the same connection don't join

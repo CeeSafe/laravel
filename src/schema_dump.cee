@@ -1,0 +1,683 @@
+// Schema dumps: `schema:dump` writes a database's schema to a file with the database's own command-line client, and
+// `migrate` loads it into a database that no migration has run on. Laravel for Rust's `schema_dump`.
+
+import regex.Regex;
+
+/// The schema dumps compiled into the application, which `migrate` prefers to the files under `database/schema`:
+/// `.withSchema((dumps) => { dumps.add("postgres", embedText("../database/schema/postgres-schema.sql")); })`.
+/// Laravel for Rust's `schema!` finds the files itself.
+public struct SchemaDumps {
+    dumps: Vector<EmbeddedDump>;
+    failed: bool;
+
+    /// No dumps.
+    public fn create() -> SchemaDumps => SchemaDumps { dumps: Vector<EmbeddedDump>.create(), failed: false };
+
+    /// Adds the SQL dump of the connection `connection`: `embedText(..)`'s text.
+    public fn add(borrow mut this, connection: StringView, sql: StringView) => this.keep(
+        connection,
+        "-schema.sql",
+        sql.bytes(),
+    );
+
+    /// Adds the `pg_restore` archive of the PostgreSQL connection `connection`: `embed(..)`'s bytes. It is loaded
+    /// rather than the connection's SQL dump.
+    public fn addArchive(borrow mut this, connection: StringView, archive: Slice<u8>) => this.keep(
+        connection,
+        "-schema.dump",
+        archive,
+    );
+
+    fn keep(borrow mut this, connection: StringView, suffix: StringView, contents: Slice<u8>) {
+        match (EmbeddedDump.create(connection, suffix, contents)) {
+            Ok(dump) => {
+                if (this.dumps.push(dump).isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    /// Whether memory ran out while dumps were added.
+    fn outOfMemory(borrow this) -> bool => this.failed;
+
+    /// The dump of the connection `connection`: the embedded one, or else
+    /// `database/schema/<connection>-schema.dump` or `<connection>-schema.sql` under `basePath`. Laravel for Rust's
+    /// `for_connection`.
+    fn forConnection(borrow this, connection: StringView, basePath: StringView) -> Result<SchemaFile?, DbError> {
+        for (suffix in ["-schema.dump", "-schema.sql"]) {
+            let path = schemaPath(connection, suffix).mapErr(allocFailed)?;
+            for (i in 0..this.dumps.length) {
+                if (this.dumps[i].path.view() == path.view()) {
+                    var contents = Vector<u8>.create();
+                    contents.extend(this.dumps[i].contents.view()).mapErr(allocFailed)?;
+                    return Ok(Some(SchemaFile { path: path, contents: contents }));
+                }
+            }
+        }
+        for (suffix in ["-schema.dump", "-schema.sql"]) {
+            let path = schemaPath(connection, suffix).mapErr(allocFailed)?;
+            match (SchemaFile.read(basePath, path.view())?) {
+                Some(file) => { return Ok(Some(file)); }
+                null => {}
+            }
+        }
+        return Ok(null);
+    }
+}
+
+/// A dump that the application was compiled with.
+struct EmbeddedDump {
+    path: String;
+    contents: Vector<u8>;
+
+    fn create(connection: StringView, suffix: StringView, contents: Slice<u8>) -> Result<EmbeddedDump, AllocError> {
+        var copy = Vector<u8>.create();
+        copy.extend(contents)?;
+        return Ok(EmbeddedDump { path: schemaPath(connection, suffix)?, contents: copy });
+    }
+}
+
+fn schemaPath(connection: StringView, suffix: StringView) -> Result<String, AllocError> =>
+    String.format($"database/schema/{connection}{suffix}");
+
+/// One schema dump: SQL, or a `pg_restore` archive when its name ends in something other than `.sql`.
+struct SchemaFile {
+    /// Where the dump came from, as it was given: relative to the base path unless it starts with `/`.
+    path: String;
+    contents: Vector<u8>;
+
+    /// The dump at `path`, or null when there is no file there.
+    fn read(basePath: StringView, path: StringView) -> Result<SchemaFile?, DbError> {
+        let full = pathUnder(basePath, path).mapErr(allocFailed)?;
+        match (readFile(full.view())) {
+            Ok(contents) => {
+                return Ok(Some(SchemaFile { path: String.from(path).mapErr(allocFailed)?, contents: contents }));
+            }
+            Err(IoError.NotFound) => { return Ok(null); }
+            Err(e) => {
+                return Err(DbError.create(joined(["failed to read `", path, "`: ", ioMessage(e)][..]).view()));
+            }
+        }
+    }
+
+    fn isSql(borrow this) -> bool => this.path.view().endsWith(".sql");
+}
+
+/// `path` under `basePath`, or `path` itself when it is absolute.
+fn pathUnder(basePath: StringView, path: StringView) -> Result<String, AllocError> {
+    if (path.startsWith("/")) {
+        return String.from(path);
+    }
+    let separator = if (basePath.endsWith("/")) "" else "/";
+    return String.format($"{basePath}{separator}{path}");
+}
+
+/// Writes the schema of the connection `name` to `path`, followed by the `migrations` table's rows unless
+/// `migrationData` is false or there is no such table. Laravel for Rust's `schema_dump::dump`.
+async fn dumpSchema(
+    manager: borrow DatabaseManager,
+    name: StringView,
+    basePath: StringView,
+    path: StringView,
+    migrationData: bool,
+) -> Result<void, DbError> {
+    var db = await manager.connection(name)?;
+    let looked = await lookBeforeDump(mut db, migrationData);
+    let closed = await db.close();
+    let facts = looked?;
+    closed?;
+    let driver = facts.driver;
+    let url = manager.configOf(name)?.url.view();
+    let file = pathUnder(basePath, path).mapErr(allocFailed)?;
+    return await Async.blocking(() => {
+        let client = DatabaseClient.create(driver, url, basePath)?;
+        let dumped = client.dump(borrow facts);
+        client.finish();
+        let bytes = dumped?;
+        return writeDump(file.view(), path, bytes.view());
+    });
+}
+
+/// What a dump needs to know that only a connection can tell.
+struct DumpFacts {
+    driver: Driver;
+    /// Whether to add the `migrations` table's rows.
+    migrationData: bool;
+    /// PostgreSQL's current schema.
+    schema: String;
+}
+
+async fn lookBeforeDump(db: borrow mut Connection, migrationData: bool) -> Result<DumpFacts, DbError> {
+    let none = Vector<Value>.create();
+    var facts = DumpFacts {
+        driver: db.driver(),
+        migrationData: migrationData && await Schema.hasTable(db, "migrations")?,
+        schema: String.create(),
+    };
+    match (facts.driver) {
+        Driver.Postgres => {
+            let schema = await db.scalar("SELECT current_schema()::text", none.view())?;
+            let found = match (borrow schema) {
+                Some(v) => v.textView() ?? "",
+                null => "",
+            };
+            if (found.length == 0 && facts.migrationData) {
+                return Err(DbError.create("the PostgreSQL connection has no current schema"));
+            }
+            facts.schema.append(found).mapErr(allocFailed)?;
+        }
+        _ => {}
+    }
+    return Ok(facts);
+}
+
+/// Writes `contents` to `file`, making its directory; `shown` is its name in an error.
+fn writeDump(file: StringView, shown: StringView, contents: Slice<u8>) -> Result<void, DbError> {
+    let slash = file.lastIndexOf("/") ?? 0;
+    let made = if (slash > 0) makeDirectories(file[..slash]) else Ok();
+    match (made) {
+        Ok() => {}
+        Err(e) => {
+            return Err(
+                DbError.create(joined(["failed to create the directory of `", shown, "`: ", ioReason(e)][..]).view()),
+            );
+        }
+    }
+    let written = match (File.create(file)) {
+        Ok(f) => {
+            var opened = f;
+            opened.write(contents)
+        },
+        Err(e) => Err(e),
+    };
+    return written.mapErr((e) => DbError.create(joined(["failed to write `", shown, "`: ", ioReason(e)][..]).view()));
+}
+
+fn ioReason(e: IoError) -> StringView => match (e) {
+    IoError.NotFound => "No such file or directory",
+    IoError.PermissionDenied => "Permission denied",
+    _ => "the file couldn't be written",
+};
+
+/// Loads `dump` into the database of `db`, the connection `name`. Laravel for Rust's `schema_dump::load`.
+async fn loadSchema(
+    manager: borrow DatabaseManager,
+    name: StringView,
+    db: borrow mut Connection,
+    basePath: StringView,
+    dump: borrow SchemaFile,
+) -> Result<void, DbError> {
+    let driver = db.driver();
+    let url = manager.configOf(name)?.url.view();
+    if (driver == Driver.Sqlite && SqliteOptions.parse(url)?.inMemory) {
+        // Only this process sees the database, so the shell can't load it.
+        let sql = StringView.fromUtf8(dump.contents.view()) ?? {
+            return Err(DbError.create("the dump isn't UTF-8 text"));
+        };
+        return await db.unprepared(sql);
+    }
+    await Async.blocking(() => {
+        let client = DatabaseClient.create(driver, url, basePath)?;
+        let loaded = client.load(driver, dump);
+        client.finish();
+        return loaded;
+    })?;
+    if (driver != Driver.Sqlite) {
+        // The load replaced tables that the connection may have prepared statements for, and PostgreSQL refuses a
+        // prepared statement whose table changed shape.
+        *db = await manager.connection(name)?;
+    }
+    return Ok();
+}
+
+/// How to run a database's command-line clients against a connection: the arguments that connect, which come before
+/// a command's own, and the password, which never is an argument, as other users can list those.
+struct DatabaseClient {
+    connect: Vector<String>;
+    /// `PGPASSWORD` and `PGSSLMODE`, or nothing.
+    password: String?;
+    sslMode: String;
+    /// The private directory with MySQL's option file, which `finish` removes.
+    privateDirectory: String?;
+    /// The MySQL database's name, which `mysqldump` takes before the tables to dump.
+    database: String;
+    mariaDb: bool;
+
+    fn create(driver: Driver, url: StringView, basePath: StringView) -> Result<DatabaseClient, DbError> {
+        var client = DatabaseClient {
+            connect: Vector<String>.create(),
+            password: null,
+            sslMode: String.create(),
+            privateDirectory: null,
+            database: String.create(),
+            mariaDb: driver == Driver.MariaDb,
+        };
+        match (driver) {
+            Driver.Postgres => { client.usePostgres(url)?; }
+            Driver.Sqlite => {
+                let options = SqliteOptions.parse(url)?;
+                if (options.inMemory) {
+                    return Err(
+                        DbError.create("an in-memory SQLite database can't be dumped, as only this process sees it"),
+                    );
+                }
+                client.connect.push(
+                    pathUnder(basePath, options.filename.view()).mapErr(allocFailed)?,
+                ).mapErr(allocFailed)?;
+            }
+            _ => { client.useMySql(url)?; }
+        }
+        return Ok(client);
+    }
+
+    fn usePostgres(borrow mut this, url: StringView) -> Result<void, DbError> {
+        let settings = match (postgres.PgConfig.parse(url)) {
+            Ok(s) => s,
+            Err(e) => { return Err(DbError.create(postgres.PgErrors.describe(e))); },
+        };
+        this.password = passwordIn(url).mapErr(allocFailed)?;
+        let mode = match (settings.mode()) {
+            postgres.SslMode.Disable => "disable",
+            postgres.SslMode.Prefer => "prefer",
+            postgres.SslMode.Require => "require",
+            postgres.SslMode.VerifyCa => "verify-ca",
+            postgres.SslMode.VerifyFull => "verify-full",
+        };
+        this.sslMode.append(mode).mapErr(allocFailed)?;
+        let host = settings.host();
+        let port = settings.port();
+        let user = settings.user();
+        let database = settings.database();
+        this.connect.push(String.format($"--host={host}").mapErr(allocFailed)?).mapErr(allocFailed)?;
+        this.connect.push(String.format($"--port={port}").mapErr(allocFailed)?).mapErr(allocFailed)?;
+        this.connect.push(String.format($"--username={user}").mapErr(allocFailed)?).mapErr(allocFailed)?;
+        this.connect.push(String.format($"--dbname={database}").mapErr(allocFailed)?).mapErr(allocFailed)?;
+        return Ok();
+    }
+
+    /// `mysqldump` and `mysql` read the password from a private option file, named first.
+    fn useMySql(borrow mut this, url: StringView) -> Result<void, DbError> {
+        let settings = match (mysql.MySqlConfig.parse(url)) {
+            Ok(s) => s,
+            Err(e) => { return Err(DbError.create(mysql.MySqlErrors.describe(borrow e))); },
+        };
+        if (settings.database().length == 0) {
+            return Err(DbError.create("the database connection doesn't name a database to dump or load"));
+        }
+        this.database.append(settings.database()).mapErr(allocFailed)?;
+        let options = optionFile(borrow settings, passwordIn(url).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        let directory = Directory.temporary().mapErr(
+            (e) => DbError.create("failed to make a temporary directory for the client's options"),
+        )?;
+        let path = String.format($"{directory}/client.cnf").mapErr(allocFailed)?;
+        this.privateDirectory = Some(directory);
+        if (writePrivate(path.view(), options.bytes()).isErr()) {
+            this.removeOptions();
+            return Err(DbError.create("failed to write the client's options to a temporary file"));
+        }
+        this.connect.push(joined(["--defaults-extra-file=", path.view()][..])).mapErr(allocFailed)?;
+        return Ok();
+    }
+
+    /// Removes what the client kept on disk.
+    fn finish(this) {
+        this.removeOptions();
+    }
+
+    fn removeOptions(borrow this) {
+        match (borrow this.privateDirectory) {
+            Some(directory) => {
+                match (String.format($"{directory}/client.cnf")) {
+                    Ok(path) => { let _ = File.remove(path.view()); }
+                    Err(_) => {}
+                }
+                let _ = Directory.remove(directory.view());
+            }
+            null => {}
+        }
+    }
+
+    fn dump(borrow this, facts: borrow DumpFacts) -> Result<Vector<u8>, DbError> => match (facts.driver) {
+        Driver.Postgres => this.dumpPostgres(facts),
+        Driver.Sqlite => this.dumpSqlite(facts),
+        _ => this.dumpMySql(facts),
+    };
+
+    fn dumpPostgres(borrow this, facts: borrow DumpFacts) -> Result<Vector<u8>, DbError> {
+        var dumped = this.run("pg_dump", ["--no-owner", "--no-acl", "--schema-only"][..], null)?;
+        if (facts.migrationData) {
+            let table = joined([facts.schema.view(), ".migrations"][..]);
+            let rows = this.run(
+                "pg_dump",
+                ["--no-owner", "--no-acl", "-t", table.view(), "--data-only"][..],
+                null,
+            )?;
+            dumped.extend(rows.view()).mapErr(allocFailed)?;
+        }
+        return Ok(dumped);
+    }
+
+    fn dumpMySql(borrow this, facts: borrow DumpFacts) -> Result<Vector<u8>, DbError> {
+        let schema = this.mysqldump(null, ["--routines", "--no-data"][..])?;
+        let text = dumpText(schema.view(), "mysqldump")?;
+        let clean = without(text, "(?i)\\s+AUTO_INCREMENT=[0-9]+")?;
+        var dumped = Vector<u8>.create();
+        dumped.extend(clean.bytes()).mapErr(allocFailed)?;
+        if (facts.migrationData) {
+            let rows = this.mysqldump(
+                Some("migrations"),
+                [
+                    "--no-create-info", "--skip-extended-insert", "--skip-routines", "--compact", "--complete-insert",
+                ][..],
+            )?;
+            dumped.extend(rows.view()).mapErr(allocFailed)?;
+        }
+        return Ok(dumped);
+    }
+
+    /// `sqlite3`'s schema without SQLite's own tables or the shadow tables of virtual tables, then the `migrations`
+    /// table's `INSERT` statements.
+    fn dumpSqlite(borrow this, facts: borrow DumpFacts) -> Result<Vector<u8>, DbError> {
+        let dumped = this.run("sqlite3", [".schema --indent"][..], null)?;
+        var schema = without(dumpText(dumped.view(), "sqlite3")?, "(?is)CREATE TABLE sqlite_.+?\\);[\\r\\n]+")?;
+        // The shell knows the shadow tables; the engine that runs the application's queries doesn't tell them apart.
+        let shadows = this.run(
+            "sqlite3",
+            ["SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'"][..],
+            null,
+        )?;
+        for (line in dumpText(shadows.view(), "sqlite3")?.split("\n")) {
+            if (line.trim().length == 0) {
+                continue;
+            }
+            let name = Regex.escape(line.trim()).mapErr(allocFailed)?;
+            for (quote in ["'", "\""]) {
+                // Older shells write `IF NOT EXISTS` before a quoted name.
+                let pattern = joined(
+                    ["(?m)^CREATE TABLE (IF NOT EXISTS )?", quote, name.view(), quote, "[^;]*;\\r?\\n"][..],
+                );
+                schema = without(schema.view(), pattern.view())?;
+            }
+        }
+        var bytes = Vector<u8>.create();
+        bytes.extend(schema.bytes()).mapErr(allocFailed)?;
+        bytes.push('\n').mapErr(allocFailed)?;
+        if (facts.migrationData) {
+            let rows = this.run("sqlite3", [".dump 'migrations'"][..], null)?;
+            for (line in dumpText(rows.view(), "sqlite3")?.split("\n")) {
+                let start = line.trim();
+                if (start.startsWith("--") ||
+                    (start.length > 7 && start.startsWith("INSERT "))) {
+                    bytes.extend(line.bytes()).mapErr(allocFailed)?;
+                    bytes.push('\n').mapErr(allocFailed)?;
+                }
+            }
+        }
+        return Ok(bytes);
+    }
+
+    fn load(borrow this, driver: Driver, dump: borrow SchemaFile) -> Result<void, DbError> {
+        let input = Some(dump.contents.view());
+        match (driver) {
+            Driver.Postgres => {
+                if (dump.isSql()) {
+                    this.run("psql", ["-v", "ON_ERROR_STOP=1", "--file=-"][..], input)?;
+                } else {
+                    this.run("pg_restore", ["--no-owner", "--no-acl", "--clean", "--if-exists"][..], input)?;
+                }
+            }
+            // The other clients stop at the first statement that fails by themselves.
+            Driver.Sqlite => { this.run("sqlite3", ["-bail"][..], input)?; }
+            _ => {
+                let database = joined(["--database=", this.database.view()][..]);
+                this.run("mysql", [database.view()][..], input)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// `mysqldump` with the flags every dump uses, retried without `--column-statistics=0` or
+    /// `--set-gtid-purged=OFF` when the client doesn't know them, as MariaDB's doesn't.
+    fn mysqldump(borrow this, table: StringView?, options: Slice<StringView>) -> Result<Vector<u8>, DbError> {
+        var statistics = true;
+        var gtid = !this.mariaDb;
+        loop {
+            var arguments = Vector<StringView>.create();
+            arguments.extend([
+                "--no-tablespaces", "--skip-add-locks", "--skip-comments", "--skip-set-charset", "--tz-utc",
+            ][..]).mapErr(allocFailed)?;
+            if (statistics) {
+                arguments.push("--column-statistics=0").mapErr(allocFailed)?;
+            }
+            if (gtid) {
+                arguments.push("--set-gtid-purged=OFF").mapErr(allocFailed)?;
+            }
+            arguments.push(this.database.view()).mapErr(allocFailed)?;
+            match (table) {
+                Some(t) => { arguments.push(t).mapErr(allocFailed)?; }
+                null => {}
+            }
+            arguments.extend(options).mapErr(allocFailed)?;
+            match (this.attempt("mysqldump", arguments.view(), null)?) {
+                ClientRun.Finished(output) => { return Ok(output); }
+                ClientRun.Rejected(reason) => {
+                    let text = reason.view();
+                    if (statistics && (text.contains("column-statistics") || text.contains("column_statistics"))) {
+                        statistics = false;
+                    } else if (gtid && text.contains("set-gtid-purged")) {
+                        gtid = false;
+                    } else {
+                        return Err(clientFailed("mysqldump", text));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs `program` with the connection's arguments before `arguments`, feeding it `input`, and returns what it
+    /// wrote to its standard output.
+    fn run(
+        borrow this,
+        program: StringView,
+        arguments: Slice<StringView>,
+        input: Slice<u8>?,
+    ) -> Result<Vector<u8>, DbError> => match (this.attempt(program, arguments, input)?) {
+        ClientRun.Finished(output) => Ok(output),
+        ClientRun.Rejected(reason) => Err(clientFailed(program, reason.view())),
+    };
+
+    fn attempt(
+        borrow this,
+        program: StringView,
+        arguments: Slice<StringView>,
+        input: Slice<u8>?,
+    ) -> Result<ClientRun, DbError> {
+        var all = Vector<StringView>.create();
+        for (i in 0..this.connect.length) {
+            all.push(this.connect[i].view()).mapErr(allocFailed)?;
+        }
+        all.extend(arguments).mapErr(allocFailed)?;
+        var options = ChildOptions.quiet();
+        match (borrow this.password) {
+            Some(p) => { options.setEnvironment("PGPASSWORD", OsStringView.fromText(p.view())).mapErr(allocFailed)?; }
+            null => {}
+        }
+        if (this.sslMode.length > 0) {
+            options.setEnvironment("PGSSLMODE", OsStringView.fromText(this.sslMode.view())).mapErr(allocFailed)?;
+        }
+        let output = match (Process.captureWith(program, borrow all, input, options)) {
+            Ok(o) => o,
+            Err(IoError.NotFound) => { return Err(notInstalled(program)); },
+            Err(_) => { return Err(DbError.create(joined(["failed to run `", program, "`"][..]).view())); },
+        };
+        if (output.status == 0) {
+            return Ok(ClientRun.Finished(output.stdout));
+        }
+        let reason = (StringView.fromUtf8(output.stderr.view()) ?? "").trim();
+        if (reason.length > 0) {
+            return Ok(ClientRun.Rejected(String.from(reason).mapErr(allocFailed)?));
+        }
+        let status = output.status;
+        return Ok(ClientRun.Rejected(String.format($"exit status: {status}").mapErr(allocFailed)?));
+    }
+}
+
+/// What a client did: finished, with its standard output, or failed, with what it wrote to standard error.
+enum ClientRun {
+    Finished(Vector<u8>),
+    Rejected(String),
+}
+
+fn clientFailed(program: StringView, reason: StringView) -> DbError =>
+    DbError.create(joined(["`", program, "` failed: ", reason][..]).view());
+
+fn notInstalled(program: StringView) -> DbError {
+    var client = "SQLite's command-line shell";
+    var package = "sqlite3";
+    if (program == "pg_dump" || program == "psql" || program == "pg_restore") {
+        client = "PostgreSQL's client";
+        package = "postgresql-client";
+    } else if (program == "mysqldump" || program == "mysql") {
+        client = "MySQL's client";
+        package = "mysql-client";
+    }
+    return DbError.create(
+        joined(
+            [
+                "schema dumps need `", program, "`, which isn't installed; install ", client, ", such as the `",
+                package, "` package",
+            ][..],
+        ).view(),
+    );
+}
+
+/// `bytes` as text; `program` wrote them.
+fn dumpText<region r>(bytes: Slice<r, u8>, program: StringView) -> Result<StringView<r>, DbError> {
+    let text = StringView.fromUtf8(bytes) ?? {
+        return Err(DbError.create(joined(["`", program, "` wrote a schema that isn't UTF-8 text"][..]).view()));
+    };
+    return Ok(text);
+}
+
+/// `text` without what `pattern` matches.
+fn without(text: StringView, pattern: StringView) -> Result<String, DbError> {
+    let regex = Regex.compile(pattern).mapErr((e) => DbError.create("the schema dump's pattern isn't valid"))?;
+    return regex.replaceAll(text, "").mapErr(allocFailed);
+}
+
+/// The password in a `scheme://user:password@host/..` URL, decoded; null when it has none.
+fn passwordIn(url: StringView) -> Result<String?, AllocError> {
+    var rest = url[(url.indexOf("://") ?? { return Ok(null); }) + 3..];
+    for (end in ["?", "/"]) {
+        rest = rest[..rest.indexOf(end) ?? rest.length];
+    }
+    let credentials = rest[..rest.lastIndexOf("@") ?? { return Ok(null); }];
+    let colon = credentials.indexOf(":") ?? { return Ok(null); };
+    return Ok(Some(percentDecoded(credentials[colon + 1..])?));
+}
+
+/// The option file that signs MySQL's clients in as `settings` say.
+fn optionFile(settings: borrow mysql.MySqlConfig, password: String?) -> Result<String, AllocError> {
+    let host = quotedOption(settings.host())?;
+    let port = settings.port();
+    let user = quotedOption(settings.user())?;
+    var text = String.format($"[client]\nprotocol=tcp\nhost={host}\nport={port}\nuser={user}\n")?;
+    match (password) {
+        Some(p) => {
+            let quoted = quotedOption(p.view())?;
+            text.format($"password={quoted}\n")?;
+        }
+        null => {}
+    }
+    return Ok(text);
+}
+
+/// `value` in double quotes, in which an option file unescapes `\\` and `\"` and keeps `#`.
+fn quotedOption(value: StringView) -> Result<String, AllocError> {
+    var text = String.from("\"")?;
+    for (i in 0..value.length) {
+        let b = value.bytes()[i];
+        if (b == '\\' || b == '"') {
+            text.append("\\")?;
+        }
+        text.append(value[i..i + 1])?;
+    }
+    text.append("\"")?;
+    return Ok(text);
+}
+
+/// Writes `contents` to a new file at `path` that only its owner can read.
+fn writePrivate(path: StringView, contents: Slice<u8>) -> Result<void, IoError> {
+    var file = File.createNew(path)?;
+    File.setPermissions(path, 0o600)?;
+    return file.write(contents);
+}
+
+struct SchemaDumpCommand {}
+
+impl Command for SchemaDumpCommand {
+    fn signature(borrow this) -> StringView =>
+        "schema:dump {--database= : The database connection to use.} {--path= : The path where the schema dump file should be stored.} {--prune : Delete all existing migration files.} {--without-migration-data : Dump the schema without the migration data.}";
+
+    fn description(borrow this) -> StringView => "Dump the database schema to a file.";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        match (runDump(app, input, out)) {
+            Ok() => { return 0; }
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            }
+        }
+    }
+}
+
+fn runDump(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<void, DbError> {
+    let manager = app.database().mapErr(allocFailed)?;
+    let name = input.option("database") ?? manager.defaultConnectionName();
+    let usual = schemaPath(name, "-schema.sql").mapErr(allocFailed)?;
+    let path = input.option("path") ?? usual.view();
+    let rows = !input.flag("without-migration-data");
+    Async.run(dumpSchema(borrow manager, name, app.basePath(), path, rows))?;
+    out.success(joined(["Database schema dumped to `", path, "`."][..]).view());
+    if (input.flag("prune")) {
+        let pruned = pruneMigrations(app.basePath())?;
+        let count = migrationCount(pruned);
+        out.success(joined([count.view(), " pruned."][..]).view());
+        if (pruned > 0) {
+            out.info("Remove them from the application's migrations: `withMigrations` adds each one by hand.");
+        }
+    }
+    return Ok();
+}
+
+/// Deletes the migrations in `src/database/migrations`, its top-level `.cee` files, and keeps the directory in Git
+/// with a `.gitkeep` file. Returns how many it deleted. Laravel for Rust's `prune`.
+fn pruneMigrations(basePath: StringView) -> Result<usize, DbError> {
+    let shown = "src/database/migrations";
+    let failed = (e: IoError) => DbError.create(joined(["failed to prune `", shown, "`: ", ioReason(e)][..]).view());
+    let directory = pathUnder(basePath, shown).mapErr(allocFailed)?;
+    makeDirectories(directory.view()).mapErr(failed)?;
+    let names = Directory.list(directory.view()).mapErr(failed)?;
+    var pruned: usize = 0;
+    for (i in 0..names.length) {
+        let name = names[i].view();
+        if (name.startsWith(".") || !name.endsWith(".cee")) {
+            continue;
+        }
+        let path = String.format($"{directory}/{name}").mapErr(allocFailed)?;
+        if (File.linkStatus(path.view()).mapErr(failed)?.kind != FileKind.File) {
+            continue;
+        }
+        File.remove(path.view()).mapErr(failed)?;
+        pruned += 1;
+    }
+    let keep = String.format($"{directory}/.gitkeep").mapErr(allocFailed)?;
+    match (File.createNew(keep.view())) {
+        Ok(_) | Err(IoError.AlreadyExists) => {}
+        Err(e) => { return Err(failed(e)); }
+    }
+    return Ok(pruned);
+}
