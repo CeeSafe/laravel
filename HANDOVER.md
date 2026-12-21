@@ -4,12 +4,12 @@ Written 2026-12-21, when the port moved from a Claude Duet thread to a Claude Co
 
 ## Branches
 
-The newest work is **`phase-8-inertia`**. Each branch below is built on the one before it, so the newest one holds
-everything.
+Everything is on **`main`**, which was moved forward to `phase-8-inertia` (f592f2d) on 2026-12-21. The branches below
+were each built on the one before, and were deleted from GitHub that day; their commits are all in `main`.
 
-| Branch | What it adds |
+| Former branch | What it added |
 |---|---|
-| `phase-4-sessions` | The Mac session's Phases 3 and 4. Fast-forwarded on 2026-12-21 to `phase-8-rest` (961935d), so it now holds Phases 5 to 8 as well, but not `phase-8-inertia`. |
+| `phase-4-sessions` | The Mac session's Phases 3 and 4 |
 | `phase-5-background` | Events, cache stores, rate limiting, the queue and its worker, mail, notifications, broadcasting |
 | `phase-6-reverb` | The Reverb WebSocket server |
 | `phase-6-features` | Feature flags |
@@ -24,8 +24,6 @@ everything.
 | `phase-7-merge` | `phase-7-more` merged with the Mac session's `phase-4-sessions` (fbda8bc), then moved to ceesafec 0.95.113 |
 | `phase-8-rest` | The throttle middleware, cache `flexible`/`memo`/`rememberForever`/failover, queued and at-dispatch listeners, Slack and SMS channels |
 | `phase-8-inertia` | Inertia's partial, deferred, merge, once and live props; views on CeeSafeLibs' `jinja`; the scheduler's jobs, exec, overlap and one-server locks |
-
-To make one line again, move `phase-4-sessions` (or `main`) forward to `phase-8-inertia`: it is a fast-forward.
 
 ## Client packages written for the port
 
@@ -42,14 +40,17 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
 - ceesafec **0.95.113** (`ceesafec = ">=0.95.113"` in every manifest).
 - `ceesafec check`, `ceesafec fmt --check`, and
   `ceesafec test --jobs 4 --cc clang --cflag -O0` in the library, `skeleton/`, `gen/` and `gen/fixture/`.
-- Counts on `phase-8-inertia`: library 719, skeleton 24, gen 16, gen/fixture 10, all passing.
+- Counts on `main`: library 726, skeleton 24, gen 16, gen/fixture 10, all passing.
 - Builds are slow: a library check takes 5 to 7 minutes and a full library test build 20 to 25. A build reads the
   sources during its first minutes, so don't edit files while one starts.
 - Run the library's tests with the `AWS_*` variables unset. Once, an SES test sent a request to the real AWS with keys
   from the environment (AWS refused them). The drivers now read keys only from the app's own `Env`, but unset them
   anyway.
 - Redis tests start their own `redis-server`. MySQL and PostgreSQL tests are skipped unless
-  `LARAVEL_TEST_MYSQL_URL` or `LARAVEL_TEST_POSTGRES_URL` is set.
+  `LARAVEL_TEST_MYSQL_URL` or `LARAVEL_TEST_POSTGRES_URL` is set. The MySQL database must be called `laravel_test`, and
+  each package needs a PostgreSQL database of its own when their tests run at once, as the tests empty it.
+- A skipped live test counts as passed, so a run without the servers says nothing about those drivers.
+- The named time zone test needs the system's tz database (Debian's and Ubuntu's `tzdata`).
 - The root `ceesafe.toml` has a `[patch]` so that one build has one ceetls, web_core, web_transport, json and
   encoding; the skeleton, the fixture and the posts example take it with `patches = true`. See CEESAFE_GAPS.md.
 
