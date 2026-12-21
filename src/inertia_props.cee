@@ -1,0 +1,1407 @@
+// Inertia's props: what a page component receives, and when and how each prop is sent. Laravel for Rust's
+// `inertia::Props` and `inertia::Prop` (the `inertia-laravel-rust` crate's `props` module and its resolver): lazy,
+// optional, deferred, always, merge, once, scroll and live props, dot-notation keys, and partial reloads
+// (`X-Inertia-Partial-Data`, `X-Inertia-Partial-Except` and `X-Inertia-Partial-Component`).
+import web_http;
+import json;
+
+/// Why a prop failed to resolve: Laravel for Rust's `inertia::PropError`. A failure fails the page, unless the prop
+/// is rescued (`Prop.rescue`).
+public struct PropError {
+    text: String;
+
+    /// A failure with `message`.
+    public fn create(message: StringView) -> PropError =>
+        PropError { text: String.from(message).ok() ?? String.create() };
+
+    /// A failure with a message the caller made.
+    public fn owned(message: Result<String, AllocError>) -> PropError =>
+        PropError { text: message.ok() ?? String.create() };
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => if (this.text.length == 0) "out of memory" else this.text.view();
+}
+
+/// Where a prop's value comes from.
+enum PropSource {
+    /// A value as it is.
+    Value(JsonValue),
+    /// Nested props, each with its own behaviour.
+    Nested(PageProps),
+    /// A named async fn, or an async literal that captures nothing, run only when the prop is sent.
+    Plain(async fn(borrow AppState) -> Result<JsonValue, PropError>),
+    /// An async closure that owns what it captures, run only when the prop is sent.
+    Owning(Box<dyn async fn(borrow AppState) -> Result<JsonValue, PropError> + Send + Share>),
+    /// A callback taken out to run: its result is at this index.
+    Pending(usize),
+    /// A prop that couldn't be made.
+    Failed(PropError),
+}
+
+/// When a prop is sent.
+enum Loading {
+    /// With every response that includes it.
+    Eager,
+    /// Only when a partial reload asks for it.
+    Optional,
+    /// Fetched by the client right after the first render, with its group.
+    Deferred(String),
+}
+
+/// How a merged prop combines with its value in the client.
+struct MergeOptions {
+    deep: bool;
+    appends: bool;
+    appendsAt: Vector<String>;
+    prependsAt: Vector<String>;
+    matchOn: Vector<String>;
+
+    fn create() -> MergeOptions => MergeOptions {
+        deep: false,
+        appends: true,
+        appendsAt: Vector<String>.create(),
+        prependsAt: Vector<String>.create(),
+        matchOn: Vector<String>.create(),
+    };
+
+    fn atRoot(borrow this) -> bool => this.appendsAt.length == 0 && this.prependsAt.length == 0;
+}
+
+/// A prop the client remembers across visits.
+struct OnceOptions {
+    key: String?;
+    ttlSeconds: u64?;
+    isFresh: bool;
+}
+
+/// An infinite scroll prop: the key holding its items, and its pages.
+struct ScrollOptions {
+    wrapper: String;
+    metadata: ScrollMetadata;
+}
+
+/// The broadcast events on a channel that refresh a live prop: Laravel for Rust's `LiveListener`.
+struct LiveListener {
+    channelName: String;
+    channelKind: ChannelKind;
+    events: Vector<String>;
+}
+
+/// The listeners of a live prop, and the shortest time between its refreshes.
+struct LiveOptions {
+    listeners: Vector<LiveListener>;
+    throttleMillis: u64?;
+}
+
+/// How a prop behaves while the page resolves.
+struct PropOptions {
+    loading: Loading;
+    isAlways: bool;
+    isRescued: bool;
+    merging: MergeOptions?;
+    remembered: OnceOptions?;
+    scrolling: ScrollOptions?;
+    listening: LiveOptions?;
+    /// A modifier ran out of memory: the page fails.
+    outOfMemory: bool;
+
+    fn create() -> PropOptions => PropOptions {
+        loading: Loading.Eager,
+        isAlways: false,
+        isRescued: false,
+        merging: null,
+        remembered: null,
+        scrolling: null,
+        listening: null,
+        outOfMemory: false,
+    };
+
+    fn isEager(borrow this) -> bool => match (borrow this.loading) {
+        Loading.Eager => true,
+        _ => false,
+    };
+
+    /// A prop with no behaviour of its own, as Laravel for Rust's `is_plain`.
+    fn isPlain(borrow this) -> bool =>
+        this.isEager() && !this.isAlways && this.merging.isNull() && this.remembered.isNull() &&
+            this.scrolling.isNull() && this.listening.isNull();
+}
+
+/// The pages of an infinite scroll prop, which the client's `<InfiniteScroll>` reads to load the pages before and
+/// after: Laravel for Rust's `inertia::ScrollMetadata`.
+public struct ScrollMetadata {
+    pageName: String;
+    previousPage: JsonValue;
+    nextPage: JsonValue;
+    currentPage: JsonValue;
+
+    /// Pages by number, of `lastPage`, in the query parameter `pageName`. Past the last page, the previous page is the
+    /// last page, so that the client doesn't load every empty page between.
+    public fn pages(pageName: StringView, currentPage: u64, lastPage: u64) -> Result<ScrollMetadata, AllocError> {
+        let last = if (lastPage > 1) lastPage else 1;
+        var previous = JsonValue.Null;
+        if (currentPage > 1) {
+            previous = JsonValue.fromU64(if (currentPage - 1 < last) currentPage - 1 else last);
+        }
+        return Ok(ScrollMetadata {
+            pageName: String.from(pageName)?,
+            previousPage: previous,
+            nextPage: if (currentPage < lastPage) JsonValue.fromU64(currentPage + 1) else JsonValue.Null,
+            currentPage: JsonValue.fromU64(currentPage),
+        });
+    }
+
+    /// Pages by cursor, in the query parameter `cursorName`. A first page has no cursor, and is page 1.
+    public fn cursors(
+        cursorName: StringView,
+        previous: StringView?,
+        next: StringView?,
+        current: StringView?,
+    ) -> Result<ScrollMetadata, AllocError> {
+        return Ok(ScrollMetadata {
+            pageName: String.from(cursorName)?,
+            previousPage: textOrNull(previous)?,
+            nextPage: textOrNull(next)?,
+            currentPage: match (current) {
+                Some(c) => JsonValue.string(c)?,
+                null => JsonValue.fromU64(1),
+            },
+        });
+    }
+
+    /// The metadata the page object gives the prop, with whether the client should discard the pages it has.
+    fn toJson(borrow this, reset: bool) -> Result<JsonValue, AllocError> {
+        var state = JsonValue.object();
+        state.insert("pageName", JsonValue.string(this.pageName.view())?)?;
+        state.insert("previousPage", this.previousPage.clone()?)?;
+        state.insert("nextPage", this.nextPage.clone()?)?;
+        state.insert("currentPage", this.currentPage.clone()?)?;
+        state.insert("reset", JsonValue.fromBool(reset))?;
+        return Ok(state);
+    }
+
+    fn copied(borrow this) -> Result<ScrollMetadata, AllocError> => Ok(ScrollMetadata {
+        pageName: String.from(this.pageName.view())?,
+        previousPage: this.previousPage.clone()?,
+        nextPage: this.nextPage.clone()?,
+        currentPage: this.currentPage.clone()?,
+    });
+}
+
+fn textOrNull(text: StringView?) -> Result<JsonValue, AllocError> => match (text) {
+    Some(t) => JsonValue.string(t),
+    null => Ok(JsonValue.Null),
+};
+
+/// One page prop: a value, nested props, or a callback that runs only when the prop is sent, with the behaviour its
+/// modifiers give it. Laravel for Rust's `inertia::Prop`:
+///
+/// ```ceesafe
+/// props.put("users", Prop.lazy(loadUsers).deferred().group("sidebar").merge().matchOn("id"))?;
+/// ```
+///
+/// Laravel for Rust's `inertia::lazy(f)` is `Prop.lazy(f)`, `defer(f)` is `Prop.lazy(f).deferred()`, `optional(f)`
+/// is `Prop.lazy(f).optional()`, `once(f)` is `Prop.lazy(f).once()`, `always(v)` is `Prop.value(v).always()`,
+/// `merge(v)` is `Prop.value(v).merge()`, and `null()` is `Prop.none()`.
+public struct Prop {
+    source: PropSource;
+    options: PropOptions;
+
+    fn of(source: PropSource) -> Prop => Prop { source: source, options: PropOptions.create() };
+
+    /// A prop with a value: Laravel for Rust's `Prop::value`.
+    public fn value(value: JsonValue) -> Prop => Prop.of(PropSource.Value(value));
+
+    /// A prop whose value is `null`: Laravel for Rust's `inertia::null()`.
+    public fn none() -> Prop => Prop.of(PropSource.Value(JsonValue.Null));
+
+    /// A prop of nested props, each with its own behaviour: Laravel for Rust's `props! { .. }` as a prop.
+    public fn nested(props: PageProps) -> Prop => Prop.of(PropSource.Nested(props));
+
+    /// A prop computed by `callback`, a named async fn or an async literal that captures nothing, which runs only when
+    /// the prop is part of the response, after the handler: Laravel for Rust's `inertia::lazy`. It gets the
+    /// application's state. Its error fails the page, unless the prop is rescued.
+    public fn lazy(callback: async fn(borrow AppState) -> Result<JsonValue, PropError>) -> Prop =>
+        Prop.of(PropSource.Plain(callback));
+
+    /// `lazy` with an async closure that owns what it captures, as `Box.create` makes it:
+    /// `Prop.owning(Box.create(async move (app) => …))`. Running out of memory while boxing it fails the page.
+    public fn owning(
+        callback: Result<Box<dyn async fn(borrow AppState) -> Result<JsonValue, PropError> + Send + Share>, AllocError>,
+    ) -> Prop => match (callback) {
+        Ok(c) => Prop.of(PropSource.Owning(c)),
+        Err(_) => Prop.of(PropSource.Failed(PropError.create("out of memory"))),
+    };
+
+    /// An infinite scroll prop: a page of items under `data` (`wrapper` changes it), merged into the items the client
+    /// has, with its pages. Laravel for Rust's `inertia::scroll`.
+    public fn scroll(page: JsonValue, metadata: ScrollMetadata) -> Prop {
+        var prop = Prop.value(page).merge();
+        match (String.from("data")) {
+            Ok(wrapper) => { prop.options.scrolling = Some(ScrollOptions { wrapper: wrapper, metadata: metadata }); }
+            Err(_) => { prop.options.outOfMemory = true; }
+        }
+        return prop;
+    }
+
+    /// Sends the prop only when a partial reload asks for it: Laravel for Rust's `optional`.
+    public fn optional(this) -> Prop {
+        var prop = this;
+        prop.options.loading = Loading.Optional;
+        return prop;
+    }
+
+    /// Leaves the prop out of the first render; the client fetches it right after, in the `default` group: Laravel
+    /// for Rust's `deferred`.
+    public fn deferred(this) -> Prop => this.group("default");
+
+    /// Defers the prop, fetched with the other props of `group`.
+    public fn group(this, group: StringView) -> Prop {
+        var prop = this;
+        match (String.from(group)) {
+            Ok(g) => { prop.options.loading = Loading.Deferred(g); }
+            Err(_) => { prop.options.outOfMemory = true; }
+        }
+        return prop;
+    }
+
+    /// Reports a failure to resolve the prop in the page's `rescuedProps`, leaving the prop out, rather than failing
+    /// the page.
+    public fn rescue(this) -> Prop {
+        var prop = this;
+        prop.options.isRescued = true;
+        return prop;
+    }
+
+    /// Sends the prop with every response, even a partial reload that didn't ask for it.
+    public fn always(this) -> Prop {
+        var prop = this;
+        prop.options.isAlways = true;
+        return prop;
+    }
+
+    /// Merges the prop into its value in the client, appending, rather than replacing it.
+    public fn merge(this) -> Prop {
+        var prop = this;
+        prop.merging();
+        return prop;
+    }
+
+    /// Merges the prop deeply into its value in the client.
+    public fn deepMerge(this) -> Prop {
+        var prop = this;
+        prop.merging();
+        match (borrow mut prop.options.merging) {
+            Some(m) => { m.deep = true; }
+            null => {}
+        }
+        return prop;
+    }
+
+    /// Appends the prop to its value in the client, as merging does by default.
+    public fn append(this) -> Prop {
+        var prop = this;
+        prop.merging();
+        match (borrow mut prop.options.merging) {
+            Some(m) => { m.appends = true; }
+            null => {}
+        }
+        return prop;
+    }
+
+    /// Prepends the prop to its value in the client.
+    public fn prepend(this) -> Prop {
+        var prop = this;
+        prop.merging();
+        match (borrow mut prop.options.merging) {
+            Some(m) => { m.appends = false; }
+            null => {}
+        }
+        return prop;
+    }
+
+    /// Appends the value at a nested path, such as `data`.
+    public fn appendAt(this, path: StringView) -> Prop {
+        var prop = this;
+        prop.merging();
+        var failed = false;
+        match (borrow mut prop.options.merging) {
+            Some(m) => { failed = pushPropText(mut m.appendsAt, path); }
+            null => {}
+        }
+        prop.options.outOfMemory = prop.options.outOfMemory || failed;
+        return prop;
+    }
+
+    /// Prepends the value at a nested path.
+    public fn prependAt(this, path: StringView) -> Prop {
+        var prop = this;
+        prop.merging();
+        var failed = false;
+        match (borrow mut prop.options.merging) {
+            Some(m) => { failed = pushPropText(mut m.prependsAt, path); }
+            null => {}
+        }
+        prop.options.outOfMemory = prop.options.outOfMemory || failed;
+        return prop;
+    }
+
+    /// Matches items on `key` while merging, updating them in place rather than adding them again; `data.id` for
+    /// nested items.
+    public fn matchOn(this, key: StringView) -> Prop {
+        var prop = this;
+        prop.merging();
+        var failed = false;
+        match (borrow mut prop.options.merging) {
+            Some(m) => { failed = pushPropText(mut m.matchOn, key); }
+            null => {}
+        }
+        prop.options.outOfMemory = prop.options.outOfMemory || failed;
+        return prop;
+    }
+
+    fn merging(borrow mut this) {
+        if (this.options.merging.isNull()) {
+            this.options.merging = Some(MergeOptions.create());
+        }
+    }
+
+    /// Resolves the prop once: the client remembers it, and later visits leave it out. Laravel for Rust's `once`.
+    public fn once(this) -> Prop {
+        var prop = this;
+        prop.remembering();
+        return prop;
+    }
+
+    /// Remembers the once prop under `key`, so that pages can share it under other names.
+    public fn onceAs(this, key: StringView) -> Prop {
+        var prop = this;
+        prop.remembering();
+        let owned = String.from(key);
+        var failed = false;
+        match (borrow mut prop.options.remembered) {
+            Some(o) => {
+                match (owned) {
+                    Ok(k) => { o.key = Some(k); }
+                    Err(_) => { failed = true; }
+                }
+            }
+            null => {}
+        }
+        prop.options.outOfMemory = prop.options.outOfMemory || failed;
+        return prop;
+    }
+
+    /// Has the client forget the once prop after `seconds`: Laravel for Rust's `until`.
+    public fn until(this, seconds: u64) -> Prop {
+        var prop = this;
+        prop.remembering();
+        match (borrow mut prop.options.remembered) {
+            Some(o) => { o.ttlSeconds = Some(seconds); }
+            null => {}
+        }
+        return prop;
+    }
+
+    /// Sends the once prop even when the client has it.
+    public fn fresh(this) -> Prop {
+        var prop = this;
+        prop.remembering();
+        match (borrow mut prop.options.remembered) {
+            Some(o) => { o.isFresh = true; }
+            null => {}
+        }
+        return prop;
+    }
+
+    /// `fresh` when `condition` holds; the prop as it is otherwise.
+    public fn freshIf(this, condition: bool) -> Prop => if (condition) this.fresh() else this;
+
+    fn remembering(borrow mut this) {
+        if (this.options.remembered.isNull()) {
+            this.options.remembered = Some(OnceOptions { key: null, ttlSeconds: null, isFresh: false });
+        }
+    }
+
+    /// Refreshes the prop with a partial reload whenever the client receives `event` on `channel`: Laravel for
+    /// Rust's `live`, with one listener. Calling it again adds listeners; events on one channel share its listener. A
+    /// live prop can't also merge.
+    public fn live(this, channel: borrow Channel, event: StringView) -> Prop {
+        var prop = this;
+        if (prop.options.listening.isNull()) {
+            prop.options.listening = Some(
+                LiveOptions { listeners: Vector<LiveListener>.create(), throttleMillis: null },
+            );
+        }
+        var failed = false;
+        match (borrow mut prop.options.listening) {
+            Some(live) => { failed = listen(mut live.listeners, channel, event).isErr(); }
+            null => {}
+        }
+        prop.options.outOfMemory = prop.options.outOfMemory || failed;
+        return prop;
+    }
+
+    /// Refreshes the live prop at most once in `millis` milliseconds.
+    public fn throttle(this, millis: u64) -> Prop {
+        var prop = this;
+        if (prop.options.listening.isNull()) {
+            prop.options.listening = Some(
+                LiveOptions { listeners: Vector<LiveListener>.create(), throttleMillis: null },
+            );
+        }
+        match (borrow mut prop.options.listening) {
+            Some(live) => { live.throttleMillis = Some(millis); }
+            null => {}
+        }
+        return prop;
+    }
+
+    /// The key holding an infinite scroll prop's items, `data` by default.
+    public fn wrapper(this, wrapper: StringView) -> Prop {
+        var prop = this;
+        let owned = String.from(wrapper);
+        var failed = false;
+        match (borrow mut prop.options.scrolling) {
+            Some(s) => {
+                match (owned) {
+                    Ok(w) => { s.wrapper = w; }
+                    Err(_) => { failed = true; }
+                }
+            }
+            null => {}
+        }
+        prop.options.outOfMemory = prop.options.outOfMemory || failed;
+        return prop;
+    }
+}
+
+/// Adds `text` to `list`: true when it ran out of memory.
+fn pushPropText(list: borrow mut Vector<String>, text: StringView) -> bool {
+    match (String.from(text)) {
+        Ok(t) => { return list.push(t).isErr(); }
+        Err(_) => { return true; }
+    }
+}
+
+/// Adds `event` on `channel` to `listeners`, one listener to a channel and each event once.
+fn listen(
+    listeners: borrow mut Vector<LiveListener>,
+    channel: borrow Channel,
+    event: StringView,
+) -> Result<void, AllocError> {
+    for (i in 0..listeners.length) {
+        let listener = borrow mut listeners[i];
+        if (listener.channelName.view() == channel.name() && listener.channelKind == channel.kind()) {
+            for (e in listener.events.view()) {
+                if (e.view() == event) {
+                    return Ok();
+                }
+            }
+            listener.events.push(String.from(event)?)?;
+            return Ok();
+        }
+    }
+    var events = Vector<String>.create();
+    events.push(String.from(event)?)?;
+    listeners.push(
+        LiveListener { channelName: String.from(channel.name())?, channelKind: channel.kind(), events: events },
+    )?;
+    return Ok();
+}
+
+/// A prop under its key.
+struct PropEntry {
+    key: String;
+    prop: Prop;
+    /// What the resolver decided for it.
+    plan: PropPlan;
+}
+
+/// What the resolver does with a prop.
+enum PropPlan {
+    /// Not planned yet.
+    Open,
+    /// Left out, saying nothing.
+    Skipped,
+    /// Left out of the response, though it may still announce metadata.
+    Excluded,
+    /// Part of the response.
+    Included,
+}
+
+/// An ordered set of page props: Laravel for Rust's `inertia::Props`. A key may use dot notation (`auth.user`) to
+/// set a nested prop. A key already there keeps its place and takes the new prop.
+///
+/// ```ceesafe
+/// var props = PageProps.create();
+/// props.value("users", users)?;
+/// props.put("auth.user.name", Prop.value(JsonValue.string("Taylor")?))?;
+/// props.put("stats", Prop.lazy(loadStats).deferred())?;
+/// return await Inertia.renderProps(ctx, request, exchange, "Users/Index", props);
+/// ```
+public struct PageProps {
+    entries: Vector<PropEntry>;
+
+    /// No props.
+    public fn create() -> PageProps => PageProps { entries: Vector<PropEntry>.create() };
+
+    /// The props of a JSON object's members, as values.
+    public fn fromObject(object: JsonObject) -> Result<PageProps, AllocError> {
+        var props = PageProps.create();
+        var source = object;
+        while (source.length() > 0) {
+            let key = String.from(source.keyAt(0))?;
+            let value = source.remove(key.view()) ?? JsonValue.Null;
+            props.putOwned(key, Prop.value(value))?;
+        }
+        return Ok(props);
+    }
+
+    /// Puts `prop` at `key`.
+    public fn put(borrow mut this, key: StringView, prop: Prop) -> Result<void, AllocError> {
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].key.view() == key) {
+                this.entries[i].prop = prop;
+                return Ok();
+            }
+        }
+        this.entries.push(PropEntry { key: String.from(key)?, prop: prop, plan: PropPlan.Open })?;
+        return Ok();
+    }
+
+    /// Puts a value at `key`: `put(key, Prop.value(value))`.
+    public fn value(borrow mut this, key: StringView, value: JsonValue) -> Result<void, AllocError> =>
+        this.put(key, Prop.value(value));
+
+    fn putOwned(borrow mut this, key: String, prop: Prop) -> Result<void, AllocError> {
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].key.view() == key.view()) {
+                this.entries[i].prop = prop;
+                return Ok();
+            }
+        }
+        this.entries.push(PropEntry { key: key, prop: prop, plan: PropPlan.Open })?;
+        return Ok();
+    }
+
+    /// Takes the prop at `key` out.
+    public fn remove(borrow mut this, key: StringView) -> Prop? {
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].key.view() == key) {
+                let entry = this.entries.remove(i);
+                return Some(entry.prop);
+            }
+        }
+        return null;
+    }
+
+    /// Whether there is a prop at `key`.
+    public fn contains(borrow this, key: StringView) -> bool {
+        for (entry in this.entries.view()) {
+            if (entry.key.view() == key) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// How many props there are.
+    public fn length(borrow this) -> usize => this.entries.length;
+
+    fn indexOf(borrow this, key: StringView) -> usize? {
+        for (i in 0..this.entries.length) {
+            if (this.entries[i].key.view() == key) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+}
+
+/// What a page's props failed with: a prop's own failure, which names its path, or running out of memory.
+enum PropFailure {
+    OutOfMemory,
+    Failed(String),
+}
+
+fn propMemory(e: AllocError) -> PropFailure => PropFailure.OutOfMemory;
+
+/// A failure naming the prop at `path`.
+fn propFailure(path: StringView, message: StringView) -> PropFailure =>
+    match (String.format($"the `{path}` prop {message}")) {
+        Ok(text) => PropFailure.Failed(text),
+        Err(_) => PropFailure.OutOfMemory,
+    };
+
+/// What a partial reload asks for, from Inertia's headers: Laravel for Rust's `inertia::Request`.
+struct PropRequest {
+    isInertia: bool;
+    /// A partial reload of the page's own component.
+    isPartial: bool;
+    only: Vector<String>?;
+    except: Vector<String>?;
+    reset: Vector<String>;
+    exceptOnce: Vector<String>;
+    prependsScroll: bool;
+    /// The time, in seconds since the epoch, for once props' expiry.
+    nowSeconds: i64;
+
+    fn read(request: borrow Request, component: StringView, nowSeconds: i64) -> Result<PropRequest, AllocError> {
+        let headers = request.headers();
+        let partialComponent = headers.getNamed("x-inertia-partial-component") ?? "".bytes();
+        return Ok(PropRequest {
+            isInertia: headers.getNamed("x-inertia").isSome(),
+            isPartial: partialComponent.length > 0 && partialComponent == component.bytes(),
+            only: headerList(headers.getNamed("x-inertia-partial-data"))?,
+            except: headerList(headers.getNamed("x-inertia-partial-except"))?,
+            reset: headerList(headers.getNamed("x-inertia-reset"))? ?? Vector<String>.create(),
+            exceptOnce: headerList(headers.getNamed("x-inertia-except-once-props"))? ?? Vector<String>.create(),
+            prependsScroll: (headers.getNamed(
+                "x-inertia-infinite-scroll-merge-intent",
+            ) ?? "".bytes()) == "prepend".bytes(),
+            nowSeconds: nowSeconds,
+        });
+    }
+
+    /// Whether a prop is sent at all: always on a full visit, else when it is `always`, under a prop that was sent
+    /// whole, or asked for.
+    fn includes(borrow this, options: borrow PropOptions, path: StringView, parentWasResolved: bool) -> bool =>
+        !this.isPartial || options.isAlways || parentWasResolved || this.matches(path);
+
+    /// Matching both ways against the paths asked for: `auth` leads to `auth.user`, and `auth.user` is within `auth`.
+    fn matches(borrow this, path: StringView) -> bool {
+        match (borrow this.only) {
+            Some(only) => {
+                var found = false;
+                for (o in only.view()) {
+                    if (isWithin(path, o.view()) || isWithin(o.view(), path)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+        return !this.isExcepted(path);
+    }
+
+    /// Whether a prop announces metadata on a partial reload: unlike `matches`, leading to a path asked for isn't
+    /// enough.
+    fn contributes(borrow this, path: StringView) -> bool {
+        match (borrow this.only) {
+            Some(only) => {
+                var found = false;
+                for (o in only.view()) {
+                    if (isWithin(path, o.view())) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    return false;
+                }
+            }
+            null => {}
+        }
+        return !this.isExcepted(path);
+    }
+
+    fn isExcepted(borrow this, path: StringView) -> bool {
+        match (borrow this.except) {
+            Some(except) => {
+                for (e in except.view()) {
+                    if (isWithin(path, e.view())) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            null => { return false; }
+        }
+    }
+
+    fn isReset(borrow this, path: StringView) -> bool {
+        for (r in this.reset.view()) {
+            if (r.view() == path) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether a full visit leaves the prop out: it isn't eager, or the client has it as a once prop.
+    fn excludesFromFullVisit(borrow this, options: borrow PropOptions, path: StringView) -> bool =>
+        !options.isEager() || (this.isInertia && this.alreadyLoaded(options, path));
+
+    /// Whether the client has this once prop already.
+    fn alreadyLoaded(borrow this, options: borrow PropOptions, path: StringView) -> bool {
+        match (borrow options.remembered) {
+            Some(once) => {
+                if (once.isFresh) {
+                    return false;
+                }
+                let key = match (borrow once.key) {
+                    Some(k) => k.view(),
+                    null => path,
+                };
+                for (loaded in this.exceptOnce.view()) {
+                    if (loaded.view() == key) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            null => { return false; }
+        }
+    }
+}
+
+/// Whether `path` is `ancestor` or within it.
+fn isWithin(path: StringView, ancestor: StringView) -> bool =>
+    path.startsWith(ancestor) && (path.length == ancestor.length || path[ancestor.length..].startsWith("."));
+
+/// A comma-separated header as a list, trimmed: null when it's missing or lists nothing.
+fn headerList(value: Slice<u8>?) -> Result<Vector<String>?, AllocError> {
+    let bytes = value ?? { return Ok(null); };
+    let text = StringView.fromUtf8(bytes) ?? { return Ok(null); };
+    var items = Vector<String>.create();
+    for (part in text.split(",")) {
+        let item = part.trim();
+        if (item.length > 0) {
+            items.push(String.from(item)?)?;
+        }
+    }
+    if (items.length == 0) {
+        return Ok(null);
+    }
+    return Ok(Some(items));
+}
+
+/// A rescued prop's failure.
+struct RescuedProp {
+    path: String;
+    error: String;
+}
+
+/// The metadata of a page's props, as the page object gives it: Laravel for Rust's `inertia::page::Metadata`.
+struct PropMetadata {
+    sharedProps: JsonValue;
+    mergeProps: JsonValue;
+    prependProps: JsonValue;
+    deepMergeProps: JsonValue;
+    matchPropsOn: JsonValue;
+    deferredProps: JsonValue;
+    rescuedProps: JsonValue;
+    scrollProps: JsonValue;
+    onceProps: JsonValue;
+    liveProps: JsonValue;
+    /// The rescued props' failures, to log.
+    rescued: Vector<RescuedProp>;
+
+    fn create() -> PropMetadata => PropMetadata {
+        sharedProps: JsonValue.array(),
+        mergeProps: JsonValue.array(),
+        prependProps: JsonValue.array(),
+        deepMergeProps: JsonValue.array(),
+        matchPropsOn: JsonValue.array(),
+        deferredProps: JsonValue.object(),
+        rescuedProps: JsonValue.array(),
+        scrollProps: JsonValue.object(),
+        onceProps: JsonValue.object(),
+        liveProps: JsonValue.object(),
+        rescued: Vector<RescuedProp>.create(),
+    };
+
+    /// Adds the metadata that isn't empty to `page`, in the protocol's order.
+    fn addTo(this, page: borrow mut JsonValue) -> Result<void, AllocError> {
+        let m = this;
+        if (m.sharedProps.length() > 0) {
+            page.insert("sharedProps", m.sharedProps)?;
+        }
+        if (m.mergeProps.length() > 0) {
+            page.insert("mergeProps", m.mergeProps)?;
+        }
+        if (m.prependProps.length() > 0) {
+            page.insert("prependProps", m.prependProps)?;
+        }
+        if (m.deepMergeProps.length() > 0) {
+            page.insert("deepMergeProps", m.deepMergeProps)?;
+        }
+        if (m.matchPropsOn.length() > 0) {
+            page.insert("matchPropsOn", m.matchPropsOn)?;
+        }
+        if (m.deferredProps.length() > 0) {
+            page.insert("deferredProps", m.deferredProps)?;
+        }
+        if (m.rescuedProps.length() > 0) {
+            page.insert("rescuedProps", m.rescuedProps)?;
+        }
+        if (m.scrollProps.length() > 0) {
+            page.insert("scrollProps", m.scrollProps)?;
+        }
+        if (m.onceProps.length() > 0) {
+            page.insert("onceProps", m.onceProps)?;
+        }
+        if (m.liveProps.length() > 0) {
+            page.insert("liveProps", m.liveProps)?;
+        }
+        return Ok();
+    }
+}
+
+fn pushPath(list: borrow mut JsonValue, path: StringView) -> Result<void, AllocError> =>
+    list.push(JsonValue.string(path)?);
+
+/// A callback taken out of the props to run.
+enum PendingCallback {
+    Plain(async fn(borrow AppState) -> Result<JsonValue, PropError>),
+    Owning(Box<dyn async fn(borrow AppState) -> Result<JsonValue, PropError> + Send + Share>),
+}
+
+/// What a callback gave.
+struct CallbackResult {
+    value: JsonValue;
+    error: PropError?;
+}
+
+/// The callbacks to run and what those that ran gave, by index.
+struct PropCallbacks {
+    pending: Vector<PendingCallback?>;
+    results: Vector<CallbackResult>;
+
+    fn create() -> PropCallbacks => PropCallbacks {
+        pending: Vector<PendingCallback?>.create(),
+        results: Vector<CallbackResult>.create(),
+    };
+
+    /// Takes the callback of `source` out to run, leaving its index.
+    fn take(borrow mut this, source: borrow mut PropSource) -> Result<void, AllocError> {
+        let isCallback = match (source) {
+            PropSource.Plain(_) => true,
+            PropSource.Owning(_) => true,
+            _ => false,
+        };
+        if (!isCallback) {
+            return Ok();
+        }
+        this.pending.push(null)?;
+        let index = this.pending.length - 1;
+        match (replace(mut source, PropSource.Pending(index))) {
+            PropSource.Plain(f) => { this.pending[index] = Some(PendingCallback.Plain(f)); }
+            PropSource.Owning(c) => { this.pending[index] = Some(PendingCallback.Owning(c)); }
+            _ => {}
+        }
+        return Ok();
+    }
+
+    /// Runs the callbacks taken out since the last run, one after another.
+    async fn run(borrow mut this, app: borrow AppState) -> Result<void, AllocError> {
+        while (this.results.length < this.pending.length) {
+            let index = this.results.length;
+            let outcome = match (this.pending[index].take()) {
+                Some(PendingCallback.Plain(f)) => {
+                    let run = f;
+                    await run(app)
+                }
+                Some(PendingCallback.Owning(c)) => await c(app),
+                null => Ok(JsonValue.Null),
+            };
+            match (outcome) {
+                Ok(v) => { this.results.push(CallbackResult { value: v, error: null })?; }
+                Err(e) => { this.results.push(CallbackResult { value: JsonValue.Null, error: Some(e) })?; }
+            }
+        }
+        return Ok();
+    }
+}
+
+/// Resolves the shared props and a page's props, page props replacing shared ones of the same name, into the page
+/// object's `props` and the metadata it announces: Laravel for Rust's `PropsResolver`. Callbacks run one after
+/// another, where Laravel for Rust runs siblings concurrently.
+async fn resolveProps(
+    app: borrow AppState,
+    request: borrow PropRequest,
+    shared: PageProps,
+    props: PageProps,
+) -> Result<(JsonValue, PropMetadata), PropFailure> {
+    var metadata = PropMetadata.create();
+    for (entry in shared.entries.view()) {
+        let key = entry.key.view();
+        let top = match (key.indexOf(".")) {
+            Some(dot) => key[..dot],
+            null => key,
+        };
+        if (!holdsText(borrow metadata.sharedProps, top)) {
+            pushPath(mut metadata.sharedProps, top).mapErr(propMemory)?;
+        }
+    }
+
+    var combined = shared;
+    var page = props;
+    while (page.entries.length > 0) {
+        let entry = page.entries.remove(0);
+        combined.putOwned(entry.key, entry.prop).mapErr(propMemory)?;
+    }
+
+    // Dot keys: a plain callback on the way to a nested prop runs first, as its value is the prop's siblings.
+    var callbacks = PropCallbacks.create();
+    var dotted = Vector<String>.create();
+    for (entry in combined.entries.view()) {
+        if (entry.key.view().indexOf(".").isSome()) {
+            dotted.push(String.from(entry.key.view()).mapErr(propMemory)?).mapErr(propMemory)?;
+        }
+    }
+    for (key in dotted.view()) {
+        var segments = Vector<StringView>.create();
+        for (part in key.view().split(".")) {
+            segments.push(part).mapErr(propMemory)?;
+        }
+        takePlainOnPath(mut combined, segments.view(), mut callbacks).mapErr(propMemory)?;
+    }
+    (await callbacks.run(app)).mapErr(propMemory)?;
+    for (key in dotted.view()) {
+        let prop = combined.remove(key.view()) ?? { continue; };
+        var segments = Vector<StringView>.create();
+        for (part in key.view().split(".")) {
+            segments.push(part).mapErr(propMemory)?;
+        }
+        setNested(mut combined, segments.view(), prop, borrow callbacks)?;
+    }
+
+    planProps(request, mut combined, "", false, mut callbacks)?;
+    (await callbacks.run(app)).mapErr(propMemory)?;
+    let resolved = build(request, borrow combined, "", false, borrow callbacks, mut metadata)?;
+    for (rescued in metadata.rescued.view()) {
+        await Log.error("rescued an Inertia prop that failed to resolve")
+            .target("laravel::inertia")
+            .text("prop", rescued.path.view())
+            .text("error", rescued.error.view())
+            .write();
+    }
+    return Ok((resolved, metadata));
+}
+
+/// Takes out a plain callback met on the way to a dotted key's last segment.
+fn takePlainOnPath(
+    props: borrow mut PageProps,
+    segments: Slice<StringView>,
+    callbacks: borrow mut PropCallbacks,
+) -> Result<void, AllocError> {
+    if (segments.length < 2) {
+        return Ok();
+    }
+    let index = props.indexOf(segments[0]) ?? { return Ok(); };
+    let entry = borrow mut props.entries[index];
+    match (borrow mut entry.prop.source) {
+        PropSource.Nested(nested) => { return takePlainOnPath(nested, segments[1..], callbacks); }
+        _ => {}
+    }
+    if (entry.prop.options.isPlain()) {
+        callbacks.take(mut entry.prop.source)?;
+    }
+    return Ok();
+}
+
+/// Puts `prop` under the path of `segments`, making nested props on the way: a plain value there becomes the nested
+/// props of its members, so that its other members stay. Laravel for Rust's `set_nested`.
+fn setNested(
+    props: borrow mut PageProps,
+    segments: Slice<StringView>,
+    prop: Prop,
+    callbacks: borrow PropCallbacks,
+) -> Result<void, PropFailure> {
+    if (segments.length == 0) {
+        return Ok();
+    }
+    let first = segments[0];
+    if (segments.length == 1) {
+        props.put(first, prop).mapErr(propMemory)?;
+        return Ok();
+    }
+    var nested = PageProps.create();
+    match (props.indexOf(first)) {
+        Some(index) => {
+            let entry = borrow mut props.entries[index];
+            match (borrow mut entry.prop.source) {
+                PropSource.Nested(inner) => { return setNested(inner, segments[1..], prop, callbacks); }
+                _ => {}
+            }
+            if (entry.prop.options.isPlain()) {
+                nested = membersOf(borrow entry.prop.source, callbacks)?;
+            }
+        }
+        null => {}
+    }
+    setNested(mut nested, segments[1..], prop, callbacks)?;
+    props.put(first, Prop.nested(nested)).mapErr(propMemory)?;
+    return Ok();
+}
+
+/// A plain prop's members as props: none when its value isn't an object.
+fn membersOf(source: borrow PropSource, callbacks: borrow PropCallbacks) -> Result<PageProps, PropFailure> {
+    let value = match (source) {
+        PropSource.Value(v) => v,
+        PropSource.Pending(i) => {
+            let result = borrow callbacks.results[*i];
+            match (borrow result.error) {
+                Some(e) => { return Err(PropFailure.Failed(String.from(e.message()).mapErr(propMemory)?)); }
+                null => {}
+            }
+            borrow result.value
+        }
+        PropSource.Failed(e) => { return Err(PropFailure.Failed(String.from(e.message()).mapErr(propMemory)?)); }
+        _ => { return Ok(PageProps.create()); }
+    };
+    var members = PageProps.create();
+    let object = value.asObject() ?? { return Ok(members); };
+    for (i in 0..object.length()) {
+        members.put(object.keyAt(i), Prop.value(object.valueAt(i).clone().mapErr(propMemory)?)).mapErr(propMemory)?;
+    }
+    return Ok(members);
+}
+
+/// Decides, for each prop at this level, whether it is sent, and takes out the callbacks of those that are; nested
+/// props are planned too, under a prop that is sent.
+fn planProps(
+    request: borrow PropRequest,
+    props: borrow mut PageProps,
+    prefix: StringView,
+    parentWasResolved: bool,
+    callbacks: borrow mut PropCallbacks,
+) -> Result<void, PropFailure> {
+    for (i in 0..props.entries.length) {
+        let entry = borrow mut props.entries[i];
+        let path = joinPath(prefix, entry.key.view()).mapErr(propMemory)?;
+        let p = path.view();
+        checkLive(borrow entry.prop.options, p)?;
+        if (entry.prop.options.outOfMemory) {
+            return Err(PropFailure.OutOfMemory);
+        }
+        if (!request.includes(borrow entry.prop.options, p, parentWasResolved)) {
+            entry.plan = PropPlan.Skipped;
+            continue;
+        }
+        if (!request.isPartial && request.excludesFromFullVisit(borrow entry.prop.options, p)) {
+            entry.plan = PropPlan.Excluded;
+            continue;
+        }
+        entry.plan = PropPlan.Included;
+        // An infinite scroll prop merges its items where the client asks: before the items it has, or after.
+        var wrapper = String.create();
+        match (borrow entry.prop.options.scrolling) {
+            Some(s) => { wrapper.append(s.wrapper.view()).mapErr(propMemory)?; }
+            null => {}
+        }
+        if (entry.prop.options.scrolling.isSome()) {
+            match (borrow mut entry.prop.options.merging) {
+                Some(m) => {
+                    if (request.prependsScroll) {
+                        m.prependsAt.push(wrapper).mapErr(propMemory)?;
+                    } else {
+                        m.appendsAt.push(wrapper).mapErr(propMemory)?;
+                    }
+                }
+                null => {}
+            }
+        }
+        callbacks.take(mut entry.prop.source).mapErr(propMemory)?;
+        let resolvedBelow = parentWasResolved || entry.prop.options.isAlways;
+        match (borrow mut entry.prop.source) {
+            PropSource.Nested(nested) => { planProps(request, nested, p, resolvedBelow, callbacks)?; }
+            _ => {}
+        }
+    }
+    return Ok();
+}
+
+fn joinPath(prefix: StringView, key: StringView) -> Result<String, AllocError> {
+    var path = String.create();
+    if (prefix.length > 0) {
+        path.append(prefix)?;
+        path.append(".")?;
+    }
+    path.append(key)?;
+    return Ok(path);
+}
+
+/// Fails a live prop the client couldn't follow: one that merges, or listens for nothing.
+fn checkLive(options: borrow PropOptions, path: StringView) -> Result<void, PropFailure> {
+    let live = match (borrow options.listening) {
+        Some(l) => l,
+        null => { return Ok(); },
+    };
+    if (options.merging.isSome()) {
+        return Err(propFailure(path, "is live, and live props can't merge"));
+    }
+    var events: usize = 0;
+    for (listener in live.listeners.view()) {
+        events += listener.events.length;
+    }
+    if (events == 0) {
+        return Err(propFailure(path, "is live, and must listen for at least one event"));
+    }
+    return Ok();
+}
+
+/// The props of this level as JSON, with the metadata they announce, in the order of the props.
+fn build(
+    request: borrow PropRequest,
+    props: borrow PageProps,
+    prefix: StringView,
+    parentWasResolved: bool,
+    callbacks: borrow PropCallbacks,
+    metadata: borrow mut PropMetadata,
+) -> Result<JsonValue, PropFailure> {
+    var resolved = JsonValue.object();
+    for (entry in props.entries.view()) {
+        let path = joinPath(prefix, entry.key.view()).mapErr(propMemory)?;
+        let p = path.view();
+        let options = borrow entry.prop.options;
+        match (entry.plan) {
+            PropPlan.Included => {}
+            PropPlan.Excluded => {
+                excludedMetadata(request, options, p, metadata).mapErr(propMemory)?;
+                continue;
+            }
+            _ => { continue; }
+        }
+        // A failure fails the page, unless the prop is rescued.
+        var failed: StringView? = null;
+        match (borrow entry.prop.source) {
+            PropSource.Pending(i) => {
+                match (borrow callbacks.results[*i].error) {
+                    Some(e) => { failed = Some(e.message()); }
+                    null => {}
+                }
+            }
+            PropSource.Failed(e) => { failed = Some(e.message()); }
+            _ => {}
+        }
+        match (failed) {
+            Some(why) => {
+                if (options.isRescued) {
+                    metadata.rescued.push(RescuedProp {
+                        path: String.from(p).mapErr(propMemory)?,
+                        error: String.from(why).mapErr(propMemory)?,
+                    }).mapErr(propMemory)?;
+                    pushPath(mut metadata.rescuedProps, p).mapErr(propMemory)?;
+                    continue;
+                }
+                return Err(PropFailure.Failed(String.from(why).mapErr(propMemory)?));
+            }
+            null => {}
+        }
+        includedMetadata(request, options, p, parentWasResolved, metadata).mapErr(propMemory)?;
+        let resolvedBelow = parentWasResolved || options.isAlways;
+        let value = match (borrow entry.prop.source) {
+            PropSource.Nested(nested) => build(request, nested, p, resolvedBelow, callbacks, metadata)?,
+            PropSource.Value(v) => filterLiteral(request, v, p, resolvedBelow).mapErr(propMemory)?,
+            PropSource.Pending(i) => callbacks.results[*i].value.clone().mapErr(propMemory)?,
+            _ => JsonValue.Null,
+        };
+        resolved.insert(entry.key.view(), value).mapErr(propMemory)?;
+    }
+    return Ok(resolved);
+}
+
+/// A literal object on a partial reload keeps only the members asked for, as Laravel for Rust's `filter_literal`.
+fn filterLiteral(
+    request: borrow PropRequest,
+    value: borrow JsonValue,
+    path: StringView,
+    parentWasResolved: bool,
+) -> Result<JsonValue, AllocError> {
+    if (!request.isPartial || parentWasResolved) {
+        return value.clone();
+    }
+    let object = value.asObject() ?? { return value.clone(); };
+    var kept = JsonValue.object();
+    for (i in 0..object.length()) {
+        let child = joinPath(path, object.keyAt(i))?;
+        if (request.matches(child.view())) {
+            kept.insert(object.keyAt(i), filterLiteral(request, object.valueAt(i), child.view(), false)?)?;
+        }
+    }
+    return Ok(kept);
+}
+
+/// The metadata a prop left out announces: its deferred group, how it merges, that it is a once prop, its listeners.
+fn excludedMetadata(
+    request: borrow PropRequest,
+    options: borrow PropOptions,
+    path: StringView,
+    metadata: borrow mut PropMetadata,
+) -> Result<void, AllocError> {
+    match (borrow options.loading) {
+        Loading.Deferred(group) => {
+            if (!request.alreadyLoaded(options, path)) {
+                match (metadata.deferredProps.getMut(group.view())) {
+                    Some(list) => { pushPath(list, path)?; }
+                    null => {
+                        var list = JsonValue.array();
+                        pushPath(mut list, path)?;
+                        metadata.deferredProps.insert(group.view(), list)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if (!options.isEager()) {
+        match (borrow options.merging) {
+            Some(m) => { mergeMetadata(request, m, path, metadata)?; }
+            null => {}
+        }
+    }
+    match (borrow options.remembered) {
+        Some(once) => { onceMetadata(request, once, path, metadata)?; }
+        null => {}
+    }
+    liveMetadata(request, options, path, false, metadata)?;
+    return Ok();
+}
+
+/// The metadata of a prop that is sent.
+fn includedMetadata(
+    request: borrow PropRequest,
+    options: borrow PropOptions,
+    path: StringView,
+    parentWasResolved: bool,
+    metadata: borrow mut PropMetadata,
+) -> Result<void, AllocError> {
+    match (borrow options.merging) {
+        Some(m) => { mergeMetadata(request, m, path, metadata)?; }
+        null => {}
+    }
+    match (borrow options.scrolling) {
+        Some(s) => { metadata.scrollProps.insert(path, s.metadata.toJson(request.isReset(path))?)?; }
+        null => {}
+    }
+    match (borrow options.remembered) {
+        Some(once) => { onceMetadata(request, once, path, metadata)?; }
+        null => {}
+    }
+    liveMetadata(request, options, path, parentWasResolved, metadata)?;
+    return Ok();
+}
+
+fn mergeMetadata(
+    request: borrow PropRequest,
+    merge: borrow MergeOptions,
+    path: StringView,
+    metadata: borrow mut PropMetadata,
+) -> Result<void, AllocError> {
+    if (request.isReset(path) || (request.isPartial && !request.contributes(path))) {
+        return Ok();
+    }
+    if (merge.deep) {
+        pushPath(mut metadata.deepMergeProps, path)?;
+    } else if (merge.atRoot() && merge.appends) {
+        pushPath(mut metadata.mergeProps, path)?;
+    } else if (merge.atRoot()) {
+        pushPath(mut metadata.prependProps, path)?;
+    } else {
+        for (at in merge.appendsAt.view()) {
+            let full = joinPath(path, at.view())?;
+            pushPath(mut metadata.mergeProps, full.view())?;
+        }
+        for (at in merge.prependsAt.view()) {
+            let full = joinPath(path, at.view())?;
+            pushPath(mut metadata.prependProps, full.view())?;
+        }
+    }
+    for (key in merge.matchOn.view()) {
+        let full = joinPath(path, key.view())?;
+        pushPath(mut metadata.matchPropsOn, full.view())?;
+    }
+    return Ok();
+}
+
+/// A once prop's key, the prop it is, and when the client forgets it: whole seconds from now, in milliseconds.
+fn onceMetadata(
+    request: borrow PropRequest,
+    once: borrow OnceOptions,
+    path: StringView,
+    metadata: borrow mut PropMetadata,
+) -> Result<void, AllocError> {
+    if (request.isPartial && !request.contributes(path)) {
+        return Ok();
+    }
+    var state = JsonValue.object();
+    state.insert("prop", JsonValue.string(path)?)?;
+    match (once.ttlSeconds) {
+        Some(ttl) => {
+            let now = checkedTruncate<u64>(request.nowSeconds) ?? 0;
+            state.insert("expiresAt", JsonValue.fromU64(now.saturatingAdd(ttl).saturatingMul(1000)))?;
+        }
+        null => { state.insert("expiresAt", JsonValue.Null)?; }
+    }
+    let key = match (borrow once.key) {
+        Some(k) => k.view(),
+        null => path,
+    };
+    metadata.onceProps.insert(key, state)?;
+    return Ok();
+}
+
+/// A live prop's listeners. A prop sent whatever the partial reload asked for, as an always prop or one under a prop
+/// sent whole, sends its listeners too, as they may have changed with it.
+fn liveMetadata(
+    request: borrow PropRequest,
+    options: borrow PropOptions,
+    path: StringView,
+    parentWasResolved: bool,
+    metadata: borrow mut PropMetadata,
+) -> Result<void, AllocError> {
+    let live = match (borrow options.listening) {
+        Some(l) => l,
+        null => { return Ok(); },
+    };
+    if (request.isPartial && !options.isAlways && !parentWasResolved && !request.contributes(path)) {
+        return Ok();
+    }
+    var listeners = JsonValue.array();
+    for (listener in live.listeners.view()) {
+        if (listener.events.length == 0) {
+            continue;
+        }
+        var channel = JsonValue.object();
+        channel.insert("name", JsonValue.string(listener.channelName.view())?)?;
+        let kind = match (listener.channelKind) {
+            ChannelKind.Public => "public",
+            ChannelKind.Private => "private",
+            ChannelKind.Presence => "presence",
+        };
+        channel.insert("type", JsonValue.string(kind)?)?;
+        var events = JsonValue.array();
+        for (e in listener.events.view()) {
+            events.push(JsonValue.string(e.view())?)?;
+        }
+        var item = JsonValue.object();
+        item.insert("channel", channel)?;
+        item.insert("events", events)?;
+        listeners.push(item)?;
+    }
+    var state = JsonValue.object();
+    state.insert("listeners", listeners)?;
+    match (live.throttleMillis) {
+        Some(t) => { state.insert("throttle", JsonValue.fromU64(t))?; }
+        null => {}
+    }
+    metadata.liveProps.insert(path, state)?;
+    return Ok();
+}
+
+/// Whether `array` holds the text `text`.
+fn holdsText(array: borrow JsonValue, text: StringView) -> bool {
+    for (item in array.asArray() ?? { return false; }) {
+        if (item.isString() && (item.asStr() ?? "") == text) {
+            return true;
+        }
+    }
+    return false;
+}

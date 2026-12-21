@@ -30,8 +30,9 @@ pattern, password, file, conditional and database rules, `bail` and messages of 
 for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, transactions
 with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`.
 Phase 8 so far: the `Throttle` middleware, the cache's `flexible`, `memo`, `rememberForever` and `failover`
-store, events' queued and `at_dispatch` listeners and dispatch within a transaction, and the `slack` and `sms`
-notification channels. Routes and
+store, events' queued and `at_dispatch` listeners and dispatch within a transaction, the `slack` and `sms`
+notification channels, and Inertia's props: partial reloads, lazy, optional, deferred, `always`, merge, once,
+infinite scroll and live props, and dot keys. Routes and
 scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`, `schedule.callAsync`,
 `schedule.callOwning`). The plan for the rest is in the porting plan doc.
 
@@ -51,6 +52,17 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
   - `Inertia.render(ctx, request, exchange, "Welcome", props)`, `route.inertia("/about", "About")` and
     `.withInertia(middleware)` for shared props: Inertia's protocol 3, the HTML document and the JSON page, and the
     409 that tells an outdated client to reload.
+  - Inertia's props (the `inertia-laravel-rust` crate's `Props` and `Prop`): `Inertia.renderProps(ctx, request,
+    exchange, "Users", props)` with a `PageProps` of values and `Prop`s, `Prop.lazy(f)` (a named `async fn` or a
+    literal that gets the `AppState`) and `Prop.owning(Box.create(async move (app) => …))`, and the modifiers
+    `optional`, `deferred` and `group`, `always`, `rescue` (`rescuedProps`), `merge`, `deepMerge`, `prepend`,
+    `appendAt`, `prependAt` and `matchOn`, `once`, `onceAs`, `until` and `fresh`/`freshIf`, `live(channel, event)` and
+    `throttle`; `Prop.scroll(page, ScrollMetadata.pages(..))` for infinite scroll; `Prop.nested(props)` and dot keys
+    (`auth.user.name`); partial reloads by `X-Inertia-Partial-Component` with `X-Inertia-Partial-Data` or
+    `-Except`, `X-Inertia-Reset`, `X-Inertia-Except-Once-Props` and the infinite scroll's merge intent; and the page's
+    `mergeProps`, `prependProps`, `deepMergeProps`, `matchPropsOn`, `deferredProps`, `rescuedProps`, `scrollProps`,
+    `onceProps` and `liveProps`. `InertiaMiddleware.shareProps` shares props that aren't plain values. A stale
+    client is sent its `409` before any prop runs, and an error page leaves out a shared prop that fails.
   - `Vite`: the tags for entry points from the build manifest (or from the dev server while `public/hot` exists),
     the React refresh preamble, and the manifest hash as Inertia's asset version. Laravel for Rust's
     `laravel-vite-rust`.
@@ -927,9 +939,16 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   for Rust's `TrustProxies`), and a `TooManyAttempts` has no error renderer of the application's own. A request
   guard's user is counted under the guard's name, as a guard gives an ID, not a typed user, so one user found by two
   guards, or by a guard and the session, has two counts.
-- Inertia: no partial reloads or deferred, merge and once props, no dot-key
-  props, no `<head>` beyond the title, no server-side rendering. The version check runs in `render`, not as
-  middleware, and the manifest is read on each request.
+- Inertia: prop callbacks run one after another, where Laravel for Rust runs a level's callbacks concurrently, and
+  they get the `AppState` rather than capturing services; a prop's value is JSON (`Inertia.prop` for a `ToJson`
+  value), not any `Serialize` value. There is no `scroll_with` (a callback that returns a page with its scroll
+  metadata), no `inertia::on(&event)` (a live prop names its channel and event), no `broadcast_props`, and the
+  `ChannelType` has no `encrypted-private`, as broadcasting refuses those channels. `until` takes seconds, not a
+  calendar span. There is no `<head>` beyond the title, no flash data on the page (`flash`), no `clearHistory`,
+  `encryptHistory`, `preserveFragment` or `preserveBigIntegers`, no devtools recorder, and no server-side rendering,
+  which needs a JavaScript runtime (Laravel for Rust's SSR gateway posts the page to a Node.js server; CeeSafe has no
+  JavaScript engine to run one in the process). The version check runs in `render`, not as middleware, and the
+  manifest is read on each request.
 - The root view's template step has no `{% %}` statements or filters.
 - The scheduler runs its tasks one after another in the program's process, and has no scheduled jobs, `exec` or
   `shell` tasks, hooks, events, `withoutOverlapping` or `onOneServer` (the scheduler doesn't take cache locks yet: a task

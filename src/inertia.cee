@@ -23,6 +23,16 @@ public interface InertiaMiddleware {
         props: borrow mut JsonObject,
     ) -> Result<void, AllocError>;
 
+    /// Adds shared props that aren't plain values to `props`: lazy, deferred, once or `always` props, or dot keys.
+    /// It runs after `share`, whose props come first. None by default.
+    @effects(alloc)
+    fn shareProps(
+        borrow this,
+        app: borrow AppState,
+        request: borrow Request,
+        props: borrow mut PageProps,
+    ) -> Result<void, AllocError> => Ok();
+
     /// The page component that renders an error, with an `error` prop holding `status` and `message`; null for the
     /// error views. Laravel for Rust's `error_page`.
     @effects()
@@ -72,76 +82,159 @@ public struct Inertia {
         props: JsonObject,
         status: StatusCode,
     ) -> Result<void, HandlerError> {
-        let state = ctx.state();
-        let reason = reasonOf(status);
-        let name = state.name();
-        let title = if (status.code() >= 400) String.format($"{reason} · {name}").mapErr((e) => HandlerError.Internal)?
-            else String.from(name).mapErr((e) => HandlerError.Internal)?;
-        let shownTitle = title.view();
-        var shared = JsonObject.create();
-        let errors = flashedErrors().mapErr((e) => HandlerError.Internal)?;
-        if (shared.insert("errors", errors).isErr() || state.share(request, mut shared).isErr()) {
+        let pageProps = PageProps.fromObject(props).mapErr((e) => HandlerError.Internal)?;
+        return await renderPage(ctx, request, exchange, component, pageProps, status, false);
+    }
+
+    /// Responds with the page `component` and its `props`, which may be lazy, deferred, optional, merged, once,
+    /// infinite scroll or live props, or nested with dot keys (`auth.user`): Laravel for Rust's `inertia::render`
+    /// with `props!`. A partial reload (`X-Inertia-Partial-Component` naming the component, with
+    /// `X-Inertia-Partial-Data` or `X-Inertia-Partial-Except`) gets the props it asks for and the `always` ones.
+    public async fn renderProps(
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        component: StringView,
+        props: PageProps,
+    ) -> Result<void, HandlerError> =>
+        await renderPage(ctx, request, exchange, component, props, Status.ok(), false);
+
+    /// `renderProps` with `status`.
+    public async fn renderPropsWith(
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        component: StringView,
+        props: PageProps,
+        status: StatusCode,
+    ) -> Result<void, HandlerError> =>
+        await renderPage(ctx, request, exchange, component, props, status, false);
+}
+
+/// Renders a page. On an error page (`rescuesShared`), a shared prop that fails is left out rather than failing the
+/// page, as Laravel for Rust's error page rescues the shared props.
+async fn renderPage(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+    component: StringView,
+    props: PageProps,
+    status: StatusCode,
+    rescuesShared: bool,
+) -> Result<void, HandlerError> {
+    let state = ctx.state();
+    let reason = reasonOf(status);
+    let name = state.name();
+    let title = if (status.code() >= 400) String.format($"{reason} · {name}").mapErr((e) => HandlerError.Internal)?
+        else String.from(name).mapErr((e) => HandlerError.Internal)?;
+    let shownTitle = title.view();
+    let shared = sharedProps(state, request, shownTitle, rescuesShared).mapErr((e) => HandlerError.Internal)?;
+    let visit = Visit {
+        fromClient: request.headers().getNamed("x-inertia").isSome(),
+        get: request.method() == Method.Get,
+    };
+    let theirVersion = request.headers().getNamed("x-inertia-version") ?? "".bytes();
+    var location = Vector<u8>.create();
+    if (fullUrl(request, mut location).isErr()) {
+        return Err(HandlerError.Internal);
+    }
+    let reload = location.view();
+    // The manifest and the hot file are files: read them on a worker thread. An outdated client reloads before any
+    // prop runs, as Laravel for Rust's middleware answers before the handler.
+    let assets = match (await Async.blocking(() => readAssets(state))) {
+        Ok(a) => a,
+        Err(e) => {
+            await notRendered(e.message());
+            return Err(HandlerError.Internal);
+        },
+    };
+    // The Inertia middleware sent `Vary` on a `web` route already.
+    if (!state.hasInertiaMiddleware() || Session.current().isNull()) {
+        exchange.header("vary", "X-Inertia".bytes())?;
+    }
+    if (visit.fromClient && visit.get && theirVersion != assets.version.view().bytes()) {
+        exchange.header("x-inertia-location", reload)?;
+        exchange.header("x-inertia-version", assets.version.view().bytes())?;
+        let conflict = StatusCode.of(409) ?? { return Err(HandlerError.Internal); };
+        return await exchange.send(conflict, "".bytes());
+    }
+
+    let propRequest = PropRequest.read(request, component, state.now().seconds).mapErr((e) => HandlerError.Internal)?;
+    let (resolved, metadata) = match (await resolveProps(state, borrow propRequest, shared, props)) {
+        Ok(r) => r,
+        Err(PropFailure.OutOfMemory) => { return Err(HandlerError.Internal); }
+        Err(PropFailure.Failed(why)) => {
+            await notRendered(why.view());
             return Err(HandlerError.Internal);
         }
-        let visit = Visit {
-            fromClient: request.headers().getNamed("x-inertia").isSome(),
-            get: request.method() == Method.Get,
-        };
-        let theirVersion = request.headers().getNamed("x-inertia-version") ?? "".bytes();
-        let target = request.target();
-        var location = Vector<u8>.create();
-        if (fullUrl(request, mut location).isErr()) {
+    };
+    let page = pageObject(request.target(), component, resolved, metadata, assets.version.view())
+        .mapErr((e) => HandlerError.Internal)?;
+    // The root view is a file: render it on a worker thread.
+    let prepared = await Async.blocking(() => prepare(state, shownTitle, visit, borrow page));
+    let body = match (prepared) {
+        Ok(b) => b,
+        Err(e) => {
+            await notRendered(e.message());
             return Err(HandlerError.Internal);
-        }
-        let reload = location.view();
-        // The manifest, the hot file and the root view are files: read them on a worker thread.
-        let prepared = await Async.blocking(
-            () =>
-                prepare(state, shownTitle, visit, theirVersion, target, reload, component, borrow shared, borrow props),
-        );
-        let page = match (prepared) {
-            Ok(p) => p,
-            Err(e) => {
-                let why = e.message();
-                let _ = await AsyncConsole.writeLine("An Inertia page did not render:");
-                let _ = await AsyncConsole.writeLine(why);
-                return Err(HandlerError.Internal);
-            },
-        };
-        // The Inertia middleware sent `Vary` on a `web` route already.
-        if (!state.hasInertiaMiddleware() || Session.current().isNull()) {
-            exchange.header("vary", "X-Inertia".bytes())?;
-        }
-        match (page.kind) {
-            PreparedKind.Reload => {
-                exchange.header("x-inertia-location", page.body.view())?;
-                exchange.header("x-inertia-version", page.version.view().bytes())?;
-                let conflict = StatusCode.of(409) ?? { return Err(HandlerError.Internal); };
-                return await exchange.send(conflict, "".bytes());
-            }
-            PreparedKind.Json => {
-                exchange.header("x-inertia", "true".bytes())?;
-                return await Reply.json(exchange, status, page.body.view());
-            }
-            PreparedKind.Document => { return await Reply.html(exchange, status, page.body.view()); }
+        },
+    };
+    if (visit.fromClient) {
+        exchange.header("x-inertia", "true".bytes())?;
+        return await Reply.json(exchange, status, body.view());
+    }
+    return await Reply.html(exchange, status, body.view());
+}
+
+async fn notRendered(why: StringView) {
+    let _ = await AsyncConsole.writeLine("An Inertia page did not render:");
+    let _ = await AsyncConsole.writeLine(why);
+}
+
+/// The props every page shares, before its own: `errors`, the messages validation flashed (sent with every partial
+/// reload), what the application's `InertiaMiddleware` shares, then `head`, the page's `<title>`.
+fn sharedProps(
+    state: borrow AppState,
+    request: borrow Request,
+    title: StringView,
+    rescues: bool,
+) -> Result<PageProps, AllocError> {
+    var shared = PageProps.create();
+    shared.put("errors", Prop.value(flashedErrors()?).always())?;
+    var values = JsonObject.create();
+    state.share(request, mut values)?;
+    var fromValues = PageProps.fromObject(values)?;
+    while (fromValues.entries.length > 0) {
+        let entry = fromValues.entries.remove(0);
+        shared.putOwned(entry.key, entry.prop)?;
+    }
+    state.shareProps(request, mut shared)?;
+    var head = JsonValue.array();
+    var tag = Vector<u8>.create();
+    titleTag(mut tag, title)?;
+    head.push(JsonValue.string(StringView.fromUtf8(tag.view()) ?? "")?)?;
+    shared.put("head", Prop.value(head))?;
+    if (rescues) {
+        for (i in 0..shared.entries.length) {
+            shared.entries[i].prop.options.isRescued = true;
         }
     }
+    return Ok(shared);
 }
 
-/// What `Inertia.render` sends.
-enum PreparedKind {
-    /// 409 Conflict: the client's assets are out of date. The body is the URL to reload.
-    Reload,
-    /// The page object, to Inertia's client.
-    Json,
-    /// The root view's document, on a first visit.
-    Document,
-}
-
-struct Prepared {
-    kind: PreparedKind;
-    body: Vector<u8>;
+/// The built assets: the asset version, a hash of the manifest.
+struct Assets {
     version: String;
+}
+
+fn readAssets(state: borrow AppState) -> Result<Assets, ViewError> {
+    let publicPath = memoryOr(state.publicPath())?;
+    let vite = memoryOr(Vite.withPublicDir(publicPath.view()))?;
+    let version = match (memoryOr(vite.manifestHash())?) {
+        Some(v) => v,
+        null => String.create(),
+    };
+    return Ok(Assets { version: version });
 }
 
 /// What kind of visit a request is.
@@ -151,35 +244,16 @@ struct Visit {
     get: bool;
 }
 
-/// The response to a page render, with the files it needs read. `theirVersion` is the client's asset version,
-/// `target` the page's URL, `reload` the full URL to reload, and `shared` the shared props, `errors` first.
+/// The response's body: the page object as JSON to Inertia's client, else the root view's document with the page in
+/// it.
 fn prepare(
     state: borrow AppState,
     title: StringView,
     visit: Visit,
-    theirVersion: Slice<u8>,
-    target: StringView,
-    reload: Slice<u8>,
-    component: StringView,
-    shared: borrow JsonObject,
-    props: borrow JsonObject,
-) -> Result<Prepared, ViewError> {
-    let publicPath = memoryOr(state.publicPath())?;
-    let vite = memoryOr(Vite.withPublicDir(publicPath.view()))?;
-    let version = match (memoryOr(vite.manifestHash())?) {
-        Some(v) => v,
-        null => String.create(),
-    };
-    let fromClient = visit.fromClient;
-    if (fromClient && visit.get && theirVersion != version.view().bytes()) {
-        var location = Vector<u8>.create();
-        memory(location.extend(reload))?;
-        return Ok(Prepared { kind: PreparedKind.Reload, body: location, version: version });
-    }
-
-    let page = memoryOr(pageObject(title, target, component, shared, props, version.view()))?;
+    page: borrow JsonValue,
+) -> Result<Vector<u8>, ViewError> {
     var writer = JsonWriter.compact();
-    match (writer.json(borrow page)) {
+    match (writer.json(page)) {
         Ok() => {}
         Err(_) => { return Err(ViewError.OutOfMemory); }
     }
@@ -187,8 +261,8 @@ fn prepare(
         Ok(bytes) => bytes,
         Err(_) => { return Err(ViewError.OutOfMemory); },
     };
-    if (fromClient) {
-        return Ok(Prepared { kind: PreparedKind.Json, body: pageJson, version: version });
+    if (visit.fromClient) {
+        return Ok(pageJson);
     }
 
     var body = Vector<u8>.create();
@@ -199,14 +273,15 @@ fn prepare(
     memory(titleTag(mut head, title))?;
 
     var data = ViewData.create();
-    memory(data.insert("page", page))?;
+    memory(data.insert("page", memoryOr(page.clone())?))?;
     memory(data.insertHtml("inertia", body.view()))?;
     memory(data.insertHtml("inertia_head", head.view()))?;
-    let functions = AppViewFunctions { vite: vite, state: state };
+    let publicPath = memoryOr(state.publicPath())?;
+    let functions = AppViewFunctions { vite: memoryOr(Vite.withPublicDir(publicPath.view()))?, state: state };
     let path = memoryOr(state.path("resources/views/app.html"))?;
     var html = Vector<u8>.create();
     View.renderFile(path.view(), borrow data, borrow functions, mut html)?;
-    return Ok(Prepared { kind: PreparedKind.Document, body: html, version: version });
+    return Ok(html);
 }
 
 fn memoryOr<T>(r: Result<T, AllocError>) -> Result<T, ViewError> => match (r) {
@@ -214,58 +289,22 @@ fn memoryOr<T>(r: Result<T, AllocError>) -> Result<T, ViewError> => match (r) {
     Err(_) => Err(ViewError.OutOfMemory),
 };
 
-/// The page object: the component, the props (shared first), the URL, the asset version and the shared props' keys.
+/// The page object: the component, the resolved props, the URL, the asset version and the props' metadata, in the
+/// protocol's order.
 fn pageObject(
-    appName: StringView,
     target: StringView,
     component: StringView,
-    sharedProps: borrow JsonObject,
-    props: borrow JsonObject,
+    props: JsonValue,
+    metadata: PropMetadata,
     version: StringView,
 ) -> Result<JsonValue, AllocError> {
-    var shared = JsonObject.create();
-    for (i in 0..sharedProps.length()) {
-        let _ = shared.insert(sharedProps.keyAt(i), sharedProps.valueAt(i).clone()?)?;
-    }
-    var head = JsonValue.array();
-    var title = Vector<u8>.create();
-    titleTag(mut title, appName)?;
-    head.push(JsonValue.string(StringView.fromUtf8(title.view()) ?? "")?)?;
-    let _ = shared.insert("head", head)?;
-
-    var sharedKeys = JsonValue.array();
-    for (i in 0..shared.length()) {
-        let key = shared.keyAt(i);
-        let top = match (key.indexOf(".")) {
-            Some(dot) => key[..dot],
-            null => key,
-        };
-        if (!holdsText(borrow sharedKeys, top)) {
-            sharedKeys.push(JsonValue.string(top)?)?;
-        }
-    }
-
-    var all = JsonValue.Object(shared);
-    for (i in 0..props.length()) {
-        all.insert(props.keyAt(i), props.valueAt(i).clone()?)?;
-    }
-
     var page = JsonValue.object();
     page.insert("component", JsonValue.string(component)?)?;
-    page.insert("props", all)?;
+    page.insert("props", props)?;
     page.insert("url", JsonValue.string(target)?)?;
     page.insert("version", JsonValue.string(version)?)?;
-    page.insert("sharedProps", sharedKeys)?;
+    metadata.addTo(mut page)?;
     return Ok(page);
-}
-
-fn holdsText(array: borrow JsonValue, text: StringView) -> bool {
-    for (item in array.asArray() ?? { return false; }) {
-        if ((item.asStr() ?? "") == text && item.isString()) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /// The head's one keyed tag for now: the title, which is the application's name on a page that sets none.
