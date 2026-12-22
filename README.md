@@ -267,7 +267,9 @@ The schema dump tests also need `sqlite3`, `pg_dump` and `psql`, and `mysqldump`
 database of its own if you run their tests at the same time. On macOS, add `?sslmode=disable` to the PostgreSQL URL in an
 `-O0` build, whose TLS setup needs more stack than macOS gives a background thread.
 
-## Licence
+## License
 
-This repository has no licence yet. The skeleton's frontend is laravel/rust's, under the
-[MIT licence](skeleton/LICENSE.laravel-rust.md).
+Laravel for CeeSafe is licensed under the GNU General Public License, version 2 only ([COPYING](COPYING)).
+
+It is a port of Laravel for Rust, which is copyright Laravel Holdings Inc. and under the MIT License, and so is the
+skeleton's frontend: [the MIT notice](skeleton/LICENSE.laravel-rust.md).
