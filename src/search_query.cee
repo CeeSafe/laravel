@@ -196,6 +196,11 @@ public struct SearchQuery<M: SearchIndexed + Send> {
         let limit = me.most;
         var items = match (await me.prepare(db, 0, limit, false)?) {
             PreparedSearch.Database(query) => (await searchLimited<M>(query, limit).get(db)).mapErr(searchDb)?,
+            PreparedSearch.Fused(rankings, kind) => await loadModels<M>(
+                db,
+                rankings.window(0, limit)?.keys.view(),
+                kind,
+            )?,
             PreparedSearch.Engine(hits, kind) => await loadModels<M>(db, hits.keys.view(), kind)?,
         };
         (await loadAll<M>(db, borrow loaders, mut items, false)).mapErr(searchDb)?;
@@ -215,6 +220,14 @@ public struct SearchQuery<M: SearchIndexed + Send> {
             PreparedSearch.Database(query) => {
                 return (await searchLimited<M>(query, limit).pluck(db, "id")).mapErr(searchDb);
             }
+            PreparedSearch.Fused(rankings, kind) => {
+                let hits = rankings.window(0, limit)?;
+                var keys = Vector<Value>.create();
+                for (k in hits.keys.view()) {
+                    keys.push(keyValueOf(k, kind)?).mapErr(searchMemory)?;
+                }
+                return Ok(keys);
+            }
             PreparedSearch.Engine(hits, kind) => {
                 var keys = Vector<Value>.create();
                 for (k in hits.keys.view()) {
@@ -231,6 +244,16 @@ public struct SearchQuery<M: SearchIndexed + Send> {
         let limit = this.most;
         match (await this.prepare(db, 0, limit, false)?) {
             PreparedSearch.Database(_) => {
+                let model = M.modelName();
+                return Err(
+                    SearchError.owned(
+                        String.format(
+                            $"the `database` engine runs a search of `{model}` as a query, so it has no response for `raw`; use `get` or `keys`",
+                        ),
+                    ),
+                );
+            }
+            PreparedSearch.Fused(_, _) => {
                 let model = M.modelName();
                 return Err(
                     SearchError.owned(
@@ -272,6 +295,20 @@ public struct SearchQuery<M: SearchIndexed + Send> {
                 let total = (await query.count(db)).mapErr(searchDb)?;
                 let items = if (offset < total) (await query.offset(offset).limit(perPage).get(db)).mapErr(searchDb)?
                     else Vector<M>.create();
+                return Ok(
+                    SearchPage<M> {
+                        items: items,
+                        total: Some(total),
+                        page: page.max(1),
+                        perPage: perPage,
+                        more: offset + perPage < total,
+                    },
+                );
+            }
+            PreparedSearch.Fused(rankings, kind) => {
+                let hits = rankings.window(offset, Some(perPage))?;
+                let items = await loadModels<M>(db, hits.keys.view(), kind)?;
+                let total = hits.total;
                 return Ok(
                     SearchPage<M> {
                         items: items,
@@ -326,6 +363,15 @@ public struct SearchQuery<M: SearchIndexed + Send> {
                 var items = (await query.offset(offset).limit(perPage + 1).get(db)).mapErr(searchDb)?;
                 let more = items.length as u64 > perPage;
                 if (more) {
+                    let _ = items.pop();
+                }
+                return Ok(SearchPage<M> { items: items, total: null, page: page.max(1), perPage: perPage, more: more });
+            }
+            PreparedSearch.Fused(rankings, kind) => {
+                let hits = rankings.window(offset, Some(perPage + 1))?;
+                var items = await loadModels<M>(db, hits.keys.view(), kind)?;
+                let more = hits.keys.length as u64 > perPage;
+                while (items.length as u64 > perPage) {
                     let _ = items.pop();
                 }
                 return Ok(SearchPage<M> { items: items, total: null, page: page.max(1), perPage: perPage, more: more });
@@ -417,21 +463,44 @@ public struct SearchQuery<M: SearchIndexed + Send> {
                     ),
                 );
             }
-            if (this.mode != SearchMode.Text) {
-                // The database compares the model's own embeddings, which this port doesn't store.
-                if (index.dimensions.isNull()) {
-                    return Err(noEmbeddingField(what, model));
-                }
-                return Err(
-                    SearchError.owned(
-                        String.format(
-                            $"the `database` engine can't run a {what} of `{model}` yet, as the query builder has no vector comparisons (CEESAFE_GAPS.md); set `SEARCH_ENGINE` to an engine that keeps an index",
-                        ),
-                    ),
-                );
+            let driver = db.driver();
+            if (this.mode == SearchMode.Text) {
+                let query = databaseSearch<M>(borrow index, driver, this.terms.view(), this.filters, this.orders)?;
+                return Ok(PreparedSearch.Database(query));
             }
-            let query = databaseSearch<M>(borrow index, this.terms.view(), this.filters, this.orders)?;
-            return Ok(PreparedSearch.Database(query));
+            // The database compares the model's own embeddings, which a sync stores in the table.
+            if (index.dimensions.isNull()) {
+                return Err(noEmbeddingField(what, model));
+            }
+            comparesVectors(driver, what, model)?;
+            let embedding = manager ?? { return Err(SearchError.create("no search engine")); };
+            var asked = Vector<String>.create();
+            asked.push(String.from(this.terms.view()).mapErr(searchMemory)?).mapErr(searchMemory)?;
+            var embedded = await searchEmbed(embedding, borrow index, what, asked)?;
+            let meaning = embedded.pop() ?? { return Err(SearchError.create("the embedder returned no embedding")); };
+            let least = this.similarity ?? DEFAULT_MIN_SIMILARITY;
+            if (this.mode == SearchMode.Semantic) {
+                return Ok(PreparedSearch.Database(databaseSemantic<M>(meaning.view(), least, this.filters)?));
+            }
+            var again = Vector<Condition>.create();
+            for (c in this.filters.view()) {
+                again.push(copyOfCondition(c).mapErr(searchMemory)?).mapErr(searchMemory)?;
+            }
+            let matching = databaseSearch<M>(borrow index, driver, this.terms.view(), again, Vector<Order>.create())?;
+            let nearest = databaseSemantic<M>(meaning.view(), least, this.filters)?;
+            let textKeys = jsonKeys((await matching.limit(FUSED).pluck(db, "id")).mapErr(searchDb)?)?;
+            let semanticKeys = jsonKeys((await nearest.limit(FUSED).pluck(db, "id")).mapErr(searchDb)?)?;
+            return Ok(
+                PreparedSearch.Fused(
+                    SearchRankings {
+                        text: textKeys,
+                        textWeight: this.textWeight,
+                        semantic: semanticKeys,
+                        semanticWeight: this.semanticWeight,
+                    },
+                    index.keyKind,
+                ),
+            );
         }
         let search = manager ?? { return Err(SearchError.create("no search engine")); };
         var vector: Vector<f32>? = null;
@@ -531,6 +600,8 @@ public struct SearchQuery<M: SearchIndexed + Send> {
 /// What answers a search: the model query that the `database` engine runs, or an engine's hits with the key's type.
 enum PreparedSearch<M: SearchIndexed + Send> {
     Database(ModelQuery<M>),
+    /// The two rankings of a hybrid search on the `database` engine.
+    Fused(SearchRankings, SearchKind),
     Engine(SearchHits, SearchKind),
 }
 
@@ -549,19 +620,22 @@ public struct SearchPage<M> {
 }
 
 /// The query that answers a text search on the `database` engine, without its window: the model's `indexed` query
-/// with the text conditions, the filters and the orders, which the database runs as they are, then the newest keys
-/// first. A row
-/// matches when one of its text fields holds the whole terms, in any letter case, and blank terms match every row.
-/// Laravel for Rust's `engine::database::query`, without its full-text index: a `full_text` column matches as a
-/// plain one, on every database, as the query builder has no full-text search (CEESAFE_GAPS.md).
+/// with the text conditions, the filters and the orders, which the database runs as they are. Without an order, the
+/// rows whose `full_text` fields match best come first on PostgreSQL, MySQL and MariaDB, then the newest keys. A row
+/// matches when one of its text fields holds the whole terms, in any letter case, or its `full_text` fields hold
+/// their words, and blank terms match every row. SQLite has no full-text index, so it matches a `full_text` field as
+/// a plain one. Laravel for Rust's `engine::database::query`, without its union of the two kinds of match on
+/// PostgreSQL, which finds the same rows faster.
 fn databaseSearch<M: SearchIndexed + Send>(
     index: borrow SearchIndex,
+    driver: Driver,
     terms: StringView,
     filters: Vector<Condition>,
     orders: Vector<Order>,
 ) -> Result<ModelQuery<M>, SearchError> {
     let table = M.table();
     var matches = Vector<Condition>.create();
+    var fullText = Vector<String>.create();
     var hasText = false;
     let trimmed = terms.trim();
     for (f in index.fields.view()) {
@@ -571,9 +645,21 @@ fn databaseSearch<M: SearchIndexed + Send>(
             continue;
         }
         let name = f.name.view();
-        let column = col(String.format($"{table}.{name}").mapErr(searchMemory)?.view());
+        let qualified = String.format($"{table}.{name}").mapErr(searchMemory)?;
+        if (style == SearchText.FullText && driver != Driver.Sqlite) {
+            fullText.push(qualified).mapErr(searchMemory)?;
+            continue;
+        }
+        let column = col(qualified.view());
         let condition = if (style == SearchText.Prefix) column.startsWith(trimmed) else column.contains(trimmed);
         matches.push(condition).mapErr(searchMemory)?;
+    }
+    var words = Vector<StringView>.create();
+    for (i in 0..fullText.length) {
+        words.push(fullText[i].view()).mapErr(searchMemory)?;
+    }
+    if (words.length > 0) {
+        matches.push(TextSearch.of(words.view(), trimmed).condition()).mapErr(searchMemory)?;
     }
     if (!hasText) {
         let model = M.modelName();
@@ -594,6 +680,9 @@ fn databaseSearch<M: SearchIndexed + Send>(
         query = query.filter(c);
     }
     var sorted = orders;
+    if (sorted.length == 0 && words.length > 0) {
+        query = query.orderBy(TextSearch.of(words.view(), trimmed));
+    }
     for (o in sorted.drain()) {
         query = query.orderBy(o);
     }

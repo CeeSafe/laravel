@@ -1,0 +1,210 @@
+// A hybrid search on the `database` engine: the text matches and the semantic matches, fused by weighted reciprocal
+// rank. Laravel for Rust's `search/semantic.rs` (`fuse`) and the `Rankings` of `search/query.rs`.
+import json;
+
+/// How many text matches and semantic matches a hybrid search fuses, and so how many matches it has at most.
+const FUSED: u64 = 1000;
+
+/// Damps reciprocal rank fusion, so the first few ranks don't outweigh the rest.
+const RANK_CONSTANT: f64 = 60.0;
+
+/// A hybrid search's text and semantic keys on the `database` engine, best first, with their weights.
+struct SearchRankings {
+    text: Vector<JsonValue>;
+    textWeight: f64;
+    semantic: Vector<JsonValue>;
+    semanticWeight: f64;
+}
+
+/// A key with the sum of what each ranking gives it.
+struct FusedKey {
+    key: JsonValue;
+    shown: String;
+    score: f64;
+    /// The ranking that counted the key last, so one that repeats within a ranking counts once.
+    counted: u8;
+}
+
+impl SearchRankings {
+    /// The fused keys of `limit` results after `offset`, and how many fused results there are.
+    ///
+    /// Each ranking gives the key at rank `r`, counting from 1, `weight / (60 + r)`, and the keys with the highest
+    /// sums come first, with ties newest key first. Each ranking counts its first 1,000 keys, and the fused list
+    /// holds at most 1,000, so a window past them is empty and still reports the total.
+    fn window(borrow this, offset: u64, limit: u64?) -> Result<SearchHits, SearchError> {
+        var fused = Vector<FusedKey>.create();
+        fuseInto(mut fused, this.text.view(), this.textWeight, 1)?;
+        fuseInto(mut fused, this.semantic.view(), this.semanticWeight, 2)?;
+        // Best first: an insertion sort of at most 2,000 keys.
+        var order = Vector<usize>.create();
+        for (i in 0..fused.length) {
+            var at = order.length;
+            order.push(i).mapErr(searchMemory)?;
+            while (at > 0 && fusedBefore(borrow fused[i], borrow fused[order[at - 1]])) {
+                order[at] = order[at - 1];
+                at -= 1;
+            }
+            order[at] = i;
+        }
+        let kept = if (order.length as u64 > FUSED) saturatingTruncate<usize>(FUSED) else order.length;
+        let total = kept as u64;
+        var keys = Vector<JsonValue>.create();
+        var at = if (offset > total) kept else saturatingTruncate<usize>(offset);
+        while (at < kept) {
+            match (limit) {
+                Some(most) => {
+                    if (keys.length as u64 >= most) {
+                        break;
+                    }
+                }
+                null => {}
+            }
+            keys.push(fused[order[at]].key.clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
+            at += 1;
+        }
+        return Ok(SearchHits.of(keys, total));
+    }
+}
+
+fn fuseInto(
+    fused: borrow mut Vector<FusedKey>,
+    ranking: Slice<JsonValue>,
+    weight: f64,
+    which: u8,
+) -> Result<void, SearchError> {
+    var rank: f64 = 0.0;
+    var taken: u64 = 0;
+    for (key in ranking) {
+        if (taken >= FUSED) {
+            break;
+        }
+        taken += 1;
+        let shown = encodedJson(key)?;
+        var found: usize? = null;
+        for (i in 0..fused.length) {
+            if (found.isNull() && fused[i].shown.view() == shown.view()) {
+                found = Some(i);
+            }
+        }
+        match (found) {
+            Some(i) => {
+                if (fused[i].counted != which) {
+                    rank += 1.0;
+                    fused[i].score += weight / (RANK_CONSTANT + rank);
+                    fused[i].counted = which;
+                }
+            }
+            null => {
+                rank += 1.0;
+                fused.push(
+                    FusedKey {
+                        key: key.clone().mapErr(searchMemory)?,
+                        shown: shown,
+                        score: weight / (RANK_CONSTANT + rank),
+                        counted: which,
+                    },
+                ).mapErr(searchMemory)?;
+            }
+        }
+    }
+    return Ok();
+}
+
+/// Whether `a` comes before `b`: the higher score, then the newer key.
+fn fusedBefore(a: borrow FusedKey, b: borrow FusedKey) -> bool {
+    if (a.score != b.score) {
+        return a.score > b.score;
+    }
+    return keyAfter(borrow a.key, borrow b.key, a.shown.view(), b.shown.view());
+}
+
+/// Whether the key `a` orders after `b`: numbers by value, and other keys by their text.
+fn keyAfter(a: borrow JsonValue, b: borrow JsonValue, aShown: StringView, bShown: StringView) -> bool {
+    match (a.asI64()) {
+        Some(x) => {
+            match (b.asI64()) {
+                Some(y) => { return x > y; }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    match (a.asStr()) {
+        Some(x) => {
+            match (b.asStr()) {
+                Some(y) => { return x > y; }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return aShown > bShown;
+}
+
+/// Fails unless a database of `driver` compares vectors, for a search of `model` as `what` describes.
+fn comparesVectors(driver: Driver, what: StringView, model: StringView) -> Result<void, SearchError> {
+    let database = match (driver) {
+        Driver.Postgres => { return Ok(); },
+        Driver.MariaDb => { return Ok(); },
+        Driver.MySql => "MySQL",
+        Driver.Sqlite => "SQLite",
+    };
+    return Err(
+        SearchError.owned(
+            String.format(
+                $"the `database` engine runs a {what} of `{model}` on PostgreSQL with pgvector and on MariaDB 11.7 or later, but the database is {database}; use one of them, or set `SEARCH_ENGINE` to an engine that keeps an index",
+            ),
+        ),
+    );
+}
+
+/// The query of a semantic search on the database: the model's `indexed` query with the filters, keeping the rows
+/// whose embedding is at least `least` similar to `vector`, most similar first and then the newest keys. Laravel for
+/// Rust's `engine::database::semantic`.
+fn databaseSemantic<M: SearchIndexed + Send>(
+    vector: Slice<f32>,
+    least: f64,
+    filters: Vector<Condition>,
+) -> Result<ModelQuery<M>, SearchError> {
+    let table = M.table();
+    var builder = M.indexed(DB.table(table));
+    var given = filters;
+    for (c in given.drain()) {
+        builder = builder.filter(c);
+    }
+    let column = String.format($"{table}.{EMBEDDING_COLUMN}").mapErr(searchMemory)?;
+    let key = String.format($"{table}.id").mapErr(searchMemory)?;
+    builder = builder.similarTo(column.view(), vector, least).orderBy(col(key.view()).desc());
+    return Ok(ModelQuery<M>.ofBuilder(builder));
+}
+
+/// The keys a query plucked, as JSON.
+fn jsonKeys(values: Vector<Value>) -> Result<Vector<JsonValue>, SearchError> {
+    var keys = Vector<JsonValue>.create();
+    for (v in values.view()) {
+        keys.push(keyJson(v).mapErr(searchMemory)?).mapErr(searchMemory)?;
+    }
+    return Ok(keys);
+}
+
+/// Writes `vector`, or null, to the embedding column of the row `key` of `table`, with a query: it dispatches no
+/// model events and leaves `updated_at` alone. Laravel for Rust's `sync::store`.
+async fn storeEmbedding(
+    db: borrow mut Connection,
+    table: StringView,
+    model: StringView,
+    key: Value,
+    vector: Vector<f32>?,
+) -> Result<void, SearchError> {
+    let values = match (borrow vector) {
+        Some(v) => Values.create().set(EMBEDDING_COLUMN, Expr.vector(v.view())),
+        null => Values.create().set(EMBEDDING_COLUMN, Value.Null),
+    };
+    return match (await DB.table(table).filter(col("id").eq(key)).update(db, values)) {
+        Ok(_) => Ok(),
+        Err(e) => {
+            let context = String.format($"storing the embedding of a `{model}`").mapErr(searchMemory)?;
+            Err(searchDb(e).within(context.view()))
+        },
+    };
+}

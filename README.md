@@ -730,7 +730,13 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `meilisearch`, `typesense`, `turbopuffer`, `discard`, or a registered name), `SEARCH_PREFIX`, `SEARCH_QUEUE`, and
     the engines' `MEILISEARCH_*`, `TYPESENSE_*` and `TURBOPUFFER_*` variables; an engine that isn't registered keeps
     the application from starting. The `database` engine runs the search as SQL on the model's table: a row matches when
-    one of its text columns holds the terms, anywhere in it, or at its start for a `prefix` column. The HTTP
+    one of its text columns holds the terms, anywhere in it, or at its start for a `prefix` column, or when its
+    `full_text` columns hold the terms' words (through a full-text index on PostgreSQL, MySQL and MariaDB; SQLite
+    matches them as plain columns), and without an order the best full-text matches come first, then the newest
+    keys. For a model with `searchDimensions()`, a write, `Search.sync` and `search:import` embed each row and store
+    it in the table's `embedding` vector column (null for blank text), a semantic search keeps the rows at least
+    `minSimilarity` (0.4) similar to the terms' embedding, and a hybrid search fuses the first 1,000 text matches
+    and semantic matches by weighted reciprocal rank: on PostgreSQL with pgvector and MariaDB 11.7 or later. The HTTP
     engines talk to their services through `httpclient`: Meilisearch (index settings derived from the marks, tasks
     waited on, user-provided embeddings and hybrid search), Typesense (collections created on the first write,
     `multi_search`, pages of 250, vector queries) and turbopuffer (namespaces, weighted BM25 ranking, `count`
@@ -1010,9 +1016,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
 - Search models are registered with `withSearch`, and their marks are a text that `laravel-gen` reads, not
   `#[searchable(..)]`; a model has no `document = ..` (a document built by a function of its own), and the kinds of a
   field are text, integers, floats, booleans and timestamps, with no dates, UUIDs or decimals. The `database` engine
-  matches the terms as a whole with `like`, ranks nothing (newest first), and can't run a semantic or hybrid search
-  or an engine's `options`, as the query builder has no vector columns, full-text indexes or vector comparisons
-  (see the query builder below): so it has no fusion of the two rankings and stores no embeddings in the table. Results load
+  can't run an engine's `options`, as in Laravel for Rust, and on PostgreSQL it joins the plain and full-text matches
+  with `or`, not Laravel for Rust's union of the two, which finds the same rows faster. Results load
   relations with `with` and `withCount` only, and `indexed` can't load relations for the indexed values (it takes
   the table's untyped `Builder`; CEESAFE_GAPS.md), and pages are a `SearchPage` (items, total, page, more) with no links.
   A queued sync isn't debounced, as the queue has no debounced jobs, and an update of many rows by a query doesn't
