@@ -274,7 +274,7 @@ Checked against 20306f9, then efb53c2, then ab36ce9.
 |---|---|---|---|
 | **Fixed in PostgresClient efb53c2** (git dependencies) **and ab36ce9** (PR #3: sha256 and encoding at CeeSafeLibs 4cb2fed, the commit bcrypt 0.2.0 uses), so `laravel` and its dependents have no `[patch]`. Before ab36ce9 it pinned them at another commit than bcrypt does (N0326), and `laravel` kept a `[patch]` for both. ceetls, its TLS dependency, has no CeeSafeLibs dependencies. Its `ceesafe.toml` names `sha256` and `encoding` by paths beside its checkout (`../../CeeSafeLibs/...`), which a git dependency can't follow (N0322, ADR 0152). | workaround | Depending on it by git, as the brief asked. | `[patch]` entries take both from CeeSafeLibs at json's commit, in `laravel`'s and the skeleton's manifests. |
 | **Fixed in PostgresClient efb53c2** (`connectReporting`); errors carry the server's message, and `migrate` creates a missing database (SQLSTATE 3D000), as Laravel for Rust does. A failed `PgConnection.connect` keeps only an error kind ("the server reported an error", "socket error"), not the server's message or SQLSTATE; `lastError()` needs a connection. | blocker | `migrate` creating a missing database: Laravel for Rust tells "database does not exist" (3D000) apart from other failures. Also every connection error message. | `migrate` doesn't create a missing database; the error says only the kind, the connection's name and the driver. |
-| It takes ceetls at 9e2f618, and httpclient, RedisClient, MySqlClient and AwsClient take it at 972652b; a build has one ceetls (N0326). | workaround | Mail through Resend (httpclient), Redis, MySQL and AWS in an application that also uses PostgreSQL. | `laravel`'s `[patch]` takes `ceetls` and `ceetls_tls` at 972652b, and the skeleton, the fixture and the posts example take it with `patches = true`; the tests pass with it. |
+| It takes ceetls at 9e2f618, and httpclient, RedisClient, MySqlClient and AwsClient take it at 972652b; a build has one ceetls (N0326). | workaround | Mail through Resend (httpclient), Redis, MySQL and AWS in an application that also uses PostgreSQL. | `laravel`'s `[patch]` takes `ceetls`, `ceetls_tls` and `ceetls_web` at 8fba4ec, and the skeleton, the fixture and the posts example take it with `patches = true`; the tests pass with it. |
 
 ## RedisClient (CeeSafe/RedisClient)
 
@@ -310,7 +310,7 @@ Checked against a2d76ff.
 
 | Gap | Kind | Laravel needs it for | Here |
 |---|---|---|---|
-| `Client.withTls` takes ceetls_web's `TlsConfig`, which httpclient doesn't hand on with `public import`, so a user names ceetls_web itself, at the revision httpclient uses. | papercut | The `resend` mailer over HTTPS. | `laravel` depends on ceetls_web at 972652b, the revision httpclient already brings in. |
+| `Client.withTls` takes ceetls_web's `TlsConfig`, which httpclient doesn't hand on with `public import`, so a user names ceetls_web itself, at the revision httpclient uses. | papercut | The `resend` mailer over HTTPS. | `laravel` depends on ceetls_web itself, at the revision its `[patch]` gives httpclient too. |
 
 ## Libraries that don't exist yet
 

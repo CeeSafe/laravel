@@ -66,11 +66,13 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   Sentinel that watches `mymaster`. All of them ran, none skipped, on 2026-12-22 with Redis 7.2.5. RedisClient's own
   tests start a real cluster and a Sentinel, with failovers.
 - Inertia's server-side rendering was run by hand on 2026-12-22 with the skeleton's real renderer, `vp build --ssr` and
-  `node bootstrap/ssr/app.js`, up, down and stopped, and with Vite's dev server. The tests use a fake one.
+  `node bootstrap/ssr/app.js`, up, down and stopped, and with Vite's dev server. In Chrome,
+  React kept the server's elements and a button's clicks counted, with nothing on the console. The tests use a fake one.
 - On 2026-12-22 every PostgreSQL and MySQL test ran on PostgreSQL 18 with pgvector and MySQL 8.4, in Docker, but for the
-  `schema:dump` round trip on MySQL, as `mysqldump` wasn't installed. On macOS an `-O0` build overflows the 512 KB stack
-  of a background thread when it sets up TLS (`schema:dump` with `sslmode=prefer`): `ClientConfig`'s copy in ceetls takes
-  430 KB there and 55 KB at `-O2`. Use `-O2`, or `?sslmode=disable`.
+  `schema:dump` round trip on MySQL, as `mysqldump` wasn't installed.
+- A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
+  overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
+  (PostgreSQL 17, without TLS on the server).
 - A skipped live test counts as passed, so a run without the servers says nothing about those drivers.
 - The named time zone test needs the system's tz database (Debian's and Ubuntu's `tzdata`).
 - The root `ceesafe.toml` has a `[patch]` so that one build has one ceetls, web_core, web_transport, json and
