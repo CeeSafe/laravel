@@ -31,7 +31,7 @@ differences.
   (`auth.user.name`); partial reloads by `X-Inertia-Partial-Component` with `X-Inertia-Partial-Data` or
   `-Except`, `X-Inertia-Reset`, `X-Inertia-Except-Once-Props` and the infinite scroll's merge intent; and the page's
   `mergeProps`, `prependProps`, `deepMergeProps`, `matchPropsOn`, `deferredProps`, `rescuedProps`, `scrollProps`,
-  `onceProps` and `liveProps`. `InertiaMiddleware.shareProps` shares props that aren't plain values. A stale
+  `onceProps` and `liveProps`. Sibling callbacks run at once, as tasks of the request. `InertiaMiddleware.shareProps` shares props that aren't plain values. A stale
   client is sent its `409` before any prop runs, and an error page leaves out a shared prop that fails.
 - `Vite`: the tags for entry points from the build manifest (or from the dev server while `public/hot` exists),
   the React refresh preamble, and the manifest hash as Inertia's asset version. Laravel for Rust's
@@ -256,7 +256,9 @@ differences.
   exchange)?` answers a denial with its error page. A policy is a struct with an `impl Policy<User>` (`before`,
   which may allow or deny every ability first) whose abilities are its methods: `Gate.check(borrow policy, borrow
   user, "update", (p, u) => p.update(u, borrow post))` denies a guest without running the ability, and
-  `Gate.checkGuest(.., decide, guest)` has a second closure that decides for a guest.
+  `Gate.checkGuest(.., decide, guest)` has a second closure that decides for a guest. An ability that asks the
+  database is async: `await Gate.checkAsync(borrow policy, borrow user, "update", async (p, u) => await p.update(u,
+  borrow post, app))?`, and `checkGuestAsync`, which return the query's error.
 - Validation, Laravel for Rust's `Rules` and `Rule`: `Rules.create().field("email", Rule.create().required().email()
   .maxLength(255)).label("email", "email address")`, then `rules.validate(input.all())`, or
   `rules.validateInput(borrow input)` to see the uploaded files. The rules are `required`, `nullable`, `sometimes`,
@@ -435,8 +437,9 @@ differences.
   isolated task, so one that panics ends alone; failures are logged. On Ctrl+C or `SIGTERM` the server stops taking
   connections, lets requests finish for `SERVER_SHUTDOWN_TIMEOUT`, then gives the background work as long again before
   it cancels it. `Mail.to(user).sendBackground(mailable, app)` sends in the same way, and the server exports due spans
-  every 100 ms. In a command, a worker or a test there is no server to run the work, so it runs before the call
-  returns.
+  every 100 ms. A command or a worker has the work run on a second thread, and once it ends the program waits for the
+  work, for `SERVER_SHUTDOWN_TIMEOUT` at most. In a test, or a program that doesn't call `Application.run`, the work
+  runs before the call returns.
 - Redis: the `redis` section of the configuration (`REDIS_URL`, else PHP Laravel's `REDIS_HOST`, `REDIS_PORT`,
   `REDIS_USERNAME` and `REDIS_PASSWORD`; `REDIS_DB` for the `default` connection and `REDIS_CACHE_DB` for `cache`),
   and `ctx.state().redis()`, Laravel for Rust's `RedisManager`: each named connection is a pool of the `redis`
@@ -671,7 +674,8 @@ differences.
   `run.step(name).tries(n).backoff(spans).run(async () => ...)` runs its work once and records the result, which
   later advances return; a failed try is tried again after its backoff (three tries, 10 s then 60 s, unless set),
   or when `WorkflowError.retryAfter(span, ..)` or `retryAt(at, ..)` says, and `WorkflowError.fatal(..)` fails the
-  step at once. A failed step is a `WorkflowError` with `isStepFailure()`, which the workflow may compensate for
+  step at once. `.timeout(span).run<T>(app, Box.create(async move (state) => ..))` cancels a try that runs longer, which
+  counts as a failed one; its work owns what it captures. A failed step is a `WorkflowError` with `isStepFailure()`, which the workflow may compensate for
   (`match`) before passing it on. `run.sleep(span)`, `sleepUntil(at)` and their `Named` forms suspend the run with
   no worker holding it; `run.waitFor(token).value<T>()` (or `.within<T>(span)`, null on a timeout) suspends it until
   `workflows.resume(token, value)` gives the token a value, `run.wait()` makes a token of its own (`<run>.1`), and
@@ -751,7 +755,8 @@ differences.
   every command. Lines carry the spans of the work they belong to: `request` (`id`, `method`, `path`, `route`),
   `command`, `job` (`id`, `job`, `connection`, `queue`, `attempt`), `scheduled_task`, and a workflow's run and `step`
   (`workflow.name`, `workflow.run`, `workflow.step`, `workflow.attempt`), each an object of its own in a JSON line,
-  and the application's own spans (`Log.span("checkout").start()`, bound with `LOG_SPAN.scope`). Every response has
+  and the application's own spans (`await Log.span("checkout").run(async () => ..)?`, or `start()`, bound with
+  `LOG_SPAN.scope`). Every response has
   an `X-Request-Id`, a reasonable one from the request kept (`currentRequestId()`), and every request is logged with
   its status and duration on `laravel::request`, at `info` locally and `debug` otherwise, health checks at `debug`.
   Commands log `Command finished`, the worker `Job processed`. What wrote to the standard error before (the skeleton's
@@ -801,7 +806,7 @@ differences.
   The auth pages are named routes, not `#[auth::page(..)]` marks, so a missing page or a page's route without its
   parameters (`{token}`, `{id}` and `{hash}`) is found when a link is built, not when the application starts.
   Policies are structs with an `impl Policy<User>` whose abilities are methods given to `Gate` as closures, not
-  `#[policy]` impls, so an ability can't be async and a user has no `can`/`authorize` (`Authorizable`).
+  `#[policy]` impls, so a user has no `can`/`authorize` (`Authorizable`), and `before` isn't async.
   `MustVerifyEmail` and `CanResetPassword` are implemented by hand, and a verifying type also returns its own
   `hasVerifiedEmail`, where Laravel for Rust's derive registers it. Reset tokens are 64
   letters and digits, where Laravel for Rust's are 32 random bytes in Base64. Signed URLs ignore no parameters
@@ -846,7 +851,7 @@ differences.
   fallback, the `404` page is an error view or the built-in page, never the Inertia `errorPage()` component, as what
   no route matches has no session. There are no routes outside the `web` and `api` groups (`routing.routes`).
 - The health route always reports the application up.
-- Background work waits in a queue of 1,024 in the server, and a dispatch fails when it is full. Work that runs after
+- Background work waits in a queue of 1,024, and a dispatch fails when it is full. Work that runs after
   the server's grace is cancelled at its next wait. Events' listeners aren't
   discovered: each is registered with `withEvents`, and a type listens for one event. A dispatch within a
   transaction names its connection (`dispatchIn(tx, event)`), where Laravel for Rust finds the task's transaction,
@@ -854,11 +859,10 @@ differences.
   debouncing or `Inject<T>` services (`app` reaches them), and their event is copied through its JSON when it is
   queued, so it has no model fields stored as keys (`Queueable`). `event:list` has no `-v` columns.
 - The cache's `flexible` refreshes a stale value in the call that finds it stale, holding a lock, before it returns
-  the stale value, as its closure is borrowed; `flexibleOwning`, whose closure is owned, refreshes in a background
-  task while the application serves, as Laravel for Rust's `flexible` does (CEESAFE_GAPS.md); a memo
+  the stale value, as its closure is borrowed; `flexibleOwning`, whose closure is owned, refreshes in the
+  background, as Laravel for Rust's `flexible` does (CEESAFE_GAPS.md); a memo
   lasts a request, and remembers nothing outside one, where Laravel for Rust's lasts a context's scope; and a
-  `failover` store flattens a nested `failover` store's stores into its own list. The `database` store prunes
-  in a background task only while the application serves, else during the write that finds a prune due, and doesn't
+  `failover` store flattens a nested `failover` store's stores into its own list. The `database` store doesn't
   join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
@@ -975,8 +979,7 @@ differences.
   for Rust's `TrustProxies`), and a `TooManyAttempts` has no error renderer of the application's own. A request
   guard's user is counted under the guard's name, as a guard gives an ID, not a typed user, so one user found by two
   guards, or by a guard and the session, has two counts.
-- Inertia: prop callbacks run one after another, where Laravel for Rust runs a level's callbacks concurrently, and
-  they get the `AppState` rather than capturing services; a prop's value is JSON (`Inertia.prop` for a `ToJson`
+- Inertia: prop callbacks get the `AppState` rather than capturing services; a prop's value is JSON (`Inertia.prop` for a `ToJson`
   value), not any `Serialize` value. There is no `scroll_with` (a callback that returns a page with its scroll
   metadata), no `inertia::on(&event)` (a live prop names its channel and event), no `broadcast_props`, and the
   `ChannelType` has no `encrypted-private`, as broadcasting refuses those channels. `until` takes seconds, not a
