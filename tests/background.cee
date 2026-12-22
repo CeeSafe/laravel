@@ -1,0 +1,188 @@
+// Background work, against the background dispatch tests of Laravel for Rust's src/tests/event.rs, with a server on a
+// real socket.
+import web_core;
+import web_transport;
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Reply;
+import httpserver.RouteError;
+
+/// An order whose listener takes `id` milliseconds; it panics for 13.
+struct SlowOrder {
+    id: u64;
+}
+
+struct Slowly {
+    log: EventLog;
+}
+
+impl EventListener<SlowOrder> for Slowly {
+    async fn handle(borrow this, event: borrow SlowOrder, app: borrow AppState) -> Result<void, EventError> {
+        if (event.id == 13) {
+            let none: u64? = null;
+            let _ = none!;
+        }
+        (await Timer.sleep(event.id)).mapErr((e) => EventError.create("cancelled"))?;
+        return this.log.add("handled", event.id);
+    }
+}
+
+/// `POST /api/slow` dispatches a `SlowOrder` with the ID in the body in the background.
+struct PlacesSlowOrder {}
+
+impl Handler<AppState> for PlacesSlowOrder {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        var body = OwnedBuffer.create(64).mapErr((e) => HandlerError.Internal)?;
+        await exchange.readToEnd(mut body)?;
+        let text = StringView.fromUtf8(body.readable()) ?? "";
+        let id = text.parseInt<u64>() ?? 0;
+        (await ctx.state().dispatchBackground(SlowOrder { id: id })).mapErr((e) => e.httpError())?;
+        return await Reply.text(exchange, Status.ok(), "placed");
+    }
+}
+
+fn slowApp(log: borrow EventLog) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", "sqlite::memory:").isOk();
+    Check.isTrue(set, "the environment")?;
+    return Application.configure()
+        .withEnv(env)
+        .withEvents((events) => { events.listen<SlowOrder, Slowly>(Slowly { log: log.share() }); })
+        .withRouting((routing) => {
+            routing.api((route) => {
+                route.post("/slow", PlacesSlowOrder {})?;
+                return Ok();
+            });
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+/// Serves `app`, posts each of `orders` in turn and then stops the server, which gives the background `graceMs`.
+async fn placeOrders(
+    log: borrow EventLog,
+    orders: Slice<StringView>,
+    graceMs: u64,
+) -> Result<void, TestFailure> {
+    let app = slowApp(log)?;
+    let listener = Listener.bind("127.0.0.1", 0).mapErr((e) => TestFailure.create("no free port"))?;
+    let port = listener.port().mapErr((e) => TestFailure.create("no port"))?;
+    let url = String.format($"http://127.0.0.1:{port}/api/slow").mapErr(eventsOutOfMemory)?;
+    let acceptor: Box<dyn Acceptor + Send + Share> = Box.create(PlainAcceptor {}).mapErr(eventsOutOfMemory)?;
+    let drain = Drain.create().mapErr((e) => TestFailure.create("no drain"))?;
+    let state = app.app.state().copied().mapErr(eventsOutOfMemory)?;
+    var limits = ConnectionLimits.defaults();
+    limits.graceMs = graceMs;
+    let signals: ProcessSignals? = null;
+    let server = app.app;
+    let stop = borrow drain;
+    let incoming = borrow listener;
+    let within = borrow limits;
+    let none = borrow signals;
+    return await Async.scope(TestFailure.create("out of memory"), (s) => {
+        s.spawn(async move () => {
+            let served = await serveWithBackground(server, incoming, acceptor, within, state, none, stop);
+            return served.mapErr((e) => TestFailure.create(NetErrors.describe(e)));
+        });
+        s.spawn(async () => {
+            var outcome: Result<void, TestFailure> = Ok();
+            for (order in orders) {
+                match (await postProviderJson(url.view(), null, null, order.bytes(), Span.seconds(10), false)) {
+                    Ok(answer) => {
+                        if (answer.status != 200) {
+                            outcome = Err(TestFailure.create("an order wasn't placed"));
+                        }
+                        log.add("answered", order.parseInt<u64>() ?? 0).mapErr(eventFailed)?;
+                    }
+                    Err(why) => { outcome = Err(TestFailure.create(why.view())); }
+                }
+            }
+            stop.start();
+            return outcome;
+        });
+    });
+}
+
+/// The response doesn't wait for the listener, and a server that stops does.
+@test
+fn backgroundEventsRunAfterTheResponseAndTheServerWaitsForThem() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    Async.run(placeOrders(borrow log, ["900", "200"][..], 10000))?;
+    return Check.equalText("answered 900, answered 200, handled 200, handled 900", log.text()?.view());
+}
+
+/// Work that outlasts the grace is cancelled.
+@test
+fn backgroundEventsAreCancelledOnceTheServersGraceEnds() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let started = Clock.monotonicNanos();
+    Async.run(placeOrders(borrow log, ["30000"][..], 300))?;
+    Check.isTrue(Clock.monotonicNanos() - started < 10000000000, "the server didn't wait for the listener")?;
+    return Check.equalText("answered 30000", log.text()?.view());
+}
+
+/// A listener that panics ends alone: the server and later background work go on.
+@test
+fn backgroundEventsThatPanicEndAlone() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    Async.run(placeOrders(borrow log, ["13", "200"][..], 10000))?;
+    return Check.equalText("answered 13, answered 200, handled 200", log.text()?.view());
+}
+
+/// Without a server the listeners run before the dispatch returns, and their failure isn't the caller's.
+@test
+fn backgroundEventsRunAtOnceWithoutAServer() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = withListeners((events) => {
+        events.listen<OrderPlaced, Refuses>(Refuses { log: log.share() });
+    })?;
+    Async.run(app.dispatchBackground(OrderPlaced { id: 5 })).mapErr(eventFailed)?;
+    return Check.equalText("refused 5", log.text()?.view());
+}
+
+/// A fake records a background event, and its listeners don't run.
+@test
+fn fakesRecordBackgroundEvents() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = slowApp(borrow log)?;
+    let events = app.fakeEvents().mapErr(eventsOutOfMemory)?;
+    Async.run(app.dispatchBackground(SlowOrder { id: 1 })).mapErr(eventFailed)?;
+    Check.equalU64(1, events.dispatchedCount<SlowOrder>() as u64)?;
+    return Check.equalText("", log.text()?.view());
+}
+
+async fn placeInTransaction(
+    app: borrow Application,
+    log: borrow EventLog,
+    id: u64,
+    rejected: bool,
+) -> Result<void, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let result = await db.transaction<void>(async (tx) => {
+        (await app.dispatchBackgroundIn(tx, SlowOrder { id: id })).mapErr((e) => DbError.create(e.message()))?;
+        log.add("in transaction", id).mapErr((e) => DbError.create(e.message()))?;
+        if (rejected) {
+            return Err(DbError.create("Order rejected"));
+        }
+        return Ok();
+    });
+    let _ = await db.close();
+    return result;
+}
+
+/// Background work waits for the commit, and a rollback drops it.
+@test
+async fn backgroundEventsWaitForTheCommit() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = slowApp(borrow log)?;
+    (await placeInTransaction(borrow app, borrow log, 1, false)).mapErr((e) => TestFailure.create(e.message()))?;
+    Check.isTrue((await placeInTransaction(borrow app, borrow log, 2, true)).isErr(), "the second rolls back")?;
+    return Check.equalText("in transaction 1, handled 1, in transaction 2", log.text()?.view());
+}

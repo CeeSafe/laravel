@@ -1,0 +1,111 @@
+// Redis connections to a cluster and through Sentinel, against the cluster tests of Laravel for Rust's tests/redis.rs
+// and tests/cache_redis.rs. How commands find their nodes, redirections and failovers are the `redis` package's own
+// tests; here are the settings, and a live test that needs a node of a disposable cluster, whose keys it removes:
+// `LARAVEL_TEST_REDIS_CLUSTER_URL`. Without it, that test passes without running.
+
+fn clusterSection(name: StringView, config: RedisConnectionConfig) -> Result<RedisSectionConfig, TestFailure> {
+    var section = RedisSectionConfig {
+        default: String.from("default").mapErr(redisTestMemory)?,
+        connections: Vector<NamedRedisConnection>.create(),
+    };
+    section.addConnection(name, config).mapErr(redisTestMemory)?;
+    return Ok(section);
+}
+
+fn refusedConnection(section: borrow RedisSectionConfig, name: StringView) -> Result<String, TestFailure> {
+    let manager = RedisManager.create(section).mapErr(redisTestMemory)?;
+    return match (manager.connection(name)) {
+        Ok(_) => Err(TestFailure.create("the connection's settings can't be used")),
+        Err(e) => String.from(e.message()).mapErr(redisTestMemory),
+    };
+}
+
+@test
+fn clustersHaveOnlyDatabaseZero() -> Result<void, TestFailure> {
+    let config = RedisConnectionConfig.cluster(["redis://10.0.0.1:6379"][..]).mapErr(redisTestMemory)?;
+    let two = clusterSection("sharded", config.withDatabase(2))?;
+    let refused = refusedConnection(borrow two, "sharded")?;
+    Check.equalText("Redis connection `sharded` is a cluster, which only has database 0", refused.view())?;
+
+    let again = RedisConnectionConfig.cluster(["redis://10.0.0.1:6379"][..]).mapErr(redisTestMemory)?;
+    let zero = clusterSection("sharded", again.withDatabase(0).copy().mapErr(redisTestMemory)?)?;
+    let manager = RedisManager.create(borrow zero).mapErr(redisTestMemory)?;
+    let pool = manager.connection("sharded").mapErr(redisTestFailed)?;
+    return Check.isTrue(pool.config().isCluster(), "a copied cluster stays one");
+}
+
+@test
+fn clustersRefuseSubscriptions() -> Result<void, TestFailure> {
+    let config = RedisConnectionConfig.cluster(["redis://127.0.0.1:1"][..]).mapErr(redisTestMemory)?;
+    let section = clusterSection("sharded", config)?;
+    let manager = RedisManager.create(borrow section).mapErr(redisTestMemory)?;
+    match (Async.run(manager.subscribe("sharded", ["orders"][..]))) {
+        Ok(_) => { return Check.fail("a cluster connection subscribed"); }
+        Err(e) => {
+            Check.equalText(
+                "Redis connection `sharded` is a cluster, which doesn't support subscriptions",
+                e.message(),
+            )?;
+        }
+    }
+    // Nothing listens on port 1: the failure names the connection.
+    match (Async.run(manager.acquire("sharded"))) {
+        Ok(_) => { return Check.fail("nothing answers"); }
+        Err(e) => { return Check.isTrue(e.message().startsWith("Redis connection `sharded` failed: "), e.message()); }
+    }
+}
+
+@test
+fn sentinelConnectionsNameTheirService() -> Result<void, TestFailure> {
+    let config = RedisConnectionConfig.sentinel(
+        "mymaster",
+        ["redis://:watch@127.0.0.1:1", "redis://127.0.0.1:1"][..],
+    ).mapErr(redisTestMemory)?;
+    let section = clusterSection("default", config.withDatabase(3))?;
+    let manager = RedisManager.create(borrow section).mapErr(redisTestMemory)?;
+    let settings = manager.defaultConnection().mapErr(redisTestFailed)?.config();
+    Check.isTrue(settings.isSentinel() && settings.databaseNumber() == 3, "the primary's database")?;
+    Check.isFalse(settings.hasCredentials(), "a Sentinel's password isn't the primary's")?;
+
+    let nameless = RedisConnectionConfig.sentinel("", ["redis://127.0.0.1:1"][..]).mapErr(redisTestMemory)?;
+    let broken = clusterSection("default", nameless)?;
+    let refused = refusedConnection(borrow broken, "default")?;
+    return Check.isTrue(refused.view().startsWith("Redis connection `default` is invalid: "), refused.view());
+}
+
+async fn clusterContract(manager: borrow RedisManager) -> Result<void, TestFailure> {
+    var lease = (await manager.acquire("default")).mapErr(redisTestFailed)?;
+    let c = lease.connection();
+    let base = Clock.unixMillis();
+    var keys = Vector<String>.create();
+    for (i in 0..20) {
+        keys.push(String.format($"laravel_test:cluster:{base}:{i}").mapErr(redisTestMemory)?).mapErr(redisTestMemory)?;
+    }
+    let views = viewsOf(borrow keys).mapErr(redisTestMemory)?;
+    for (key in views.view()) {
+        (await c.set(key, key)).mapErr(redisClientFailed)?;
+    }
+    let values = (await c.mget(views.view())).mapErr(redisClientFailed)?;
+    for (i in 0..views.length) {
+        Check.isTrue(isTextOf(borrow values[i], views[i]), "each key's own value, in order")?;
+    }
+    let script = redis.RedisScript.create("return redis.call('GET', KEYS[1])").mapErr(redisClientFailed)?;
+    let got = (await c.runScript(borrow script, views[0..1], [][..])).mapErr(redisClientFailed)?;
+    Check.equalText(views[0], got.text() ?? "")?;
+    let removed = (await c.delMany(views.view())).mapErr(redisClientFailed)?;
+    return Check.equalU64(20, removed);
+}
+
+/// Laravel for Rust's `cluster_connections_route_concurrent_commands_across_nodes`, on one connection.
+@test
+fn clusterConnectionsRouteCommandsAcrossNodes() -> Result<void, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let node = env.text("LARAVEL_TEST_REDIS_CLUSTER_URL") ?? {
+        Console.writeLine("skipped: LARAVEL_TEST_REDIS_CLUSTER_URL is not set");
+        return Ok();
+    };
+    let config = RedisConnectionConfig.cluster([node][..]).mapErr(redisTestMemory)?;
+    let section = clusterSection("default", config)?;
+    let manager = RedisManager.create(borrow section).mapErr(redisTestMemory)?;
+    return Async.run(clusterContract(borrow manager));
+}
