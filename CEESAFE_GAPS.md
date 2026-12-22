@@ -342,7 +342,7 @@ Each is a blocker for the Laravel feature named.
 
 | Gap | Kind | Here |
 |---|---|---|
-| There is no MySQL server here, only MariaDB 10.11.14. | papercut | The live tests ran on MariaDB, started as the `mysql` user under `/tmp` on 127.0.0.1, with LARAVEL_TEST_MYSQL_URL (a `mysql://` URL is read as `mariadb://` when the server says it is MariaDB). MySQL's own statements (`as excluded` upserts, `drop check`, `for share`, `char(36)` UUIDs) are checked as compiled SQL against Laravel for Rust's tests, not run. |
+| There is no MySQL server here, only MariaDB 10.11.14. | papercut | The live tests ran on MariaDB, started as the `mysql` user under `/tmp` on 127.0.0.1, with LARAVEL_TEST_MYSQL_URL (a `mysql://` URL is read as `mariadb://` when the server says it is MariaDB). MySQL's own statements (`as excluded` upserts, `drop check`, `for share`, `char(36)` UUIDs) were checked as compiled SQL against Laravel for Rust's tests, not run. Since 2026-12-22 they have run on MySQL 8.4 in Docker, but for `schema:dump`. |
 | PostgreSQL won't run as root, and the environment runs as root. | papercut | The throwaway PostgreSQL 16 for the tests ran as the existing `postgres` user (`runuser -u postgres`), in a temporary directory on port 54329. |
 | The installer at ceesafe.github.io couldn't be reached from the cloud environment this was built in. | papercut | ceesafec was taken from the GitHub release assets instead, and its SHA-256 checked against `SHA256SUMS`. |
 | The process here has a `TRACEPARENT` variable (an unsampled W3C trace), which a command continues as Laravel for Rust's does, so its span isn't exported. | papercut | The telemetry tests remove `TRACEPARENT` and `TRACESTATE` from their process first (`Environment.removeVariable`). |
