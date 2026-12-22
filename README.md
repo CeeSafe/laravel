@@ -963,7 +963,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   macros (`#[notification]`, `#[via]`), and a package channel's route and message are JSON rather than types of its
   own. Every package channel's queued message is the one job `laravel.notification.deliver.v1`, where Laravel for
   Rust names a job after its channel.
-- Broadcasting has no `redis` or Pusher connections. Events are registered by hand rather than with
+- Broadcasting has no `redis` or Pusher connections, as in Laravel for Rust, whose connections are `reverb`, `log` and
+  `discard`. Events are registered by hand rather than with
   `#[event(broadcast(..))]`, so there is no shorthand that broadcasts an event's public fields on interpolated
   channels, and a `Broadcast` implementation may allocate but not do I/O (CEESAFE_GAPS.md). Broadcasts aren't held until a transaction commits, there are no Inertia broadcast
   props, and the payload is written when the event is dispatched, not when it is delivered. Channel callbacks are

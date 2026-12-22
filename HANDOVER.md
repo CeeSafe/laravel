@@ -62,7 +62,8 @@ README.md's "Not yet" section is the full list, and CEESAFE_GAPS.md lists the Ce
 larger items:
 
 - Full-text search and vectors in the query builder.
-- Redis clusters and Sentinel in `laravel::redis`; Redis and Pusher broadcasting connections.
+- Redis clusters and Sentinel in `laravel::redis`. (Laravel for Rust 0.3.0 has no Redis or Pusher broadcasting
+  connections either: its connections are `reverb`, `log` and `discard`, all ported.)
 - Inertia server-side rendering (needs a JavaScript runtime).
 - Background tasks (`dispatch_background`, a background span exporter), which CeeSafe doesn't have.
 - Using the stored async closures of 0.95.108 and later in the places CEESAFE_GAPS.md still lists as workarounds.
