@@ -1,6 +1,7 @@
 // Work that goes on after the response of the request that started it: Laravel for Rust's `dispatch_background` and
 // `send_background`. A CeeSafe task ends before the scope that started it, so a handler can't start one of its own;
-// instead the server has a task set beside its connections, which runs what handlers hand it.
+// instead the server has a task set beside its connections, which runs what handlers hand it. A command or a worker runs
+// its async work in steps, so `Application.run` gives it a second thread with a task set of its own.
 import web_core;
 import web_transport;
 import httpserver.App;
@@ -28,11 +29,11 @@ struct WaitingWork {
 struct Background {
     /// The waiting work, the oldest first.
     waiting: Mutex<Vector<WaitingWork>>;
-    /// Raised when work arrives, when the queue closes, and at each of the watcher's looks.
+    /// Raised when work arrives, when the queue closes, and every 100 ms, so that panics are logged.
     arrived: AsyncSignal;
-    /// Whether a server is there to run it.
+    /// Whether a server, or a command's second thread, is there to run it.
     serving: AtomicBool;
-    /// Whether the server has ended, so that no more work is taken.
+    /// Whether the server or the command has ended, so that no more work is taken.
     closed: AtomicBool;
     started: AtomicU64;
     ended: AtomicU64;
@@ -65,7 +66,7 @@ struct Background {
         return Ok();
     }
 
-    /// Hands `work` to the server's tasks, in the current span.
+    /// Hands `work` to the tasks that run it, in the current span.
     fn hand<W: BackgroundWork + Send>(borrow this, work: W) -> Result<void, BackgroundRefusal> {
         let boxed: Box<dyn BackgroundWork + Send> = match (Box.create(work)) {
             Ok(b) => b,
@@ -105,19 +106,19 @@ struct Background {
 /// Why work didn't start.
 enum BackgroundRefusal {
     OutOfMemory,
-    /// The server is stopping, or too much work waits.
+    /// The application is stopping, or too much work waits.
     Refused,
 }
 
 impl BackgroundRefusal {
     fn message(this) -> StringView => match (this) {
         BackgroundRefusal.OutOfMemory => "out of memory",
-        BackgroundRefusal.Refused => "background work can't start: the server is stopping, or too much work waits",
+        BackgroundRefusal.Refused => "background work can't start: the application is stopping, or too much work waits",
     };
 }
 
-/// Runs `work` in the background while the application serves. Elsewhere, in a command, a worker or a test, nothing
-/// would run it later, so it runs before this returns.
+/// Runs `work` in the background while the application serves or runs a command. Elsewhere, as in a test, nothing would
+/// run it later, so it runs before this returns.
 async fn inBackground<W: BackgroundWork + Send>(app: borrow AppState, work: W) -> Result<void, BackgroundRefusal> {
     if (!app.background.get().serving.load()) {
         var now = work;
@@ -168,6 +169,65 @@ async fn startWaiting(set: borrow TaskSet<NetError>, app: borrow Arc<AppState>) 
     }
 }
 
+/// Runs the background work until the queue is closed and empty, or until `graceMs` after it closed: whether all of it
+/// finished.
+async fn runBackground(app: borrow Arc<AppState>, graceMs: u64) -> Result<bool, NetError> {
+    let background = app.get().background.get();
+    let raced: Result<Raced<bool>, NetError> = await Async.race(
+        async () => {
+            let ran = await Async.tasks(BACKGROUND_TASKS, NetError.Reset, async (set) => await startWaiting(set, app));
+            await background.logCrashes(background.started.load() - background.ended.load());
+            // A panic is the set's `Reset`.
+            return match (ran) {
+                Ok() => Ok(true),
+                Err(NetError.Reset) => Ok(true),
+                Err(e) => Err(e),
+            };
+        },
+        async () => await graceAfterClose(background, graceMs),
+    );
+    return Ok(raced?.value);
+}
+
+/// The second thread that runs a command's or a worker's background work: Laravel for Rust's runs beside the command
+/// on its runtime.
+struct BackgroundThread {
+    app: Arc<AppState>;
+    thread: Thread<void>;
+}
+
+impl BackgroundThread {
+    /// Starts the thread, or gives null where it can't be: background work then runs before the call returns.
+    fn start(state: AppState, graceMs: u64) -> BackgroundThread? {
+        let app = Arc<AppState>.create(state).ok() ?? { return null; };
+        let theirs = app.clone();
+        let thread = Thread.spawn(move () => Async.run(runBesideCommand(theirs, graceMs))).ok() ?? { return null; };
+        app.get().background.get().serving.store(true);
+        return Some(BackgroundThread { app: app, thread: thread });
+    }
+
+    /// Takes no more work and waits for what has started, for as long as the server's grace: Laravel for Rust's
+    /// `Application::run`, once its command finished.
+    fn finish(this) {
+        let background = this.app.get().background.get();
+        background.close();
+        this.thread.join();
+        background.serving.store(false);
+    }
+}
+
+async fn runBesideCommand(app: Arc<AppState>, graceMs: u64) {
+    match (await runBackground(borrow app, graceMs)) {
+        Ok(false) => {
+            let seconds = graceMs / 1000;
+            let text = String.format($"Cutting off background work still in progress after {seconds}s").ok() ??
+                String.create();
+            await Log.warn(text.view()).target("laravel::console").write();
+        }
+        _ => {}
+    }
+}
+
 /// Runs `server`, the application's, beside its background work, until a signal asks it to stop. The requests in
 /// flight then have the server's grace to finish, and the background work `graceMs` after them.
 async fn serveWithBackground(
@@ -196,37 +256,26 @@ async fn serveWithBackground(
             };
         });
         s.spawn(async () => {
-            let raced: Result<Raced<bool>, NetError> = await Async.race(
-                async () => {
-                    let ran = await Async.tasks(BACKGROUND_TASKS, NetError.Reset, async (set) =>
-                        await startWaiting(set, borrow app));
-                    await background.logCrashes(background.started.load() - background.ended.load());
-                    // A panic is the set's `Reset`.
-                    return match (ran) {
-                        Ok() => Ok(true),
-                        Err(NetError.Reset) => Ok(true),
-                        Err(e) => Err(e),
-                    };
-                },
-                async () => await graceAfterClose(background, limits.graceMs),
-            );
+            let ran = await runBackground(borrow app, limits.graceMs);
             finished.store(true);
-            if (!raced?.value) {
+            if (!ran?) {
                 await Log.warn("The server stopped before its background work finished").target(
                     "laravel::background",
                 ).write();
             }
             return Ok();
         });
-        s.spawn(async () => await watchServer(background, signals, drain, borrow finished));
+        s.spawn(async () => await watchServer(signals, drain, borrow finished));
     });
     background.serving.store(false);
     return outcome;
 }
 
-/// Waits until the server ended and then `graceMs` more; false, for time that ran out.
+/// Waits until the queue closed and then `graceMs` more; false, for time that ran out. Until then it raises the signal
+/// every 100 ms, which has the work that panicked logged.
 async fn graceAfterClose(background: borrow Background, graceMs: u64) -> Result<bool, NetError> {
     while (!background.closed.load()) {
+        background.arrived.raise();
         match (await Timer.sleep(100)) {
             Ok() => {}
             Err(e) => { return Err(NetErrors.fromAsync(e)); }
@@ -238,10 +287,9 @@ async fn graceAfterClose(background: borrow Background, graceMs: u64) -> Result<
     };
 }
 
-/// Until the background work `finished`: starts the drain on Ctrl+C or `SIGTERM`, has the work that panicked
-/// logged and exports the spans that are due. It polls every 100 ms, as Reverb's does, because nothing waits on all of them.
+/// Until the background work `finished`: starts the drain on Ctrl+C or `SIGTERM`, and exports the
+/// spans that are due. It polls every 100 ms, as Reverb's does, because nothing waits on all of them.
 async fn watchServer(
-    background: borrow Background,
     signals: borrow ProcessSignals?,
     drain: borrow Drain,
     finished: borrow AtomicBool,
@@ -254,7 +302,6 @@ async fn watchServer(
         if (last) {
             return Ok();
         }
-        background.arrived.raise();
         await exportDueSpans();
         match (await Timer.sleep(100)) {
             Ok() => {}
@@ -313,10 +360,11 @@ impl BackgroundWork for BackgroundMail {
 
 impl AppState {
     /// Dispatches `event` without waiting for its broadcast and listeners: Laravel for Rust's `dispatch_background`.
-    /// While the application serves, they run in a task beside the requests, and a failure is logged. The work is in
-    /// this process, so it isn't durable or retried; a server that stops gives it `SERVER_SHUTDOWN_TIMEOUT`, then
-    /// cancels it. This fails once the server is stopping, or when too much work waits. In a command, a worker or a
-    /// test the listeners run before this returns. An event fake records the event at once.
+    /// While the application serves, they run in a task beside the requests, and while it runs a command or a worker, on
+    /// a second thread; a failure is logged. The work is in this process, so it isn't durable or retried; a server that
+    /// stops, or a command that ends, gives it `SERVER_SHUTDOWN_TIMEOUT`, then cancels it. This fails once the
+    /// application is stopping, or when too much work waits. In a test the listeners run before this
+    /// returns. An event fake records the event at once.
     public async fn dispatchBackground<E: Any + Send + Share>(borrow this, event: E) -> Result<void, EventError> {
         let events = this.events.get();
         if (events.fakeFor(typeId<E>()).isSome()) {

@@ -39,7 +39,7 @@ Public in the CeeSafe organization since 2026-12-22, as this repository is, each
 ## Added last
 
 Redis clusters and Sentinel, Inertia's server-side rendering, background work, and form requests' type checks (pull request 1).
-`ceesafe.toml` pins RedisClient at bd78e58, which is on that repository's `main`. On 2026-12-22: library 793, skeleton 24,
+`ceesafe.toml` pins RedisClient at bd78e58, which is on that repository's `main`. On 2026-12-22: library 800, skeleton 24,
 gen 20, gen/fixture 15, all passing, with the live tests that lack a server counted as passed.
 
 ## Building and testing
@@ -72,7 +72,7 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   `schema:dump` round trip on MySQL, as `mysqldump` wasn't installed.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
-  (PostgreSQL 17, without TLS on the server).
+  (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).
 - A skipped live test counts as passed, so a run without the servers says nothing about those drivers.
 - The named time zone test needs the system's tz database (Debian's and Ubuntu's `tzdata`).
 - The root `ceesafe.toml` has a `[patch]` so that one build has one ceetls, web_core, web_transport, json and
@@ -80,8 +80,5 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 
 ## What's left
 
-REFERENCE.md's "Not yet, or different" section is the full list, and CEESAFE_GAPS.md lists the CeeSafe gaps behind most of it. The
-larger items:
-
-- Background work outside `serve` runs before the call returns (CEESAFE_GAPS.md).
-- Using the stored async closures of 0.95.108 and later in the places CEESAFE_GAPS.md still lists as workarounds.
+REFERENCE.md's "Not yet, or different" section is the full list, and CEESAFE_GAPS.md lists the CeeSafe gaps behind most of it. No
+larger item is listed here now. Not run yet: `schema:dump` on MySQL, which needs `mysqldump`.
