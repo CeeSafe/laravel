@@ -40,7 +40,7 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
 
 The branch `redis-cluster-sentinel` has Redis clusters and Sentinel, Inertia's server-side rendering, background work and
 form requests' type checks. It needs RedisClient's branch `cluster-sentinel` (5650fe9), which `ceesafe.toml` pins and
-which isn't on that repository's `main` yet: merge it there without changing the commit, or pin the new one. On the branch, on 2026-12-22: library 785, skeleton 24, gen 20,
+which isn't on that repository's `main` yet: merge it there without changing the commit, or pin the new one. On the branch, on 2026-12-22: library 788, skeleton 24, gen 20,
 gen/fixture 15, all passing, with the live tests that lack a server counted as passed.
 
 ## Building and testing
@@ -60,6 +60,8 @@ gen/fixture 15, all passing, with the live tests that lack a server counted as p
   each package needs a PostgreSQL database of its own when their tests run at once, as the tests empty it.
 - The schema dump tests need `sqlite3`, `pg_dump` and `psql` (as new as the server), and `mysqldump` and `mysql`;
   without them they are skipped.
+- `differential/posts/compare.py` was last run on 2026-12-22: 44 of 45 answers match Laravel for Rust's, `405`, `OPTIONS`,
+  `HEAD` and malformed JSON included, and one differs on purpose. Its docstring says what it leaves out.
 - A skipped live test counts as passed, so a run without the servers says nothing about those drivers.
 - The named time zone test needs the system's tz database (Debian's and Ubuntu's `tzdata`).
 - The root `ceesafe.toml` has a `[patch]` so that one build has one ceetls, web_core, web_transport, json and
@@ -73,7 +75,5 @@ larger items:
 - Runs against real servers: Redis clusters, Sentinel and Inertia's server-side rendering were written on 2026-12-22
   and have only met fake ones in the tests. `LARAVEL_TEST_REDIS_CLUSTER_URL` runs one test against a real cluster.
 - Background work outside `serve`, and `flexible`'s refresh and the cache's prune in the background (CEESAFE_GAPS.md).
-- Validation: dates and UUIDs as form request fields, and custom rules that wait.
+- Validation: UUIDs as form request fields.
 - Using the stored async closures of 0.95.108 and later in the places CEESAFE_GAPS.md still lists as workarounds.
-- `differential/`'s `compare.py` hasn't been run since the merge, so the 405 and OPTIONS answers aren't yet
-  compared with Laravel for Rust's.

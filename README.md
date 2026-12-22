@@ -313,7 +313,9 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `eachNested<LineItem>("items")` check an object, or each in a list, with another form request's rules, which name
     fields of that object alone; `password(PasswordRule.min(12).letters().mixedCase().numbers()
     .symbols())`, with a message for each requirement missed; `currentPassword`, the logged-in
-    user's; `custom(Slug {})`, a rule of the application's own, a struct with an `impl ValidationRule`;
+    user's; `custom(Slug {})`, a rule of the application's own, a struct with an `impl
+    ValidationRule`, or `customAsync(OpenAccount {})` for an `impl AsyncValidationRule`, which may wait for a query and
+    gets the `AppState`;
     the file rules `file`, `image`, `mimes`, `extensions`,
     `minKilobytes` and `maxKilobytes`, on the request's uploads (`photos[]` too); and the database rules `unique` and
     `exists`, or `database(DatabaseRule.unique("users", "email").ignore(Value.Integer(id)).filter(..))`, which
@@ -333,7 +335,7 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
   - Typed form requests, Laravel for Rust's `#[derive(Validate)]` and `Valid<T>`: a struct in `src/requests/` with an
     `impl FormRequest` (its `rules()`, and `authorize`, which answers `403` when it says no), for which `laravel-gen`
     writes `impl FormInput` (`fromInput`), reading each field from the input member of its name in snake case. A field
-    is a `String`, `i64`, `i32`, `u64`, `f64` or `bool`, with `?` or in a `Vector`, or another form request of the file, the
+    is a `String`, `i64`, `i32`, `u64`, `f64`, `bool`, `Date` (`YYYY-MM-DD`) or `UnixTime` (RFC 3339), with `?` or in a `Vector`, or another form request of the file, the
     same ways. `let post = await
     Valid<StorePost>.load(ctx.state(), request, exchange)? ?? { return Ok(); };` checks the request's input and
     reads it, running the database rules on the default connection; invalid input is answered as `InvalidInput`
@@ -909,15 +911,14 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `minValue`, `maxValue` and `between` take whole limits and compare as `f64`, where `gt` and its kin, `decimal` and
   `multipleOf` compare the digits sent; `multipleOf` takes its step as text, of at most a `u64`'s digits, and a JSON
   number beyond an `f64`'s precision is rounded before any rule sees it.
-  A custom rule (`ValidationRule`) isn't asynchronous, and the compiler refuses one that blocks, so it can't query the
-  database or read a file, where Laravel for Rust's can,
-  and `currentPassword` runs after a field's other checks. `dateFormat` refuses the directives that CeeSafeLibs'
+  A custom rule that waits (`customAsync`) runs after a field's other checks, where Laravel for Rust's runs in its
+  place, and so does `currentPassword`. `dateFormat` refuses the directives that CeeSafeLibs'
   `time` can't read back, such as weeks (`%G`, `%V`, `%U`). Rules in a nested form request see no uploaded
   files. `Query<T>` has no
   defaults on its fields: a filter left out is null, or its type's empty value. A field that a form request's input leaves out, or sends as null or blank, takes its
   type's empty value unless a rule requires it, where Laravel for Rust says that a field without `Option` is required;
   its rules are a function, not
-  attributes on the fields, and a field can't be a date or a UUID yet; a nested form request must be in the same file, for `laravel-gen`. `Rules.validate` is
+  attributes on the fields, and a field can't be a UUID yet; a nested form request must be in the same file, for `laravel-gen`. `Rules.validate` is
   synchronous, so the database rules run in `validateIn` after a field's other checks, and their messages come after
   the others; they compare the value as sent (text as text) on the connection given, with no `connection` option or
   route model filters. `regex` takes CeeSafeLibs' syntax, which has no Unicode classes (`\p{L}`) (CEESAFE_GAPS.md).

@@ -538,6 +538,7 @@ enum RuleCheck {
     DateFormat(Vector<String>),
     CurrentPassword,
     Custom(Box<dyn ValidationRule + Send + Share>),
+    CustomAsync(Box<dyn AsyncValidationRule + Send + Share>),
 }
 
 impl RuleCheck {
@@ -574,6 +575,7 @@ impl RuleCheck {
         RuleCheck.MissingWith(_) => true,
         RuleCheck.MissingWithAll(_) => true,
         RuleCheck.Custom(rule) => rule.implicit(),
+        RuleCheck.CustomAsync(rule) => rule.implicit(),
         _ => false,
     };
 
@@ -639,6 +641,7 @@ public struct Rule {
                 RuleCheck.Password(_) => mark == Mark.Password,
                 RuleCheck.Database(_) => mark == Mark.Database,
                 RuleCheck.CurrentPassword => mark == Mark.CurrentPassword,
+                RuleCheck.CustomAsync(_) => mark == Mark.CustomAsync,
                 _ => false,
             };
             if (found) {
@@ -1192,6 +1195,18 @@ public struct Rule {
             Err(_) => { return this.failing(); }
         }
     }
+
+    /// The field must pass a rule of the application's own that waits, such as for a query. The rules are checked with
+    /// `Rules.validateWith`, as `Valid<T>.load` does. Laravel for Rust's `Rule::custom`.
+    public fn customAsync<R: AsyncValidationRule + Send + Share>(this, rule: R) -> Rule {
+        match (Box.create(rule)) {
+            Ok(boxed) => {
+                let own: Box<dyn AsyncValidationRule + Send + Share> = boxed;
+                return this.adding(RuleCheck.CustomAsync(own));
+            }
+            Err(_) => { return this.failing(); }
+        }
+    }
 }
 
 /// What `Rule.has` looks for.
@@ -1203,6 +1218,7 @@ enum Mark {
     Password,
     Database,
     CurrentPassword,
+    CustomAsync,
 }
 
 fn texts(values: Slice<StringView>) -> Result<Vector<String>, AllocError> {
@@ -1311,6 +1327,11 @@ struct DeferredCheck {
     entry: usize;
     /// The nested rules it is of, in `Deferred.schemas`; null for the rules checked.
     schema: usize?;
+    /// For a rule that waits, the field's name in the object that its rules check.
+    name: String;
+    /// For a rule that waits in a nested form request, a copy of that object: its path may not lead back to it, as a
+    /// member's name may have a dot.
+    object: JsonObject?;
     value: Value;
 }
 
@@ -1462,6 +1483,9 @@ public struct Rules {
     /// Whether a rule checks the logged-in user's password, so that the rules are checked with `validateWith`.
     public fn checksCurrentPassword(borrow this) -> bool => this.anyHas(Mark.CurrentPassword);
 
+    /// Whether a rule of the application's own waits (`customAsync`), so that the rules are checked with `validateWith`.
+    public fn waits(borrow this) -> bool => this.anyHas(Mark.CustomAsync);
+
     fn anyHas(borrow this, mark: Mark) -> bool {
         for (i in 0..this.fields.length) {
             if (this.fields[i].rule.has(mark)) {
@@ -1490,12 +1514,12 @@ public struct Rules {
                 "a rule that queries the database (`unique`, `exists`) is checked with `Rules.validateIn`",
             )));
         }
-        this.refuseCurrentPassword()?;
+        this.refuseWithState()?;
         var deferred = Deferred.create();
         let invalid = this.checkAll(input, files, mut deferred)?;
         if (deferred.checks.length > 0) {
             return Err(ValidationError.Failed(DbError.create(
-                "a nested rule queries the database or checks the current password: use `Rules.validateWith`",
+                "a nested rule queries the database, checks the current password or waits: use `Rules.validateWith`",
             )));
         }
         if (invalid.isEmpty()) {
@@ -1511,12 +1535,12 @@ public struct Rules {
         db: borrow mut Connection,
         input: borrow RequestInput,
     ) -> Result<void, ValidationError> {
-        this.refuseCurrentPassword()?;
+        this.refuseWithState()?;
         var deferred = Deferred.create();
         var invalid = this.checkAll(input.all(), input.files(), mut deferred)?;
         await this.runQueries(db, borrow deferred, mut invalid)?;
         for (d in 0..deferred.schemas.length) {
-            deferred.schemas[d].refuseCurrentPassword()?;
+            deferred.schemas[d].refuseWithState()?;
         }
         if (invalid.isEmpty()) {
             return Ok();
@@ -1527,10 +1551,15 @@ public struct Rules {
     fn entryOf(borrow this, check: borrow DeferredCheck) -> borrow(this) RuleEntry =>
         borrow this.fields[check.field].rule.entries[check.entry];
 
-    fn refuseCurrentPassword(borrow this) -> Result<void, ValidationError> {
+    fn refuseWithState(borrow this) -> Result<void, ValidationError> {
         if (this.checksCurrentPassword()) {
             return Err(ValidationError.Failed(DbError.create(
                 "the rule `currentPassword` is checked with `Rules.validateWith`",
+            )));
+        }
+        if (this.waits()) {
+            return Err(ValidationError.Failed(DbError.create(
+                "a rule that waits (`customAsync`) is checked with `Rules.validateWith`",
             )));
         }
         return Ok();
@@ -1561,6 +1590,20 @@ public struct Rules {
                 Some(i) => deferred.schemas[i].entryOf(check),
                 null => this.entryOf(check),
             };
+            match (borrow entry.check) {
+                RuleCheck.CustomAsync(rule) => {
+                    let rules = match (check.schema) {
+                        Some(i) => borrow deferred.schemas[i],
+                        null => this,
+                    };
+                    if (rules.fields[check.field].rule.has(Mark.Bail) && invalid.has(check.path.view())) {
+                        continue;
+                    }
+                    await runWaitingRule(rule, check, entry, state, input.all(), mut invalid)?;
+                    continue;
+                }
+                _ => {}
+            }
             let checksPassword = match (borrow entry.check) {
                 RuleCheck.CurrentPassword => true,
                 _ => false,
@@ -1733,7 +1776,7 @@ public struct Rules {
             rules.prefix = this.nestedPrefix(field, value, n).mapErr(validationOutOfMemory)?;
             rules.checkObject(object, [], scope.today, invalid, deferred)?;
         }
-        if (rules.queriesDatabase() || rules.checksCurrentPassword()) {
+        if (rules.queriesDatabase() || rules.checksCurrentPassword() || rules.waits()) {
             deferred.schemas[place] = rules;
         }
         return Ok();
@@ -1832,6 +1875,8 @@ public struct Rules {
                                 field: scope.field,
                                 entry: c,
                                 schema: this.schema,
+                                name: String.create(),
+                                object: null,
                                 value: bound,
                             })?;
                         }
@@ -1862,12 +1907,27 @@ public struct Rules {
                                 field: scope.field,
                                 entry: c,
                                 schema: this.schema,
+                                name: String.create(),
+                                object: null,
                                 value: Value.text(text)?,
                             })?;
                             continue;
                         }
                         null => {}
                     }
+                }
+                RuleCheck.CustomAsync(_) => {
+                    deferred.checks.push(DeferredCheck {
+                        path: String.from(path)?,
+                        attribute: attribute.clone()?,
+                        field: scope.field,
+                        entry: c,
+                        schema: this.schema,
+                        name: String.from(name)?,
+                        object: if (this.schema.isSome()) Some(scope.input.clone()?) else null,
+                        value: Value.Null,
+                    })?;
+                    continue;
                 }
                 RuleCheck.Custom(own) => {
                     let checked = RuleField {
@@ -1977,12 +2037,17 @@ fn addDeferred(
         null => message.template(),
     };
     let text = render(template, check.attribute.view(), borrow Params.none(), check.path.view())?;
-    let seen = match (invalid.errors().get(check.path.view())) {
-        Some(messages) => hasMessage(messages, text.view()),
+    return addOnce(invalid, check.path.view(), text.view());
+}
+
+/// Adds `message` to the messages of the field at `path`, unless it is there.
+fn addOnce(invalid: borrow mut InvalidInput, path: StringView, message: StringView) -> Result<void, AllocError> {
+    let seen = match (invalid.errors().get(path)) {
+        Some(messages) => hasMessage(messages, message),
         null => false,
     };
     if (!seen) {
-        invalid.add(check.path.view(), text.view())?;
+        invalid.add(path, message)?;
     }
     return Ok();
 }
