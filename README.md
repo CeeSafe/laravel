@@ -335,7 +335,7 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
   - Typed form requests, Laravel for Rust's `#[derive(Validate)]` and `Valid<T>`: a struct in `src/requests/` with an
     `impl FormRequest` (its `rules()`, and `authorize`, which answers `403` when it says no), for which `laravel-gen`
     writes `impl FormInput` (`fromInput`), reading each field from the input member of its name in snake case. A field
-    is a `String`, `i64`, `i32`, `u64`, `f64`, `bool`, `Date` (`YYYY-MM-DD`) or `UnixTime` (RFC 3339), with `?` or in a `Vector`, or another form request of the file, the
+    is a `String`, `i64`, `i32`, `u64`, `f64`, `bool`, `Date` (`YYYY-MM-DD`), `UnixTime` (RFC 3339) or `Uuid`, with `?` or in a `Vector`, or another form request of the file, the
     same ways. `let post = await
     Valid<StorePost>.load(ctx.state(), request, exchange)? ?? { return Ok(); };` checks the request's input and
     reads it, running the database rules on the default connection; invalid input is answered as `InvalidInput`
@@ -481,7 +481,7 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     cache, sessions, the queue and the application's own commands. It has only database 0 and no subscriptions. A
     queue's keys share a node, so a worker of several queues with `blockFor` can't wait on them all: Redis answers
     `CROSSSLOT`. `RedisConnectionConfig.sentinel("mymaster", urls)` asks Sentinels for the server instead, which
-    Laravel for Rust can't. Neither has run against a real cluster or Sentinel, only against fake nodes.
+    Laravel for Rust can't. Both are tested against real servers of Redis 7.2.5.
   - Redis Pub / Sub: `await app.redis().publish("default", "orders", borrow shipped)?` publishes a `String` or a
     number as it is and any other `ToJson` value as JSON, `publishText` a text, and each gives how many subscribers
     received it. `subscribe(name, channels)` and `psubscribe(name, patterns)` open a connection of their own and give
@@ -508,7 +508,9 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `cache:clear [store]` and `cache:prune [store]`. `remember` and a lock's `get` take callbacks that may be async and
     capture what they use (`async () => Ok(await countUsers(mut db)?)`), as they run before the call returns;
     `rememberForever` and `forever` keep a value for ten years, as Laravel's database store does; `flexible(key,
-    fresh, stale, compute)` serves a stale value while it refreshes it (stale-while-revalidate); `cache.memo()`
+    fresh, stale, compute)` serves a stale value while it refreshes it (stale-while-revalidate), and
+    `flexibleOwning(app, key, fresh, stale, Box.create(async move (app) => ..))` leaves the refresh to a background
+    task, so that no request waits for it; `cache.memo()`
     remembers what it reads, misses too, for the rest of the request, and a write through any repository, or a flush,
     forgets it. The `failover` store (`database`, then `memory`, by default) sends each operation to the first of its
     stores that works, skips one that failed for ten seconds, logs `The cache failed over to its next store` on
@@ -918,7 +920,8 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   defaults on its fields: a filter left out is null, or its type's empty value. A field that a form request's input leaves out, or sends as null or blank, takes its
   type's empty value unless a rule requires it, where Laravel for Rust says that a field without `Option` is required;
   its rules are a function, not
-  attributes on the fields, and a field can't be a UUID yet; a nested form request must be in the same file, for `laravel-gen`. `Rules.validate` is
+  attributes on the fields; a `Uuid` field is the `validate` package's, which the application names in its
+  `ceesafe.toml`; a nested form request must be in the same file, for `laravel-gen`. `Rules.validate` is
   synchronous, so the database rules run in `validateIn` after a field's other checks, and their messages come after
   the others; they compare the value as sent (text as text) on the connection given, with no `connection` option or
   route model filters. `regex` takes CeeSafeLibs' syntax, which has no Unicode classes (`\p{L}`) (CEESAFE_GAPS.md).
@@ -952,10 +955,12 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   debouncing or `Inject<T>` services (`app` reaches them), and their event is copied through its JSON when it is
   queued, so it has no model fields stored as keys (`Queueable`). `event:list` has no `-v` columns.
 - The cache's `flexible` refreshes a stale value in the call that finds it stale, holding a lock, before it returns
-  the stale value, where Laravel for Rust refreshes in a background task (its closure is borrowed: CEESAFE_GAPS.md); a memo
+  the stale value, as its closure is borrowed; `flexibleOwning`, whose closure is owned, refreshes in a background
+  task while the application serves, as Laravel for Rust's `flexible` does (CEESAFE_GAPS.md); a memo
   lasts a request, and remembers nothing outside one, where Laravel for Rust's lasts a context's scope; and a
-  `failover` store flattens a nested `failover` store's stores into its own list. The `database` store prunes during
-  a write, not in a background task, and doesn't join a transaction on its connection. Values that are text go in as
+  `failover` store flattens a nested `failover` store's stores into its own list. The `database` store prunes
+  in a background task only while the application serves, else during the write that finds a prune due, and doesn't
+  join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
   SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, chains, unique or debounced jobs, job middleware, `max_errors`,

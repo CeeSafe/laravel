@@ -32,6 +32,7 @@ struct CacheManager {
         basePath: StringView,
         registered: Vector<NamedCacheStore>,
         redisManager: borrow Arc<RedisManager>,
+        background: borrow Arc<Background>,
     ) -> Result<CacheManager, AllocError> {
         var manager = CacheManager {
             names: Vector<String>.create(),
@@ -55,7 +56,15 @@ struct CacheManager {
                         CacheStoreKind.Memory => true,
                         _ => false,
                     };
-                    manager.add(name, configuredStore(config, basePath, borrow stores[i].kind, redisManager)?, local)?;
+                    let store = configuredStore(
+                        config,
+                        basePath,
+                        name,
+                        borrow stores[i].kind,
+                        redisManager,
+                        background,
+                    )?;
+                    manager.add(name, store, local)?;
                 }
             }
         }
@@ -216,12 +225,14 @@ fn takeRegistered(stores: borrow mut Vector<NamedCacheStore>, name: StringView) 
     return null;
 }
 
-/// The store `kind` configures.
+/// The store `kind` configures as `name`.
 fn configuredStore(
     config: borrow Config,
     basePath: StringView,
+    name: StringView,
     kind: borrow CacheStoreKind,
     redisManager: borrow Arc<RedisManager>,
+    background: borrow Arc<Background>,
 ) -> Result<Box<dyn CacheStore + Send + Share>, AllocError> {
     match (kind) {
         CacheStoreKind.Memory => { return Ok(Box.create(MemoryCacheStore.create()?)?); }
@@ -235,6 +246,8 @@ fn configuredStore(
                 }
             }
             return Ok(Box.create(DatabaseCacheStore {
+                name: String.from(name)?,
+                background: background.clone(),
                 database: DatabaseManager.create(borrow config.database, basePath)?,
                 connection: copiedText(borrow settings.connection)?,
                 table: String.from(settings.table.view())?,
@@ -255,9 +268,9 @@ fn configuredStore(
             return unusable(String.from("the failover cache store has no stores")?);
         }
         CacheStoreKind.Custom(driver) => {
-            let name = driver.view();
+            let wanted = driver.view();
             return unusable(String.format(
-                $"the cache driver `{name}` isn't registered: register it with `withCacheStore`",
+                $"the cache driver `{wanted}` isn't registered: register it with `withCacheStore`",
             )?);
         }
     }
@@ -855,8 +868,8 @@ public struct Repository {
     /// The value of `key`, served while it is stale: Laravel for Rust's `flexible`. For `fresh` after `compute` gives a
     /// value, `flexible` returns it. After that, until `stale` has passed since it was computed, `flexible` still
     /// returns the stale value, and the call that finds it stale, holding a lock so that no other does at once,
-    /// computes and keeps a new one first, where Laravel for Rust leaves that to a background task (there are none
-    /// here: CEESAFE_GAPS.md); a failure then is reported, not returned. Once `stale` has passed, the value has expired,
+    /// computes and keeps a new one first, as `compute` borrows from the caller; a failure then is reported, not
+    /// returned. `flexibleOwning` leaves that to a background task. Once `stale` has passed, the value has expired,
     /// and `compute` runs before `flexible` returns, as in `remember`. A value that isn't a `T` counts as expired.
     @effectsOf(compute)
     public async fn flexible<T: ToJson + FromJson>(
@@ -866,37 +879,84 @@ public struct Repository {
         stale: Span,
         compute: borrow fn() -> Result<T, CacheError>,
     ) -> Result<T, CacheError> {
-        let createdKey = flexibleCreatedKey(key)?;
-        let (found, span) = await this.readMany([key, createdKey.view()][..])?;
-        span.end();
-        match (borrow found[0]) {
-            Some(value) => {
-                match (Json.decode<T>(value.view().bytes())) {
-                    Ok(decoded) => {
-                        let created = match (borrow found[1]) {
-                            Some(c) => c.view().parseInt<i64>(),
-                            null => null,
-                        };
-                        match (created) {
-                            Some(at) => {
-                                if (this.nowMillis() < at.saturatingAdd(fresh.inMilliseconds())) {
-                                    return Ok(decoded);
-                                }
-                                await this.refreshFlexible(key, at, stale, compute);
-                                return Ok(decoded);
-                            }
-                            null => {}
-                        }
-                    }
-                    Err(_) => {}
-                }
+        match (await this.readFlexible<T>(key, fresh)?) {
+            FlexibleValue.Fresh(value) => { return Ok(value); }
+            FlexibleValue.Stale(value, created) => {
+                await this.refreshFlexible(key, created, stale, compute);
+                return Ok(value);
             }
-            null => {}
+            FlexibleValue.Missing => {}
         }
         let value = compute()?;
         let encoded = this.encode(key, borrow value)?;
         await this.putFlexible(key, encoded, stale)?;
         return Ok(value);
+    }
+
+    /// `flexible` whose refresh runs in the background while the application serves, so that no request waits for it,
+    /// as Laravel for Rust's does. `compute` may run after the request has finished, so it owns what it uses, and gets
+    /// the application's state; `app` is that of the application the store is from. In a command, a worker or a test
+    /// the refresh runs before this returns. A refresh that can't start, as the server is stopping or too much work
+    /// waits, is left to a later call.
+    ///
+    /// ```
+    /// let app = ctx.state();
+    /// let stats = await app.cache().flexibleOwning<Stats>(app, "stats", Span.seconds(5), Span.minutes(1),
+    ///     Box.create(async move (app) => await computeStats(app)))?;
+    /// ```
+    public async fn flexibleOwning<T: ToJson + FromJson>(
+        borrow this,
+        app: borrow AppState,
+        key: StringView,
+        fresh: Span,
+        stale: Span,
+        compute: Result<Box<dyn async fn(borrow AppState) -> Result<T, CacheError> + Send + Share>, AllocError>,
+    ) -> Result<T, CacheError> {
+        let owned = compute.mapErr(cacheMemory)?;
+        match (await this.readFlexible<T>(key, fresh)?) {
+            FlexibleValue.Fresh(value) => { return Ok(value); }
+            FlexibleValue.Stale(value, created) => {
+                let refresh = FlexibleRefresh<T> {
+                    index: this.index,
+                    key: String.from(key).mapErr(cacheMemory)?,
+                    created: created,
+                    stale: stale,
+                    compute: owned,
+                };
+                let _ = await inBackground(app, refresh);
+                return Ok(value);
+            }
+            FlexibleValue.Missing => {}
+        }
+        let value = await owned(app)?;
+        let encoded = this.encode(key, borrow value)?;
+        await this.putFlexible(key, encoded, stale)?;
+        return Ok(value);
+    }
+
+    /// What `flexible` finds as `key`.
+    async fn readFlexible<T: FromJson>(
+        borrow this,
+        key: StringView,
+        fresh: Span,
+    ) -> Result<FlexibleValue<T>, CacheError> {
+        let createdKey = flexibleCreatedKey(key)?;
+        let (found, span) = await this.readMany([key, createdKey.view()][..])?;
+        span.end();
+        let text = match (borrow found[0]) {
+            Some(value) => value.view(),
+            null => { return Ok(FlexibleValue<T>.Missing); },
+        };
+        let created = match (borrow found[1]) {
+            Some(c) => c.view().parseInt<i64>(),
+            null => null,
+        };
+        let at = created ?? { return Ok(FlexibleValue<T>.Missing); };
+        return Ok(match (Json.decode<T>(text.bytes())) {
+            Ok(value) => if (this.nowMillis() < at.saturatingAdd(fresh.inMilliseconds())) FlexibleValue<T>.Fresh(value)
+                else FlexibleValue<T>.Stale(value, at),
+            Err(_) => FlexibleValue<T>.Missing,
+        });
     }
 
     /// The application's time in milliseconds since 1970.
@@ -1023,6 +1083,33 @@ enum CacheMemo {
 
 /// Ten years, in seconds: the lifetime of a value kept for good, as Laravel's database store gives one.
 const FOREVER_SECONDS: i64 = 315360000;
+
+/// A value `flexible` keeps.
+enum FlexibleValue<T> {
+    /// None, or one that expired or isn't a `T`.
+    Missing,
+    Fresh(T),
+    /// A value to serve and refresh, and when it was computed, in milliseconds since 1970.
+    Stale(T, i64),
+}
+
+/// The refresh of a stale value, as background work: `flexibleOwning`'s. It holds the store's index rather than its
+/// repository, which would hold the queue it waits in.
+struct FlexibleRefresh<T: ToJson + FromJson> {
+    index: usize;
+    key: String;
+    created: i64;
+    stale: Span;
+    compute: Box<dyn async fn(borrow AppState) -> Result<T, CacheError> + Send + Share>;
+}
+
+impl<T: ToJson + FromJson> BackgroundWork for FlexibleRefresh<T> {
+    async fn run(borrow mut this, app: borrow AppState) {
+        let cache = Repository.of(app.caches.clone(), this.index, app.clock.clone());
+        let compute = borrow this.compute;
+        await cache.refreshFlexible<T>(this.key.view(), this.created, this.stale, async () => await compute(app));
+    }
+}
 
 /// The key `flexible` keeps the time `key`'s value was computed under.
 fn flexibleCreatedKey(key: StringView) -> Result<String, CacheError> =>

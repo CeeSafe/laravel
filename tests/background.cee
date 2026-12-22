@@ -64,16 +64,24 @@ fn slowApp(log: borrow EventLog) -> Result<Application, TestFailure> {
         .mapErr((e) => TestFailure.create("the application could not be created"));
 }
 
-/// Serves `app`, posts each of `orders` in turn and then stops the server, which gives the background `graceMs`.
 async fn placeOrders(
     log: borrow EventLog,
     orders: Slice<StringView>,
     graceMs: u64,
+) -> Result<void, TestFailure> => await postWhileServing(slowApp(log)?, "/api/slow", log, orders, graceMs);
+
+/// Serves `app`, posts each of `orders` to `path` in turn and then stops the server, which gives the background
+/// `graceMs`.
+async fn postWhileServing(
+    app: Application,
+    path: StringView,
+    log: borrow EventLog,
+    orders: Slice<StringView>,
+    graceMs: u64,
 ) -> Result<void, TestFailure> {
-    let app = slowApp(log)?;
     let listener = Listener.bind("127.0.0.1", 0).mapErr((e) => TestFailure.create("no free port"))?;
     let port = listener.port().mapErr((e) => TestFailure.create("no port"))?;
-    let url = String.format($"http://127.0.0.1:{port}/api/slow").mapErr(eventsOutOfMemory)?;
+    let url = String.format($"http://127.0.0.1:{port}{path}").mapErr(eventsOutOfMemory)?;
     let acceptor: Box<dyn Acceptor + Send + Share> = Box.create(PlainAcceptor {}).mapErr(eventsOutOfMemory)?;
     let drain = Drain.create().mapErr((e) => TestFailure.create("no drain"))?;
     let state = app.app.state().copied().mapErr(eventsOutOfMemory)?;
@@ -134,6 +142,120 @@ fn backgroundEventsThatPanicEndAlone() -> Result<void, TestFailure> {
     Async.run(placeOrders(borrow log, ["13", "200"][..], 10000))?;
     return Check.equalText("answered 13, answered 200, handled 200", log.text()?.view());
 }
+
+/// `POST /api/stats` serves the cached `stats`, always stale, which a refresh of 300 milliseconds sets to the body's
+/// number.
+struct ServesStats {}
+
+/// What `ServesStats` did: a route's handler can't hold the log, as a closure of routes captures nothing.
+struct StatsStep {
+    computed: bool;
+    value: u64;
+}
+
+struct LogsSteps {
+    log: EventLog;
+}
+
+impl EventListener<StatsStep> for LogsSteps {
+    async fn handle(borrow this, event: borrow StatsStep, app: borrow AppState) -> Result<void, EventError> =>
+        this.log.add(if (event.computed) "computed" else "served", event.value);
+}
+
+impl Handler<AppState> for ServesStats {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        var body = OwnedBuffer.create(64).mapErr((e) => HandlerError.Internal)?;
+        await exchange.readToEnd(mut body)?;
+        let next = (StringView.fromUtf8(body.readable()) ?? "").parseInt<u64>() ?? 0;
+        let app = ctx.state();
+        let served = await app.cache().flexibleOwning<u64>(
+            app,
+            "stats",
+            Span.seconds(0),
+            Span.minutes(1),
+            Box.create(async move (state) => {
+                (await Timer.sleep(300)).mapErr((e) => CacheError.create("cancelled"))?;
+                (await state.dispatch(StatsStep { computed: true, value: next })).mapErr((e) => CacheError.create("unlogged"))?;
+                return Ok(next);
+            }),
+        );
+        let value = served.mapErr((e) => HandlerError.Internal)?;
+        (await app.dispatch(StatsStep { computed: false, value: value })).mapErr((e) => e.httpError())?;
+        return await Reply.text(exchange, Status.ok(), "stats");
+    }
+}
+
+/// A request that finds a value stale is answered with it, and the refresh runs after the response.
+@test
+fn staleValuesAreRefreshedAfterTheResponse() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withEvents((events) => { events.listen<StatsStep, LogsSteps>(LogsSteps { log: log.share() }); })
+        .withRouting((routing) => {
+            routing.api((route) => {
+                route.post("/stats", ServesStats {})?;
+                return Ok();
+            });
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Async.run(postWhileServing(app, "/api/stats", borrow log, ["1", "2"][..], 10000))?;
+    return Check.equalText(
+        "computed 1, served 1, answered 1, served 1, answered 2, computed 2",
+        log.text()?.view(),
+    );
+}
+
+/// `POST /api/keep` keeps the body as `new`.
+struct KeepsValue {}
+
+impl Handler<AppState> for KeepsValue {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let one: i64 = 1;
+        (await ctx.state().cache().put("new", borrow one, Span.hours(1))).mapErr((e) => HandlerError.Internal)?;
+        return await Reply.text(exchange, Status.ok(), "kept");
+    }
+}
+
+fn prunedWhileServingOn(url: StringView) -> Result<void, TestFailure> {
+    var first = migratedCacheApp(url, true)?;
+    first.travelTo(cacheAt(0));
+    let one: i64 = 1;
+    cached(Async.run(first.cache().put("old", borrow one, Span.seconds(1))))?;
+    var app = Application.configure()
+        .withEnv(databaseCacheEnv(url)?)
+        .withConfig((config) => { cacheTables(mut config, true); })
+        .withRouting((routing) => {
+            routing.api((route) => {
+                route.post("/keep", KeepsValue {})?;
+                return Ok();
+            });
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    app.travelTo(cacheAt(3603));
+    let state = app.app.state().copied().mapErr(eventsOutOfMemory)?;
+    let log = EventLog.create()?;
+    // Both writes come within the hour, so one prune runs.
+    Async.run(postWhileServing(app, "/api/keep", borrow log, ["1", "2"][..], 10000))?;
+    Check.equalU64(1, state.background.get().ended.load())?;
+    return Check.equalText("laravel_cache_new", cacheRows(first, "SELECT \"key\" FROM cache")?.view());
+}
+
+/// While the application serves, the write that finds a prune due leaves it to the background.
+@test
+fn aServingDatabaseStorePrunesInTheBackground() -> Result<void, TestFailure> => withSqliteCache(prunedWhileServingOn);
 
 /// Without a server the listeners run before the dispatch returns, and their failure isn't the caller's.
 @test
