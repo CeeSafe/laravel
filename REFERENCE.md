@@ -982,7 +982,7 @@ differences.
   `ChannelType` has no `encrypted-private`, as broadcasting refuses those channels. `until` takes seconds, not a
   calendar span. There is no `<head>` beyond the title, no flash data on the page (`flash`), no `clearHistory`,
   `encryptHistory`, `preserveFragment` or `preserveBigIntegers`, and no devtools recorder. The tests of server-side rendering
-  use a fake renderer; the real one was run by hand, without checking hydration in a browser. The application doesn't
+  use a fake renderer; the real one was run by hand, and its page hydrated in Chrome. The application doesn't
   start or stop the renderer. The version check runs in `render`, not as middleware, and the
   manifest is read on each request.
 - Views: CeeSafeLibs' `jinja` has no formatter of the host's own (MiniJinja's `set_formatter`), so `none` prints as

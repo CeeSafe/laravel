@@ -264,8 +264,7 @@ tests empty them. Unset any `AWS_*` variables first.
 | `LARAVEL_TEST_REDIS_SENTINEL_URL` | A Sentinel that watches `mymaster` |
 
 The schema dump tests also need `sqlite3`, `pg_dump` and `psql`, and `mysqldump` and `mysql`. Give each package a
-database of its own if you run their tests at the same time. On macOS, add `?sslmode=disable` to the PostgreSQL URL in an
-`-O0` build, whose TLS setup needs more stack than macOS gives a background thread.
+database of its own if you run their tests at the same time.
 
 ## License
 
