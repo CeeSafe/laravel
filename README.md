@@ -1,1160 +1,273 @@
 # Laravel for CeeSafe
 
-A port of [Laravel for Rust](https://github.com/laravel/rust) (`laravel-rust` 0.3.0) to CeeSafe. It keeps Laravel's
-names and behaviour, and checks itself against what Laravel for Rust's own tests expect.
+A web framework for [CeeSafe](https://github.com/CeeSafe/CeeSafe), a memory-safe systems language that compiles to C.
+It is a port of [Laravel for Rust](https://github.com/laravel/rust) 0.3.0: Laravel's names, configuration and
+behaviour, in one native program that serves the site, runs the queue and the scheduler, and migrates the database.
 
-Milestones 1 and 2: an application with web routes, API routes under `/api`, Laravel's health route, `serve`,
-Laravel's HTTP test helpers, and the skeleton's welcome page rendered through Inertia with assets from Vite. Phase 3
-so far: the console, the scheduler, and the first part of the database layer (connections, the schema builder,
-migrations, the query builder and models, on SQLite and PostgreSQL). Phase 4 so far: encryption, cookies, sessions,
-CSRF protection, logging in, validation, redirects, route model binding and error pages. Phase 5 so far: events and
-listeners, the cache stores with their locks, rate limiting, the queue (jobs, the `sync` and `database` drivers, the
-worker and the failed-job commands), mail and notifications, and broadcasting (Reverb's HTTP API, the `log` and
-`discard` connections, the fake, and channel authorization). Phase 6: the Reverb server, `reverb:start`, which serves
-the Pusher protocol over WebSockets and the signed HTTP API that the `reverb` connection publishes to, feature flags
-(Laravel Pennant's counterpart), and durable workflows (`laravel::workflow`), and then the drivers: Redis
-(`laravel::redis`, with the `redis` cache store, session driver and queue driver), MySQL and MariaDB for the database
-layer, and the AWS drivers through CeeSafe/AwsClient: file storage (`local` and `s3` disks, with Laravel Cloud's
-buckets), the `sqs` queue driver and the `ses` mailer, and full-text search (Laravel Scout's counterpart), with
-the `database` engine and the Meilisearch, Typesense and turbopuffer engines, and then logging and tracing: the
-`logging` section's channels and formats, request IDs, the spans of requests, commands, jobs, scheduled tasks and
-workflows, and OpenTelemetry's traces exported over OTLP/HTTP in protobuf, with W3C trace context carried through
-requests, queued jobs and outgoing requests. Phase 7 so far: models' relationships (belongs-to, has-one,
-has-many, many-to-many with join rows, through and polymorphic relations), eager and lazy loading, filtering by
-related rows, counts and aggregates, writes through relations, factories with relations, scoped route model binding
-and loading relations into search results, and then the rest of the web stack: named routes and their URLs,
-fallback routes with Laravel's `405`s, route middleware, the authentication middleware, signed URLs, email
-verification, password resets, gates and policies, and uploads, and then the rest of validation: the date, list,
-pattern, password, file, conditional and database rules, `bail` and messages of the application's own, form arrays
-(`tags[]`), typed form requests that `laravel-gen` decodes, and `dont_flash`, and request guards with `acting_as`
-for tests, and then the rest of the database layer: `truncate`, chunks, cursors and pagination, transactions
-with savepoints, retries and after-commit work, models' hooks, events, casts and `FromJson`, and `make:migration`.
-Phase 8 so far: the `Throttle` middleware, the cache's `flexible`, `memo`, `rememberForever` and `failover`
-store, events' queued and `at_dispatch` listeners and dispatch within a transaction, the `slack` and `sms`
-notification channels, Inertia's props: partial reloads, lazy, optional, deferred, `always`, merge, once,
-infinite scroll and live props, and dot keys, views in Jinja's syntax through CeeSafeLibs' `jinja`, with the
-framework's mail layout and components and the auth emails as views, and the rest of the scheduler: scheduled jobs,
-programs and shell commands, hooks, events, `withoutOverlapping`, `onOneServer`, `schedule:clear-cache` and
-`schedule:interrupt`. Routes and
-scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`, `schedule.callAsync`,
-`schedule.callOwning`). The plan for the rest is in the porting plan doc.
+> **Early and unofficial.** Not all of Laravel for Rust is here, and the API may still change. This project isn't made
+> or endorsed by Laravel. See [Status](#status) before you build on it.
 
-## What's here
+- [Quick start](#quick-start)
+- [A short tour](#a-short-tour)
+- [What's included](#whats-included)
+- [Coming from Laravel](#coming-from-laravel)
+- [Status](#status)
+- [Working on the package](#working-on-the-package)
 
-- `src/`: the `laravel` package.
-  - `Application.configure().withRouting(...).create()`, as in Laravel for Rust.
-  - `Router` (`get`, `post`, `put`, `patch`, `delete`) and `Routing` (`web`, `api`, `health`). A route's handler
-    is a struct with an `impl Handler<AppState>`, or an async function: `Route.of(welcome)` for a named `async fn`
-    or an `async (ctx, request, exchange) => …` literal, and `Route.owning(Box.create(async move (ctx, request,
-    exchange) => …))?` for a closure that keeps what it captures (`RouteError.OutOfMemory` when it can't be boxed).
-    Web routes of either kind have the session and encrypted cookies.
-  - `Application.run()`: `serve [--port N]`, on 127.0.0.1:8000 by default.
-  - `app.get(path)` and `TestResponse`, with `assertOk`, `assertStatus`, `assertNotFound`, `assertSee`,
-    `assertHeader`, `assertJson` (Laravel's "contains" match) and `assertExactJson`; `app.getWith(path, headers)`;
-    and Inertia's `assertInertia(component)` and `assertInertiaProps(props)`.
-  - `Inertia.render(ctx, request, exchange, "Welcome", props)`, `route.inertia("/about", "About")` and
-    `.withInertia(middleware)` for shared props: Inertia's protocol 3, the HTML document and the JSON page, and the
-    409 that tells an outdated client to reload.
-  - Inertia's props (the `inertia-laravel-rust` crate's `Props` and `Prop`): `Inertia.renderProps(ctx, request,
-    exchange, "Users", props)` with a `PageProps` of values and `Prop`s, `Prop.lazy(f)` (a named `async fn` or a
-    literal that gets the `AppState`) and `Prop.owning(Box.create(async move (app) => …))`, and the modifiers
-    `optional`, `deferred` and `group`, `always`, `rescue` (`rescuedProps`), `merge`, `deepMerge`, `prepend`,
-    `appendAt`, `prependAt` and `matchOn`, `once`, `onceAs`, `until` and `fresh`/`freshIf`, `live(channel, event)` and
-    `throttle`; `Prop.scroll(page, ScrollMetadata.pages(..))` for infinite scroll; `Prop.nested(props)` and dot keys
-    (`auth.user.name`); partial reloads by `X-Inertia-Partial-Component` with `X-Inertia-Partial-Data` or
-    `-Except`, `X-Inertia-Reset`, `X-Inertia-Except-Once-Props` and the infinite scroll's merge intent; and the page's
-    `mergeProps`, `prependProps`, `deepMergeProps`, `matchPropsOn`, `deferredProps`, `rescuedProps`, `scrollProps`,
-    `onceProps` and `liveProps`. `InertiaMiddleware.shareProps` shares props that aren't plain values. A stale
-    client is sent its `409` before any prop runs, and an error page leaves out a shared prop that fails.
-  - `Vite`: the tags for entry points from the build manifest (or from the dev server while `public/hot` exists),
-    the React refresh preamble, and the manifest hash as Inertia's asset version. Laravel for Rust's
-    `laravel-vite-rust`.
-  - `Schedule`: `.withSchedule((schedule) => { schedule.command("inspire").hourly(); })`, Laravel for Rust's
-    frequencies (`everyMinute` to `yearlyOn`, `weekdays`, `mondays`, `cron(...)`, the sub-minute `everySecond` to
-    `everyThirtySeconds`), `between`, `unlessBetween`, `environments`, `when`, `skip`, `name`, `args`,
-    `sendOutputTo`, `schedule.call(f)` for a function, and for an async one `schedule.callAsync(f)` (a named
-    `async fn` or a literal) or `schedule.callOwning(Box.create(async move (app, out) => …))` (a closure that keeps
-    what it captures; one that can't be boxed fails `create` with `RouteError.OutOfMemory`), which write to a
-    `TaskOutput`; `schedule.job(borrow job)` with `onQueue` and `onConnection` (a queued job, dispatched afresh from
-    its JSON on each run), `schedule.exec(program)` with `args` and `schedule.shell(line)` (run in the base path, their
-    output discarded unless `sendOutputTo` keeps it); `withoutOverlapping`, `withoutOverlappingFor(seconds)` and
-    `onOneServer` through the cache store's locks (`schedule.useCache(store)` picks the store); `before`, `after`,
-    `onSuccess` and `onFailure` hooks with a `TaskResult`; the `ScheduledTaskStarting`, `ScheduledTaskFinished`,
-    `ScheduledTaskSkipped` and `ScheduledTaskFailed` events; the `schedule:list [--json]` (with the held overlap
-    locks), `schedule:run`, `schedule:work`, `schedule:clear-cache` and `schedule:interrupt` commands;
-    `app.travelTo(timestamp("..."))` to test them at a given time.
-  - The `database` section of the configuration (`DatabaseConfig`: `DB_CONNECTION`, `DATABASE_URL`,
-    `DB_MAX_CONNECTIONS`, `DB_TIME_PRECISION`, `DB_READ_HOSTS`, `DB_WRITE_URL`, `DB_STICKY`), `.withDatabase(f)` for
-    an application's own connections, and `app.database()`, a `DatabaseManager` that opens a `Connection` by name:
-    SQLite through the `sqlite` package (`sqlite://database/database.sqlite?mode=rwc`, `sqlite::memory:`),
-    PostgreSQL through `PostgresClient` (`postgres://...`), and MySQL and MariaDB through `MySqlClient` (`mysql://...`
-    and `mariadb://...`, set to UTC). A connection runs `statement`, `select`, `scalar` and `unprepared` with `?`
-    parameters, and transactions.
-  - `Schema` (`create`, `alter`, `drop`, `dropIfExists`, `rename`, `hasTable`, `hasColumn`, `hasColumns`,
-    `columnNames`) and `Blueprint`, with Laravel's column types, modifiers, indexes, foreign keys and checks,
-    compiled to the SQL Laravel for Rust's SQLite, PostgreSQL and MySQL grammars write. On MySQL and MariaDB a column
-    also takes `charset`, `after`, `first` and `invisible`, and a table `engine`, `charset` and `collation`; MariaDB
-    has vector columns and indexes (11.7 or later). `SchemaChange.toSql(driver)` shows it without a database.
-  - Migrations: the `Migration` interface (`name`, `up`, `down`), `.withMigrations((migrations) => { ... })`, the
-    `migrations` table and its batches, and the `migrate`, `migrate:status`, `migrate:fresh`, `migrate:rollback
-    [--step=N]`, `migrate:reset` and `migrate:refresh` commands (`--database=`, and `--force` in production), and
-    `make:migration create_posts_table` (`--create=`, `--table=`), which writes
-    `src/database/migrations/<time>_create_posts_table.cee` with a `CreatePostsTable` struct that creates, changes or
-    does nothing to the table its name or option gives, for the application's `migrations` to add. Each
-    migration runs in a transaction that records it, on SQLite with foreign key checks off and checked before it
-    commits.
-  - Schema dumps: `schema:dump` (`--database=`, `--path=`, `--without-migration-data`, and `--prune`, which deletes
-    the migration files) writes `database/schema/<connection>-schema.sql` with the database's own client, which has
-    to be installed: `sqlite3`, `pg_dump` or `mysqldump`. `migrate` and `migrate:fresh` load it into a database that
-    no migration has run on, then run the pending migrations; `--schema-path=` names another dump and `--schema-only`
-    stops after the load. `migrate:status` counts the migrations the dump squashed. `.withSchema((dumps) => {
-    dumps.add("postgres", embedText("../database/schema/postgres-schema.sql")); })` compiles a dump into the program.
-  - The query builder: `DB.table("users").filter(col("votes").gt(100)).orderBy(col("created_at").desc()).limit(10)`,
-    run with `get`, `first`, `find`, `sole`, `value`, `pluck`, `exists`, `count`, `min`, `max`, `sum`, `avg`, `insert`,
-    `insertAll`, `insertGetId`, `insertOrIgnore`, `insertUsing`, `upsert`, `update`, `updateOrInsert`, `increment`,
-    `decrement` and `delete`, each taking the connection. Joins, subqueries, unions, locks, JSON paths
-    (`col("options->theme")`) and `raw("total * ").value(2)` compile to the SQL Laravel for Rust writes;
-    `query.toSql(driver)` shows it. On MySQL and MariaDB, `upsert` is `on duplicate key update`, `insertOrIgnore` is
-    `insert ignore`, `sharedLock` is `lock in share mode` (or `for share`), and `insertGetId` reads the insert's ID. CeeSafe has no operator overloading, so conditions combine with `and`, `or` and
-    `negate`, and arithmetic is `plus`, `minus`, `times`, `dividedBy` and `remainder`. `truncate` empties a table
-    and resets its counter (`truncate .. restart identity cascade` on PostgreSQL, `delete from` and `sqlite_sequence`
-    on SQLite) and refuses a query that chooses rows.
-  - Full-text search and vectors in the query builder. `TextSearch.of(["title", "body"][..], "rust -java")` is a
-    condition for `filter` and an ordering for `orderBy` (the most relevant first; `copied()` gives the second one),
-    with `websearch()` and `phrase()` on PostgreSQL, `boolean()` and `expanded()` on MySQL, `language("simple")` for
-    PostgreSQL's configuration, `relevance()` for the score and `condition()` to join it with others. It fails on
-    SQLite. `Expr.vector(embedding)` is a value for a vector column, `col("embedding").cosineDistance(embedding)` the
-    distance to filter, order (null vectors last) or select by, and `similarTo("embedding", embedding, 0.5)` keeps the
-    similar rows, most similar first: on PostgreSQL with pgvector and MariaDB 11.7 or later. A vector read from a row
-    is `value.embedding()`, a `Vector<f32>` or null.
-  - A query a page at a time: `chunk(100)` (by limit and offset, in the query's order), `chunkById(100, "id")` and
-    `lazyById` (each page after the last key of the one before, so the loop may change the rows), and `cursor()`,
-    each a value whose `await pages.next(mut db)` reads the next page or row, and the same on `User.query()` for
-    models with their relations loaded (`chunkByIdDesc`, `lazyByIdDesc`). Pagination: `paginate`, `simplePaginate`
-    and `cursorPaginate` take the number a page holds and `PageRequest.fromRequest(request)` (or `PageRequest.parsed`
-    and `at`; `page`, `cursor` and `pageName` change what it asks for), and give a `Paginator`, `SimplePaginator` or
-    `CursorPaginator` whose JSON is Laravel for Rust's, with `data`, the page numbers and URLs, and `links`
-    (`onEachSide`, `withQueryString`, `appends`, `withPath`). Cursors are URL-safe base64 of the ordered columns'
-    values, which may be select aliases. A query's items are `Row`s; a model query's, its models.
-  - Transactions: `await db.transaction<T>(async (tx) => { ...; return Ok(value); })` commits when the work returns
-    `Ok` and rolls back on an error, and is a savepoint inside another (`transactionLevel()`);
-    `transactionWithAttempts(3, ..)` runs it again when the database cancels it for a deadlock, a serialization
-    failure or a lock (`isRetryable`: SQLite's busy, MySQL's 1020, 1205 and 1213, PostgreSQL's `40P01` and `40001`),
-    once inside another transaction. `await db.afterCommit(SendReceipt { orderId: id })` runs a value's `impl
-    AfterCommit` once the outermost transaction commits (or now outside one), as `await
-    db.afterCommitOwning(Box.create(async move (db) => ..))` runs an owning async closure (Laravel for Rust's
-    `db::after_commit(async move { .. })`); a rollback drops it, a released savepoint hands it up, and a failure after
-    the commit is `isAfterCommitError`.
-  - Models' columns: a struct with `impl Model for User { @effects() fn table() -> StringView => "users"; }`, for
-    which `laravel-gen` writes `User.columns()`, `User.fromRow(rows, row)`, `user.values()` and its JSON. A field is an
-    `i32`, `i64`, `u64`, `f64`, `bool`, `String`, `UnixTime`, `PasswordHash` or `RememberToken`, or one of them with
-    `?`; `emailVerifiedAt` holds `email_verified_at`. The two secret types are never in the JSON, nor are the columns
-    that the model's `hidden()` names. `defaults()` names the columns that the database fills in. A field of another
-    type is a cast: `JsonCast<Preferences>` keeps a value's JSON in the column (Laravel for Rust's `db::Json<T>`), and a
-    type of the application's own with `impl ColumnValue` and `impl JsonColumn`, such as an enum stored as its name,
-    is a custom cast (`#[derive(Enum)]`). A model whose JSON holds each column that isn't optional also gets `impl
-    FromJson`, which reads that JSON back.
-  - Hooks and events: `impl ModelHooks for Post` in the model's file, with `creating` (which changes the draft's
-    columns with `set`), `updating` (with the model and its `ModelChanges`) and `deleting`, each given the connection;
-    an error stops the write. After a create, an update that changed something, or a delete, the connection's
-    application dispatches `ModelCreated<Post>`, `ModelUpdated<Post>` (with `changes`: `has`, `old`, `new`, `all`) or
-    `ModelDeleted<Post>`, inside a transaction once it commits and not after a rollback; `db.withoutEvents()` mutes
-    them while the hooks still run. As in Laravel for Rust, `insert`, `upsert`, `updateValues` and writes through a
-    query run neither.
-  - Finding and writing models, with the functions that `laravel-gen` writes on each: `User.find(mut db, 1)`,
-    `findOrFail`, `findMany`, `firstWhere`, `all`, `create`, `insert`, `upsert`, `firstOrCreate`, `updateOrCreate` and
-    `destroy`; `user.update(mut db, User.row().name("Taylor"))`, `updateValues`, `increment`, `decrement`, `delete`,
-    `fresh`, `refresh`, `replicate` and `isSame`; and `User.query()`, the query builder's clauses with rows that are
-    models. `User.row()` stands in for Laravel for Rust's `create!`, `row!` and `update!`: a function for each column.
-    `User.draft(name, email, password)` starts one with each column a create must set, so that a create made from it
-    can't lack one (`create!`'s check as it compiles; a model with hooks has none, as a hook may set them). An update
-    writes only the columns that changed. Writes set `created_at` and `updated_at`. `destroy` deletes each model it
-    finds, with its hook and event.
-  - Relationships (Laravel for Rust's `#[has_many]`, `#[has_one]`, `#[belongs_to]` and `#[belongs_to_many]`): a field
-    `posts: HasMany<Post>`, `profile: HasOne<Profile>`, `author: BelongsTo<User>` or `roles: BelongsToMany<Role>`,
-    with the options a `relations()` text gives (`"posts(foreign_key = author_id), roles(table = role_user, pivot =
-    level, timestamps)"`; also `local_key`, `owner_key`, `foreign_join_key`, `related_join_key`, `through =
-    environments.deployments` for a has-one or has-many through, and `morph`, `morphed_by` and `morph_name` for
-    polymorphic ones). The keys default as Laravel's do. `laravel-gen` writes `User.postsRelation()`, the relation, and
-    `user.postsQuery()`, a lazy `ModelQuery<Post>` of the user's posts. `User.query().with(User.postsRelation())`
-    loads them into each user, a nested load is `User.postsRelation().with(Post.commentsRelation())`, and a relation
-    takes `filter`, `orderBy`, `latest`, `limit` (applied to each parent) and `offset`; `withWhere`, `withRequired`
-    (Laravel for Rust's required relations: parents without rows are left out) and `withRequiredWhere` too. A loaded
-    field has `all()`, `at(i)`, `length()`, `get()` and `tryGet()` (one model), and a many-to-many's `joinRow(i)`
-    reads the join table's columns (`read<String>("level")`). Reading a relation that isn't loaded panics, as
-    Laravel for Rust's does. `has`, `hasWhere`, `doesntHave` and `doesntHaveWhere` filter parents by related rows,
-    and `User.postsRelation().count()`, `countWhere(..)` and `exists()` are conditions and order keys of their own.
-    `withCount`, `withCountWhere`, `withExists`, `withSum`, `withMax`, `withMin` and `withAvg` fill the field's
-    `count()`, `exists()`, `sum()`, `max()`, `min()` and `avg()`, and the JSON has `posts_count` and the like beside
-    the loaded rows. `user.load(db, relation)`, `loadMissing` and `loadCount`, and `ModelList.load`, `loadWhere`,
-    `loadMissing`, `loadCount`, `loadExists` and `loadAggregate` load into models a program has. Writes go through
-    the relation: `User.postsRelation().create(db, borrow user, Post.row()..)`, `createMany`, `save`,
-    `Post.authorRelation().associate(db, mut post, borrow user)` and `dissociate`, and for a many-to-many
-    `attach`, `attachWith` (join row values), `detach`, `detachAll`, `sync` (a `SyncChanges`), `attachMissing`,
-    `toggle` and `updateJoinRow`. A query a program builds can be copied with `copied()`.
-  - Join rows of a type (Laravel for Rust's `#[join_row]` and `BelongsToMany<Role, Membership>`): a struct of the join
-    table's columns with an `impl Pivot` that names the table, and a field `roles: BelongsToManyWith<Role,
-    Membership>`. `user.roles.joinRow(0)?.level` reads one, `user.rolesJoined()` is a query that returns each role with
-    its join row (`get`, `first`, `find`, `paginate` and `simplePaginate` of `Joined<Role, Membership>`), and
-    `Membership.row().level("owner")` gives the values of `attachWith`, `syncWith`, `toggleWith` and `updateJoinRow`.
-    `attachEach`, `syncEach` and `toggleEach` take `JoinLinks`, with values for each key. Attaching without a column
-    that isn't optional is an error before anything is written, unless `defaults()` names it. A `created_at` or
-    `updated_at` in the struct is set as the join rows are written.
-  - A relation's own condition (Laravel for Rust's `filter` option): `"publishedPosts(filter = Post.published)"`, where
-    `Post.published()` is a function that returns a `Condition`. It holds wherever the relation is used: loading,
-    counting, `has`, a route's nested binding, the row that `latest_of_many` picks, and each relation of a through one.
-    Creating through the relation, or attaching, sets the columns that the condition says are equal to a value, and
-    `detach`, `sync`, `toggle` and `updateJoinRow` leave the join rows it doesn't hold alone. In a program,
-    `relation.scopedTo(condition)` does the same.
-  - One of many (Laravel for Rust's `latest_of_many`, `oldest_of_many` and `of_many`): a `HasOne` field, through
-    another model or polymorphic too, that holds the row with the largest or smallest key, or value of a column:
-    `"latestOrder(latest_of_many), firstOrder(oldest_of_many = placed_at), largestOrder(of_many = price max)"`. Ties go
-    to the larger or smaller key, a row whose column is null is never picked, and a condition on the relation applies to
-    the row it picked. `relation.latestOfMany("placed_at")` and `oldestOfMany(..)` do the same to a has-one relation in
-    a program.
-  - A relation to one of several models (Laravel for Rust's `#[morph_to]` and `#[morph]`): an enum with a model in each
-    case and `impl Morph for Commentable {}`, and a field `commentable: MorphTo<Commentable>` beside the columns
-    `commentableType: String` and `commentableId: i64`, both optional or neither. `with(Comment.commentableRelation())`
-    loads each type with one query, `.with(Post.userRelation())` on it loads one type's own relations, and
-    `.query<Post>(..)` adds clauses to one type's rows; `comment.commentable.get()` is the enum, to `match` on. `has`
-    and `doesntHave` take the relation or its part for one type, `of<Post>()`, which `hasWhere`, `existsWhere`, and a
-    factory's `forModel` and `forFactory` take too, and `refersTo(borrow post)` is the condition for one model.
-    `Comment.row().commentable(borrow post)`, `associate` and `dissociate` write both columns.
-    `comment.commentableQuery().first(mut db)` reads the model, and `MorphQuery<Commentable>.to(name, key)` the one that
-    a form names. The model's JSON has no tag for its type.
-  - Password hashing, with CeeSafeLibs' `bcrypt`: `User.row().password("secret")` hashes the password when the row is
-    written, and `passwordHash(hash)` takes one that is hashed already. `app.hasher()` has `make`, `check` and
-    `needsRehash`, with `BCRYPT_ROUNDS` rounds (12 by default). The hashes are Laravel's `$2y$`, and those of Laravel
-    for Rust and PHP verify. The one difference from Laravel for Rust found: it accepts a cost written `+4`.
-  - Encryption: `app.encrypter()?` has `encryptString` and `decryptString`, with AES-256-CBC, or the cipher that
-    `APP_CIPHER` names, and Laravel's payloads: PHP Laravel and Laravel for Rust read them with the same `APP_KEY`.
-    Decrypting tries the keys of `APP_PREVIOUS_KEYS` too. `encryptCookie` and `decryptCookie` bind a value to its
-    cookie's name, as Laravel's cookies are. `key:generate` sets `APP_KEY` in `.env`.
-  - Cookies: in a web route's handler, `CookieJar.current()` reads the request's cookies and sets the reply's
-    (`jar.set(Cookie.create("theme", "dark").forever())`, `jar.forget("theme")`). They are encrypted, except those
-    named in `withPlainCookies`. API routes send and read theirs as they are.
-  - Sessions: every web route has `Session.current()`, with `get`, `put`, `pull`, `forget`, `flash`, `old`, `regenerate`,
-    `invalidate` and the rest of Laravel's. `SESSION_DRIVER` is `cookie`, `file`, `database`, `redis` or `memory`, or a store of the
-    application's own (`withSessionStore`). Laravel for Rust reads the same cookies and `sessions` rows, and the other way
-    round. Web routes need `APP_KEY`; without it they answer 500.
-  - CSRF protection on the web routes, Laravel for Rust's `PreventRequestForgery`: a `POST`, `PUT`, `PATCH` or `DELETE`
-    passes when the browser sends `Sec-Fetch-Site: same-origin`, or carries the session's token in a `_token` field,
-    an `X-CSRF-TOKEN` header or the `X-XSRF-TOKEN` header that Inertia and Axios send from the `XSRF-TOKEN` cookie,
-    which every web response sets. Otherwise it gets a `403` with `X-CSRF-Error: token-mismatch`.
-    `.withRequestForgery(PreventRequestForgery.create().except(["webhooks/*"]))` changes it, with `allowSameSite()`
-    and `originOnly()` too. Views have `csrf_token()` and `csrf_field()`. The test client's requests send
-    `Sec-Fetch-Site: same-origin` unless a test gives another.
-  - Logging in, Laravel for Rust's session guard: a model with `impl Authenticatable` (`authId`, `authPassword`,
-    `authRememberToken`, and `loginField`, `email` by default) logs in through `Auth<User>.current(ctx.state())?`, with
-    `attempt(email, password, remember)`, `validate`, `login(user, remember)`, `user()`, `id()`, `check()`,
-    `logout()`, `checkPassword` and `updatePassword`. The session keeps the user's ID and a fingerprint of their
-    password hash under `_auth.web`, and "remember me" is the `remember_web` cookie, as Laravel for Rust's, so the two
-    read each other's. A changed password logs the user's other sessions and remember cookies out; logging out gives
-    them a new remember token. A hash with too few rounds is replaced when they log in.
-  - Request guards, Laravel for Rust's `RequestGuard` and `Authenticate::via`: a struct with an `impl RequestGuard`
-    (`name`, and `async authenticate(state, request)`, the ID of the user the request authenticates as, or null)
-    protects a route as `route.middleware(Authenticate.via(ApiKeys {})).get(..)`. `.or(DeviceKeys {})` tries
-    another guard when the ones before find nobody, `.orSession()` falls back to the session guard (a `500` on a
-    route without a session), and `.optional()` lets a guest through, without reading the session. `Auth<User>` then
-    gives the guard's user, on `api` routes too, while `login` and `logout` still need a session.
-    `TokenGuard<User>.create()` is PHP Laravel's `token` guard: a bearer token, or `?api_token=`, that a user has in
-    the `api_token` column (`inColumn(..)` names another); `bearerToken(request)` reads the header. In a test,
-    `await app.actingAs(borrow user).get("/api/me")` makes a request as that user, which request guards leave in
-    place (Laravel for Rust's `acting_as`).
-  - Route middleware, Laravel for Rust's `Middleware`: a struct with an `impl RouteMiddleware` (`name` and `async
-    handle`, which answers `Flow.Continue` or `Flow.Responded`), on one route, `route.middleware(m).get(..)`, or a
-    group, `RouteGroup.create().middleware(m)`, the groups' first, after the `web` group's session and CSRF
-    protection. `route:list --json` lists them. `withAuth<User>()` registers the session guard the authentication
-    middleware check (`.with_auth(|auth| auth.session::<Users<User>>())`). `Authenticate` sends a guest to the route
-    named `login` (Laravel for Rust's `#[auth::page(login)]`), remembering a `GET`'s page, or answers `401`
-    "Unauthenticated." to a client that expects JSON or without that route; `Redirect.intended(state, "home",
-    params)` returns there after logging in. `RedirectIfAuthenticated` sends a logged-in user to the route named
-    `home`, else `/`. `RequireVerifiedEmail` sends an unverified user to `verification.notice`, or answers `403`.
-    `Url.signedRoute(state, name, params)` and `temporarySignedRoute(.., expires)` sign a route's URL with `APP_KEY`
-    (Laravel for Rust's `signed_route`), `Url.hasValidSignature(state, request)` checks one against the request's
-    scheme and host with the current and previous keys, and `ValidateSignature` lets only those through.
-  - Email verification and password resets, Laravel for Rust's `EmailVerification` and `Passwords`: a user type with
-    `impl MustVerifyEmail` (`emailForVerification`, and `hasVerifiedEmail` from `Authenticatable`) gets
-    `EmailVerification<User>.url(state, user)`, an hour's signed link to the route named `verification.verify`
-    (`/verify-email/{id}/{hash}`, the SHA-1 of the address), `sendLink`, which queues `VerificationEmail`, and
-    `verify(ctx, request)`, which checks the logged-in user's link, sets `email_verified_at` and dispatches
-    `EmailVerified`. With `impl CanResetPassword`, `Passwords<User>.sendResetLink(state, email)` queues
-    `ResetPasswordEmail`, a link to the route named `password.reset` (`/reset-password/{token}?email=..`) whose token
-    is kept in the default cache store for an hour as a keyed hash; an unknown address, or a second request within a
-    minute, sends nothing. `validate(state, email, token)` and `reset(state, email, token, password)` (once, then
-    the other sessions are logged out, `PasswordReset`) check it, and `Passwords<User>.invalid()` is "This password
-    reset token is invalid." on `email`.
-  - Gates and policies, Laravel for Rust's `Access` and `#[policy]`: `Access.allow()`, `deny(message)`,
-    `denyWithStatus(code)`, `denyAsNotFound()` and `Access.of(bool)`; `await access.authorize(ctx, request,
-    exchange)?` answers a denial with its error page. A policy is a struct with an `impl Policy<User>` (`before`,
-    which may allow or deny every ability first) whose abilities are its methods: `Gate.check(borrow policy, borrow
-    user, "update", (p, u) => p.update(u, borrow post))` denies a guest without running the ability, and
-    `Gate.checkGuest(.., decide, guest)` has a second closure that decides for a guest.
-  - Validation, Laravel for Rust's `Rules` and `Rule`: `Rules.create().field("email", Rule.create().required().email()
-    .maxLength(255)).label("email", "email address")`, then `rules.validate(input.all())`, or
-    `rules.validateInput(borrow input)` to see the uploaded files. The rules are `required`, `nullable`, `sometimes`,
-    `filled`, `present`, `missing`, `prohibited`, `bail`, `string`, `integer`, `numeric`, `boolean`, `accepted`,
-    `declined`, `minLength`, `maxLength`, `minValue`, `maxValue`, `between`, `gt`/`gte`/`lt`/`lte` (another field's
-    number), `decimal`/`decimalBetween`, `multipleOf("0.05")`, `email`, `url`/`urlWith(schemes)`,
-    `confirmed`, `same`, `different`, `oneOf`, `notOneOf`, `startsWith`, `endsWith`, `doesntStartWith`,
-    `doesntEndWith`, `alpha`, `alphaNum`, `alphaDash`, `ascii`, `lowercase`, `uppercase`, `digits`, `digitsBetween`,
-    `minDigits`, `maxDigits`, `base64`, `uuid`/`uuidVersion(n)`, `ulid`, `ip`, `ipv4`, `ipv6`, `macAddress`, `hexColor`,
-    `json`, `regex` and `notRegex` (through CeeSafeLibs' `regex`); the date rules `date` (`YYYY-MM-DD`), `datetime` (RFC 3339),
-    `dateFormat(["%d/%m/%Y"][..])?` (`strftime`'s directives, matched exactly), `timezone` (the names of the tz database's release 2026f), `after`,
-    `afterOrEqual`, `before`, `beforeOrEqual`, `dateEquals` (against another field) and `afterToday`,
-    `todayOrAfter`, `beforeToday`, `todayOrBefore` (in UTC, on the clock `rules.at(now)` gives); the conditional
-    rules `requiredIf`, `requiredUnless`, `prohibitedIf`, `prohibitedUnless`, `acceptedIf`, `declinedIf` (with a
-    `RuleValue`: `text`, `integer`, `Boolean`, `Null`, `anyOf`), `requiredIfAccepted`, `requiredIfDeclined`,
-    `prohibitedIfAccepted`, `prohibitedIfDeclined`, `requiredWith`, `requiredWithAll`, `requiredWithout`,
-    `requiredWithoutAll`, `prohibits`, and `presentIf`, `presentUnless`, `presentWith`, `presentWithAll` and their
-    `missing…` kin; the list rules `array`, `list`, `minItems`, `maxItems`, `distinct`,
-    `contains`, `doesntContain`, `allowedKeys` and `requiredKeys`, and `rules.each("tags", rule)` for each item
-    (`tags.*`, with `:index` and `:position`, and `itemLabel("tags", "tag")`); `nested<Address>("address")` and
-    `eachNested<LineItem>("items")` check an object, or each in a list, with another form request's rules, which name
-    fields of that object alone; `password(PasswordRule.min(12).letters().mixedCase().numbers()
-    .symbols())`, with a message for each requirement missed; `currentPassword`, the logged-in
-    user's; `custom(Slug {})`, a rule of the application's own, a struct with an `impl
-    ValidationRule`, or `customAsync(OpenAccount {})` for an `impl AsyncValidationRule`, which may wait for a query and
-    gets the `AppState`;
-    the file rules `file`, `image`, `mimes`, `extensions`,
-    `minKilobytes` and `maxKilobytes`, on the request's uploads (`photos[]` too); and the database rules `unique` and
-    `exists`, or `database(DatabaseRule.unique("users", "email").ignore(Value.Integer(id)).filter(..))`, which
-    `await rules.validateIn(mut db, borrow input)` runs through the query builder. `.message("Please enter your
-    :attribute.")` after a rule replaces its message. Each has Laravel's messages and its handling of missing, blank
-    and null values, checked against Laravel for Rust's fixtures; a field may be a dotted path into nested input,
-    lists included (`items.0.name`). A failure is
-    an `InvalidInput` (a handler makes one itself too, `InvalidInput.create().with("email", "…")?`), whose
-    `respond(request, exchange, borrow input)` answers as Laravel for Rust does: `422` with `{"message", "errors"}` to
-    a client that expects JSON; on a web route, a redirect back (the same-origin `Referer`, else the session's
-    previous URL) with the messages flashed as `errors` and the input as old input, without passwords: the
-    `password`, `password_confirmation` and `current_password` fields, those with a `password` rule and their
-    confirmations, and the dotted paths `withDontFlash(["ssn", "card.cvc"])` names (Laravel for Rust's
-    `errors.dont_flash`); on an `api` route, JSON. Views have `error("email")`, `error("email", "login")` for a form
-    named with `forForm`, and `old("email")`; Inertia pages get the messages as the `errors` prop.
-    `Auth<User>.failedLogin()` is the failed login's message on the login field.
-  - Typed form requests, Laravel for Rust's `#[derive(Validate)]` and `Valid<T>`: a struct in `src/requests/` with an
-    `impl FormRequest` (its `rules()`, and `authorize`, which answers `403` when it says no), for which `laravel-gen`
-    writes `impl FormInput` (`fromInput`), reading each field from the input member of its name in snake case. A field
-    is a `String`, `i64`, `i32`, `u64`, `f64`, `bool`, `Date` (`YYYY-MM-DD`), `UnixTime` (RFC 3339) or `Uuid`, with `?` or in a `Vector`, or another form request of the file, the
-    same ways. `let post = await
-    Valid<StorePost>.load(ctx.state(), request, exchange)? ?? { return Ok(); };` checks the request's input and
-    reads it, running the database rules on the default connection; invalid input is answered as `InvalidInput`
-    answers, and the handler gets null. `let search = await Query<Search>.load(ctx.state(), request)?;` reads the query
-    string alone: a filter that is blank or invalid is left out, and a required one that is missing or invalid is a
-    `400`. `laravel-gen` also writes `types()`, with which `Valid` refuses a value of another type than its field's:
-    "The rank field is invalid.", or the message of `Rule.create().invalid("Enter a whole :attribute.")`, on an `each`
-    rule for the items.
-  - Redirects, Laravel for Rust's `Redirect`: `await Redirect.to("/users/2").withQuery("tab", "comments")
-    .withFragment("reply").withText("status", "Saved!").send(exchange)`, with `back(request)` (the `Referer` only when
-    it is this site's, else the session's previous URL, else `/`), `with(key, json)`, `withErrors`, `withInput`,
-    `header`, `status(303)` and `permanent()`. Redirect routes fill in their destinations: `route.redirect("/docs/
-    {*page}", "/manual/{*page}")` and `route.permanentRedirect(..)`, with `{name}`, a last `{name?}` and `{*rest}`, a
-    destination's query and fragment, `{{` for a brace, and wildcard destinations kept on the site. A destination
-    that names a parameter its route hasn't fails when the application is created.
-  - Named routes: `route.name("users.show").get("/users/{user}", ShowUser {})?` and groups,
-    `route.group(RouteGroup.prefix("/admin").name("admin."), (admin) => { .. })?`, whose URI prefix and name prefix
-    go before their routes'. `Url.route(ctx.state(), "users.show", RouteParams.of("1"))` is the route's absolute URL
-    (the request's scheme and host, else `APP_URL`), Laravel for Rust's `url::route`: values by name or by place,
-    each percent-encoded for its segment, `{*rest}` keeping its slashes, trailing `{name?}` left out, and the named
-    values the route has no parameter for in the query string. A missing value, a value left over or an unknown name
-    is a `UrlError`. `Url.routePath` gives the path alone and `Url.hasRoute` checks a name. `Redirect.route(state,
-    name, params)` is Laravel for Rust's `Redirect::route`, a `500` when the URL can't be built, and a view's
-    `route("users.show", "1")` its template function. Two routes with one name are refused when the application is
-    created (`RouteError.Conflict`). `route:list` shows the names, and `--name` filters by them. Laravel for Rust
-    finds a route by its handler's path; a handler here has no path, so a route has a name instead, as in PHP
-    Laravel.
-  - Route model binding: `let post = await RouteModel.find<Post>(ctx, "post")?;` finds the model that `{post}` names
-    by its route key (`id`, or what `impl Model`'s `routeKey()` says, Laravel for Rust's `route_key`), or by the column
-    the route names, `/blog/{post:slug}`. No row, or a key that can't be one, is `BindingError.NotFound`, whose
-    `httpError()` is a `404`; httpserver's own kinds (`{id:int}`) stay as they are. A nested parameter is scoped to
-    its parent through a relation, as `/users/{user}/posts/{post:slug}` is in Laravel for Rust:
-    `RouteModel.findIn(ctx, borrow user, User.postsRelation(), "post")` finds only the user's post, and
-    `RouteModel.findOwned(ctx, borrow user, Post.userRelation(), "post")` uses a belongs-to relation instead.
-  - Fallback routes, Laravel for Rust's `route.fallback(handler)`: the `GET` and `HEAD` requests under the group's
-    prefix (`/api` for the `api` routes) that no route or file under `public/` answers, the longest prefix first, a
-    later fallback for the same prefix replacing an earlier one, in its group (a `web` fallback has the session).
-    `Abort.status(404)` is a handler that answers with an error page, `laravel::abort(404)`. A path whose routes take
-    other methods gets a `405` with their methods in `Allow` (alphabetical, JSON for an `api` route), and an
-    `OPTIONS` request a `200` with that `Allow`. Another method on a path no route has is a `404`, without the
-    fallback, so a form posted to a missing page isn't refused for its CSRF token. `route:list` lists the fallbacks.
-  - Error pages, as Laravel for Rust's error handler renders them: a route's handler that fails with
-    `HandlerError.Status(..)` or `Internal`, and a path that no route or file under `public/` matches, gets
-    `{"message": "Not Found"}` when the client wants JSON or the route is an `api` one, else a page: the Inertia
-    middleware's `errorPage()` component (with an `error` prop holding `status` and `message`), else the view
-    `resources/views/errors/404.html`, then `errors/4xx.html` or `5xx.html` (with `status` and `message`), else the
-    built-in page. A page shows the status's reason, a `403` its message; a `5xx` says "Server Error". A handler
-    answers with its own message through `ErrorPage.send(ctx, request, exchange, status, message, false)`.
-  - What the Inertia middleware does to every `web` response, as Laravel for Rust's does: `Vary: X-Inertia`, and
-    `303 See Other` in place of a `302` after Inertia's client sends a `PUT`, `PATCH` or `DELETE`. An Inertia error
-    page's title is the status's reason before the name, "Not Found · Laravel". `Inertia.prop(borrow post)` and
-    `Inertia.propList(posts.view())` make props of models, as `props! { post }` does.
-  - `Url.to(request, "/posts/1")`, Laravel for Rust's `url::to`, with the request's scheme and host: redirect to it
-    for `redirect!(posts::show, &post)`. `ctx.state().database()` gives a handler the database connections, Laravel
-    for Rust's `db::default_connection()`.
-  - `RequestInput.load(request, exchange)`: the request's form, JSON or multipart body, read once and kept, with
-    `get`, `text`, `has`, `all` and `bytes`. A form's names with brackets are lists and objects, as in PHP and Laravel
-    for Rust: `tags[]=a&tags[]=b` is `{"tags": ["a", "b"]}` and `address[city]=Paris` `{"address": {"city":
-    "Paris"}}`. `RequestInput.of(values)` and `withFile(file)` make one in a test. CSRF protection may read a form or JSON body first, so a web route's handler
-    reads it this way, not from the exchange.
-  - Uploads, Laravel for Rust's `UploadedFile`: a multipart form's files are `input.file("avatar")` (`hasFile`,
-    `files()`), with `clientName` (after the last `/` or `\`), `clientExtension`, `clientContentType`, `contentType`
-    and `extension` detected from the first bytes (PNG, JPEG, GIF, WebP, AVIF, ICO, PDF, ZIP, gzip, MP3, WAV, MP4,
-    WebM), `size`, `path` and `await file.bytes()`. Each file is written to a temporary file as it arrives, never held
-    in memory whole, and removed at the end of the request (`clone()` keeps one longer). `await file.store(borrow disk, "avatars")` and `disk.putFile("avatars", borrow file)`
-    store it under 40 random letters and digits with the detected extension, `storeAs` and `putFileAs` under a name
-    of the caller's; each gives the path. `UploadedFile.fake(field, name, bytes)` makes one for a test. An S3
-    disk gets a large upload in 8 MiB parts, one in memory at a time. A form may hold `SERVER_MAX_FILE_UPLOADS` (20)
-    files and `SERVER_MAX_INPUT_VARS` (1000) fields; more is a `413`. A form that isn't well formed is a `400`. A file
-    input left empty sends no file.
-  - Body limits, Laravel for Rust's `LimitUploads` and `LimitBody`: a multipart form may hold 16 MB and any other body,
-    or a form's text fields together, 2 MB. `route.middleware(LimitUploads.megabytes(500)).post("/videos", ..)` and
-    `LimitBody.megabytes(10)` set a route's, on a `RouteGroup` a group's, and `.withUploadLimit(..)` and
-    `.withBodyLimit(..)` every route's; the closest to the route holds. A larger body is a `413` before CSRF protection,
-    middleware and the handler when its `Content-Length` says so, else once it is read past the limit. `none()` is for a
-    route that reads its body from the exchange itself: CSRF protection then takes the token from the headers only.
-    It reads a form's `_token` before the first file, so a refused request writes no file.
-  - Factories: a model's file with `impl UserFactory { public fn definition(fake: borrow mut Faker) -> UserRow … }` gets
-    `User.factory()` from `laravel-gen`, with `state`, `with(User.row().name("Taylor"))` for Laravel for Rust's
-    `create!(User::factory() { .. })`, `count(3)`, `sequence`, `create` and `insert`. `Post.factory().forModel(
-    Post.authorRelation(), borrow user)` and `forFactory(Post.authorRelation(), User.factory())` give the rows a
-    parent (Laravel for Rust's `for_`), and `User.factory().has(User.postsRelation(), Post.factory().count(3))` makes
-    children (`has`), in one transaction. The application's own states,
-    such as the skeleton's `unverified`, are functions beside the definition. `Faker` has names, addresses, words,
-    numbers, times and more, `fake.unique()` gives values that don't repeat, and `db.seedFaker(42)` makes them the same
-    every time. Users that factories make with the same password share its hash. The generator belongs to the connection.
-  - Seeders: a struct with `impl Seeder`, registered with `.withSeeders((seeders) => { seeders.addDefault(DatabaseSeeder
-    {}); })`. `db:seed`, `db:seed <name>`, and `--seed` and `--seeder=` on `migrate`, `migrate:fresh` and
-    `migrate:refresh` run one in a transaction; `await Seeders.call(db, AdminsSeeder {})` runs another from it, once a run.
-  - `View`: views in Jinja's syntax through CeeSafeLibs' `jinja`, as Laravel for Rust renders them with MiniJinja:
-    `{{ }}` with filters and tests, `{% if %}`, `{% for %}`, `{% set %}`, macros and `call`, `{% extends %}` and
-    blocks, `include` and `import`, with HTML escaping, printing undefined data an error (`SemiStrict`). Views find each
-    other by name (`layouts.app` is `resources/views/layouts/app.html`), and `laravel::mail.message`,
-    `laravel::mail.layout`, `laravel::mail.components`, `laravel::auth.verify-email` and
-    `laravel::auth.reset-password` are the framework's own, which a copy under `resources/views/vendor/laravel`
-    replaces. `View.renderView(base, name, data, functions, out, escape)` renders a view by name; the root view and
-    the error views have the helpers `vite(..)`, `vite_react_refresh()`, `url(path)`, `route(name, ..)`,
-    `csrf_token()`, `csrf_field()`, `session(key)`, `error(field, form=..)` and `old(field, default)`, and the globals
-    `app_name` and `app_url`. An application's own functions and filters are a `ViewFunctions` that adds them to the
-    environment (`env.addFunction("shout", Box.create(Shout {})?)`), as `ViewConfig::minijinja` adds them.
-  - Inertia's server-side rendering: with `INERTIA_SSR=true` a first visit's page is posted to the renderer, a Node.js
-    server that runs beside the application, and its head and body go into the root view. The renderer is Vite's dev
-    server while its hot file exists, else `INERTIA_SSR_URL` (`http://127.0.0.1:13714`) once `bootstrap/ssr/app.js` is
-    built. When it doesn't answer within five seconds, or fails, the browser renders the page and the failure is logged.
-  - Files under `public/` for any GET no route matches.
-  - Events: an event is any struct, and a listener a struct with `impl EventListener<OrderPlaced>`, registered with
-    `.withEvents((events) => { events.listen<OrderPlaced, SendReceipt>(SendReceipt {}); })`. `await
-    ctx.state().dispatch(OrderPlaced { id: 7 })` runs its listeners in the order they were registered, each reading
-    the one event, and stops at the first that fails, whose error is the dispatch's (`e.httpError()` for a handler).
-    A listener dispatches others through `app`, a command with `Async.run(app.dispatch(...))`. `app.fakeEvents()`
-    records events instead while it lives, with `only<E>()`, `except<E>()`, `dispatched<E, T>(read)` and Laravel for
-    Rust's assertions and messages (`assertDispatched`, `assertDispatchedWhere`, `assertDispatchedTimes`,
-    `assertNotDispatched`, `assertNotDispatchedWhere`, `assertNothingDispatched`); fakes nest. `event:list
-    [--event=] [--json]` lists the listeners, with whether each runs at dispatch and is queued.
-    `await ctx.state().dispatchIn(tx, OrderShipped { id: 7 })` inside `db.transaction(async (tx) => ..)` dispatches
-    within the transaction, as Laravel for Rust's `dispatch` does inside one: listeners registered with
-    `events.listenAtDispatch<E, L>(..)` (`#[listener(at_dispatch)]`), and every listener of an event marked
-    `events.atDispatch<E>()` (`#[event(at_dispatch)]`), run at once, inside it; the broadcast and the other listeners
-    wait until the outermost transaction commits (a released savepoint hands them up), a rollback drops them, and an
-    event fake records the event at the commit. Models' events do the same. Queued listeners, Laravel for Rust's
-    `#[listener(queued)]`: a type with `impl QueuedListener<OrderPlaced>` (`name`, `options`, `connection`, `delay`,
-    `shouldQueue`, `handle`, `failed`, functions of the type), registered with
-    `events.listenQueued<OrderPlaced, SendReceipt>()`, which also registers its job, `Queued<OrderPlaced,
-    SendReceipt>`, holding the event as JSON (the event needs `ToJson` and `FromJson`); on the `sync` connection it
-    runs during the dispatch and its error fails the dispatch, inside a transaction the job waits for the commit, and
-    a queue fake records it.
-  - Background work: `await ctx.state().dispatchBackground(OrderPlaced { id: 7 })?`, Laravel for Rust's
-    `dispatch_background`, answers without waiting for the event's broadcast and listeners, and `dispatchBackgroundIn(tx,
-    event)` starts them once the transaction commits. `serve` runs the work beside the requests, 16 at a time, each in an
-    isolated task, so one that panics ends alone; failures are logged. On Ctrl+C or `SIGTERM` the server stops taking
-    connections, lets requests finish for `SERVER_SHUTDOWN_TIMEOUT`, then gives the background work as long again before
-    it cancels it. `Mail.to(user).sendBackground(mailable, app)` sends in the same way, and the server exports due spans
-    every 100 ms. In a command, a worker or a test there is no server to run the work, so it runs before the call
-    returns.
-  - Redis: the `redis` section of the configuration (`REDIS_URL`, else PHP Laravel's `REDIS_HOST`, `REDIS_PORT`,
-    `REDIS_USERNAME` and `REDIS_PASSWORD`; `REDIS_DB` for the `default` connection and `REDIS_CACHE_DB` for `cache`),
-    and `ctx.state().redis()`, Laravel for Rust's `RedisManager`: each named connection is a pool of the `redis`
-    package's (CeeSafe/RedisClient) connections to one server or cluster, opened when a command first needs one
-    (`var lease = await app.redis().acquire("default")?;`). Failures read as Laravel for Rust's ("Redis connection
-    `cache` failed: ...").
-  - Redis clusters: `config.redis.addConnection("cache", RedisConnectionConfig.cluster(["redis://10.0.0.1:6379"][..])?)?`
-    connects to a cluster through any of its nodes, as Laravel for Rust's `ConnectionConfig::cluster` does, for the
-    cache, sessions, the queue and the application's own commands. It has only database 0 and no subscriptions. A
-    queue's keys share a node, so a worker of several queues with `blockFor` can't wait on them all: Redis answers
-    `CROSSSLOT`. `RedisConnectionConfig.sentinel("mymaster", urls)` asks Sentinels for the server instead, which
-    Laravel for Rust can't. Both are tested against real servers of Redis 7.2.5.
-  - Redis Pub / Sub: `await app.redis().publish("default", "orders", borrow shipped)?` publishes a `String` or a
-    number as it is and any other `ToJson` value as JSON, `publishText` a text, and each gives how many subscribers
-    received it. `subscribe(name, channels)` and `psubscribe(name, patterns)` open a connection of their own and give
-    a `RedisSubscription`: `await messages.next()` is the next `PublishedMessage` (`channel()`, `pattern()`, `body()`,
-    `text()`, `json<T>()`), and dropping it closes the connection. A subscription that loses its connection
-    reconnects and subscribes again for up to 30 seconds, and then ends (`next` gives null, and `ended()` is true);
-    messages published meanwhile are lost, as Redis keeps none. A `next` under an `Async.timeout` that runs out gives
-    null too, and the subscription stays open. It is a value with `next`, not Laravel for Rust's `Stream`, and the
-    connection's loss is noticed in `next`, not between calls.
-  - The cache: the `cache` section of the configuration (`CACHE_STORE`, `CACHE_PREFIX`, else the app's name and
-    `_cache_`, and the `database` store's `DB_CACHE_CONNECTION`, `DB_CACHE_TABLE`, `DB_CACHE_LOCK_CONNECTION` and
-    `DB_CACHE_LOCK_TABLE`), with Laravel for Rust's stores: `memory` (the default), `database`, `discard`, `redis` and
-    `failover`. `ctx.state().cache()` is the default store's `Repository`, `cacheStore(name)` another's; values are
-    kept as JSON (`ToJson`, `FromJson`) with `get`, `has`, `many`, `pull`, `put`, `putMany`, `add`, `increment`,
-    `decrement`, `incrementOrAdd`, `forget`, `touch`, `remember`, `flush` and `prune`, and lifetimes are `Span`s
-    (`Span.minutes(10)`) on the application's clock, so `travelTo` moves them. Locks: `cache.lock(name, ttl)` with
-    `acquire`, `get(callback)`, `block(wait)` (a timeout answers `423`), `blockGet`, `release`, `forceRelease`,
-    `refresh`, `isLocked`, `isOwned` and `restoreLock(name, owner)`. The `database` store uses the skeleton's `cache`
-    and `cache_locks` tables, rounds expirations up to the connection's precision and prunes expired rows once an
-    hour between the servers sharing them. The `redis` store keeps values on the `cache` connection
-    (`REDIS_CACHE_CONNECTION`) and locks on `default` (`REDIS_CACHE_LOCK_CONNECTION`), each expiring by Redis's clock,
-    with Laravel for Rust's Lua scripts for counters, compare-and-swap and lock releases. `.withCacheStore(name, store)` adds a store of the application's own (an
-    `impl CacheStore` needs `get`, `put`, `add`, `increment`, `forget` and `flush`; the rest have defaults).
-    `cache:clear [store]` and `cache:prune [store]`. `remember` and a lock's `get` take callbacks that may be async and
-    capture what they use (`async () => Ok(await countUsers(mut db)?)`), as they run before the call returns;
-    `rememberForever` and `forever` keep a value for ten years, as Laravel's database store does; `flexible(key,
-    fresh, stale, compute)` serves a stale value while it refreshes it (stale-while-revalidate), and
-    `flexibleOwning(app, key, fresh, stale, Box.create(async move (app) => ..))` leaves the refresh to a background
-    task, so that no request waits for it; `cache.memo()`
-    remembers what it reads, misses too, for the rest of the request, and a write through any repository, or a flush,
-    forgets it. The `failover` store (`database`, then `memory`, by default) sends each operation to the first of its
-    stores that works, skips one that failed for ten seconds, logs `The cache failed over to its next store` on
-    `laravel::cache` when one starts failing, returns the last error when all fail, keeps its locks in its first
-    store, and stops the application when it names a store that isn't defined, names none or fails over to itself.
-  - Rate limiting: `ctx.state().rateLimiter()` with `attempt(key, Limit.perMinute(60))`, `check`, `hit` and `clear`,
-    Laravel for Rust's generic cell rate algorithm on the default cache store: attempts come back one at a time, and
-    a refused one says how long to wait (`TooManyAttempts.retryAfter()`; `respond(ctx, request, exchange)` answers
-    `429` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`, and
-    `httpError()` is the bare `429`).
-  - The `Throttle` route middleware, Laravel for Rust's `Throttle`: `route.middleware(Throttle.perMinute(60))
-    .post("/messages", ..)`, with `perSecond`, `perHour`, `perDay`, `per(max, span)`, `create(limit)` and
-    `.and(Limit.perDay(100))` for several limits (a request one refuses doesn't count toward the others). It counts
-    each user by their type and ID (the session guard's user, a request guard's, whose type is the guard's name, or
-    a test's `actingAs`) and each guest by IP address; `.bucket("uploads")` gives equal throttles counts of their
-    own (a bucket keeps the share of its limit used when the limit changes), `.by("team:42")` counts by a key of the
-    application's own, and `.global()` counts every client together. A response a handler gives has
-    `X-RateLimit-Limit` and `X-RateLimit-Remaining` from the throttle with the fewest requests left (a group's and a
-    route's); a refused request gets the `429` above, JSON on an API route. A middleware of the application's own
-    chooses a throttle for each request and runs its `handle`, as Laravel for Rust's middleware functions do. In
-    tests, `app.fromIp("10.0.0.1").get(..)` makes a request from another address (Laravel for Rust's `with_ip`);
-    other test requests come from `127.0.0.1`.
-  - The queue: the `queue` section of the configuration (`QUEUE_CONNECTION`, the `database` connection's
-    `DB_QUEUE_CONNECTION`, `DB_QUEUE_TABLE` and `DB_QUEUE`, `DB_QUEUE_FAILED_CONNECTION` and `DB_QUEUE_FAILED_TABLE`),
-    with Laravel for Rust's connections: `database` (the default), `sync`, `discard`, `redis` (`REDIS_QUEUE_CONNECTION`,
-    `REDIS_QUEUE`) and `sqs`. A job is a
-    struct with `impl Job` (its `name()`, `handle(attempt, app)`, and optionally `options(options)` for
-    `onQueue`, `tries`, `backoff`, `timeout` and `retryFor`, and `failed(error, attempt, app)`), and `ToJson` and
-    `FromJson` for its data; `.withJobs((jobs) => { jobs.register<ProcessPodcast>(); })` registers it, as `#[job]`
-    does. `await Queue.dispatch(job).onConnection("database").onQueue("podcasts").delay(Span.minutes(5)).send(app)`
-    sends one and returns its ID (a UUIDv7), `app.dispatchJob(job)` with the defaults, and `Queue.dispatchSync` runs
-    one now. `sync` runs a job at once and returns its failure after running its `failed` hook; `database` keeps it
-    in the skeleton's `jobs` table; `redis` keeps each queue in a list, two sorted sets and two hashes under the
-    queue's hash tag, changed only by Laravel for Rust's Lua scripts; `sqs` (`SQS_PREFIX`, `SQS_QUEUE`, `SQS_SUFFIX`,
-    `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL_SQS`, the AWS keys, and `SQS_OVERFLOW_ENABLED` with `SQS_OVERFLOW_STORE`)
-    keeps each job in a message wrapped in Laravel for Rust's envelope: its attempt is the message's receive count, a
-    release hides it, a delay over SQS's 15 minutes goes in hops, a FIFO queue (`.fifo`) keeps each message group in
-    order, and a payload over 1 MiB goes into a cache store when overflow is on; in the `testing` environment every job
-    goes to the default connection. An
-    attempt can `release(delay)`, `delete()` or `fail(error)`, and a job refused by the rate limiter
-    (`JobError.tooManyAttempts`) is released until the limit allows it. `queue:work [connection] [--queue=high,low]
-    [--sleep=3] [--max-jobs=] [--max-time=] [--stop-when-empty]` takes jobs in queue order, runs each under its
-    timeout while renewing its 60-second hold every 15 seconds, then retries it after its backoff while it has tries
-    (or until its `retryFor` passes), else fails it for good: into `failed_jobs`, with its `failed` hook run and
-    `JobFailed` dispatched. `JobProcessed` is dispatched after each attempt. A job whose worker died is taken again
-    once its hold lapses; one that no longer reads, or whose name isn't registered, fails for good. `queue:failed`,
-    `queue:retry {ids*|all}`, `queue:forget {id}`, `queue:flush [--hours=]`, `queue:clear [connection] [--queue=]`
-    (which asks first in production), and `queue:restart`, `queue:pause` and `queue:continue`, which signal running
-    workers through the default cache store. `app.fakeQueue()` records jobs instead while it lives, with `only<J>()`,
-    `except<J>()`, `pushed<J>()` (each with its ID, connection, queue and delay) and Laravel for Rust's assertions and
-    messages (`assertPushed`, `assertPushedWhere`, `assertPushedTimes`, `assertNotPushed`, `assertNotPushedWhere`,
-    `assertNothingPushed`). `app.runJob(job)` and `TestJob<J>.of(job).attempt(2).run(app)` run one attempt in a test,
-    with `assertSucceeded`, `assertReleased`, `assertReleasedAfter`, `assertDeleted` and `assertFailed`.
-  - Mail: the `mail` section of the configuration (`MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME`,
-    `MAIL_QUEUE_CONNECTION`, `MAIL_QUEUE`, `MAIL_LOGO_URL` and `RESEND_API_KEY`, as Laravel for Rust reads them), with
-    its mailers: `resend` (the default), `ses`, `log` and `failover`, and custom drivers registered with
-    `.withMailDriver("postmark", transport)` (an `impl MailTransport`), each mailer with settings of its own
-    (`MailerKind.customWith`). A mailable is a struct with `impl Mailable`, whose `build` returns a `Message`
-    (`to`, `cc`, `bcc`, `replyTo`, `from`, `subject`, `html`, `text`, a view for either body with `MailView.of(name,
-    data)` and a text body made from the HTML when only that is given, `attach` and `embed` with `Attachment.fromPath`,
-    `fromBytes` and `fromUrl`, `header`, `tag`, and options for one provider, such as `ResendTemplate` and
-    `ResendTopic`); a `Message` is a mailable itself. `await Mail.to(user).cc(copies).send(mailable, app)` renders and
-    checks it, then sends it through the default mailer or `Mail.mailer(name)`; `Mail.queue(mailable).onConnection(..)
-    .onQueue(..).delay(..).send(app)` renders it now and has a worker deliver it (the `laravel.mail.deliver.v1` job,
-    which every application registers, with the email encrypted in its data); `Mail.render(mailable, app)` returns the
-    email. Addresses are checked, and domains beyond ASCII sent in their Punycode form; attachments over 25 MiB in all,
-    or whose files are missing, fail the send. `resend` posts to Resend's API over HTTPS with the email's ID as its
-    idempotency key and reports Resend's message when it refuses one (for good for a 4xx but 408, 409 and 429);
-    `ses` (`AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL_SESV2`, the AWS keys and `SES_CONFIGURATION_SET`) sends the email
-    as raw MIME through SES v2's `SendEmail`, so attachments, inline images and headers arrive, with its tags as SES
-    message tags;
-    `failover` tries its mailers in order; `log` logs the email, text body included, at `info` on `laravel::mail`. `app.fakeMail()` records
-    sent and queued email instead, with `sent<M>()`, `queued<M>()` (with each one's connection, queue and delay),
-    `sentMailables` and `queuedMailables`, and Laravel for Rust's assertions and messages (`assertSent`, `assertSentTo`,
-    `assertSentWhere`, `assertSentTimes`, the same four for queued email, `assertNotSent` and `assertNothingSent`).
-  - File storage, Laravel for Rust's `storage`: the `filesystems` section of the configuration (`FILESYSTEM_DISK`, the
-    `s3` disk's `AWS_BUCKET`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_URL`, `AWS_ENDPOINT`,
-    `AWS_USE_PATH_STYLE_ENDPOINT` and keys, and Laravel Cloud's buckets from `LARAVEL_CLOUD_DISK_CONFIG` as S3 disks),
-    with Laravel for Rust's disks: `local` (`storage/app/private`, served signed under `/storage/private/local`),
-    `public` (`storage/app/public`, served under `/storage`) and `s3`, and more with `config.filesystems.addDisk(name,
-    DiskKind.Local(..))` or `DiskKind.S3(..)`. `app.disk("s3")?` or `ctx.state().defaultDisk()?` gives a `Disk`, with
-    `put`, `get` (at most 8 MiB, or `getWithLimit`), `getText`, `json<T>`, `exists`, `missing`, `metadata`, `size`,
-    `lastModified`, `mimeType`, `delete`, `copy`, `moveTo`, `copyToDisk`, `moveToDisk`, `files`, `allFiles`,
-    `directories`, `allDirectories`, `makeDirectory`, `directoryExists`, `deleteDirectory`, `path`, `url` and
-    `temporaryUrl(path, span)`. Paths are normalized, and one that leaves the disk is refused. A local disk writes
-    through a temporary file that it renames into place, readable by everyone on a public disk and by the application
-    alone on a private one, and doesn't follow symbolic links. An S3 disk writes over 8 MiB in parts, lists through
-    continuation tokens and keeps directories as markers, and its temporary URLs are presigned for up to 7 days.
-    A local disk's temporary URL is signed with `APP_KEY` (or a previous key) and served at its mount, with ranges,
-    as are public files. `disk.download(path)` and `disk.response(path)` give a `FileResponse` (`named`,
-    `withContentType`, `send(request, exchange)`). `app.fakeStorage("s3")` puts a disk in a temporary directory while
-    it lives, with `assertExists`, `assertMissing` and `assertContents`.
-  - Notifications: a notifiable implements `Notifiable` (`mailAddress()`, and `route(channel)` for a package
-    channel), and a notification `Notification<N>`, whose `channels(notifiable, selected)` chooses `mail` and package
-    channels for each notifiable, `mail(notifiable)` builds its email (`NotificationMail.of(mailable)`) and
-    `message(channel, notifiable)` its message on a package channel, as JSON. `.withNotificationChannel("webhook",
-    channel)` registers a package channel (an `impl NotificationChannel`, with `send(route, message, app)` and
-    `check(message)`). `await Notify.send(user, notification, app)`, `sendAll(users, ..)`, `queue(user, ..,
-    NotificationQueue.create().onConnection(..).onQueue(..).delay(..), app)` and `queueAll` build and check every
-    message for every notifiable before any goes, send each notifiable's in the order its channels were chosen, and
-    queue one job for each notifiable and channel (email as queued mail, a package channel's message as the
-    `laravel.notification.deliver.v1` job). `app.fakeNotifications()` records them instead, one `SentNotification`
-    for each notifiable reached (its email, the mailable that built it, each channel's message and whether it was
-    queued), with `sentNotifications`, `sentCount` and Laravel for Rust's assertions and messages (`assertSent`,
-    `assertSentWhere`, `assertSentTo`, `assertSentToWhere`, `assertNotSentTo`, `assertSentTimes`, `assertNotSent`,
-    `assertNothingSent`), telling notifiables apart by where each channel reaches them.
-  - The `slack` notification channel, which every application has, Laravel for Rust's `laravel::slack`: a notifiable's
-    `route("slack")` is a `SlackRoute`'s JSON (`SlackRoute.channel("C0123")`, with `.token("xoxb-..")` for a
-    workspace's own bot token, `SlackRoute.webhook(url)`, or `SlackRoute.of(text)`, a webhook for `https://` text),
-    and a notification's `message("slack", ..)` a `SlackMessage`'s JSON: its text (escaped), `header`, `section`
-    (`SlackSection` with markdown text, `field(label, value)` and an `image`), `divider`, `image`, `context`, `actions`
-    of link buttons (`SlackButton.link(label, url).primary()` or `.danger()`), `block` for JSON of the application's
-    own, and `thread`, `replyBroadcast`, `username`, `iconEmoji`, `iconUrl`, `unfurlLinks` and `unfurlMedia`.
-    `Slack.markdown("*{}* paid {}", values)` escapes each value into markdown of the application's own (Laravel for
-    Rust's `slack::markdown!`), with `Slack.link(url, label)` and `Slack.mention(userId)`. A channel route posts with
-    `chat.postMessage` and the route's token, else `SLACK_BOT_TOKEN` (or `SLACK_BOT_USER_OAUTH_TOKEN`); a webhook
-    route posts to its URL with no token, and no error shows the URL. A message is checked against Slack's limits
-    (text, 50 blocks, a header's 150 characters, a section's 3,000 and 10 fields, a context's 1 to 10 elements, an
-    actions block's 1 to 25) before anything is sent. Slack's `ok: false` answers and a webhook's 4xx (other than
-    408, 409 and 429) refuse a queued delivery for good, except Slack's errors that pass (rate limits, its own
-    failures). `config.slack` holds the tokens, the signing secret and client credentials (`SLACK_SIGNING_SECRET`,
-    `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`), the timeout and the API's `endpoint`.
-  - The `sms` notification channel, which every application has, and `Sms.send(app, number, message)`, Laravel for
-    Rust's `laravel::sms`: a notifiable's `route("sms")` is its phone number as a JSON string, and a notification's
-    `message("sms", ..)` an `SmsMessage`'s JSON (`SmsMessage.create(text).from(number)`), with an ID of its own that
-    is Telnyx's `Idempotency-Key`. The `sms` section (`SMS_SENDER`, `log` by default, or `telnyx`; `SMS_FROM`;
-    `TELNYX_KEY` or `TELNYX_API_KEY` and `TELNYX_MESSAGING_PROFILE_ID`) chooses the sender: `telnyx` posts to
-    Telnyx's `POST /v2/messages` and gives its message ID, and `log` writes `SMS logged` on `laravel::sms` (the text
-    only at `debug`). A number is put in E.164 form (`+1 (555) 555-0123` is `+15555550123`), and one that isn't is
-    refused before it's sent. A 4xx from Telnyx other than 408 and 429 refuses the message for good, as does a 409
-    unless Telnyx says a request with the same key is still running, with Telnyx's own detail.
-  - Broadcasting: an event implements `Broadcast` (`broadcastOn(channels)`, where `channels.publicChannel("updates")`
-    or `channels.add(ChannelKind.Private, String.format($"orders.{id}"))` adds a channel, and `broadcastAs`,
-    `broadcastWith` and `broadcastWhen`, which default to the type's name, its `ToJson` and true) and is registered
-    with `events.broadcast<OrderShipped>()`, or `events.broadcastNow<..>()` to publish without the queue
-    (`ShouldBroadcastNow`). Dispatching it broadcasts it, then runs its listeners; a failed broadcast stops them.
-    `Broadcasting.event(e).toOthers(request).via("secondary").onConnection(..).onQueue(..).dispatch(app)` sets the
-    options, and `Broadcasting.privateChannel("exports.42").send("export.progress", payload)` (or `sendNow`) sends a
-    message that isn't an event. Channel names, event names, socket IDs (`X-Socket-ID`) and payloads are checked as
-    Laravel for Rust checks them. A queued broadcast is the `laravel.broadcast.deliver.v1` job (`BROADCAST_QUEUE_CONNECTION`,
-    `BROADCAST_QUEUE`); the `reverb` connection posts to Reverb's Pusher-compatible API, signed with HMAC-SHA256 and the
-    body's MD5, a hundred channels at a time, and a 4xx but 408, 409 and 429 fails the job for good; `log` logs the
-    broadcast at `info` on `laravel::broadcast`; `discard` drops it. `config.broadcasting` reads `BROADCAST_CONNECTION` and
-    `REVERB_*`, and the application won't start with an unusable default connection. `app.fakeBroadcasts()` records
-    broadcasts instead (`broadcasted<E>()`, `broadcastNamed(name)`, `assertBroadcasted`, `assertBroadcastedWhere`,
-    `assertBroadcastedTimes`, `assertNotBroadcasted`, `assertNothingBroadcasted`), while the listeners still run.
-    `routing.channels(channels)` serves `POST /broadcasting/auth` in the `web` group: `ChannelRoutes` matches
-    `private-` and `presence-` channels against patterns such as `orders.{order}`, the first match's callback (an
-    `impl PrivateChannel` or `PresenceChannel`, reading `ChannelParams`) decides, and the grant is signed with the
-    connection's key and secret, with `channel_data` for a `PresenceMember`.
-  - The Reverb server (`crates/reverb`): `reverb:start [--host=] [--port=] [--path=] [--debug]` serves the
-    applications of `config.reverb` (`REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET` and the other `REVERB_APP_*`
-    settings, on `REVERB_SERVER_HOST`, `REVERB_SERVER_PORT` and `REVERB_SERVER_PATH`) until Ctrl+C, over `wss://` when
-    `REVERB_SERVER_TLS_CERT` (and `REVERB_SERVER_TLS_KEY`) name a certificate. Browsers connect to `/app/{key}` and get
-    `pusher:connection_established`; they subscribe to public, `private-` and `presence-` channels, the last two
-    checked against the signature the channel authorization route gave this socket, and `cache-` channels replay
-    their latest event. Presence channels list their members once each, however many tabs they have open, and tell
-    the others with `member_added` and `member_removed`; client events (whispers) reach the other subscribers of a
-    private or presence channel, as `REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM` allows. The connection quota, the channels
-    per connection, the message size, allowed origins (with `*` patterns) and the rate limit are the application's.
-    The HTTP API takes `POST /apps/{app}/events` and `batch_events`, `GET /apps/{app}/connections`, `channels`,
-    `channels/{channel}` and `channels/{channel}/users`, and `POST /apps/{app}/users/{user}/terminate_connections`,
-    each signed with the application's secret within ten minutes, with Laravel's validation messages, and `/up`.
-    `--debug` prints each connection, subscription and message. It is built on `httpserver_ws`'s hub and `web_ws`'s
-    sessions, with TLS from `ceetls_web`.
-  - Feature flags (`laravel::feature`, Laravel Pennant's counterpart): a flag is a struct with `impl Flag<User>` (its
-    stored `name()`, and `forGuests()`) and `impl Feature<User>` (`resolve`, and an optional `before` hook), or
-    `impl RichFeature<User, Color>` for a value, such as a button color or a limit, that the store keeps as JSON;
-    `Global` is the scope of an application-wide flag. `.withFeatures((features) => { features.define(NewApi {});
-    features.defineRich(PurchaseButton {}); })` defines them. `ctx.state().features()` (or `app.features()` in a test)
-    has `active`, `inactive`, `value`, `activate`, `activateWith`, `deactivate` and `forget` for one scope (null for a
-    guest, or for the application), `load(flag, scopes)` to resolve many scopes in one read, `all(scope)`, and
-    `forEveryone()` (`activate`, `activateWith`, `deactivate`, `forget`). The first check for a scope resolves the
-    flag and stores the value, which later checks reuse; two processes that resolve at once keep the first value, and
-    a stored value that no longer decodes is resolved again. A request's checks share what they read. Flags that a
-    request or a command names go through `activeNamed`, `valueNamed`, `activateNamed`, `activateNamedWith`,
-    `deactivateNamed` and `forgetNamed`, with Laravel for Rust's 404, 422 and 500 errors, `defined()` and
-    `similar(name)`. `app.fakeFeature`, `fakeRichFeature`, `fakeFeatureUsing` and `fakeRichFeatureUsing` fix values in
-    tests. `config.features` reads `FEATURE_STORE` (`memory`, `database`, the default, or one registered with
-    `.withFeatureStore(name, store)`, which may define flags of its own), `DB_FEATURE_CONNECTION` and
-    `DB_FEATURE_TABLE`; `FeaturesTable` is the `features` table's migration. Two flags of one name, or a store that
-    isn't registered, keep the application from starting. `RequireFeature.of(flag, handler)` answers `400` unless the
-    flag is active for the request's scope (a type with `impl RequestScope`; `FeatureScope.user<U>(state)` gives the
-    logged-in user), naming the flag in debug mode, and `.otherwise(handler)` answers instead. `feature:purge
-    [features...] [--except=] [--except-defined]` deletes stored values.
-  - Workflows (`laravel::workflow`): durable runs that survive restarts and deploys. A workflow is a struct whose
-    fields are the run's input (`ToJson`, `FromJson`), with `impl Workflow` (its stored `name()` and `queue()`) and
-    `impl WorkflowHandler<Output>` (`handle(run, app)`, and an optional `failed(error, app)` that runs once the run
-    has failed for good); `.withWorkflows((workflows) => { workflows.register<OnboardUser, NoOutput>(); })`
-    registers it, and two of one name keep the application from starting. Each advance runs `handle` from the top:
-    `run.step(name).tries(n).backoff(spans).run(async () => ...)` runs its work once and records the result, which
-    later advances return; a failed try is tried again after its backoff (three tries, 10 s then 60 s, unless set),
-    or when `WorkflowError.retryAfter(span, ..)` or `retryAt(at, ..)` says, and `WorkflowError.fatal(..)` fails the
-    step at once. A failed step is a `WorkflowError` with `isStepFailure()`, which the workflow may compensate for
-    (`match`) before passing it on. `run.sleep(span)`, `sleepUntil(at)` and their `Named` forms suspend the run with
-    no worker holding it; `run.waitFor(token).value<T>()` (or `.within<T>(span)`, null on a timeout) suspends it until
-    `workflows.resume(token, value)` gives the token a value, `run.wait()` makes a token of its own (`<run>.1`), and
-    `run.inboxFor(token)` (or `inbox()`) reads a token's values in order with `next()`, up to 1,000 reads. Operations
-    can run at once in an `Async.scope`. The runtime fails a run that names two steps alike, overlaps an unnamed sleep
-    with another operation, or makes a token beside another running operation, as a replay could take another path.
-    `run.setAttribute(name, value)` labels the run, and `WorkflowStep.key()`, `attempt()` and `name()` describe the
-    running step (an idempotency key). `ctx.state().workflows()` (or `app.workflows()`) has `start(workflow)`
-    (`onConnection`, `onQueue`, `delay`, `attribute`, `unique(key)`, `claim(token)` and `purgeWhenFinished`, then
-    `send()`, which says whether it started a run or found the unfinished one with that key), `resume`, `find`
-    (a `RunInfo`, with its steps), `waitingFor(token)`, `runs()` (by `workflow`, `status`, `attribute`, `limit`,
-    newest first), `retry` (from the failed step, reusing completed ones), `cancel(id).reason(..)`, and
-    `resumeUrl(token, value)` and `webhookUrl(token)`: signed URLs (`APP_KEY`, `APP_URL`, `expires`) served at
-    `/_workflow/resume`, which resume the wait on any request, or with a webhook's JSON body; `respond(name, params)`
-    (or `respondAt(path)`) points one at a named route of the application whose handler calls `Resume<T>.load(ctx, request, exchange)` and answers. One
-    unfinished run owns a token at a time, and a value given before its run waits is kept only for a run that
-    claimed the token. Runs advance on the queue as the job `laravel.workflow.advance.v1`, which the worker shows as
-    `workflow <name>`; an advance holds a 60-second lease that it renews, so two workers never advance one run, and a
-    run that fails is settled, not retried by the queue or kept as a failed job. `RunCompleted`, `RunCancelled` and
-    `RunFailed` are dispatched. `config.workflow` reads `WORKFLOW_STORE` (`memory`, `database`, the default, or one
-    registered with `.withWorkflowStore(name, store)`) and `DB_WORKFLOW_CONNECTION`; `WorkflowTables` is the
-    migration (`2026_01_01_000000_create_workflow_tables`) of its five tables. `workflow:list [--status=] [--name=]
-    [--attribute=] [--limit=] [--json]`, `workflow:show {id} [--json]`, `workflow:retry {ids*}`, `workflow:cancel
-    [ids*] [filters] [--reason=] [--force]`, `workflow:recover` (wakes overdue runs, as the `sync` queue can't delay
-    a wake-up) and `workflow:prune [--hours=]`. In tests, `app.workflow(job)` (or
-    `TestWorkflow.of(job).withStep(name, output).claim(token).start(app)`) runs a run without a worker:
-    `advance`, `resume`, and `assertCompleted`, `assertCompletedWith`, `assertFailed`, `assertFailedWith`,
-    `assertSleeping`, `assertWaitingFor`, `assertRetrying`, `assertStepRan`, `assertStepNotRan` and
-    `assertStepTries`; `app.fakeWorkflows()` records starts (`started<W>()`, `assertStarted`, `assertStartedTimes`,
-    `assertStartedWhere`, `assertNothingStarted`).
-  - Search (`laravel::search`, Laravel Scout's counterpart): a model is searchable with `impl Searchable for Post`,
-    whose `searchMarks()` names its indexed columns as `#[searchable(..)]` does: `"title(weight = 3), body(full_text),
-    author(prefix), published(filterable), rank(filterable, sortable)"`. `laravel-gen` reads the marks and writes
-    `impl SearchIndexed` (the index's fields, its key and each row's values) and `Post.search(terms)`; a model written
-    by hand implements `SearchIndexed` itself. `Searchable` may also name the index (`searchIndex()`, the table's name
-    by default), limit the rows that are indexed (`indexed(query)`), say which changes need a reindex
-    (`needsReindex`), and give the text to embed and its dimensions (`embeddingInput`, `searchDimensions`).
-    `.withSearch((search) => { search.model<Post>(); })` registers each searchable model, as there are no macros to
-    find them; `search.extend(name, engine)` adds an engine of the application's own (`impl SearchEngine`), and
-    `search.embedWith(embedder)` the embedder (`impl SearchEmbedder`) that semantic searches and syncs call, at most
-    100 texts at a time, with the count and dimensions checked. `Post.search("rust").filter(col("published").eq(true))
-    .orderBy(col("rank").desc()).limit(10)` (also `latest`, `oldest`, `when`, `options` for the engine's own
-    parameters, `semantic()`, `hybrid()`, `minSimilarity` and `weights`) runs with `get(db)`, `first`, `keys`, `raw`,
-    `paginate(db, page, perPage)` and `simplePaginate`, which give a `SearchPage`; filters are `=`, `!=`, `<`, `<=`,
-    `>`, `>=`, `in`, `not in`, null checks and `not`, on columns marked `filterable`, and orders on `sortable` ones,
-    with Laravel for Rust's messages otherwise. `config.search` reads `SEARCH_ENGINE` (`database`, the default,
-    `meilisearch`, `typesense`, `turbopuffer`, `discard`, or a registered name), `SEARCH_PREFIX`, `SEARCH_QUEUE`, and
-    the engines' `MEILISEARCH_*`, `TYPESENSE_*` and `TURBOPUFFER_*` variables; an engine that isn't registered keeps
-    the application from starting. The `database` engine runs the search as SQL on the model's table: a row matches when
-    one of its text columns holds the terms, anywhere in it, or at its start for a `prefix` column, or when its
-    `full_text` columns hold the terms' words (through a full-text index on PostgreSQL, MySQL and MariaDB; SQLite
-    matches them as plain columns), and without an order the best full-text matches come first, then the newest
-    keys. For a model with `searchDimensions()`, a write, `Search.sync` and `search:import` embed each row and store
-    it in the table's `embedding` vector column (null for blank text), a semantic search keeps the rows at least
-    `minSimilarity` (0.4) similar to the terms' embedding, and a hybrid search fuses the first 1,000 text matches
-    and semantic matches by weighted reciprocal rank: on PostgreSQL with pgvector and MariaDB 11.7 or later. The HTTP
-    engines talk to their services through `httpclient`: Meilisearch (index settings derived from the marks, tasks
-    waited on, user-provided embeddings and hybrid search), Typesense (collections created on the first write,
-    `multi_search`, pages of 250, vector queries) and turbopuffer (namespaces, weighted BM25 ranking, `count`
-    aggregations). A write of a model (`create`, `update`, `increment`, `delete`, `destroy`; not an update of
-    many rows by a query) on a connection from `app.database()` or `ctx.state().database()` syncs the rows it touched once the
-    outermost transaction commits, and not after a rollback; with `SEARCH_QUEUE=true` it queues the job
-    `laravel.search.sync`, which takes a cache lock per row and tries ten times. A failed sync is logged at `error`
-    and doesn't undo the write. `db.withoutSyncing()` pauses this, and `Search.sync(db, models)` and
-    `Search.syncQuery(db, query)` sync by hand. `search:import {model} [--fresh]`, `search:flush {model}`,
-    `search:index [model]` and `search:delete-index {name}` manage the indexes.
-  - Logging (`laravel::log`, Laravel for Rust's `logging`): `await Log.info("order shipped").number("order_id", 7)
-    .write();` (`trace`, `debug`, `info`, `warn`, `error`, `at(level, ..)`, a `target`, and `text`, `number`,
-    `unsigned`, `decimal`, `flag` and `field` for JSON values; `writeNow()` from code that isn't a task). The
-    `logging` section reads `RUST_LOG`, else `LOG_LEVEL` (a level, with syslog's names, or a filter such as
-    `info,my_app=debug`, checked when it is read), `LOG_FORMAT` (`text`, `tracing`'s full format, or `json`, Laravel for
-    Rust's JSON lines), `LOG_CHANNEL` (`stderr`, the default, `stdout` and `daily`, each once), their levels
-    (`LOG_STDERR_LEVEL`, `LOG_STDOUT_LEVEL`, `LOG_DAILY_LEVEL`) and `LOG_DAILY_DAYS`; the `daily` channel writes
-    `storage/logs/laravel.2026-12-18.log` and keeps that many days. Text lines are colored on a terminal (`NO_COLOR`,
-    `FORCE_COLOR`), and with `APP_ENV=local` a console shows a finished request in short (`GET     200  /users  1.2ms`).
-    `app.initLogging()` installs the logger and gives a `LogGuard` (`flush`, `shutdown`, `finish`); `run` installs it for
-    every command. Lines carry the spans of the work they belong to: `request` (`id`, `method`, `path`, `route`),
-    `command`, `job` (`id`, `job`, `connection`, `queue`, `attempt`), `scheduled_task`, and a workflow's run and `step`
-    (`workflow.name`, `workflow.run`, `workflow.step`, `workflow.attempt`), each an object of its own in a JSON line,
-    and the application's own spans (`Log.span("checkout").start()`, bound with `LOG_SPAN.scope`). Every response has
-    an `X-Request-Id`, a reasonable one from the request kept (`currentRequestId()`), and every request is logged with
-    its status and duration on `laravel::request`, at `info` locally and `debug` otherwise, health checks at `debug`.
-    Commands log `Command finished`, the worker `Job processed`. What wrote to the standard error before (the skeleton's
-    listener, the queue worker's and the requests' failures, search syncs, the `log` mailer and broadcast connection,
-    stale feature values) logs now. `Log.capture()` keeps every line as JSON for a test.
-  - OpenTelemetry (Laravel for Rust's `opentelemetry` feature): the `opentelemetry` section reads
-    `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` and
-    `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (percent-decoded), `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`,
-    `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` (the six samplers), `OTEL_SDK_DISABLED` and
-    `OTEL_TRACES_EXPORTER=none`, and the timeout from the process's `OTEL_EXPORTER_OTLP_(TRACES_)TIMEOUT`. Once an
-    endpoint is set, spans are batched (2,048 at most, 512 an export) and posted as OTLP/HTTP protobuf
-    (`ExportTraceServiceRequest`, encoded by hand). Requests are server spans (`POST /orders/{order}`, with
-    `http.request.method`, `http.route`, `url.path`, `url.scheme`, `http.response.status_code`, a `5xx` failing them)
-    that continue a valid `traceparent` and `tracestate` unless `withLogging((logging) =>
-    logging.continueIncomingTraces(false))`; requests sent through `httpclient` (Resend, the search engines, Reverb's
-    API) are client spans that send their own `traceparent` (`url.full` redacted, `server.address`, `server.port`);
-    a queued job's payload carries its dispatcher's trace (`"trace": {"traceparent": ..}`), which each attempt's
-    consumer span continues (`messaging.*`); commands (but `serve`, `queue:work`, `schedule:work` and `reverb:start`)
-    continue `TRACEPARENT` from the process and record `process.exit.code`; scheduled tasks, workflow runs (`workflow
-    orders.ship`) and steps (`step charge`) are spans too.
-    What the framework itself calls has client spans: each query and transaction step (`SELECT orders`, with
-    `db.system.name`, `db.operation.name`, `db.collection.name`, and `db.query.text` with each literal replaced by
-    `?`), each cache operation (`cache.get`, `cache.put`, `cache.remove`, `cache.increment`, `cache.flush`, with
-    `cache.store`, `cache.key` and `cache.hit`) with its store's queries or Redis commands inside it, the Redis commands
-    of the cache, queues and sessions (`GET`, without arguments), and each email and text message (`mail.render`,
-    `mail.send`, `sms.send`, without addresses, subjects or bodies). A failed one exports a summary, never the error's
-    message: `error.type` `23505` and `database error 23505`, `redis error WRONGTYPE`, `cache decode failed`, `Resend
-    rejected the email with HTTP 422`; so do the spans around it that the same error fails, and the framework's log lines
-    about it. A queue worker's upkeep and the scheduler's locks have no spans, so an idle worker sends nothing. Log lines become their span's events (the framework's with
-    only its exported fields) and JSON lines carry `trace_id` and `span_id`. `logging.exportSpansTo(exporter)` sends
-    spans to an `impl SpanExporter` instead, such as `MemorySpanExporter` in a test.
-- `gen/`: `laravel-gen`, a program that does what Laravel for Rust's `#[model]` and `#[derive(Validate)]` macros do.
-  For each model file in `src/models/`, and each file of form requests in `src/requests/`, it writes a `.gen.cee`
-  file beside it, which is committed. `--check` writes nothing and fails when one is out of date. It runs `ceesafec`,
-  which must be in `PATH`.
-  `gen/fixture/` is a small package of models and a form request that tests the generated code.
-- `tests/`: the package's tests.
-- `differential/posts/`: the posts handlers of Laravel for Rust's handlers and models guides (list, show, store,
-  update, destroy, with route model binding, validation, redirects and error pages) twice, on Laravel for Rust 0.3.0
-  (`rust/`) and on this package (`ceesafe/`), and `compare.py`, which serves both, sends them the same 28 requests over
-  HTTP and compares status, headers, cookie names and bodies. All match but one, listed in the script with why.
-- `skeleton/`: laravel/rust's application skeleton, file for file where it can be: `src/app.cee`,
-  `src/routes/web.cee`, `src/routes/api.cee`, `src/console/inspire.cee`, `src/console/mod.cee` (the schedule),
-  `src/models/user.cee`, `src/http/handlers/welcome.cee`, `src/http/middleware/handle_inertia_requests.cee`, `src/config/database.cee`,
-  the four migrations in `src/database/migrations/` (users, sessions, cache, jobs), the seeder in
-  `src/database/seeders/mod.cee`, the example event and its listener in `src/events/mod.cee` and
-  `src/listeners/mod.cee`, an example job in `src/jobs/mod.cee` with `example:dispatch [id] [--fail]` to queue it
-  (`src/console/dispatch_example.cee`), the example broadcast channel in `src/routes/channels.cee`, and its tests,
-  `tests/api.cee`, `tests/channels.cee`, `tests/console.cee`, `tests/database.cee`, `tests/events.cee`,
-  `tests/jobs.cee`, `tests/models.cee`, `tests/seeders.cee` and `tests/welcome.cee`. Its default database is SQLite, in
-  `database/database.sqlite`, which `migrate` creates. Its
-  frontend (`resources/`, `public/`, `package.json`, `vite.config.ts`) is laravel/rust's, MIT licensed
-  (`LICENSE.laravel-rust.md`), with the `cargo` scripts changed to `ceesafec`.
-- `CEESAFE_GAPS.md`: what the CeeSafe repos are missing for the rest of the port.
+## Quick start
 
-## Use it
-
-Needs ceesafec 0.95.113 or later.
+You need [`ceesafec`](https://github.com/CeeSafe/CeeSafe#install) 0.95.113 or later, a C compiler (clang or gcc), and
+Node.js 22.18, 24.11 or 26 for the frontend. The easiest start is the application skeleton in this repository:
 
 ```sh
-ceesafec test                          # the package's tests
-ceesafec test --jobs 4 --cc clang --cflag -O0   # the same, built in about a minute
-cd skeleton && ceesafec test           # the skeleton's tests, Laravel for Rust's included
-ceesafec build && out/app serve        # then: curl http://127.0.0.1:8000/api/version
-cp .env.example .env && out/app key:generate   # in skeleton/: APP_KEY, which web routes need; set DATABASE_URL too
-out/app migrate --seed && out/app migrate:status   # in skeleton/, with APP_ENV=local in .env
-out/app example:dispatch && out/app queue:work --stop-when-empty   # in skeleton/: queue a job, then run it
-LARAVEL_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:54329/laravel_test ceesafec test   # PostgreSQL too
-(cd gen/fixture && ceesafec test)      # models' queries; with LARAVEL_TEST_POSTGRES_URL, PostgreSQL too
-(cd gen && ceesafec build) && gen/out/laravel_gen skeleton   # after changing a model; --check only checks
-(cd differential/posts/rust && cargo build --release) && (cd differential/posts/ceesafe && ceesafec build --cc clang) \
-  && python3 differential/posts/compare.py   # the posts example on both, compared; Rust 1.99 or later
-npm install && npm run build           # in skeleton/: the React welcome page, then reload http://127.0.0.1:8000
+git clone https://github.com/CeeSafe/laravel.git
+cd laravel/skeleton
+cp .env.example .env
 ```
 
-A route file:
+`.env.example` names a PostgreSQL database. To start with SQLite instead, set these two lines in `.env`:
+
+```sh
+DB_CONNECTION=sqlite
+DATABASE_URL=sqlite://database/database.sqlite?mode=rwc
+```
+
+Then build it, make a key, create the database and serve:
+
+```sh
+ceesafec build                 # the first build takes several minutes
+out/app key:generate           # writes APP_KEY to .env
+out/app migrate --seed
+npm install && npm run build   # the React welcome page
+out/app serve                  # http://127.0.0.1:8000
+```
+
+`http://127.0.0.1:8000/api/version` answers `{"laravel":"0.3.0"}`, and `out/app list` shows every command.
+`npm run dev` rebuilds and reloads as you edit.
+
+## A short tour
+
+These pieces come from a small posts application. The whole of it, with every handler, is in
+[`differential/posts/ceesafe`](differential/posts/ceesafe).
+
+**Routes** are declared in functions, and a handler is an `async fn`:
 
 ```ceesafe
-fn api(route: borrow mut Router) -> Result<void, RouteError> {
-    route.get("/version", Route.of(async (ctx, request, exchange) => {
-        let body = versionJson().ok() ?? { return Err(HandlerError.Internal); };
-        return await Reply.json(exchange, Status.ok(), body.view());
-    }))?;
+fn web(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/posts", Route.of(index))?;
+    route.post("/posts", Route.of(store))?;
+    route.get("/posts/{post}", Route.of(show))?;
     return Ok();
 }
 ```
 
-A test, from laravel/rust's `tests/api.rs`:
+**A migration** creates the table:
+
+```ceesafe
+struct CreatePostsTable {}
+
+impl Migration for CreatePostsTable {
+    @effects() fn name(borrow this) -> StringView => "2026_12_17_000000_create_posts_table";
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.create(db, "posts", (table) => {
+            table.id();
+            table.string("title");
+            table.text("body");
+        });
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> =>
+        await Schema.dropIfExists(db, "posts");
+}
+```
+
+**A model** is a struct, and **a form request** is a struct with rules. `laravel-gen` reads both and writes the code
+that Rust's derive macros would, in a `.gen.cee` file beside each one:
+
+```ceesafe
+public struct Post {
+    public id: u64;
+    public title: String;
+    public body: String;
+}
+
+impl Model for Post {
+    @effects() fn table() -> StringView => "posts";
+}
+
+public struct StorePost {
+    public title: String;
+    public body: String;
+}
+
+impl FormRequest for StorePost {
+    @effects(alloc) fn rules() -> Rules =>
+        Rules.create()
+            .field("title", Rule.create().required().string().maxLength(255))
+            .field("body", Rule.create().required().string());
+}
+```
+
+**A handler** puts them together. `connect`, `failed` and `noMemory` are the application's own short helpers, which
+open a connection and turn errors into a `500`:
+
+```ceesafe
+async fn store(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    // Null: the input was invalid, and has been answered with a redirect back or a 422.
+    let input = await Valid<StorePost>.load(ctx.state(), request, exchange)? ?? { return Ok(); };
+
+    var db = await connect(ctx.state())?;
+    let created = await Post.create(mut db, Post.row().title(input.title.view()).body(input.body.view()));
+    let _ = await db.close();
+    let post = created.mapErr(failed)?;
+
+    let path = String.format($"/posts/{post.id}").mapErr(noMemory)?;
+    return await Redirect.to(path.view()).withText("status", "Saved!").send(exchange);
+}
+```
+
+**The application** names its parts, and `run` runs the command it was given:
+
+```ceesafe
+fn main() {
+    let built = Application.configure()
+        .withRouting((routing) => { routing.web(web); })
+        .withMigrations(migrations)
+        .withInertia(HandleInertiaRequests {})
+        .withDotEnv()
+        .create();
+    let app = built.ok() ?? {
+        Console.writeLine("the application could not be created");
+        Process.exit(1);
+    };
+    Process.exit(app.run());
+}
+```
+
+**Tests** send requests to the application without a server:
 
 ```ceesafe
 @test
-async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
+async fn aPostNeedsATitle() -> Result<void, TestFailure> {
     let app = application()?;
-    let response = await app.get("/api/version")?;
-    response.assertOk()?;
-    response.assertJson(expected)?;   // {"laravel": VERSION}
+    let response = await app.callWith("POST", "/posts", "accept: application/json", "body=Hello".bytes())?;
+    response.assertStatus(422)?;
+    response.assertSee("The title field is required.")?;
     return Ok();
 }
 ```
 
-## Not yet
+The [skeleton](skeleton) also has a job, an event with a listener, a scheduled task, a seeder and a broadcast channel.
 
-- Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in, validation, redirects,
-  route model binding and error pages, and the posts example behaves as on Laravel for Rust (`differential/posts/`). Error pages have no debug page (`APP_DEBUG`), reporters, renderers or
-  responders (`with_errors`), `abort!`/`abort_with` (a handler fails with `HandlerError.Status`, or calls
-  `ErrorPage.send` for a message), and a failure's message is always "Server Error". Route model binding is a call, not a handler argument, and a scoped binding is a
-  call too (`findIn`, `findOwned`), not read from the route: `RouteModel.find` on `/users/{user}/blog/{post:slug}` finds
-  the post by its slug alone. A key column other than `id` is compared as text. A
-  redirect route answers GET and HEAD, not every method, and a parameter in its destination that isn't UTF-8 is a
-  `404`. A request guard gives the ID of the user it found, which `Auth` then
-  reads from the users table, where Laravel for Rust's gives the user; it can't add values to the request (token
-  scopes), and it is a value given to `Authenticate.via`, not a service from the container. `actingAs` is a test
-  request of its own, `app.actingAs(user).get(..)`, and the plain `Authenticate` counts the user it acts as, or a
-  request guard's, as logged in. There is no `Authenticated<U>` extractor, and user IDs are `u64`, where Laravel for Rust's `Authenticatable::Id` may be a signed integer, a UUID or text.
-  The auth pages are named routes, not `#[auth::page(..)]` marks, so a missing page or a page's route without its
-  parameters (`{token}`, `{id}` and `{hash}`) is found when a link is built, not when the application starts.
-  Policies are structs with an `impl Policy<User>` whose abilities are methods given to `Gate` as closures, not
-  `#[policy]` impls, so an ability can't be async and a user has no `can`/`authorize` (`Authorizable`).
-  `MustVerifyEmail` and `CanResetPassword` are implemented by hand, and a verifying type also returns its own
-  `hasVerifiedEmail`, where Laravel for Rust's derive registers it. Reset tokens are 64
-  letters and digits, where Laravel for Rust's are 32 random bytes in Base64. Signed URLs ignore no parameters
-  (`signed_url_ignore`). There is no `laravel-gen` writing of `impl Authenticatable` (`#[derive(Authenticatable)]`).
-  A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. A form's
-  fields are texts, the last of a name that repeats, or lists and objects for bracketed names. A JSON body's keys have
-  no limit of their own.
-  `minValue`, `maxValue` and `between` take whole limits and compare as `f64`, where `gt` and its kin, `decimal` and
-  `multipleOf` compare the digits sent; `multipleOf` takes its step as text, of at most a `u64`'s digits, and a JSON
-  number beyond an `f64`'s precision is rounded before any rule sees it.
-  A custom rule that waits (`customAsync`) runs after a field's other checks, where Laravel for Rust's runs in its
-  place, and so does `currentPassword`. `dateFormat` refuses the directives that CeeSafeLibs'
-  `time` can't read back, such as weeks (`%G`, `%V`, `%U`). Rules in a nested form request see no uploaded
-  files. `Query<T>` has no
-  defaults on its fields: a filter left out is null, or its type's empty value. A field that a form request's input leaves out, or sends as null or blank, takes its
-  type's empty value unless a rule requires it, where Laravel for Rust says that a field without `Option` is required;
-  its rules are a function, not
-  attributes on the fields; a `Uuid` field is the `validate` package's, which the application names in its
-  `ceesafe.toml`; a nested form request must be in the same file, for `laravel-gen`. `Rules.validate` is
-  synchronous, so the database rules run in `validateIn` after a field's other checks, and their messages come after
-  the others; they compare the value as sent (text as text) on the connection given, with no `connection` option or
-  route model filters. `regex` takes CeeSafeLibs' syntax, which has no Unicode classes (`\p{L}`) (CEESAFE_GAPS.md).
-  `date` and `datetime` take `YYYY-MM-DD` and RFC 3339 alone, as Laravel for Rust's do, and the rules about today
-  read the system's clock unless `at` gives a time, not the application's (`travelTo`). A password's symbols are
-  what isn't a letter, a number or a control character, where Laravel for Rust's regex counts Unicode's punctuation,
-  symbols and spaces. The file rules see the files uploaded as the field's name or with brackets after it, not
-  items reached by a dotted path. `email` and `url` are CeeSafeLibs' `validate` and `url` (the WHATWG parser), as
-  Laravel for Rust's are the crates'. Old input leaves out passwords found by the field's rules only when `InvalidInput.respond`
-  flashes it after validation, not in `Redirect.withInput`.
-  `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
-- A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. The `database` session
-  driver opens a connection for each operation, as database connections aren't pooled. The `redis` driver expires a
-  session by Redis's clock, so `travelTo` doesn't move it.
-- Handlers, structs or async functions and closures (`Route`), take httpserver's `(ctx, request, exchange)`, not
-  extractors, so Laravel's `async || Json(…)` is `async (ctx, request, exchange) => …`, and a closure that captures is
-  `Route.owning(Box.create(async move (ctx, request, exchange) => …))?`. Scheduled callbacks get `(app, out)`, not
-  injected services. See `CEESAFE_GAPS.md`.
-- What no route matches is httpserver's fallback, for `GET` and `HEAD`: the storage disks' mounts, the files under
-  `public/`, then the fallbacks, as in Laravel for Rust. Another method on a path no route has gets the `404` page,
-  and a path whose routes take other methods the `405` page with `Allow`, or `200` to `OPTIONS`. There are no domain
-  routes (`route.domain(..)`), so a fallback has no domain, and a fallback takes no middleware of its own. Without a
-  fallback, the `404` page is an error view or the built-in page, never the Inertia `errorPage()` component, as what
-  no route matches has no session. There are no routes outside the `web` and `api` groups (`routing.routes`).
-- The health route always reports the application up.
-- Background work waits in a queue of 1,024 in the server, and a dispatch fails when it is full. Work that runs after
-  the server's grace is cancelled at its next wait. Events' listeners aren't
-  discovered: each is registered with `withEvents`, and a type listens for one event. A dispatch within a
-  transaction names its connection (`dispatchIn(tx, event)`), where Laravel for Rust finds the task's transaction,
-  so a plain `dispatch` inside a transaction runs every listener at once. Queued listeners have no middleware,
-  debouncing or `Inject<T>` services (`app` reaches them), and their event is copied through its JSON when it is
-  queued, so it has no model fields stored as keys (`Queueable`). `event:list` has no `-v` columns.
-- The cache's `flexible` refreshes a stale value in the call that finds it stale, holding a lock, before it returns
-  the stale value, as its closure is borrowed; `flexibleOwning`, whose closure is owned, refreshes in a background
-  task while the application serves, as Laravel for Rust's `flexible` does (CEESAFE_GAPS.md); a memo
-  lasts a request, and remembers nothing outside one, where Laravel for Rust's lasts a context's scope; and a
-  `failover` store flattens a nested `failover` store's stores into its own list. The `database` store prunes
-  in a background task only while the application serves, else during the write that finds a prune due, and doesn't
-  join a transaction on its connection. Values that are text go in as
-  a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
-- The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
-  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, chains, unique or debounced jobs, job middleware, `max_errors`,
-  context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
-  A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
-  for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
-  A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its
-  hold lapses. The worker logs its failures at `error` on `laravel::errors`, as there are no error reporters, and
-  failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
-  a copy read back from its JSON.
-- The `ses` mailer signs with the AWS keys alone, as the `sqs` driver does, and can't send an attachment given by
-  URL, as it takes the contents. There is no SMTP driver, as in Laravel for Rust. A mail view has the globals
-  `app_name`, `app_url`, `mail_logo` and `mail_text`, but not the request's helpers (`route`, `url`). Mailables are written by hand
-  (no `#[derive(Mailable)]` or `#[mail(subject = ..)]`), as is their data's JSON. Attachments come from paths, bytes
-  or URLs, not storage disks or uploads, and a URL is handed to Resend to fetch. Queued mail isn't held until a transaction commits. A custom
-  driver is one registered instance, not a factory per mailer, and reads its mailer's settings as JSON. The `resend`
-  mailer opens a client for each send. A domain beyond ASCII is encoded without IDNA's mapping (CEESAFE_GAPS.md).
-- An upload that outlives its request, or whose request was cancelled, is removed at the end of a later one, or when the
-  server stops: a value destroyed in a task may not wait for the disk (CEESAFE_GAPS.md). A route's body limit holds for
-  what `RequestInput` reads and for any body that declares its length; a handler that reads a chunked body from the
-  exchange itself has only the largest limit of all routes, which is the server's. A form of more than 1,000 parts is a
-  `400`, whatever `SERVER_MAX_INPUT_VARS` allows (CEESAFE_GAPS.md). A `413`'s message doesn't name the limit. A file is a part with a file name; there is
-  no `name[]` grouping beyond `field()`, and a typed form request can't hold an `UploadedFile`. The
-  formats are detected by a short list of signatures of this package's own, not the `infer` crate's. There are no
-  temporary upload URLs or PUTs at a mount. Reads and writes, but an upload's, hold the whole file in memory, with no streams, and a
-  copy or move between disks reads and writes it. S3 disks have no profile, SSO or role credentials, and make a client
-  for each operation. Signed URLs are checked against `APP_URL`, not the request's
-  origin. A download's file name falls back to `_` for each character beyond ASCII, where Laravel for Rust
-  transliterates. There are no `If-Range` or `ETag` checks, and other methods at a mount get the `404`, not a `405`.
-  A Laravel Cloud bucket without a URL gets its endpoint's path-style one. A fake's temporary directory is
-  removed when it drops, which does I/O, so a test that fakes a disk is a sync test that runs its async part with
-  `Async.run` (CEESAFE_GAPS.md). There is no `storage:link`, as in Laravel for Rust.
-- Notifications have no database channel (Laravel for Rust has none). Slack has no interactive parts: buttons that
-  run an action, menus (`Select`, `UsersSelect`), confirmations, the signed interactions route
-  (`slack::interactions`), or the OAuth installation (`authorize_url`, `install`), and markdown has no `slack::date`.
-  SMS has no fake of its own (`sms::fake`; a notification fake records a notification's SMS), no queue of its own
-  (`SMS_QUEUE_CONNECTION`, `SMS_QUEUE`: a notification's SMS is queued as a notification is) and no senders other
-  than `telnyx` and `log`, and a number is checked when it is sent, not when the notification is built. Each send
-  opens an HTTP client.
-  A notification names its channels in `channels`, which has no default, as there are no associated types or
-  macros (`#[notification]`, `#[via]`), and a package channel's route and message are JSON rather than types of its
-  own. Every package channel's queued message is the one job `laravel.notification.deliver.v1`, where Laravel for
-  Rust names a job after its channel.
-- Broadcasting has no `redis` or Pusher connections, as in Laravel for Rust, whose connections are `reverb`, `log` and
-  `discard`. Events are registered by hand rather than with
-  `#[event(broadcast(..))]`, so there is no shorthand that broadcasts an event's public fields on interpolated
-  channels, and a `Broadcast` implementation may allocate but not do I/O (CEESAFE_GAPS.md). Broadcasts aren't held until a transaction commits, there are no Inertia broadcast
-  props, and the payload is written when the event is dispatched, not when it is delivered. Channel callbacks are
-  structs that read `ChannelParams` (`get`, `number`), not closures with extractors, so a parameter isn't bound to a
-  model and there is no guest check before a callback runs. Encrypted channels (`private-encrypted-`) are refused, as
-  in Laravel for Rust. The types are `ChannelRoutes` and
-  `PresenceMember`, as `Channels` and `Member` are taken in the package's one namespace.
-- The Reverb server keeps an application's channels behind one lock, where Laravel for Rust shards them and locks
-  each channel on its own. Keep-alive is WebSocket pings from `web_ws` every `REVERB_APP_PING_INTERVAL`, not
-  `pusher:ping` messages, so a browser that stops answering is closed without `pusher:error` `4201`. A connection
-  whose queue of 1,024 messages is full misses the messages that don't fit, where Laravel for Rust closes it
-  (CEESAFE_GAPS.md). There is no scaling across servers (Redis), as in Laravel for Rust, and `reverb:start` doesn't
-  raise the process's open-file limit.
-- Feature flags are structs with `impl Feature` or `RichFeature`, defined with `withFeatures`, not functions that
-  `#[flag]` finds; a resolver takes the `AppState` where Laravel for Rust injects services (`Inject<T>`,
-  `Section<T>`). There is no `ShareFeatures` middleware or template `feature()` function (no group middleware), no
-  lottery values (Laravel for Rust's `Lottery`), and no blanket
-  `HasFeatures` for users: a user type implements it, as `ScopeKey.of("User", id)`. `all` checks the store once for
-  the flags it hasn't read, but an `all` of many scopes isn't one read. Methods by name and `all` take the scope's
-  type (`activeNamed<User>(..)`) (CEESAFE_GAPS.md). `RequireFeature` wraps a route's handler rather than being route
-  middleware. The `database` store opens a connection for each operation.
-- Workflows are structs registered with `withWorkflows`, not `#[workflow]` impls, and `handle` takes the
-  `AppState` where Laravel for Rust injects services; a step's work is an async closure given to `run(..)`. Steps
-  have no `timeout`, as an async closure that is a parameter can't be run under `Async.timeout` (CEESAFE_GAPS.md). A
-  panic in a step or in `handle` stops the worker, where Laravel for Rust fails the step's try or the run, as CeeSafe
-  has no unwinding. The runtime can't tell when `handle` awaits something outside an operation (Laravel for Rust's
-  "awaited something outside a step"), as a task's suspension can't be observed. A run's operations are told that
-  the run suspended by an error (`isSuspension`) that `handle` passes on with `?`, where Laravel for Rust leaves the
-  future pending; a sleep or wait first waits for the operations beside it to finish. Runs keep no context values
-  (`laravel::context`), as there are none, and a start or resume isn't held until a database transaction commits.
-  Tokens are text, not typed `Token<T>`. One store serves the application (`WORKFLOW_STORE`), and the `database`
-  store opens a connection for each operation. The resume route isn't listed by `route:list`, and `respond` takes a route's name, where Laravel for Rust's
-  takes its handler. Leases run on the system's clock, so `travelTo` doesn't end
-  them. The test type is `WorkflowTestRun`, as the test harness takes the name `TestRun` (CEESAFE_GAPS.md).
-- Search models are registered with `withSearch`, and their marks are a text that `laravel-gen` reads, not
-  `#[searchable(..)]`; a model has no `document = ..` (a document built by a function of its own), and the kinds of a
-  field are text, integers, floats, booleans and timestamps, with no dates, UUIDs or decimals. The `database` engine
-  can't run an engine's `options`, as in Laravel for Rust, and on PostgreSQL it joins the plain and full-text matches
-  with `or`, not Laravel for Rust's union of the two, which finds the same rows faster. Results load
-  relations with `with` and `withCount` only, and `indexed` can't load relations for the indexed values (it takes
-  the table's untyped `Builder`; CEESAFE_GAPS.md), and pages are a `SearchPage` (items, total, page, more) with no links.
-  A queued sync isn't debounced, as the queue has no debounced jobs, and an update of many rows by a query doesn't
-  sync. A custom engine is one registered instance, not a factory with settings of its own. The embedder is the
-  application's `impl SearchEmbedder`, as there is no AI service to call. A connection syncs only when it was opened
-  through the application (it carries a copy of the `AppState`), where Laravel for Rust finds the application from
-  the task's context, which the application doesn't set yet.
-- Logging has no Laravel Cloud socket channel (`laravel-cloud-socket`), as there is no `cloud` section, no extra
-  `tracing` layers (`logging.layer(..)`, such as Sentry's), no `log` crate bridge, and no context values
-  (`laravel::context::add`, a JSON line's `context`), as there is no context. Lines are values built and written by
-  the caller, not macros, so a line's fields are always built, and a filter's span directives (`[span{..}]`) aren't
-  read. Text fields are quoted as JSON strings, where `tracing` writes a `%` value bare; a command's failure isn't left
-  out of the console channels, and a request whose client leaves isn't logged as `499`. Writes are made by the task
-  that logs, a channel's file through `Async.blocking`, not by a background writer. Spans a job on the `sync` connection,
-  a workflow run or a step opens are entered on the running span rather than bound with a scope (CEESAFE_GAPS.md), so
-  a line of operations running at once in an `Async.scope` may carry another's span.
-- OpenTelemetry has no spans for ticks, and none of its own for background work. A Redis command that the application
-  sends through `redis().acquire(..)` has none either, as the `redis` package has no hook for one (CEESAFE_GAPS.md). An
-  error is known by its message, not its type, so a span is told by a summary only when the error's message still holds
-  the failed query's or command's own; and a request's `5xx` is described by its status, as a handler's error holds no
-  cause. SQLite's codes are worked out from the error's kind and message (a unique index's is `19`). Only `serve` exports in the background: elsewhere the batch is exported when a
-  job or a command ends and finds it due (full, or five seconds old), and when the logger is flushed, so a long idle
-  worker holds its spans until then. Sampling, the resource and the exporter are this package's own (CEESAFE_GAPS.md); the
-  resource's `telemetry.sdk.*` name this port. A scheduled command runs in-process, so its span is the task's child
-  without `TRACEPARENT`. `OTEL_BSP_*` variables aren't read.
-- Rate limiting: a `Throttle` is route middleware, so it can't be global middleware (there is none) or be left out
-  of one route of a group (`without_middleware`), and the headers of a request that another route middleware
-  answers come from no throttle. A guest's address is the connection's, as there are no trusted proxies (Laravel
-  for Rust's `TrustProxies`), and a `TooManyAttempts` has no error renderer of the application's own. A request
-  guard's user is counted under the guard's name, as a guard gives an ID, not a typed user, so one user found by two
-  guards, or by a guard and the session, has two counts.
-- Inertia: prop callbacks run one after another, where Laravel for Rust runs a level's callbacks concurrently, and
-  they get the `AppState` rather than capturing services; a prop's value is JSON (`Inertia.prop` for a `ToJson`
-  value), not any `Serialize` value. There is no `scroll_with` (a callback that returns a page with its scroll
-  metadata), no `inertia::on(&event)` (a live prop names its channel and event), no `broadcast_props`, and the
-  `ChannelType` has no `encrypted-private`, as broadcasting refuses those channels. `until` takes seconds, not a
-  calendar span. There is no `<head>` beyond the title, no flash data on the page (`flash`), no `clearHistory`,
-  `encryptHistory`, `preserveFragment` or `preserveBigIntegers`, and no devtools recorder. Server-side rendering
-  has only run against a fake renderer in the tests, not Node.js, and the application doesn't start or stop the
-  renderer. The version check runs in `render`, not as middleware, and the
-  manifest is read on each request.
-- Views: CeeSafeLibs' `jinja` has no formatter of the host's own (MiniJinja's `set_formatter`), so `none` prints as
-  `None` rather than nothing and a boolean as `True`, and every string escapes `/` as `&#x2f;`, where Laravel for
-  Rust's formatter prints nothing for `none`, `true` and `false`, and leaves slashes as they are. There are no
-  `date`, `for_humans`, `compact_for_humans` or `js` filters, no `head()`, `attributes(..)`, `feature()`, `csp_nonce()`
-  or `vendor_asset(..)` helpers, and `route(..)` takes its parameters in order, not by name or from a model. A
-  template's error names its kind and line, without Laravel for Rust's hints about data that hides a helper. Views
-  have no namespaces of the application's own (`billing::invoice`), other engines by extension, or cache of
-  environments: each render makes its environment, and reads its templates from the disk (CEESAFE_GAPS.md).
-- The scheduler runs its tasks one after another in the program's process, where Laravel for Rust runs them at once
-  unless they're `blocking`, and an application command runs in the same process rather than a new one of the
-  program. Hooks and `before` callbacks are functions that run to the end, not async callbacks with injected services,
-  and `when` and `skip` filters too. A scheduled job needs `FromJson`, as it is kept as JSON and read back for each
-  dispatch. `exec` and `shell` run through `sh` (`cd` to the base path, then the program), so they need a POSIX shell,
-  and read the process's output whole before writing it to the output file; there is no Laravel Cloud socket for
-  a task's output. `withoutOverlappingFor` takes seconds, not a calendar span. `schedule:interrupt` is read by a run's
-  sub-minute repeats once a second, between them, as a run starts no task at once. A task's clock is UTC, a fixed
-  offset, the system's or a named zone of the tz database (`timezone("America/New_York")`), which is read from the
-  system: a minimal container image needs its `tzdata` package.
-- A relation's `filter` names a function, as `relations()` is a text. A join row of a type is read with a `Result`, as
-  its columns are decoded when it is read and not when the relation loads; its values are checked against its struct,
-  but not against the relation they are given to; its columns are named by text (`col("role_user.level")`); and
-  `rolesJoined()` has no `cursor`. A morph-to relation's type column is a `String`, not a `MorphType<Commentable>`, so a name that the enum
-  doesn't list is an error when the relation loads, not when the row is read; the relation can't be counted with
-  `withCount`; and a create doesn't put the parent it was given in the field, as `associate` does. `refresh` keeps the relations a model had loaded rather than loading them again,
-  `loadMissing` doesn't reach into relations of models that are loaded already. A nested load of the wrong model is an error
-  when the query runs, not when it compiles (CEESAFE_GAPS.md). Relations are declared in `relations()`, a text that
-  `laravel-gen` reads, not by attributes, and their accessors are `postsRelation()` and `postsQuery()`, as a method
-  can't share a field's name.
-- Models' hooks are a model's `impl ModelHooks`, which `laravel-gen` finds in its file, and get the connection; a
-  draft is the create's `ModelValues`, and `ModelChanges` holds the values the database stores, not typed columns
-  (`changes.old(User::email)`). Model events can be queued only by an application whose model has `ToJson` and
-  `FromJson`, and there is no `quietly()` on one write (`db.withoutEvents()` holds for the connection). A cast is a type with `impl ColumnValue`; there are no `Encrypted<T>` columns, as a column's type can't reach
-  the application's key, no `Decimal`, dates without times, UUIDs, IP addresses, bytes or vectors, and no values over
-  several columns (`#[embed]`). `FromJson` is written for every model whose JSON has its required columns, where
-  Laravel for Rust leaves `Deserialize` to the application. A create made with `row()` rather than `draft(..)` that
-  lacks a required column is an error when it runs. Their columns are named by text (`col("votes")`), not by typed constants; and
-  a model says its table's name, where Laravel for Rust makes the plural of the struct's. There is no `Password` type for a form's
-  field. `laravel-gen` writes models and form requests' decoding, not handlers' adapters or registries.
-- Factories have no `recycle` or `after_creating`, as CeeSafe can't store an async closure, and `has` takes a
-  has-one, has-many or many-to-many relation (no join row values, Laravel for Rust's `has_attached`); their closures capture nothing, so a value from outside goes in with `with`. `Faker` wraps CeeSafeLibs'
-  `fake`, so a seed gives Laravel for Rust's values; it has no decimals, dates or ULIDs. Seeders' lines are
-  written when the run ends, not as each finishes. Tests have no `seed`, `seed_once` or `refresh_database`.
-- Redis has no typed command helpers: a lease is
-  the `redis` package's connection, which runs any command. Connections can't be added or removed while the
-  application runs (`add_connection`, `remove_connection`, `purge`).
-- Schema dumps are compiled in one by one, `dumps.add("postgres", embedText(..))`, where Laravel for Rust's `schema!`
-  embeds every file of `database/schema`; and `schema:dump --prune` leaves the pruned migrations' `migrations.add(..)`
-  lines for you to remove. The SQLite engine has no virtual tables: `schema:dump` keeps those that another program
-  made, and `migrate` loads them into a file, but `migrate:fresh` leaves their shadow tables behind. `make:migration` writes a struct to add by hand, as no directory is read as the application compiles,
-  and there are no other `make:*` commands, as Laravel for Rust has none. A transaction's
-  work gets the connection, not a `Transaction` value: there is no `begin()` handle that rolls back when dropped,
-  no `scope`, no observers (`TransactionObserver`), and queries on another handle of the same connection don't join
-  it, as a connection here is one handle. After-commit work is a value with `impl AfterCommit`, or an owning async
-  closure through `db.afterCommitOwning(Box.create(async move (db) => ..))`. Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, but for
-  `sqlite::memory:`, one database that a configuration's connections share through a pool. SQLite changes that rebuild a table (changing a column, dropping a primary
-  key or foreign key) aren't ported. `migrate` creates a missing PostgreSQL database, but not a missing MySQL or MariaDB one. On MySQL
-  and MariaDB, a change to a table's definition commits as it runs, so a failed migration keeps the tables it made
-  (not its record); there is no `algorithm=instant` or `lock=` option on a change (`instant`, `lock`), and the
-  tests ran on MariaDB 10.11 only, so MySQL's own statements (`as excluded`, `drop check`, `for share`) are checked
-  as SQL, not run. Laravel for Rust's
-  migrations only go forward; `down` and `migrate:rollback`, `reset` and `refresh` follow PHP Laravel.
-- Pagination reads the page from a `PageRequest` that the handler gives, not from the current request, and a query's
-  page holds `Row`s, not a type of the application's own (`paginate::<User>`). `cursor()` reads the query's rows
-  whole on its first `next`, as a connection's queries here read their rows whole; `lazyById` holds a page at a time.
-  Cursors hold integers, floats, text, booleans and times, not bytes.
-- The query builder has no `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`).
-  A full-text search is a `TextSearch`, joined to other conditions with `condition()`, not with `&` and `|`; a vector
-  is a `Vector<f32>` that `Value.embedding()` reads, not a `db::Vector` type, raw SQL takes one as its text with
-  `?::vector` or `vec_fromtext(?)`, and models have no typed vector columns. A query is cloned with `copied()`, which can fail, not `clone()`.
-  Rows come as `Rows`, not as a type. An aggregate of a distinct or limited query that joins needs its columns named,
-  and one of a union can't name a member's table (`sum("peer.id")`): both are errors, where Laravel for Rust reads the
-  columns' names from the database first. A `String` goes into a condition as `text.view()` (CEESAFE_GAPS.md).
+## What's included
+
+[REFERENCE.md](REFERENCE.md) describes each of these in detail.
+
+| Area | What there is |
+|---|---|
+| **Routing** | Named routes, groups, middleware, fallbacks, model binding, signed URLs, throttling |
+| **Requests** | Forms, JSON, uploads, body limits, validation with Laravel's messages, typed form requests |
+| **Responses** | Inertia (partial, deferred, merged and live props, server-side rendering), Vite, views in Jinja's syntax, redirects, error pages |
+| **Security** | Encrypted cookies, sessions, CSRF protection, login, request guards, policies, email verification, password resets |
+| **Database** | SQLite, PostgreSQL, MySQL and MariaDB; query builder, schema builder, migrations, schema dumps, transactions, pagination |
+| **Models** | Relationships with eager loading, casts, hooks, events, factories, seeders |
+| **Background** | Queues (database, Redis, SQS), events and queued listeners, the scheduler, durable workflows |
+| **Cache** | Memory, database, Redis and failover stores, locks, stale-while-revalidate, rate limits |
+| **Redis** | Pools, clusters, Sentinel, Pub/Sub |
+| **Messages** | Mail (Resend, SES), notifications, Slack, SMS (Telnyx), broadcasting and a Reverb WebSocket server |
+| **Files** | Local and S3 disks, temporary URLs |
+| **Search** | The database, Meilisearch, Typesense, turbopuffer; semantic and hybrid search |
+| **Operations** | Structured logs, request IDs, OpenTelemetry traces, feature flags |
+| **Tests** | HTTP and Inertia assertions, time travel, fakes for queues, mail, events, storage, notifications and more |
+
+Settings are read from the environment and `.env`, under Laravel's names. [`skeleton/.env.example`](skeleton/.env.example)
+lists the common ones.
+
+## Coming from Laravel
+
+The names are Laravel's where CeeSafe allows it. What differs most:
+
+- **No macros.** Models, form requests, jobs and listeners are structs with an `impl`, registered in the application's
+  configuration. After changing a model or a form request, run `laravel-gen`.
+- **Handlers take `(ctx, request, exchange)`**, with no injected arguments. Route model binding is a call,
+  `RouteModel.find<Post>(ctx, "post")`.
+- **Connections are explicit.** A query takes the connection it runs on, and connections aren't pooled yet.
+- **Conditions are methods**, as CeeSafe has no operator overloading: `col("votes").gt(100).and(..)`.
+- **Your application names the packages it uses.** CeeSafe has no re-exports, so `httpserver`, `web_http` and `json` go
+  in its `ceesafe.toml` too, as in the skeleton's.
+
+[The full list of differences](REFERENCE.md#not-yet-or-different) is in the reference.
+
+## Status
+
+**Checked:** the package's 793 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.118.
+[`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
+their answers: 44 of 45 match, and one differs on purpose.
+
+**Run against real servers:** PostgreSQL 18 with pgvector, MySQL 8.4 (but for `schema:dump`), MariaDB 10.11, and Redis
+7.2.5 alone, as a cluster and behind Sentinel.
+
+**Not run against the real service:** AWS (SQS, S3 and SES), Resend, Telnyx, Slack and the hosted search engines. Their
+tests use fakes.
+
+**Larger gaps:**
+
+- Database connections aren't pooled, and read replicas aren't used.
+- Queues have no batches, chains or unique jobs, and a worker runs one job at a time.
+- Outside `serve`, background work runs before the call returns.
+- There is no debug page, and no error reporters.
+- A job that panics stops its worker, as CeeSafe can't unwind.
+
+## Working on the package
+
+| Path | What it is |
+|---|---|
+| `src/`, `tests/` | The `laravel` package |
+| `skeleton/` | The application skeleton, after laravel/rust's |
+| `gen/` | `laravel-gen`, with `gen/fixture/`, a package that tests what it writes |
+| `differential/posts/` | The same application on both frameworks, and `compare.py` |
+| [`REFERENCE.md`](REFERENCE.md) | Every feature, and every known difference |
+| [`CEESAFE_GAPS.md`](CEESAFE_GAPS.md) | What CeeSafe lacked for the port, and the workarounds |
+| [`HANDOVER.md`](HANDOVER.md) | Where the work stands |
+
+Before you send a change:
+
+```sh
+ceesafec check                                   # seconds
+ceesafec fmt --check
+ceesafec test --jobs 4 --cc clang --cflag -O0    # the library; the build takes 10 minutes or more
+```
+
+Run the same in `skeleton/`, `gen/` and `gen/fixture/`. If you changed a model, a form request or the generator, write
+the generated files again:
+
+```sh
+(cd gen && ceesafec build)
+gen/out/laravel_gen skeleton       # --check only says whether they are up to date
+```
+
+### Tests that need a server
+
+These are skipped without one, **and a skipped test counts as passed**. Use databases that hold nothing you need: the
+tests empty them. Unset any `AWS_*` variables first.
+
+| Variable | What it names |
+|---|---|
+| `LARAVEL_TEST_POSTGRES_URL` | A PostgreSQL database, with pgvector for the vector tests |
+| `LARAVEL_TEST_MYSQL_URL` | A MySQL or MariaDB database called `laravel_test` |
+| `REDIS_SERVER` | The `redis-server` program, when it isn't installed in the usual place |
+| `LARAVEL_TEST_REDIS_CLUSTER_URL` | A node of a Redis cluster |
+| `LARAVEL_TEST_REDIS_SENTINEL_URL` | A Sentinel that watches `mymaster` |
+
+The schema dump tests also need `sqlite3`, `pg_dump` and `psql`, and `mysqldump` and `mysql`. Give each package a
+database of its own if you run their tests at the same time. On macOS, add `?sslmode=disable` to the PostgreSQL URL in an
+`-O0` build, whose TLS setup needs more stack than macOS gives a background thread.
+
+## Licence
+
+This repository has no licence yet. The skeleton's frontend is laravel/rust's, under the
+[MIT licence](skeleton/LICENSE.laravel-rust.md).

@@ -27,7 +27,7 @@ were each built on the one before, and were deleted from GitHub that day; their 
 
 ## Client packages written for the port
 
-All private in the CeeSafe organization, each with its own README and CEESAFE_GAPS.md:
+Public in the CeeSafe organization since 2026-12-22, as this repository is, each with its own README and CEESAFE_GAPS.md:
 
 - **RedisClient** (package `redis`, bd78e58): RESP2/RESP3, TLS, pool, pipelines, transactions, pub/sub, scripts, clusters,
   Sentinel.
@@ -67,6 +67,10 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   tests start a real cluster and a Sentinel, with failovers.
 - Inertia's server-side rendering was run by hand on 2026-12-22 with the skeleton's real renderer, `vp build --ssr` and
   `node bootstrap/ssr/app.js`, up, down and stopped, and with Vite's dev server. The tests use a fake one.
+- On 2026-12-22 every PostgreSQL and MySQL test ran on PostgreSQL 18 with pgvector and MySQL 8.4, in Docker, but for the
+  `schema:dump` round trip on MySQL, as `mysqldump` wasn't installed. On macOS an `-O0` build overflows the 512 KB stack
+  of a background thread when it sets up TLS (`schema:dump` with `sslmode=prefer`): `ClientConfig`'s copy in ceetls takes
+  430 KB there and 55 KB at `-O2`. Use `-O2`, or `?sslmode=disable`.
 - A skipped live test counts as passed, so a run without the servers says nothing about those drivers.
 - The named time zone test needs the system's tz database (Debian's and Ubuntu's `tzdata`).
 - The root `ceesafe.toml` has a `[patch]` so that one build has one ceetls, web_core, web_transport, json and
@@ -74,7 +78,7 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 
 ## What's left
 
-README.md's "Not yet" section is the full list, and CEESAFE_GAPS.md lists the CeeSafe gaps behind most of it. The
+REFERENCE.md's "Not yet, or different" section is the full list, and CEESAFE_GAPS.md lists the CeeSafe gaps behind most of it. The
 larger items:
 
 - Background work outside `serve` runs before the call returns (CEESAFE_GAPS.md).
