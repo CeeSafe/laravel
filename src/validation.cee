@@ -434,6 +434,8 @@ impl NumberOrder {
 
 /// One check of a field's rule.
 enum RuleCheck {
+    /// Whether the value is one of a form request's field: `FormField.typed`.
+    OfType(TypeTest),
     Bail,
     Required,
     Nullable,
@@ -536,6 +538,7 @@ enum RuleCheck {
     DateFormat(Vector<String>),
     CurrentPassword,
     Custom(Box<dyn ValidationRule + Send + Share>),
+    CustomAsync(Box<dyn AsyncValidationRule + Send + Share>),
 }
 
 impl RuleCheck {
@@ -572,6 +575,7 @@ impl RuleCheck {
         RuleCheck.MissingWith(_) => true,
         RuleCheck.MissingWithAll(_) => true,
         RuleCheck.Custom(rule) => rule.implicit(),
+        RuleCheck.CustomAsync(rule) => rule.implicit(),
         _ => false,
     };
 
@@ -583,6 +587,11 @@ impl RuleCheck {
         RuleCheck.Boolean => true,
         _ => this.isImplicit(),
     };
+}
+
+/// Whether a value is of a type.
+struct TypeTest {
+    fits: @effects(alloc) fn(borrow JsonValue) -> Result<bool, AllocError>;
 }
 
 static WEB_SCHEMES: [StringView; 2] = ["http", "https"];
@@ -597,10 +606,16 @@ struct RuleEntry {
 /// `required|email|max:255`, Laravel for Rust's `[Rule::required(), Rule::email(), Rule::max_length(255)]`.
 public struct Rule {
     entries: Vector<RuleEntry>;
+    /// What a value that isn't of the form request's type for the field reports.
+    typeMessage: String?;
     outOfMemory: bool;
 
     /// No checks: any value passes.
-    public fn create() -> Rule => Rule { entries: Vector<RuleEntry>.create(), outOfMemory: false };
+    public fn create() -> Rule => Rule {
+        entries: Vector<RuleEntry>.create(),
+        typeMessage: null,
+        outOfMemory: false,
+    };
 
     fn adding(this, check: RuleCheck) -> Rule {
         var rule = this;
@@ -626,6 +641,7 @@ public struct Rule {
                 RuleCheck.Password(_) => mark == Mark.Password,
                 RuleCheck.Database(_) => mark == Mark.Database,
                 RuleCheck.CurrentPassword => mark == Mark.CurrentPassword,
+                RuleCheck.CustomAsync(_) => mark == Mark.CustomAsync,
                 _ => false,
             };
             if (found) {
@@ -648,6 +664,18 @@ public struct Rule {
                 let last = rule.entries.length - 1;
                 rule.entries[last].message = Some(text);
             }
+            Err(_) => { rule.outOfMemory = true; }
+        }
+        return rule;
+    }
+
+    /// The message for a value that isn't of the type the field has in its form request, in place of "The :attribute
+    /// field is invalid.": `Rule.create().invalid("Enter a whole :attribute.")`. On an `each` rule it is the items'.
+    /// Laravel for Rust's `#[validate(invalid = "..")]`.
+    public fn invalid(this, message: StringView) -> Rule {
+        var rule = this;
+        match (String.from(message)) {
+            Ok(text) => { rule.typeMessage = Some(text); }
             Err(_) => { rule.outOfMemory = true; }
         }
         return rule;
@@ -1167,6 +1195,18 @@ public struct Rule {
             Err(_) => { return this.failing(); }
         }
     }
+
+    /// The field must pass a rule of the application's own that waits, such as for a query. The rules are checked with
+    /// `Rules.validateWith`, as `Valid<T>.load` does. Laravel for Rust's `Rule::custom`.
+    public fn customAsync<R: AsyncValidationRule + Send + Share>(this, rule: R) -> Rule {
+        match (Box.create(rule)) {
+            Ok(boxed) => {
+                let own: Box<dyn AsyncValidationRule + Send + Share> = boxed;
+                return this.adding(RuleCheck.CustomAsync(own));
+            }
+            Err(_) => { return this.failing(); }
+        }
+    }
 }
 
 /// What `Rule.has` looks for.
@@ -1178,6 +1218,7 @@ enum Mark {
     Password,
     Database,
     CurrentPassword,
+    CustomAsync,
 }
 
 fn texts(values: Slice<StringView>) -> Result<Vector<String>, AllocError> {
@@ -1208,6 +1249,67 @@ impl<T: FormRequest> NestedRules for NestedForm<T> {
     @effects(alloc) fn build(borrow this) -> Rules => T.rules();
 }
 
+/// The types of the fields of a form request within another.
+struct NestedTypes<T: FormInput> {}
+
+impl<T: FormInput> NestedRules for NestedTypes<T> {
+    @effects(alloc) fn build(borrow this) -> Rules => typesOf<T>();
+}
+
+/// The checks of `T`'s fields' types, with the labels and `invalid` messages of its rules.
+@effects(alloc)
+fn typesOf<T: FormInput>() -> Rules {
+    var types = T.types();
+    let rules = T.rules();
+    types.outOfMemory = types.outOfMemory || rules.outOfMemory;
+    for (i in 0..types.fields.length) {
+        for (j in 0..rules.fields.length) {
+            let rule = borrow rules.fields[j];
+            if (rule.each != types.fields[i].each || rule.name.view() != types.fields[i].name.view()) {
+                continue;
+            }
+            match (borrow rule.rule.typeMessage) {
+                Some(message) => {
+                    for (e in 0..types.fields[i].rule.entries.length) {
+                        match (message.clone()) {
+                            Ok(m) => { types.fields[i].rule.entries[e].message = Some(m); }
+                            Err(_) => { types.outOfMemory = true; }
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+    types.labels = rules.labels;
+    return types;
+}
+
+/// Adds to `invalid` the fields of `input` that hold a value of another type than `T`'s, but for those it has already.
+fn addMistyped<T: FormInput>(
+    input: borrow JsonObject,
+    invalid: borrow mut InvalidInput,
+) -> Result<void, ValidationError> {
+    let types = typesOf<T>();
+    if (types.outOfMemory) {
+        return Err(ValidationError.OutOfMemory);
+    }
+    var found = InvalidInput.create();
+    var deferred = Deferred.create();
+    types.checkObject(input, [], 0, mut found, mut deferred)?;
+    let errors = found.errors();
+    for (i in 0..errors.length()) {
+        let path = errors.keyAt(i);
+        if (invalid.isFull()) {
+            break;
+        }
+        if (!invalid.has(path)) {
+            invalid.add(path, found.first(path) ?? "").mapErr(validationOutOfMemory)?;
+        }
+    }
+    return Ok();
+}
+
 struct FieldLabel {
     name: String;
     label: String;
@@ -1225,6 +1327,11 @@ struct DeferredCheck {
     entry: usize;
     /// The nested rules it is of, in `Deferred.schemas`; null for the rules checked.
     schema: usize?;
+    /// For a rule that waits, the field's name in the object that its rules check.
+    name: String;
+    /// For a rule that waits in a nested form request, a copy of that object: its path may not lead back to it, as a
+    /// member's name may have a dot.
+    object: JsonObject?;
     value: Value;
 }
 
@@ -1316,18 +1423,31 @@ public struct Rules {
     /// `eachNested<LineItem>("items")` checks `items.0.sku`. `T` may have a list of itself. Laravel for Rust's `each`.
     public fn eachNested<T: FormRequest>(this, name: StringView) -> Rules => this.nesting<T>(name, true);
 
+    /// These types and those of the form request `T` in the object that `name` holds, for `FormInput.types`.
+    public fn nestedTypes<T: FormInput>(this, name: StringView) -> Rules => this.nestingTypes<T>(name, false);
+
+    /// These types and those of the form request `T` in each object of the list or object `name`, for
+    /// `FormInput.types`.
+    public fn eachNestedTypes<T: FormInput>(this, name: StringView) -> Rules => this.nestingTypes<T>(name, true);
+
     fn nesting<T: FormRequest>(this, name: StringView, each: bool) -> Rules {
         match (Box.create(NestedForm<T> {})) {
-            Ok(boxed) => {
-                let form: Box<dyn NestedRules + Send + Share> = boxed;
-                return this.addingField(name, Rule.create(), each, Some(form));
-            }
-            Err(_) => {
-                var rules = this;
-                rules.outOfMemory = true;
-                return rules;
-            }
+            Ok(boxed) => { return this.addingField(name, Rule.create(), each, Some(boxed)); }
+            Err(_) => { return this.failing(); }
         }
+    }
+
+    fn nestingTypes<T: FormInput>(this, name: StringView, each: bool) -> Rules {
+        match (Box.create(NestedTypes<T> {})) {
+            Ok(boxed) => { return this.addingField(name, Rule.create(), each, Some(boxed)); }
+            Err(_) => { return this.failing(); }
+        }
+    }
+
+    fn failing(this) -> Rules {
+        var rules = this;
+        rules.outOfMemory = true;
+        return rules;
     }
 
     /// What messages call `name`: `label` in place of its name in words, as `:attribute`.
@@ -1363,6 +1483,9 @@ public struct Rules {
     /// Whether a rule checks the logged-in user's password, so that the rules are checked with `validateWith`.
     public fn checksCurrentPassword(borrow this) -> bool => this.anyHas(Mark.CurrentPassword);
 
+    /// Whether a rule of the application's own waits (`customAsync`), so that the rules are checked with `validateWith`.
+    public fn waits(borrow this) -> bool => this.anyHas(Mark.CustomAsync);
+
     fn anyHas(borrow this, mark: Mark) -> bool {
         for (i in 0..this.fields.length) {
             if (this.fields[i].rule.has(mark)) {
@@ -1391,12 +1514,12 @@ public struct Rules {
                 "a rule that queries the database (`unique`, `exists`) is checked with `Rules.validateIn`",
             )));
         }
-        this.refuseCurrentPassword()?;
+        this.refuseWithState()?;
         var deferred = Deferred.create();
         let invalid = this.checkAll(input, files, mut deferred)?;
         if (deferred.checks.length > 0) {
             return Err(ValidationError.Failed(DbError.create(
-                "a nested rule queries the database or checks the current password: use `Rules.validateWith`",
+                "a nested rule queries the database, checks the current password or waits: use `Rules.validateWith`",
             )));
         }
         if (invalid.isEmpty()) {
@@ -1412,12 +1535,12 @@ public struct Rules {
         db: borrow mut Connection,
         input: borrow RequestInput,
     ) -> Result<void, ValidationError> {
-        this.refuseCurrentPassword()?;
+        this.refuseWithState()?;
         var deferred = Deferred.create();
         var invalid = this.checkAll(input.all(), input.files(), mut deferred)?;
         await this.runQueries(db, borrow deferred, mut invalid)?;
         for (d in 0..deferred.schemas.length) {
-            deferred.schemas[d].refuseCurrentPassword()?;
+            deferred.schemas[d].refuseWithState()?;
         }
         if (invalid.isEmpty()) {
             return Ok();
@@ -1428,10 +1551,15 @@ public struct Rules {
     fn entryOf(borrow this, check: borrow DeferredCheck) -> borrow(this) RuleEntry =>
         borrow this.fields[check.field].rule.entries[check.entry];
 
-    fn refuseCurrentPassword(borrow this) -> Result<void, ValidationError> {
+    fn refuseWithState(borrow this) -> Result<void, ValidationError> {
         if (this.checksCurrentPassword()) {
             return Err(ValidationError.Failed(DbError.create(
                 "the rule `currentPassword` is checked with `Rules.validateWith`",
+            )));
+        }
+        if (this.waits()) {
+            return Err(ValidationError.Failed(DbError.create(
+                "a rule that waits (`customAsync`) is checked with `Rules.validateWith`",
             )));
         }
         return Ok();
@@ -1462,6 +1590,20 @@ public struct Rules {
                 Some(i) => deferred.schemas[i].entryOf(check),
                 null => this.entryOf(check),
             };
+            match (borrow entry.check) {
+                RuleCheck.CustomAsync(rule) => {
+                    let rules = match (check.schema) {
+                        Some(i) => borrow deferred.schemas[i],
+                        null => this,
+                    };
+                    if (rules.fields[check.field].rule.has(Mark.Bail) && invalid.has(check.path.view())) {
+                        continue;
+                    }
+                    await runWaitingRule(rule, check, entry, state, input.all(), mut invalid)?;
+                    continue;
+                }
+                _ => {}
+            }
             let checksPassword = match (borrow entry.check) {
                 RuleCheck.CurrentPassword => true,
                 _ => false,
@@ -1634,7 +1776,7 @@ public struct Rules {
             rules.prefix = this.nestedPrefix(field, value, n).mapErr(validationOutOfMemory)?;
             rules.checkObject(object, [], scope.today, invalid, deferred)?;
         }
-        if (rules.queriesDatabase() || rules.checksCurrentPassword()) {
+        if (rules.queriesDatabase() || rules.checksCurrentPassword() || rules.waits()) {
             deferred.schemas[place] = rules;
         }
         return Ok();
@@ -1733,6 +1875,8 @@ public struct Rules {
                                 field: scope.field,
                                 entry: c,
                                 schema: this.schema,
+                                name: String.create(),
+                                object: null,
                                 value: bound,
                             })?;
                         }
@@ -1763,12 +1907,27 @@ public struct Rules {
                                 field: scope.field,
                                 entry: c,
                                 schema: this.schema,
+                                name: String.create(),
+                                object: null,
                                 value: Value.text(text)?,
                             })?;
                             continue;
                         }
                         null => {}
                     }
+                }
+                RuleCheck.CustomAsync(_) => {
+                    deferred.checks.push(DeferredCheck {
+                        path: String.from(path)?,
+                        attribute: attribute.clone()?,
+                        field: scope.field,
+                        entry: c,
+                        schema: this.schema,
+                        name: String.from(name)?,
+                        object: if (this.schema.isSome()) Some(scope.input.clone()?) else null,
+                        value: Value.Null,
+                    })?;
+                    continue;
                 }
                 RuleCheck.Custom(own) => {
                     let checked = RuleField {
@@ -1878,12 +2037,17 @@ fn addDeferred(
         null => message.template(),
     };
     let text = render(template, check.attribute.view(), borrow Params.none(), check.path.view())?;
-    let seen = match (invalid.errors().get(check.path.view())) {
-        Some(messages) => hasMessage(messages, text.view()),
+    return addOnce(invalid, check.path.view(), text.view());
+}
+
+/// Adds `message` to the messages of the field at `path`, unless it is there.
+fn addOnce(invalid: borrow mut InvalidInput, path: StringView, message: StringView) -> Result<void, AllocError> {
+    let seen = match (invalid.errors().get(path)) {
+        Some(messages) => hasMessage(messages, message),
         null => false,
     };
     if (!seen) {
-        invalid.add(check.path.view(), text.view())?;
+        invalid.add(path, message)?;
     }
     return Ok();
 }
@@ -1934,6 +2098,7 @@ fn isFileOf(file: borrow UploadedFile, name: StringView) -> bool {
 
 /// The message of a failed check: Laravel's default message of the rule.
 enum RuleMessage {
+    Invalid,
     Required,
     Filled,
     Present,
@@ -2078,6 +2243,7 @@ impl RuleMessage {
         RuleMessage.RequiredWithoutAll => "The :attribute field is required when none of :values are present.",
         RuleMessage.Prohibits => "The :attribute field prohibits :other from being present.",
         RuleMessage.Text => "The :attribute field must be a string.",
+        RuleMessage.Invalid => "The :attribute field is invalid.",
         RuleMessage.Integer => "The :attribute field must be an integer.",
         RuleMessage.Numeric => "The :attribute field must be a number.",
         RuleMessage.Boolean => "The :attribute field must be true or false.",

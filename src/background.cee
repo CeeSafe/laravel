@@ -1,0 +1,351 @@
+// Work that goes on after the response of the request that started it: Laravel for Rust's `dispatch_background` and
+// `send_background`. A CeeSafe task ends before the scope that started it, so a handler can't start one of its own;
+// instead the server has a task set beside its connections, which runs what handlers hand it.
+import web_core;
+import web_transport;
+import httpserver.App;
+
+/// The most work that waits for a task: beyond it, starting more fails rather than taking memory without end.
+const BACKGROUND_WAITING: usize = 1024;
+/// How much runs at once.
+const BACKGROUND_TASKS: u32 = 16;
+
+/// Work to run in the background. It gets the application's state rather than keeping a copy, which would hold the
+/// queue it waits in.
+interface BackgroundWork {
+    /// Does the work, and reports its own failure: nobody waits for it.
+    async fn run(borrow mut this, app: borrow AppState);
+}
+
+/// Work and the span it was started in, which its log lines and spans belong to.
+struct WaitingWork {
+    work: Box<dyn BackgroundWork + Send>;
+    span: Arc<LogSpan>?;
+}
+
+/// An application's background work. The queue is its own, as the package's `Channel`, a broadcast's, hides the
+/// standard library's (CEESAFE_GAPS.md).
+struct Background {
+    /// The waiting work, the oldest first.
+    waiting: Mutex<Vector<WaitingWork>>;
+    /// Raised when work arrives, when the queue closes, and at each of the watcher's looks.
+    arrived: AsyncSignal;
+    /// Whether a server is there to run it.
+    serving: AtomicBool;
+    /// Whether the server has ended, so that no more work is taken.
+    closed: AtomicBool;
+    started: AtomicU64;
+    ended: AtomicU64;
+    /// How much work panicked, as far as it was logged.
+    logged: AtomicU64;
+
+    fn create() -> Result<Background, AllocError> => Ok(Background {
+        waiting: Mutex<Vector<WaitingWork>>.create(Vector<WaitingWork>.create())?,
+        arrived: AsyncSignal.create(),
+        serving: AtomicBool.create(false),
+        closed: AtomicBool.create(false),
+        started: AtomicU64.create(0),
+        ended: AtomicU64.create(0),
+        logged: AtomicU64.create(0),
+    });
+
+    /// Adds `work`, unless the queue is closed or full.
+    fn add(borrow this, work: WaitingWork) -> Result<void, BackgroundRefusal> {
+        {
+            var guard = locked(borrow this.waiting);
+            let waiting = guard.data();
+            if (this.closed.load() || waiting.length >= BACKGROUND_WAITING) {
+                return Err(BackgroundRefusal.Refused);
+            }
+            if (waiting.push(work).isErr()) {
+                return Err(BackgroundRefusal.OutOfMemory);
+            }
+        }
+        this.arrived.raise();
+        return Ok();
+    }
+
+    /// Hands `work` to the server's tasks, in the current span.
+    fn hand<W: BackgroundWork + Send>(borrow this, work: W) -> Result<void, BackgroundRefusal> {
+        let boxed: Box<dyn BackgroundWork + Send> = match (Box.create(work)) {
+            Ok(b) => b,
+            Err(_) => { return Err(BackgroundRefusal.OutOfMemory); },
+        };
+        return this.add(WaitingWork { work: boxed, span: currentSpan() });
+    }
+
+    /// The oldest waiting work.
+    fn next(borrow this) -> WaitingWork? {
+        var guard = locked(borrow this.waiting);
+        let waiting = guard.data();
+        if (waiting.length == 0) {
+            return null;
+        }
+        return Some(waiting.remove(0));
+    }
+
+    fn close(borrow this) {
+        {
+            var guard = locked(borrow this.waiting);
+            let _ = guard.data();
+            this.closed.store(true);
+        }
+        this.arrived.raise();
+    }
+
+    /// Logs the work that panicked, `crashed` in all, once each.
+    async fn logCrashes(borrow this, crashed: u64) {
+        while (this.logged.load() < crashed) {
+            let _ = this.logged.fetchAdd(1);
+            await Log.error("Background work panicked").target("laravel::errors").write();
+        }
+    }
+}
+
+/// Why work didn't start.
+enum BackgroundRefusal {
+    OutOfMemory,
+    /// The server is stopping, or too much work waits.
+    Refused,
+}
+
+impl BackgroundRefusal {
+    fn message(this) -> StringView => match (this) {
+        BackgroundRefusal.OutOfMemory => "out of memory",
+        BackgroundRefusal.Refused => "background work can't start: the server is stopping, or too much work waits",
+    };
+}
+
+/// Runs `work` in the background while the application serves. Elsewhere, in a command, a worker or a test, nothing
+/// would run it later, so it runs before this returns.
+async fn inBackground<W: BackgroundWork + Send>(app: borrow AppState, work: W) -> Result<void, BackgroundRefusal> {
+    if (!app.background.get().serving.load()) {
+        var now = work;
+        await now.run(app);
+        return Ok();
+    }
+    return app.background.get().hand(work);
+}
+
+async fn runWaiting(waiting: WaitingWork, app: borrow AppState) {
+    var now = waiting;
+    match (now.span) {
+        Some(on) => {
+            let _ = await LOG_SPAN.scope(on, async () => {
+                await now.work.run(app);
+                return true;
+            });
+        }
+        null => { await now.work.run(app); }
+    }
+}
+
+/// Starts waiting work until the queue is closed and empty, each in an isolated task: work that panics ends alone, as
+/// a request's handler does.
+async fn startWaiting(set: borrow TaskSet<NetError>, app: borrow Arc<AppState>) -> Result<void, NetError> {
+    let background = app.get().background.get();
+    loop {
+        // Read before the queue: what it held when it closed is still taken.
+        let closed = background.closed.load();
+        loop {
+            let waiting = background.next() ?? { break; };
+            let state = app.clone();
+            let _ = background.started.fetchAdd(1);
+            let _ = await set.spawnIsolated(NetError.Reset, async move () => {
+                await runWaiting(waiting, state.get());
+                let _ = state.get().background.get().ended.fetchAdd(1);
+                return Ok();
+            })?;
+        }
+        await background.logCrashes(set.crashes());
+        if (closed) {
+            return Ok();
+        }
+        match (await background.arrived.wait()) {
+            Ok() => {}
+            Err(e) => { return Err(NetErrors.fromAsync(e)); }
+        }
+    }
+}
+
+/// Runs `server`, the application's, beside its background work, until a signal asks it to stop. The requests in
+/// flight then have the server's grace to finish, and the background work `graceMs` after them.
+async fn serveWithBackground(
+    server: App<AppState>,
+    listener: borrow Listener,
+    acceptor: Box<dyn Acceptor + Send + Share>,
+    limits: borrow ConnectionLimits,
+    state: AppState,
+    signals: borrow ProcessSignals?,
+    drain: borrow Drain,
+) -> Result<void, NetError> {
+    let app = match (Arc<AppState>.create(state)) {
+        Ok(a) => a,
+        Err(_) => { return Err(NetError.OutOfMemory); },
+    };
+    let background = app.get().background.get();
+    let finished = AtomicBool.create(false);
+    background.serving.store(true);
+    let outcome = await Async.scope(NetError.OutOfMemory, (s) => {
+        s.spawn(async move () => {
+            let served = await server.run(listener, acceptor, limits, drain);
+            background.close();
+            return match (served) {
+                Ok(_) => Ok(),
+                Err(e) => Err(e),
+            };
+        });
+        s.spawn(async () => {
+            let raced: Result<Raced<bool>, NetError> = await Async.race(
+                async () => {
+                    let ran = await Async.tasks(BACKGROUND_TASKS, NetError.Reset, async (set) =>
+                        await startWaiting(set, borrow app));
+                    await background.logCrashes(background.started.load() - background.ended.load());
+                    // A panic is the set's `Reset`.
+                    return match (ran) {
+                        Ok() => Ok(true),
+                        Err(NetError.Reset) => Ok(true),
+                        Err(e) => Err(e),
+                    };
+                },
+                async () => await graceAfterClose(background, limits.graceMs),
+            );
+            finished.store(true);
+            if (!raced?.value) {
+                await Log.warn("The server stopped before its background work finished").target(
+                    "laravel::background",
+                ).write();
+            }
+            return Ok();
+        });
+        s.spawn(async () => await watchServer(background, signals, drain, borrow finished));
+    });
+    background.serving.store(false);
+    return outcome;
+}
+
+/// Waits until the server ended and then `graceMs` more; false, for time that ran out.
+async fn graceAfterClose(background: borrow Background, graceMs: u64) -> Result<bool, NetError> {
+    while (!background.closed.load()) {
+        match (await Timer.sleep(100)) {
+            Ok() => {}
+            Err(e) => { return Err(NetErrors.fromAsync(e)); }
+        }
+    }
+    return match (await Timer.sleep(graceMs)) {
+        Ok() => Ok(false),
+        Err(e) => Err(NetErrors.fromAsync(e)),
+    };
+}
+
+/// Until the background work `finished`: starts the drain on Ctrl+C or `SIGTERM`, has the work that panicked
+/// logged and exports the spans that are due. It polls every 100 ms, as Reverb's does, because nothing waits on all of them.
+async fn watchServer(
+    background: borrow Background,
+    signals: borrow ProcessSignals?,
+    drain: borrow Drain,
+    finished: borrow AtomicBool,
+) -> Result<void, NetError> {
+    loop {
+        let last = finished.load();
+        if (stopRequested(signals)) {
+            drain.start();
+        }
+        if (last) {
+            return Ok();
+        }
+        background.arrived.raise();
+        await exportDueSpans();
+        match (await Timer.sleep(100)) {
+            Ok() => {}
+            Err(_) => { return Ok(); }
+        }
+    }
+}
+
+/// An event whose broadcast and listeners run in the background.
+struct BackgroundEvent {
+    payload: EventPayload;
+}
+
+impl BackgroundWork for BackgroundEvent {
+    async fn run(borrow mut this, app: borrow AppState) {
+        let options = BroadcastOptions.create();
+        let id = this.payload.id;
+        match (await app.events.get().deliver(app, id, borrow this.payload, borrow options, ListenerChoice.All)) {
+            Ok() => {}
+            Err(e) => { await report("background event failed", e.message()); }
+        }
+    }
+}
+
+/// An event dispatched for the background in a transaction, which waits for the commit.
+struct HeldBackgroundEvent<E> {
+    app: AppState;
+    /// The event, until it is dispatched.
+    event: Vector<E>;
+}
+
+impl<E: Any + Send + Share> AfterCommit for HeldBackgroundEvent<E> {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let event = this.event.pop() ?? { return Ok(); };
+        return match (await this.app.dispatchBackground(event)) {
+            Ok() => Ok(),
+            Err(e) => Err(DbError.create(e.message())),
+        };
+    }
+}
+
+/// A rendered email to send in the background.
+struct BackgroundMail {
+    rendered: Vector<RenderedMail>;
+}
+
+impl BackgroundWork for BackgroundMail {
+    async fn run(borrow mut this, app: borrow AppState) {
+        let rendered = this.rendered.pop() ?? { return; };
+        match (await app.mail.get().deliver(rendered.mailer, rendered.email, app)) {
+            Ok(_) => {}
+            Err(e) => { await report("background mail failed", e.message()); }
+        }
+    }
+}
+
+impl AppState {
+    /// Dispatches `event` without waiting for its broadcast and listeners: Laravel for Rust's `dispatch_background`.
+    /// While the application serves, they run in a task beside the requests, and a failure is logged. The work is in
+    /// this process, so it isn't durable or retried; a server that stops gives it `SERVER_SHUTDOWN_TIMEOUT`, then
+    /// cancels it. This fails once the server is stopping, or when too much work waits. In a command, a worker or a
+    /// test the listeners run before this returns. An event fake records the event at once.
+    public async fn dispatchBackground<E: Any + Send + Share>(borrow this, event: E) -> Result<void, EventError> {
+        let events = this.events.get();
+        if (events.fakeFor(typeId<E>()).isSome()) {
+            return await events.dispatch(this, event);
+        }
+        let payload = EventPayload.of(event).mapErr(eventMemory)?;
+        return match (await inBackground(this, BackgroundEvent { payload: payload })) {
+            Ok() => Ok(),
+            Err(e) => Err(EventError.create(e.message())),
+        };
+    }
+
+    /// `dispatchBackground` within `db`'s transaction: the work starts when the outermost transaction commits, and a
+    /// rollback drops it. The `listenAtDispatch` listeners wait for the commit too, as background work can't join the
+    /// transaction.
+    public async fn dispatchBackgroundIn<E: Any + Send + Share>(
+        borrow this,
+        db: borrow mut Connection,
+        event: E,
+    ) -> Result<void, EventError> {
+        if (!db.inTransaction()) {
+            return await this.dispatchBackground(event);
+        }
+        var held = Vector<E>.create();
+        held.push(event).mapErr(eventMemory)?;
+        let work = HeldBackgroundEvent<E> { app: this.copied().mapErr(eventMemory)?, event: held };
+        return match (await db.afterCommit(work)) {
+            Ok() => Ok(),
+            Err(e) => Err(EventError.create(e.message())),
+        };
+    }
+}

@@ -313,7 +313,9 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `eachNested<LineItem>("items")` check an object, or each in a list, with another form request's rules, which name
     fields of that object alone; `password(PasswordRule.min(12).letters().mixedCase().numbers()
     .symbols())`, with a message for each requirement missed; `currentPassword`, the logged-in
-    user's; `custom(Slug {})`, a rule of the application's own, a struct with an `impl ValidationRule`;
+    user's; `custom(Slug {})`, a rule of the application's own, a struct with an `impl
+    ValidationRule`, or `customAsync(OpenAccount {})` for an `impl AsyncValidationRule`, which may wait for a query and
+    gets the `AppState`;
     the file rules `file`, `image`, `mimes`, `extensions`,
     `minKilobytes` and `maxKilobytes`, on the request's uploads (`photos[]` too); and the database rules `unique` and
     `exists`, or `database(DatabaseRule.unique("users", "email").ignore(Value.Integer(id)).filter(..))`, which
@@ -333,13 +335,15 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
   - Typed form requests, Laravel for Rust's `#[derive(Validate)]` and `Valid<T>`: a struct in `src/requests/` with an
     `impl FormRequest` (its `rules()`, and `authorize`, which answers `403` when it says no), for which `laravel-gen`
     writes `impl FormInput` (`fromInput`), reading each field from the input member of its name in snake case. A field
-    is a `String`, `i64`, `i32`, `u64`, `f64` or `bool`, with `?` or in a `Vector`, or another form request of the file, the
+    is a `String`, `i64`, `i32`, `u64`, `f64`, `bool`, `Date` (`YYYY-MM-DD`), `UnixTime` (RFC 3339) or `Uuid`, with `?` or in a `Vector`, or another form request of the file, the
     same ways. `let post = await
     Valid<StorePost>.load(ctx.state(), request, exchange)? ?? { return Ok(); };` checks the request's input and
     reads it, running the database rules on the default connection; invalid input is answered as `InvalidInput`
     answers, and the handler gets null. `let search = await Query<Search>.load(ctx.state(), request)?;` reads the query
     string alone: a filter that is blank or invalid is left out, and a required one that is missing or invalid is a
-    `400`.
+    `400`. `laravel-gen` also writes `types()`, with which `Valid` refuses a value of another type than its field's:
+    "The rank field is invalid.", or the message of `Rule.create().invalid("Enter a whole :attribute.")`, on an `each`
+    rule for the items.
   - Redirects, Laravel for Rust's `Redirect`: `await Redirect.to("/users/2").withQuery("tab", "comments")
     .withFragment("reply").withText("status", "Saved!").send(exchange)`, with `back(request)` (the `Referer` only when
     it is this site's, else the session's previous URL, else `/`), `with(key, json)`, `withErrors`, `withInput`,
@@ -432,6 +436,10 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `csrf_token()`, `csrf_field()`, `session(key)`, `error(field, form=..)` and `old(field, default)`, and the globals
     `app_name` and `app_url`. An application's own functions and filters are a `ViewFunctions` that adds them to the
     environment (`env.addFunction("shout", Box.create(Shout {})?)`), as `ViewConfig::minijinja` adds them.
+  - Inertia's server-side rendering: with `INERTIA_SSR=true` a first visit's page is posted to the renderer, a Node.js
+    server that runs beside the application, and its head and body go into the root view. The renderer is Vite's dev
+    server while its hot file exists, else `INERTIA_SSR_URL` (`http://127.0.0.1:13714`) once `bootstrap/ssr/app.js` is
+    built. When it doesn't answer within five seconds, or fails, the browser renders the page and the failure is logged.
   - Files under `public/` for any GET no route matches.
   - Events: an event is any struct, and a listener a struct with `impl EventListener<OrderPlaced>`, registered with
     `.withEvents((events) => { events.listen<OrderPlaced, SendReceipt>(SendReceipt {}); })`. `await
@@ -454,12 +462,26 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     SendReceipt>`, holding the event as JSON (the event needs `ToJson` and `FromJson`); on the `sync` connection it
     runs during the dispatch and its error fails the dispatch, inside a transaction the job waits for the commit, and
     a queue fake records it.
+  - Background work: `await ctx.state().dispatchBackground(OrderPlaced { id: 7 })?`, Laravel for Rust's
+    `dispatch_background`, answers without waiting for the event's broadcast and listeners, and `dispatchBackgroundIn(tx,
+    event)` starts them once the transaction commits. `serve` runs the work beside the requests, 16 at a time, each in an
+    isolated task, so one that panics ends alone; failures are logged. On Ctrl+C or `SIGTERM` the server stops taking
+    connections, lets requests finish for `SERVER_SHUTDOWN_TIMEOUT`, then gives the background work as long again before
+    it cancels it. `Mail.to(user).sendBackground(mailable, app)` sends in the same way, and the server exports due spans
+    every 100 ms. In a command, a worker or a test there is no server to run the work, so it runs before the call
+    returns.
   - Redis: the `redis` section of the configuration (`REDIS_URL`, else PHP Laravel's `REDIS_HOST`, `REDIS_PORT`,
     `REDIS_USERNAME` and `REDIS_PASSWORD`; `REDIS_DB` for the `default` connection and `REDIS_CACHE_DB` for `cache`),
     and `ctx.state().redis()`, Laravel for Rust's `RedisManager`: each named connection is a pool of the `redis`
-    package's (CeeSafe/RedisClient) connections to one server, opened when a command first needs one
+    package's (CeeSafe/RedisClient) connections to one server or cluster, opened when a command first needs one
     (`var lease = await app.redis().acquire("default")?;`). Failures read as Laravel for Rust's ("Redis connection
     `cache` failed: ...").
+  - Redis clusters: `config.redis.addConnection("cache", RedisConnectionConfig.cluster(["redis://10.0.0.1:6379"][..])?)?`
+    connects to a cluster through any of its nodes, as Laravel for Rust's `ConnectionConfig::cluster` does, for the
+    cache, sessions, the queue and the application's own commands. It has only database 0 and no subscriptions. A
+    queue's keys share a node, so a worker of several queues with `blockFor` can't wait on them all: Redis answers
+    `CROSSSLOT`. `RedisConnectionConfig.sentinel("mymaster", urls)` asks Sentinels for the server instead, which
+    Laravel for Rust can't. Both are tested against real servers of Redis 7.2.5.
   - Redis Pub / Sub: `await app.redis().publish("default", "orders", borrow shipped)?` publishes a `String` or a
     number as it is and any other `ToJson` value as JSON, `publishText` a text, and each gives how many subscribers
     received it. `subscribe(name, channels)` and `psubscribe(name, patterns)` open a connection of their own and give
@@ -486,7 +508,9 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `cache:clear [store]` and `cache:prune [store]`. `remember` and a lock's `get` take callbacks that may be async and
     capture what they use (`async () => Ok(await countUsers(mut db)?)`), as they run before the call returns;
     `rememberForever` and `forever` keep a value for ten years, as Laravel's database store does; `flexible(key,
-    fresh, stale, compute)` serves a stale value while it refreshes it (stale-while-revalidate); `cache.memo()`
+    fresh, stale, compute)` serves a stale value while it refreshes it (stale-while-revalidate), and
+    `flexibleOwning(app, key, fresh, stale, Box.create(async move (app) => ..))` leaves the refresh to a background
+    task, so that no request waits for it; `cache.memo()`
     remembers what it reads, misses too, for the rest of the request, and a write through any repository, or a flush,
     forgets it. The `failover` store (`database`, then `memory`, by default) sends each operation to the first of its
     stores that works, skips one that failed for ten seconds, logs `The cache failed over to its next store` on
@@ -889,14 +913,15 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   `minValue`, `maxValue` and `between` take whole limits and compare as `f64`, where `gt` and its kin, `decimal` and
   `multipleOf` compare the digits sent; `multipleOf` takes its step as text, of at most a `u64`'s digits, and a JSON
   number beyond an `f64`'s precision is rounded before any rule sees it.
-  A custom rule (`ValidationRule`) isn't asynchronous, and the compiler refuses one that blocks, so it can't query the
-  database or read a file, where Laravel for Rust's can,
-  and `currentPassword` runs after a field's other checks. `dateFormat` refuses the directives that CeeSafeLibs'
+  A custom rule that waits (`customAsync`) runs after a field's other checks, where Laravel for Rust's runs in its
+  place, and so does `currentPassword`. `dateFormat` refuses the directives that CeeSafeLibs'
   `time` can't read back, such as weeks (`%G`, `%V`, `%U`). Rules in a nested form request see no uploaded
-  files. Validation has no `invalid` and `item_invalid` messages for a type, nor Precognition. `Query<T>` has no
-  defaults on its fields: a filter left out is null, or its type's empty value. A form request is decoded after its rules pass, so a field of the wrong type takes its
-  type's empty value rather than failing as Laravel for Rust's decoding does; its rules are a function, not
-  attributes on the fields, and a field can't be a date or a UUID yet; a nested form request must be in the same file, for `laravel-gen`. `Rules.validate` is
+  files. `Query<T>` has no
+  defaults on its fields: a filter left out is null, or its type's empty value. A field that a form request's input leaves out, or sends as null or blank, takes its
+  type's empty value unless a rule requires it, where Laravel for Rust says that a field without `Option` is required;
+  its rules are a function, not
+  attributes on the fields; a `Uuid` field is the `validate` package's, which the application names in its
+  `ceesafe.toml`; a nested form request must be in the same file, for `laravel-gen`. `Rules.validate` is
   synchronous, so the database rules run in `validateIn` after a field's other checks, and their messages come after
   the others; they compare the value as sent (text as text) on the connection given, with no `connection` option or
   route model filters. `regex` takes CeeSafeLibs' syntax, which has no Unicode classes (`\p{L}`) (CEESAFE_GAPS.md).
@@ -922,17 +947,20 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   fallback, the `404` page is an error view or the built-in page, never the Inertia `errorPage()` component, as what
   no route matches has no session. There are no routes outside the `web` and `api` groups (`routing.routes`).
 - The health route always reports the application up.
-- Events have no background dispatch (`dispatch_background`), as there are no background tasks, and listeners aren't
+- Background work waits in a queue of 1,024 in the server, and a dispatch fails when it is full. Work that runs after
+  the server's grace is cancelled at its next wait. Events' listeners aren't
   discovered: each is registered with `withEvents`, and a type listens for one event. A dispatch within a
   transaction names its connection (`dispatchIn(tx, event)`), where Laravel for Rust finds the task's transaction,
   so a plain `dispatch` inside a transaction runs every listener at once. Queued listeners have no middleware,
   debouncing or `Inject<T>` services (`app` reaches them), and their event is copied through its JSON when it is
   queued, so it has no model fields stored as keys (`Queueable`). `event:list` has no `-v` columns.
 - The cache's `flexible` refreshes a stale value in the call that finds it stale, holding a lock, before it returns
-  the stale value, where Laravel for Rust refreshes in a background task (there are none: CEESAFE_GAPS.md); a memo
+  the stale value, as its closure is borrowed; `flexibleOwning`, whose closure is owned, refreshes in a background
+  task while the application serves, as Laravel for Rust's `flexible` does (CEESAFE_GAPS.md); a memo
   lasts a request, and remembers nothing outside one, where Laravel for Rust's lasts a context's scope; and a
-  `failover` store flattens a nested `failover` store's stores into its own list. The `database` store prunes during
-  a write, not in a background task, and doesn't join a transaction on its connection. Values that are text go in as
+  `failover` store flattens a nested `failover` store's stores into its own list. The `database` store prunes
+  in a background task only while the application serves, else during the write that finds a prune due, and doesn't
+  join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
   SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, chains, unique or debounced jobs, job middleware, `max_errors`,
@@ -947,8 +975,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   URL, as it takes the contents. There is no SMTP driver, as in Laravel for Rust. A mail view has the globals
   `app_name`, `app_url`, `mail_logo` and `mail_text`, but not the request's helpers (`route`, `url`). Mailables are written by hand
   (no `#[derive(Mailable)]` or `#[mail(subject = ..)]`), as is their data's JSON. Attachments come from paths, bytes
-  or URLs, not storage disks or uploads, and a URL is handed to Resend to fetch. `sendBackground` sends at once, as
-  there are no background tasks (CEESAFE_GAPS.md), and queued mail isn't held until a transaction commits. A custom
+  or URLs, not storage disks or uploads, and a URL is handed to Resend to fetch. Queued mail isn't held until a transaction commits. A custom
   driver is one registered instance, not a factory per mailer, and reads its mailer's settings as JSON. The `resend`
   mailer opens a client for each send. A domain beyond ASCII is encoded without IDNA's mapping (CEESAFE_GAPS.md).
 - An upload that outlives its request, or whose request was cancelled, is removed at the end of a later one, or when the
@@ -1034,13 +1061,13 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   that logs, a channel's file through `Async.blocking`, not by a background writer. Spans a job on the `sync` connection,
   a workflow run or a step opens are entered on the running span rather than bound with a scope (CEESAFE_GAPS.md), so
   a line of operations running at once in an `Async.scope` may carry another's span.
-- OpenTelemetry has no spans for ticks or background tasks, which aren't ported. A Redis command that the application
+- OpenTelemetry has no spans for ticks, and none of its own for background work. A Redis command that the application
   sends through `redis().acquire(..)` has none either, as the `redis` package has no hook for one (CEESAFE_GAPS.md). An
   error is known by its message, not its type, so a span is told by a summary only when the error's message still holds
   the failed query's or command's own; and a request's `5xx` is described by its status, as a handler's error holds no
-  cause. SQLite's codes are worked out from the error's kind and message (a unique index's is `19`). There is no background exporter: the batch is exported when a request, a job or
-  a command ends and finds it due (full, or five seconds old), and when the logger is flushed; a long idle worker
-  holds its spans until then. Sampling, the resource and the exporter are this package's own (CEESAFE_GAPS.md); the
+  cause. SQLite's codes are worked out from the error's kind and message (a unique index's is `19`). Only `serve` exports in the background: elsewhere the batch is exported when a
+  job or a command ends and finds it due (full, or five seconds old), and when the logger is flushed, so a long idle
+  worker holds its spans until then. Sampling, the resource and the exporter are this package's own (CEESAFE_GAPS.md); the
   resource's `telemetry.sdk.*` name this port. A scheduled command runs in-process, so its span is the task's child
   without `TRACEPARENT`. `OTEL_BSP_*` variables aren't read.
 - Rate limiting: a `Throttle` is route middleware, so it can't be global middleware (there is none) or be left out
@@ -1055,9 +1082,9 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   metadata), no `inertia::on(&event)` (a live prop names its channel and event), no `broadcast_props`, and the
   `ChannelType` has no `encrypted-private`, as broadcasting refuses those channels. `until` takes seconds, not a
   calendar span. There is no `<head>` beyond the title, no flash data on the page (`flash`), no `clearHistory`,
-  `encryptHistory`, `preserveFragment` or `preserveBigIntegers`, no devtools recorder, and no server-side rendering,
-  which needs a JavaScript runtime (Laravel for Rust's SSR gateway posts the page to a Node.js server; CeeSafe has no
-  JavaScript engine to run one in the process). The version check runs in `render`, not as middleware, and the
+  `encryptHistory`, `preserveFragment` or `preserveBigIntegers`, and no devtools recorder. Server-side rendering
+  has only run against a fake renderer in the tests, not Node.js, and the application doesn't start or stop the
+  renderer. The version check runs in `render`, not as middleware, and the
   manifest is read on each request.
 - Views: CeeSafeLibs' `jinja` has no formatter of the host's own (MiniJinja's `set_formatter`), so `none` prints as
   `None` rather than nothing and a boolean as `True`, and every string escapes `/` as `&#x2f;`, where Laravel for
@@ -1101,7 +1128,7 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   has-one, has-many or many-to-many relation (no join row values, Laravel for Rust's `has_attached`); their closures capture nothing, so a value from outside goes in with `with`. `Faker` wraps CeeSafeLibs'
   `fake`, so a seed gives Laravel for Rust's values; it has no decimals, dates or ULIDs. Seeders' lines are
   written when the run ends, not as each finishes. Tests have no `seed`, `seed_once` or `refresh_database`.
-- Redis has no clusters, Sentinel or typed command helpers: a lease is
+- Redis has no typed command helpers: a lease is
   the `redis` package's connection, which runs any command. Connections can't be added or removed while the
   application runs (`add_connection`, `remove_connection`, `purge`).
 - Schema dumps are compiled in one by one, `dumps.add("postgres", embedText(..))`, where Laravel for Rust's `schema!`

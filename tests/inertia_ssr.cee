@@ -1,0 +1,148 @@
+// Inertia's server-side rendering, against the tests of `inertia-laravel-rust`'s `HttpGateway` and of Laravel for Rust's
+// SSR head. A fake renderer stands for the Node.js server; the real bundle is never run.
+
+/// A site of its own in a temporary directory, removed when it drops, whose root view shows the head and the app.
+struct SsrSite {
+    dir: String;
+
+    drop {
+        for (file in ["public/hot", "bootstrap/ssr/app.js", "resources/views/app.html"]) {
+            match (String.format($"{this.dir}/{file}")) {
+                Ok(path) => { let _ = File.remove(path.view()); }
+                Err(_) => {}
+            }
+        }
+        for (dir in ["/public", "/bootstrap/ssr", "/bootstrap", "/resources/views", "/resources", ""]) {
+            match (String.format($"{this.dir}{dir}")) {
+                Ok(path) => { let _ = Directory.remove(path.view()); }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+impl SsrSite {
+    fn create() -> SsrSite {
+        let site = SsrSite { dir: Directory.temporary()! };
+        for (dir in ["public", "bootstrap", "bootstrap/ssr", "resources", "resources/views"]) {
+            let path = String.format($"{site.dir}/{dir}")!;
+            Directory.create(path.view())!;
+        }
+        site.write("resources/views/app.html", "<head>{{ inertia_head }}</head><body>{{ inertia }}</body>");
+        return site;
+    }
+
+    fn write(borrow this, name: StringView, text: StringView) {
+        let path = String.format($"{this.dir}/{name}")!;
+        File.create(path.view())!.write(text.bytes())!;
+    }
+
+    /// The document of `/about`, with server-side rendering by the production server at `server` when `on`.
+    fn visit(borrow this, on: bool, server: StringView, headers: StringView) -> Result<TestResponse, TestFailure> {
+        let ssr = String.format($"INERTIA_SSR={on}")!;
+        let url = String.format($"INERTIA_SSR_URL={server}")!;
+        let env = redisEnv(
+            [ssr.view(), url.view(), "APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="][..],
+        )?;
+        let app = Application.configure()
+            .withEnv(env)
+            .withBasePath(this.dir.view())
+            .withRouting((routing) => { routing.web((route) => route.inertia("/about", "About")); })
+            .create()
+            .mapErr((e) => TestFailure.create("the application could not be created"))?;
+        return Async.run(app.getWith("/about", headers));
+    }
+}
+
+fn ssrText(response: borrow TestResponse) -> StringView => StringView.fromUtf8(response.body()) ?? "";
+
+const SSR_ANSWER: StringView =
+    """{"head":["<title data-inertia=\"title\">Changed</title>","<meta name=\"author\" content=\"Taylor\">"],"body":"<div id=\"app\"><h1>About</h1></div>"}""";
+const SSR_DOCUMENT: StringView =
+    "<head><title data-inertia=\"title\">Laravel</title>\n<meta name=\"author\" content=\"Taylor\"></head>" +
+        "<body><div id=\"app\"><h1>About</h1></div></body>";
+const CLIENT_BODY: StringView = "</script><div id=\"app\"></div></body>";
+
+@test
+fn ssrTheProductionServerRendersFirstVisits() -> Result<void, TestFailure> {
+    let site = SsrSite.create();
+    site.write("bootstrap/ssr/app.js", "");
+    let server = FakeCollector.start(SSR_ANSWER);
+    let url = server.url();
+    let html = site.visit(true, url.view(), "")?;
+    // Inertia's own visits get JSON, which nothing renders.
+    let visited = site.visit(true, url.view(), "x-inertia: true\nx-inertia-version: ")?;
+    let seen = server.finish();
+    html.assertOk()?;
+    Check.equalText(
+        SSR_DOCUMENT,
+        ssrText(borrow html),
+    )?;
+    visited.assertOk()?;
+    Check.isTrue(ssrText(borrow visited).startsWith("{\"component\":\"About\""), ssrText(borrow visited))?;
+    Check.equalU64(1, seen.length as u64)?;
+    Check.isTrue(seen[0].head.view().startsWith("POST /render "), seen[0].head.view())?;
+    let page = StringView.fromUtf8(seen[0].body.view()) ?? "";
+    return Check.isTrue(page.startsWith("{\"component\":\"About\",\"props\":{"), page);
+}
+
+@test
+fn ssrViteRendersWhileItRuns() -> Result<void, TestFailure> {
+    let site = SsrSite.create();
+    let vite = FakeCollector.start("null");
+    let url = vite.url();
+    let hot = String.format($"{url}/\n")!;
+    site.write("public/hot", hot.view());
+    let html = site.visit(true, "http://127.0.0.1:1", "")?;
+    let seen = vite.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    Check.isTrue(seen[0].head.view().startsWith("POST /__inertia_ssr "), seen[0].head.view())?;
+    // It answers `null` while it warms up.
+    return Check.isTrue(ssrText(borrow html).endsWith(CLIENT_BODY), ssrText(borrow html));
+}
+
+@test
+fn ssrTheBrowserRendersWhenTheServerDoesNot() -> Result<void, TestFailure> {
+    let site = SsrSite.create();
+    let unused = FakeCollector.start(SSR_ANSWER);
+    let unusedUrl = unused.url();
+    let unbuilt = site.visit(true, unusedUrl.view(), "")?;
+    Check.isTrue(ssrText(borrow unbuilt).endsWith(CLIENT_BODY), "no bundle was built")?;
+    site.write("bootstrap/ssr/app.js", "");
+    let off = site.visit(false, unusedUrl.view(), "")?;
+    Check.isTrue(ssrText(borrow off).endsWith(CLIENT_BODY), "it is off")?;
+    Check.equalU64(0, unused.finish().length as u64)?;
+
+    let away = site.visit(true, "http://127.0.0.1:1", "")?;
+    away.assertOk()?;
+    Check.isTrue(ssrText(borrow away).endsWith(CLIENT_BODY), "nothing listens")?;
+
+    let failing = FakeCollector.answering("500 Internal Server Error", "{\"error\":\"boom\"}");
+    let failingUrl = failing.url();
+    let failed = site.visit(true, failingUrl.view(), "")?;
+    let _ = failing.finish();
+    Check.isTrue(ssrText(borrow failed).endsWith(CLIENT_BODY), "the render failed")?;
+
+    let odd = FakeCollector.start("[1]");
+    let oddUrl = odd.url();
+    let invalid = site.visit(true, oddUrl.view(), "")?;
+    let _ = odd.finish();
+    return Check.isTrue(ssrText(borrow invalid).endsWith(CLIENT_BODY), "an answer that isn't a page");
+}
+
+@test
+fn ssrElementsTheServerOwnsAreDropped() -> Result<void, TestFailure> {
+    var elements = Vector<String>.create();
+    for (e in [
+        "<title data-inertia=\"title\">A</title>", " <TITLE>B</TITLE>", "<titlebar></titlebar>",
+        "<meta data-inertia=\"author\" name=\"author\">", "<link rel=\"stylesheet\" href=\"/app.css\">",
+    ]) {
+        elements.push(String.from(e)!)!;
+    }
+    var out = Vector<u8>.create();
+    addForeignHead(mut out, elements.view())!;
+    return Check.equalText(
+        "\n<titlebar></titlebar>\n<meta data-inertia=\"author\" name=\"author\">\n<link rel=\"stylesheet\" href=\"/app.css\">",
+        StringView.fromUtf8(out.view()) ?? "",
+    );
+}

@@ -4,6 +4,7 @@
 // reads each field, as it writes models' code.
 import web_http;
 import json;
+import validate.Uuid;
 
 /// A struct that a request's input is read into: `impl FormRequest for StorePost { @effects(alloc) fn rules() ->
 /// Rules => Rules.create().field("title", Rule.create().required().maxLength(255)); }`, in a file under
@@ -24,9 +25,15 @@ public interface FormInput: FormRequest {
     /// The struct that `input` holds, once the rules have passed. A field that the input doesn't hold, or holds as
     /// another type, takes its type's empty value (`""`, `0`, `false`); an optional field, null.
     @effects(alloc) fn fromInput(input: borrow JsonObject) -> Result<Self, AllocError>;
+
+    /// The type of each field, as a rule: `Rules.create().field("rank", FormField.typed<i64>())`. `Valid<T>.load`
+    /// refuses a value of another type with "The rank field is invalid.", or the message that `Rule.invalid` gives the
+    /// field in `rules()`. A field that isn't sent, or is null or blank, has no type to check. None by default.
+    @effects(alloc) fn types() -> Rules => Rules.create();
 }
 
-/// A type that a form request's field may have: `String`, `i64`, `i32`, `u64`, `f64` or `bool`, alone, optional
+/// A type that a form request's field may have: `String`, `i64`, `i32`, `u64`, `f64`, `bool`, `Date` (`YYYY-MM-DD`),
+/// `UnixTime` (RFC 3339, as the rule `datetime` takes) or `Uuid` (of CeeSafeLibs' `validate`), alone, optional
 /// (`String?`) or in a list (`Vector<String>`, from `tags[]` or a JSON list).
 public interface FormValue {
     /// `value` as this type, or null when it isn't one.
@@ -89,8 +96,65 @@ impl FormValue for bool {
     @effects() fn emptyValue() -> bool => false;
 }
 
-/// What `laravel-gen`'s `fromInput` calls for each field.
+impl FormValue for Date {
+    @effects(alloc) fn fromInputValue(value: borrow JsonValue) -> Result<Date?, AllocError> {
+        let text = value.asStr() ?? { return Ok(null); };
+        let days = calendarDays(text) ?? { return Ok(null); };
+        return Ok(Date.fromDaysSinceEpoch(days));
+    }
+
+    /// 1970-01-01.
+    @effects() fn emptyValue() -> Date => Date.fromDaysSinceEpoch(0)!;
+}
+
+impl FormValue for UnixTime {
+    @effects(alloc) fn fromInputValue(value: borrow JsonValue) -> Result<UnixTime?, AllocError> {
+        let text = value.asStr() ?? { return Ok(null); };
+        return Ok(match (instantOf(text)) {
+            Some(Temporal.Instant(seconds, nanos)) => Some(UnixTime { seconds: seconds, nanoseconds: nanos }),
+            _ => null,
+        });
+    }
+
+    /// The start of 1970.
+    @effects() fn emptyValue() -> UnixTime => UnixTime { seconds: 0, nanoseconds: 0 };
+}
+
+impl FormValue for Uuid {
+    /// The forms Rust's `uuid` reads: hyphenated, 32 hex digits, braced or a URN. The rule `uuid` takes the first alone.
+    @effects(alloc) fn fromInputValue(value: borrow JsonValue) -> Result<Uuid?, AllocError> {
+        let text = value.asStr() ?? { return Ok(null); };
+        return Ok(Uuid.parse(text));
+    }
+
+    /// The nil UUID.
+    @effects() fn emptyValue() -> Uuid => Uuid { bytes: [0u8; 16] };
+}
+
+@effects(alloc)
+fn fitsType<T: FormValue>(value: borrow JsonValue) -> Result<bool, AllocError> => Ok(T.fromInputValue(value)?.isSome());
+
+@effects(alloc)
+fn fitsObject(value: borrow JsonValue) -> Result<bool, AllocError> => Ok(value.asObject().isSome());
+
+@effects(alloc)
+fn fitsList(value: borrow JsonValue) -> Result<bool, AllocError> => Ok(itemCount(value).isSome());
+
+/// What `laravel-gen`'s `fromInput` and `types` call for each field.
 public struct FormField {
+    /// The rule that a value is a `T`, for `FormInput.types`.
+    @effects(alloc)
+    public fn typed<T: FormValue>() -> Rule =>
+        Rule.create().nullable().adding(RuleCheck.OfType(TypeTest { fits: (v) => fitsType<T>(v) }));
+
+    /// The rule that a value is an object, as a nested form request's is.
+    @effects(alloc)
+    public fn typedObject() -> Rule => Rule.create().nullable().adding(RuleCheck.OfType(TypeTest { fits: fitsObject }));
+
+    /// The rule that a value is a list or an object of items.
+    @effects(alloc)
+    public fn typedList() -> Rule => Rule.create().nullable().adding(RuleCheck.OfType(TypeTest { fits: fitsList }));
+
     /// `value` as a whole number: a JSON integer, or text of one.
     fn integerOf(value: borrow JsonValue) -> i64? {
         match (value.asNumber()) {
@@ -185,8 +249,7 @@ public struct Valid<T: FormInput> {
             return Err(HandlerError.Status(forbidden));
         }
         let input = await RequestInput.load(request, exchange)?;
-        let rules = T.rules();
-        match (await rules.validateWith(state, borrow input)) {
+        match (await Valid<T>.check(state, borrow input)) {
             Ok() => {}
             Err(failure) => {
                 await failure.respond(request, exchange, borrow input)?;
@@ -194,6 +257,18 @@ public struct Valid<T: FormInput> {
             }
         }
         return Ok(Some(T.fromInput(input.all()).mapErr(formMemory)?));
+    }
+
+    /// Checks `input` with `T`'s rules, then the type of each field that passed them.
+    async fn check(state: borrow AppState, input: borrow RequestInput) -> Result<void, ValidationError> {
+        let rules = T.rules();
+        var invalid = match (await rules.validateWith(state, input)) {
+            Ok() => InvalidInput.create(),
+            Err(ValidationError.Invalid(i)) => i,
+            Err(e) => { return Err(e); },
+        };
+        addMistyped<T>(input.all(), mut invalid)?;
+        return if (invalid.isEmpty()) Ok() else Err(ValidationError.Invalid(invalid));
     }
 }
 

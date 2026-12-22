@@ -8,7 +8,9 @@ Build both first:
 then run `python3 compare.py`. It exits 0 when every answer matches. `-v` prints each exchange.
 
 What differs by nature is left out: cookie values (encrypted with fresh nonces), Date, Content-Length of bodies that
-are compared after normalising, and Server.
+are compared after normalising, and Server. So is what the port does otherwise on purpose: the order of the methods in
+Allow, which has no meaning; Allow on a 404, which Laravel for Rust's router adds though the path has no methods; and
+the parser's own words after "Invalid JSON body", which the port leaves out.
 """
 import http.client
 import json
@@ -34,7 +36,9 @@ FORM = {"content-type": "application/x-www-form-urlencoded"}
 INERTIA = {"x-inertia": "true"}
 JSON = {"accept": "application/json"}
 # Answers known to differ, with why; they are shown but don't fail the run.
-KNOWN = {}
+KNOWN = {
+    "options, no api route": "the port answers every path under /api in JSON, and has no CORS middleware",
+}
 
 
 def scenario():
@@ -74,6 +78,29 @@ def scenario():
         ("no route", "GET", "/nothing/here", {}, None),
         ("no route, JSON", "GET", "/nothing/here", JSON, None),
         ("wrong method", "PATCH", "/posts", {**FORM, **SAME_ORIGIN}, form(title="a", body="b")),
+        ("wrong method, JSON", "PATCH", "/posts", {**JSON, **SAME_ORIGIN}, None),
+        ("wrong method on a post", "POST", "/posts/2", {**FORM, **SAME_ORIGIN}, form(title="a", body="b")),
+        ("options", "OPTIONS", "/posts", {}, None),
+        ("options of a post", "OPTIONS", "/posts/2", {}, None),
+        ("options, no route", "OPTIONS", "/nothing/here", {}, None),
+        ("options, no api route", "OPTIONS", "/api/nothing", {}, None),
+        ("another method, no route", "PATCH", "/nothing/here", {**JSON, **SAME_ORIGIN}, None),
+        ("head", "HEAD", "/posts", {}, None),
+        ("head, no route", "HEAD", "/nothing/here", {}, None),
+        ("store, title a number", "POST", "/posts", {**JSON, **SAME_ORIGIN, "content-type": "application/json"},
+         json.dumps({"title": 7, "body": "x"})),
+        ("store, title a boolean", "POST", "/posts", {**JSON, **SAME_ORIGIN, "content-type": "application/json"},
+         json.dumps({"title": True, "body": "x"})),
+        ("store, title a list", "POST", "/posts", {**JSON, **SAME_ORIGIN, "content-type": "application/json"},
+         json.dumps({"title": ["a"], "body": "x"})),
+        ("store, malformed JSON", "POST", "/posts", {**JSON, **SAME_ORIGIN, "content-type": "application/json"},
+         '{"title": '),
+        ("store, no JSON at all", "POST", "/posts", {**JSON, **SAME_ORIGIN, "content-type": "application/json"}, ""),
+        ("store, JSON that is a list", "POST", "/posts", {**JSON, **SAME_ORIGIN, "content-type": "application/json"},
+         "[1]"),
+        ("store, malformed JSON, page", "POST", "/posts", {**SAME_ORIGIN, "content-type": "application/json"}, "{"),
+        ("forged, malformed JSON", "POST", "/posts",
+         {**JSON, "content-type": "application/json", "sec-fetch-site": "cross-site"}, "{"),
     ]
 
 
@@ -146,6 +173,10 @@ def send(port, jar, method, path, headers, body):
         values = [v for k, v in fields if k.lower() == name]
         if values:
             headers[name] = ", ".join(values)
+    if "allow" in headers:
+        headers["allow"] = ",".join(sorted(headers["allow"].replace(" ", "").split(",")))
+        if response.status == 404:
+            del headers["allow"]
     return {"status": response.status, "headers": headers, "cookies": sorted(set(cookies)), "body": normalise(data)}
 
 
@@ -156,7 +187,12 @@ def normalise(data):
     """The body as a value to compare: JSON parsed, an Inertia document's page object parsed, else the text."""
     text = data.strip()
     try:
-        return {"json": json.loads(text)} if text else {"empty": True}
+        if not text:
+            return {"empty": True}
+        value = json.loads(text)
+        if isinstance(value, dict) and str(value.get("message", "")).startswith("Invalid JSON body: "):
+            value["message"] = "Bad Request"
+        return {"json": value}
     except ValueError:
         pass
     found = PAGE.search(data)

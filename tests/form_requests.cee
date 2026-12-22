@@ -6,6 +6,7 @@ import httpserver.Context;
 import httpserver.Reply;
 import httpserver.RouteError;
 import json;
+import validate.Uuid;
 
 /// A sign-up form, as a struct with `#[derive(Validate)]` would be.
 struct SignUp {
@@ -21,7 +22,8 @@ impl FormRequest for SignUp {
             .field("secret", Rule.create().password(PasswordRule.min(8)))
             .field("tags", Rule.create().array())
             .each("tags", Rule.create().alphaDash())
-            .field("age", Rule.create().nullable().integer());
+            .field("age", Rule.create().nullable().invalid("Enter a whole :attribute."))
+            .label("age", "age in years");
 }
 
 // What laravel-gen writes for `SignUp`.
@@ -32,6 +34,226 @@ impl FormInput for SignUp {
             tags: FormField.list<String>(input, "tags")?,
             age: FormField.optional<i64>(input, "age")?,
         });
+
+    @effects(alloc) fn types() -> Rules =>
+        Rules.create()
+            .field("name", FormField.typed<String>())
+            .field("tags", FormField.typedList())
+            .each("tags", FormField.typed<String>())
+            .field("age", FormField.typed<i64>());
+}
+
+/// A family, whose members and home are forms of their own.
+struct Family {
+    members: Vector<SignUp>;
+    head: SignUp?;
+}
+
+impl FormRequest for Family {
+    @effects(alloc) fn rules() -> Rules => Rules.create().eachNested<SignUp>("members").nested<SignUp>("head");
+}
+
+impl FormInput for Family {
+    @effects(alloc) fn fromInput(input: borrow JsonObject) -> Result<Family, AllocError> =>
+        Ok(Family {
+            members: FormField.nestedList<SignUp>(input, "members")?,
+            head: FormField.optionalNested<SignUp>(input, "head")?,
+        });
+
+    @effects(alloc) fn types() -> Rules =>
+        Rules.create()
+            .field("members", FormField.typedList())
+            .each("members", FormField.typedObject())
+            .eachNestedTypes<SignUp>("members")
+            .field("head", FormField.typedObject())
+            .nestedTypes<SignUp>("head");
+}
+
+/// What `T`'s rules and types say of the JSON `text`, as JSON.
+fn formErrors<T: FormInput>(text: StringView) -> Result<String, TestFailure> {
+    let room = (e: AllocError) => TestFailure.create("out of memory");
+    let app = formApp()?;
+    let parsed = Json.parse(text.bytes()).mapErr((e) => TestFailure.create("the test's JSON is invalid"))?;
+    let object = parsed.asObject() ?? { return Err(TestFailure.create("the test's JSON is no object")); };
+    let input = RequestInput.of(object.clone().mapErr(room)?);
+    match (Async.run(Valid<T>.check(app.app.state(), borrow input))) {
+        Ok() => { return Ok(String.create()); }
+        Err(ValidationError.Invalid(invalid)) => {
+            var writer = JsonWriter.compact();
+            let failed = (e: JsonWriteError) => TestFailure.create("the errors can't be written");
+            let errors = invalid.errors();
+            writer.beginObject().mapErr(failed)?;
+            for (i in 0..errors.length()) {
+                writer.key(errors.keyAt(i)).mapErr(failed)?;
+                writer.json(errors.valueAt(i)).mapErr(failed)?;
+            }
+            writer.endObject().mapErr(failed)?;
+            let bytes = writer.finish().mapErr(failed)?;
+            return String.from(StringView.fromUtf8(bytes[..]) ?? "").mapErr(room);
+        }
+        Err(_) => { return Err(TestFailure.create("the check failed")); }
+    }
+}
+
+/// Rejects text other than its sibling `expected`, after waiting.
+struct SlowlyExpected {}
+
+impl AsyncValidationRule for SlowlyExpected {
+    async fn validate(borrow this, field: borrow RuleField, app: borrow AppState) -> Result<void, RuleError> {
+        (await Timer.sleep(1)).mapErr((e) => RuleError.failed("cancelled"))?;
+        let expected = field.get("expected") ?? { return Err(RuleError.failed("nothing is expected")); };
+        if (field.text() == expected.asStr()) {
+            return Ok();
+        }
+        return Err(field.reject("The :attribute isn't what was expected."));
+    }
+}
+
+struct Guess {
+    code: String;
+    on: Date;
+    at: UnixTime?;
+}
+
+impl FormRequest for Guess {
+    @effects(alloc) fn rules() -> Rules =>
+        Rules.create().field("code", Rule.create().required().maxLength(3).bail().customAsync(SlowlyExpected {}));
+}
+
+impl FormInput for Guess {
+    @effects(alloc) fn fromInput(input: borrow JsonObject) -> Result<Guess, AllocError> =>
+        Ok(Guess {
+            code: FormField.read<String>(input, "code")?,
+            on: FormField.read<Date>(input, "on")?,
+            at: FormField.optional<UnixTime>(input, "at")?,
+        });
+
+    @effects(alloc) fn types() -> Rules =>
+        Rules.create()
+            .field("code", FormField.typed<String>())
+            .field("on", FormField.typed<Date>())
+            .field("at", FormField.typed<UnixTime>());
+}
+
+struct Guesses {
+    all: Vector<Guess>;
+}
+
+impl FormRequest for Guesses {
+    @effects(alloc) fn rules() -> Rules => Rules.create().eachNested<Guess>("all");
+}
+
+impl FormInput for Guesses {
+    @effects(alloc) fn fromInput(input: borrow JsonObject) -> Result<Guesses, AllocError> =>
+        Ok(Guesses { all: FormField.nestedList<Guess>(input, "all")? });
+
+    @effects(alloc) fn types() -> Rules => Rules.create().eachNestedTypes<Guess>("all");
+}
+
+/// Laravel for Rust's `400` for a JSON body that isn't JSON, where an empty body and a JSON value that isn't an object
+/// have no fields.
+@test
+async fn jsonThatIsNotJsonIsABadRequest() -> Result<void, TestFailure> {
+    let app = formApp()?;
+    let headers = "accept: application/json\ncontent-type: application/json\nsec-fetch-site: same-origin";
+    for (body in ["{", "{\"name\": ", "nope", "{\"name\":\"Ada\"} x"]) {
+        for (path in ["/signup", "/api/signup"]) {
+            let response = await app.callWith("POST", path, headers, body.bytes())?;
+            Check.equalU64(400, response.status() as u64)?;
+        }
+    }
+    for (body in ["", "[1]", "null"]) {
+        let response = await app.callWith("POST", "/api/signup", headers, body.bytes())?;
+        Check.equalU64(422, response.status() as u64)?;
+    }
+    return Ok();
+}
+
+/// Rules that wait run after the others, in nested forms too, and not on a field with `bail` that failed.
+@test
+fn customRulesMayWait() -> Result<void, TestFailure> {
+    Check.equalText("", formErrors<Guess>("""{"code":"a","expected":"a"}""")?.view())?;
+    Check.equalText(
+        """{"code":["The code isn't what was expected."]}""",
+        formErrors<Guess>("""{"code":"a","expected":"b"}""")?.view(),
+    )?;
+    Check.equalText(
+        """{"code":["The code field must not be greater than 3 characters."]}""",
+        formErrors<Guess>("""{"code":"long","expected":"b"}""")?.view(),
+    )?;
+    Check.isTrue(formErrors<Guess>("""{"code":"a"}""").isErr(), "a rule that can't run stops validation")?;
+    Check.equalText(
+        """{"all.1.code":["The all.1.code isn't what was expected."]}""",
+        formErrors<Guesses>("""{"all":[{"code":"a","expected":"a"},{"code":"a","expected":"b"}]}""")?.view(),
+    )?;
+    // The name `x.y` doesn't lead the rule to the valid object at `x`, `y`.
+    Check.equalText(
+        """{"all.x.y.code":["The all.x.y.code isn't what was expected."]}""",
+        formErrors<Guesses>(
+            """{"all":{"x.y":{"code":"a","expected":"b"},"x":{"code":"a","expected":"a","y":{"code":"a","expected":"a"}}}}""",
+        )?.view(),
+    )?;
+    let refused = Guess.rules().validate(borrow JsonObject.create());
+    return Check.isTrue(refused is Err(ValidationError.Failed(_)), "`validate` can't wait");
+}
+
+/// Dates are `YYYY-MM-DD` and times RFC 3339, as the rules `date` and `datetime` take them.
+@test
+fn formFieldsMayBeDatesAndTimes() -> Result<void, TestFailure> {
+    let parsed = Json.parse("""{"on":"2024-02-29","at":"2024-02-29T13:45:00.5+01:00"}""".bytes()).mapErr((e) =>
+        TestFailure.create("not JSON"))?;
+    let object = parsed.asObject() ?? { return Err(TestFailure.create("not an object")); };
+    let guess = Guess.fromInput(object).mapErr((e) => TestFailure.create("out of memory"))?;
+    Check.isTrue(guess.on == Date.of(2024, 2, 29)!, "the date")?;
+    let at = guess.at ?? { return Check.fail("the time is missing"); };
+    Check.equalI64(1709210700, at.seconds)?;
+    Check.equalU64(500000000, at.nanoseconds as u64)?;
+    Check.isTrue(Date.emptyValue() == Date.of(1970, 1, 1)!, "the empty date")?;
+    return Check.equalText(
+        """{"on":["The on field is invalid."],"at":["The at field is invalid."]}""",
+        formErrors<Guess>("""{"code":"a","expected":"a","on":"2023-02-29","at":"2024-02-29"}""")?.view(),
+    );
+}
+
+/// A UUID is read in each form that Rust's `uuid` reads, and anything else is refused.
+@test
+fn formFieldsMayBeUuids() -> Result<void, TestFailure> {
+    for (text in [
+        "550e8400-e29b-41d4-a716-446655440000",
+        "550E8400E29B41D4A716446655440000",
+        "{550e8400-e29b-41d4-a716-446655440000}",
+        "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+    ]) {
+        let value = JsonValue.string(text).mapErr((e) => TestFailure.create("out of memory"))?;
+        let id = Uuid.fromInputValue(borrow value).mapErr((e) => TestFailure.create("out of memory"))? ?? {
+            return Check.fail(text);
+        };
+        let written = id.toString().mapErr((e) => TestFailure.create("out of memory"))?;
+        Check.equalText("550e8400-e29b-41d4-a716-446655440000", written.view())?;
+    }
+    for (text in ["", "550e8400", "550e8400-e29b-41d4-a716-44665544000g", "550e8400_e29b_41d4_a716_446655440000"]) {
+        let value = JsonValue.string(text).mapErr((e) => TestFailure.create("out of memory"))?;
+        let id = Uuid.fromInputValue(borrow value).mapErr((e) => TestFailure.create("out of memory"))?;
+        Check.isTrue(id.isNull(), text)?;
+    }
+    return Check.isTrue(Uuid.emptyValue().isNil(), "the empty UUID is nil");
+}
+
+/// Laravel for Rust's `inferred_decoder_failures_use_invalid_and_required_messages_on_replay`: a value of another
+/// type is refused, with the field's `invalid` message or the default one, and a field that already failed a rule
+/// says nothing more.
+@test
+fn valuesOfAnotherTypeAreInvalid() -> Result<void, TestFailure> {
+    Check.equalText(
+        """{"tags":["The tags field must be an array."],"age":["Enter a whole age in years."]}""",
+        formErrors<SignUp>("""{"name":"Ada","tags":"one","age":"ten"}""")?.view(),
+    )?;
+    Check.equalText("", formErrors<SignUp>("""{"name":"Ada","age":null}""")?.view())?;
+    Check.equalText("", formErrors<SignUp>("""{"name":"Ada","tags":["a",1],"age":"10"}""")?.view())?;
+    return Check.equalText(
+        """{"members.1":["The members.1 field is invalid."],"members.0.age":["Enter a whole age in years."],"head":["The head field is invalid."]}""",
+        formErrors<Family>("""{"members":[{"name":"Ada","age":1.5},7],"head":"Ada"}""")?.view(),
+    );
 }
 
 /// A form that no request may send.

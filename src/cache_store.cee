@@ -717,6 +717,10 @@ const PRUNE_BATCH: u64 = 1000;
 /// `expiration`, which the skeleton's migration creates. Laravel for Rust's database store. Each operation opens a
 /// connection and closes it.
 struct DatabaseCacheStore {
+    /// The store's name in the configuration.
+    name: String;
+    /// Where a prune runs while the application serves.
+    background: Arc<Background>;
     database: DatabaseManager;
     connection: String?;
     table: String;
@@ -743,8 +747,8 @@ struct DatabaseCacheStore {
     fn locks(borrow this) -> Builder => DB.table(this.lockTable.view());
 
     /// Deletes the expired values and locks first, when the last prune of any server sharing the tables was over
-    /// `pruneEvery` ago. Laravel for Rust prunes in a background task; this port has none, so the write that finds a
-    /// prune due waits for it.
+    /// `pruneEvery` ago. While the application serves, that is background work, as in Laravel for Rust; elsewhere the
+    /// write that finds a prune due waits for it.
     async fn pruneWhenDue(borrow this, now: UnixTime) {
         let interval = this.pruneEvery ?? { return; };
         let seconds = now.seconds;
@@ -756,21 +760,26 @@ struct DatabaseCacheStore {
         if (this.nextPruneCheck.compareExchange(truncate<u64>(next), truncate<u64>(following)).isErr()) {
             return;
         }
-        match (await this.pruneOncePerInterval(interval, now)) {
-            Ok() => {}
-            Err(e) => {
-                let table = this.table.view();
-                let what = String.format($"the cache couldn't prune expired entries of `{table}`").ok();
-                await report(labelOf(borrow what) ?? "the cache couldn't prune expired entries", e.message());
+        if (this.background.get().serving.load()) {
+            if (this.pruneInBackground(interval).isErr()) {
+                // Refused: a later write tries again.
+                this.nextPruneCheck.store(truncate<u64>(next));
             }
+            return;
         }
+        await reportPrune(this.table.view(), await this.pruneOncePerInterval(interval, now));
+    }
+
+    fn pruneInBackground(borrow this, interval: Span) -> Result<void, BackgroundRefusal> {
+        let name = String.from(this.name.view()).mapErr((e) => BackgroundRefusal.OutOfMemory)?;
+        let table = String.from(this.table.view()).mapErr((e) => BackgroundRefusal.OutOfMemory)?;
+        return this.background.get().hand(BackgroundPrune { store: name, table: table, interval: interval });
     }
 
     /// Prunes, unless another server sharing the tables did within `interval`: the lock `laravel:cache:prune:{table}`
     /// says which did.
     async fn pruneOncePerInterval(borrow this, interval: Span, now: UnixTime) -> Result<void, CacheError> {
-        let table = this.table.view();
-        let name = String.format($"laravel:cache:prune:{table}").mapErr(cacheMemory)?;
+        let name = pruneLock(this.table.view())?;
         let owner = ownerToken()?;
         if (!await this.acquireLock(name.view(), owner.view(), interval, now)?) {
             return Ok();
@@ -791,6 +800,47 @@ struct DatabaseCacheStore {
     /// at least `ttl`.
     fn expiration(db: borrow Connection, now: UnixTime, ttl: Span) -> UnixTime =>
         timeOf(roundedUp(expiresAt(now, ttl), db.timePrecision()));
+}
+
+/// The lock that says which server prunes `table`.
+fn pruneLock(table: StringView) -> Result<String, CacheError> =>
+    String.format($"laravel:cache:prune:{table}").mapErr(cacheMemory);
+
+/// Logs a prune of `table` that failed: nobody waits for it.
+async fn reportPrune(table: StringView, pruned: Result<void, CacheError>) {
+    match (pruned) {
+        Ok() => {}
+        Err(e) => {
+            let what = String.format($"the cache couldn't prune expired entries of `{table}`").ok();
+            await report(labelOf(borrow what) ?? "the cache couldn't prune expired entries", e.message());
+        }
+    }
+}
+
+/// A `database` store's prune, as background work. It names the store, as the work can't borrow it.
+struct BackgroundPrune {
+    store: String;
+    table: String;
+    interval: Span;
+
+    async fn prune(borrow this, app: borrow AppState) -> Result<void, CacheError> {
+        let manager = app.caches.get();
+        let index = manager.find(this.store.view()) ?? { return Ok(); };
+        let store = borrow manager.stores[index];
+        let now = app.now();
+        let name = pruneLock(this.table.view())?;
+        let owner = ownerToken()?;
+        if (await store.acquireLock(name.view(), owner.view(), this.interval, now)?) {
+            let _ = await store.prune(now)?;
+        }
+        return Ok();
+    }
+}
+
+impl BackgroundWork for BackgroundPrune {
+    async fn run(borrow mut this, app: borrow AppState) {
+        await reportPrune(this.table.view(), await this.prune(app));
+    }
 }
 
 /// `nanos` rounded up to `precision` digits of a second.

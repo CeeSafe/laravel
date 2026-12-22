@@ -1,0 +1,155 @@
+// Inertia's server-side rendering: a first visit's page rendered to HTML by a Node.js server, so that a browser shows
+// it before its JavaScript runs. Laravel for Rust's `inertia::ssr::HttpGateway`. The page object is posted to Vite's
+// dev server while it runs, else to the server that `node bootstrap/ssr/app.js` starts; when neither renders it, the
+// browser does, as without server-side rendering.
+import json;
+
+/// How long a render may take: five seconds, as Laravel for Rust's gateway waits.
+const SSR_TIMEOUT_SECONDS: i64 = 5;
+
+/// Whether the log said that the server is unreachable: once, so that it isn't flooded while the server is away.
+static SSR_UNREACHABLE: AtomicBool = AtomicBool.constant(false);
+
+/// Inertia's settings: `config.inertia`. Laravel for Rust's `config::inertia::Inertia`.
+public struct InertiaConfig {
+    /// `INERTIA_SSR`, else false: whether first visits are rendered on the server.
+    public ssr: bool;
+    /// `INERTIA_SSR_URL`, as PHP Laravel reads it, else `http://127.0.0.1:13714`: the production SSR server.
+    public ssrUrl: String;
+
+    /// The section from `env`. An invalid value keeps the default, and `env` records the problem.
+    public fn fromEnv(env: borrow mut Env) -> Result<InertiaConfig, AllocError> => Ok(InertiaConfig {
+        ssr: env.boolean("INERTIA_SSR") ?? false,
+        ssrUrl: String.from(withoutTrailingSlashes(env.text("INERTIA_SSR_URL") ?? "http://127.0.0.1:13714"))?,
+    });
+}
+
+/// A page rendered on the server.
+struct RenderedPage {
+    /// The `<head>`'s elements, one each, such as those `<Head>` sets.
+    head: Vector<String>;
+    /// The page's `<script>` and the app's element with its HTML.
+    body: String;
+}
+
+/// The URL that renders pages now, or null when nothing can: Vite's while its hot file is there, else the SSR server's
+/// once its bundle is built. It reads files, so it blocks.
+fn ssrEndpoint(state: borrow AppState) -> Result<String?, AllocError> {
+    let publicPath = state.publicPath()?;
+    match (Vite.withPublicDir(publicPath.view())?.hotUrl()?) {
+        Some(url) => { return Ok(Some(String.format($"{url}/__inertia_ssr")?)); }
+        null => {}
+    }
+    let base = state.basePath();
+    let bundle = String.format($"{base}/bootstrap/ssr/app.js")?;
+    if (!fileExists(bundle.view())) {
+        return Ok(null);
+    }
+    let server = state.settings.get().inertia.ssrUrl.view();
+    return Ok(Some(String.format($"{server}/render")?));
+}
+
+/// `page`, JSON, rendered on the server, or null for the browser to render it: when server-side rendering is off, not
+/// built, unreachable or failing, which the log says.
+async fn renderOnServer(state: borrow AppState, page: Slice<u8>) -> Result<RenderedPage?, AllocError> {
+    if (!state.settings.get().inertia.ssr) {
+        return Ok(null);
+    }
+    let url = (await Async.blocking(() => ssrEndpoint(state)))? ?? { return Ok(null); };
+    let answer = match (await postProviderJson(
+        url.view(),
+        null,
+        null,
+        page,
+        Span.seconds(SSR_TIMEOUT_SECONDS),
+        false,
+    )) {
+        Ok(a) => a,
+        Err(why) => {
+            let line = if (SSR_UNREACHABLE.compareExchange(false, true).isErr()) {
+                Log.debug("The Inertia SSR server is unreachable")
+            } else {
+                Log.warn("The Inertia SSR server is unreachable; rendering on the client")
+            };
+            await line.target("laravel::inertia").text("url", url.view()).text("error", why.view()).write();
+            return Ok(null);
+        },
+    };
+    if (answer.status < 200 || answer.status > 299) {
+        await Log.error("Inertia SSR failed; rendering on the client")
+            .target("laravel::inertia")
+            .text("url", url.view())
+            .number("status", answer.status as i64)
+            .text("error", StringView.fromUtf8(answer.body.view()) ?? "")
+            .write();
+        return Ok(null);
+    }
+    return match (renderedPage(answer.body.view())?) {
+        SsrAnswer.Page(rendered) => Ok(Some(rendered)),
+        SsrAnswer.NotYet => Ok(null),
+        SsrAnswer.Invalid => {
+            await Log.error("Invalid Inertia SSR response; rendering on the client")
+                .target("laravel::inertia")
+                .text("url", url.view())
+                .write();
+            Ok(null)
+        },
+    };
+}
+
+/// What the renderer answered.
+enum SsrAnswer {
+    Page(RenderedPage),
+    /// `null`: Vite's plugin while it warms up.
+    NotYet,
+    Invalid,
+}
+
+/// Reads `{"head": [..], "body": ".."}`; a field left out is empty.
+fn renderedPage(body: Slice<u8>) -> Result<SsrAnswer, AllocError> {
+    let answer = match (Json.parse(body)) {
+        Ok(v) => v,
+        Err(_) => { return Ok(SsrAnswer.Invalid); },
+    };
+    if (answer.isNull()) {
+        return Ok(SsrAnswer.NotYet);
+    }
+    let fields = answer.asObject() ?? { return Ok(SsrAnswer.Invalid); };
+    var rendered = RenderedPage { head: Vector<String>.create(), body: String.create() };
+    match (fields.get("head")) {
+        Some(head) => {
+            for (element in (head.asArray() ?? { return Ok(SsrAnswer.Invalid); }).view()) {
+                rendered.head.push(String.from(element.asStr() ?? { return Ok(SsrAnswer.Invalid); })?)?;
+            }
+        }
+        null => {}
+    }
+    match (fields.get("body")) {
+        Some(html) => { rendered.body = String.from(html.asStr() ?? { return Ok(SsrAnswer.Invalid); })?; }
+        null => {}
+    }
+    return Ok(SsrAnswer.Page(rendered));
+}
+
+/// Adds the elements of `head` that the server doesn't render itself: all but the title, whose text the client's
+/// `title` callback may have changed. Laravel for Rust's `foreign`.
+fn addForeignHead(out: borrow mut Vector<u8>, head: Slice<String>) -> Result<void, AllocError> {
+    for (element in head) {
+        let tag = element.view();
+        if (isTitleElement(tag) || tag[..tag.indexOf(">") ?? tag.length].contains(" data-inertia=\"title\"")) {
+            continue;
+        }
+        out.push('\n')?;
+        out.extend(tag.bytes())?;
+    }
+    return Ok();
+}
+
+fn isTitleElement(element: StringView) -> bool {
+    let tag = element.trim();
+    if (tag.length < 7 || !tag.bytes()[0..6].equalsIgnoreAsciiCase("<title".bytes())) {
+        return false;
+    }
+    let after = tag.bytes()[6];
+    return after == '>' || isSpace(after);
+}

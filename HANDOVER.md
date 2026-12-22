@@ -29,11 +29,18 @@ were each built on the one before, and were deleted from GitHub that day; their 
 
 All private in the CeeSafe organization, each with its own README and CEESAFE_GAPS.md:
 
-- **RedisClient** (package `redis`, 864eace): RESP2/RESP3, TLS, pool, pipelines, transactions, pub/sub, scripts.
+- **RedisClient** (package `redis`, bd78e58): RESP2/RESP3, TLS, pool, pipelines, transactions, pub/sub, scripts, clusters,
+  Sentinel.
 - **MySqlClient** (package `mysql`, e1f5e8d): text and binary protocol, native, caching_sha2, sha256 and clear-text
   logins, TLS, pool. Live tests ran against MariaDB 10.11; MySQL itself was never run.
 - **AwsClient** (package `aws`, 799ebad): SigV4 (AWS's test vectors match), SQS, S3 and SES v2. Tested against a
   fake AWS only. CeeSafeLibs now has a `sigv4` package too; the two should become one.
+
+## Added last
+
+Redis clusters and Sentinel, Inertia's server-side rendering, background work, and form requests' type checks (pull request 1).
+`ceesafe.toml` pins RedisClient at bd78e58, which is on that repository's `main`. On 2026-12-22: library 793, skeleton 24,
+gen 20, gen/fixture 15, all passing, with the live tests that lack a server counted as passed.
 
 ## Building and testing
 
@@ -41,7 +48,8 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
 - `ceesafec check`, `ceesafec fmt --check`, and
   `ceesafec test --jobs 4 --cc clang --cflag -O0` in the library, `skeleton/`, `gen/` and `gen/fixture/`.
 - Counts on `main`: library 770, skeleton 24, gen 20, gen/fixture 14, all passing.
-- Builds are slow: a library check takes 5 to 7 minutes and a full library test build 20 to 25. A build reads the
+- Builds are slow: with ceesafec 0.95.118 on a Mac a library check takes about 10 seconds, but a library test build 11 to
+  13 minutes, with `--filter` too. A build reads the
   sources during its first minutes, so don't edit files while one starts.
 - Run the library's tests with the `AWS_*` variables unset. Once, an SES test sent a request to the real AWS with keys
   from the environment (AWS refused them). The drivers now read keys only from the app's own `Env`, but unset them
@@ -51,6 +59,14 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
   each package needs a PostgreSQL database of its own when their tests run at once, as the tests empty it.
 - The schema dump tests need `sqlite3`, `pg_dump` and `psql` (as new as the server), and `mysqldump` and `mysql`;
   without them they are skipped.
+- `differential/posts/compare.py` was last run on 2026-12-22: 44 of 45 answers match Laravel for Rust's, `405`, `OPTIONS`,
+  `HEAD` and malformed JSON included, and one differs on purpose. Its docstring says what it leaves out.
+- The Redis tests start their own `redis-server`: the installed one, or the one `REDIS_SERVER` names.
+  `LARAVEL_TEST_REDIS_CLUSTER_URL` names a node of a disposable cluster, and `LARAVEL_TEST_REDIS_SENTINEL_URL` a
+  Sentinel that watches `mymaster`. All of them ran, none skipped, on 2026-12-22 with Redis 7.2.5. RedisClient's own
+  tests start a real cluster and a Sentinel, with failovers.
+- Inertia's server-side rendering was run by hand on 2026-12-22 with the skeleton's real renderer, `vp build --ssr` and
+  `node bootstrap/ssr/app.js`, up, down and stopped, and with Vite's dev server. The tests use a fake one.
 - A skipped live test counts as passed, so a run without the servers says nothing about those drivers.
 - The named time zone test needs the system's tz database (Debian's and Ubuntu's `tzdata`).
 - The root `ceesafe.toml` has a `[patch]` so that one build has one ceetls, web_core, web_transport, json and
@@ -61,10 +77,5 @@ All private in the CeeSafe organization, each with its own README and CEESAFE_GA
 README.md's "Not yet" section is the full list, and CEESAFE_GAPS.md lists the CeeSafe gaps behind most of it. The
 larger items:
 
-- Redis clusters and Sentinel in `laravel::redis`. (Laravel for Rust 0.3.0 has no Redis or Pusher broadcasting
-  connections either: its connections are `reverb`, `log` and `discard`, all ported.)
-- Inertia server-side rendering (needs a JavaScript runtime).
-- Background tasks (`dispatch_background`, a background span exporter), which CeeSafe doesn't have.
+- Background work outside `serve` runs before the call returns (CEESAFE_GAPS.md).
 - Using the stored async closures of 0.95.108 and later in the places CEESAFE_GAPS.md still lists as workarounds.
-- `differential/`'s `compare.py` hasn't been run since the merge, so the 405 and OPTIONS answers aren't yet
-  compared with Laravel for Rust's.
