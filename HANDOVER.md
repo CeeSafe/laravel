@@ -29,19 +29,18 @@ were each built on the one before, and were deleted from GitHub that day; their 
 
 All private in the CeeSafe organization, each with its own README and CEESAFE_GAPS.md:
 
-- **RedisClient** (package `redis`, 5650fe9): RESP2/RESP3, TLS, pool, pipelines, transactions, pub/sub, scripts, clusters,
+- **RedisClient** (package `redis`, bd78e58): RESP2/RESP3, TLS, pool, pipelines, transactions, pub/sub, scripts, clusters,
   Sentinel.
 - **MySqlClient** (package `mysql`, e1f5e8d): text and binary protocol, native, caching_sha2, sha256 and clear-text
   logins, TLS, pool. Live tests ran against MariaDB 10.11; MySQL itself was never run.
 - **AwsClient** (package `aws`, 799ebad): SigV4 (AWS's test vectors match), SQS, S3 and SES v2. Tested against a
   fake AWS only. CeeSafeLibs now has a `sigv4` package too; the two should become one.
 
-## Not on `main` yet
+## Added last
 
-The branch `redis-cluster-sentinel` has Redis clusters and Sentinel, Inertia's server-side rendering, background work and
-form requests' type checks. It needs RedisClient's branch `cluster-sentinel` (5650fe9), which `ceesafe.toml` pins and
-which isn't on that repository's `main` yet: merge it there without changing the commit, or pin the new one. On the branch, on 2026-12-22: library 793, skeleton 24, gen 20,
-gen/fixture 15, all passing, with the live tests that lack a server counted as passed.
+Redis clusters and Sentinel, Inertia's server-side rendering, background work, and form requests' type checks (pull request 1).
+`ceesafe.toml` pins RedisClient at bd78e58, which is on that repository's `main`. On 2026-12-22: library 793, skeleton 24,
+gen 20, gen/fixture 15, all passing, with the live tests that lack a server counted as passed.
 
 ## Building and testing
 

@@ -320,7 +320,7 @@ Each is a blocker for the Laravel feature named.
 |---|---|
 | **Done:** CeeSafe/MySqlClient (e1f5e8d). MySQL client | `db` with MySQL and MariaDB |
 | Database connection pool | **`pool` exists in CeeSafeLibs**; not used yet. `DB_MAX_CONNECTIONS`, read hosts and sticky writes: only an in-memory SQLite database's connections are pooled (sqlite's `ConnectionPool`); others are opened one by one. MySqlClient has a pool of its own (`MySqlPool`), unused here so that the drivers keep one model until a pool serves them all. |
-| **Done:** CeeSafe/RedisClient (5650fe9). Redis client | cache, queues and sessions on Redis (each Redis connection here is a `RedisPool`); Laravel for Rust has no broadcasting on Redis to port. |
+| **Done:** CeeSafe/RedisClient (bd78e58). Redis client | cache, queues and sessions on Redis (each Redis connection here is a `RedisPool`); Laravel for Rust has no broadcasting on Redis to port. |
 | **Done:** CeeSafe/AwsClient (799ebad). S3 client | `storage` on S3 |
 | **Done:** CeeSafe/AwsClient (799ebad). SQS client | queues on SQS |
 | **Done:** CeeSafe/AwsClient (799ebad). SES client (the AWS SDK, with SigV4 signing) | mail through SES |
