@@ -1,0 +1,313 @@
+// Full-text search and vectors in the query builder: Laravel for Rust's `db::search`, `Search`, `db::vector`,
+// `cosine_distance` and `similar_to`. PostgreSQL and MySQL search text, each with its own index and rules;
+// PostgreSQL with pgvector and MariaDB 11.7 or later compare vectors.
+
+/// How a database reads search terms.
+enum TextSearchMode {
+    Natural,
+    Phrase,
+    Websearch,
+    Boolean,
+    Expanded,
+}
+
+/// A full-text search of columns for terms, as a condition for `filter` and an ordering for `orderBy`: Laravel for
+/// Rust's `db::search` and its `Search`.
+///
+/// ```ceesafe
+/// let found = TextSearch.of(["title", "body"][..], "rust -java").websearch();
+/// let articles = DB.table("articles").filter(found.copied()?).orderBy(found);
+/// ```
+///
+/// The columns need a full-text index. PostgreSQL, MySQL and MariaDB run the search, and a query with one fails on
+/// SQLite. Filtering by a search doesn't order the rows: to put the most relevant first, also order by it.
+public struct TextSearch {
+    columns: Vector<Expr>;
+    terms: String;
+    searchLanguage: String?;
+    mode: TextSearchMode;
+    isFailed: bool;
+
+    /// A search of `columns` for `terms`, read in the database's natural language mode.
+    public fn of(columns: Slice<StringView>, terms: StringView) -> TextSearch {
+        var search = TextSearch {
+            columns: Vector<Expr>.create(),
+            terms: String.create(),
+            searchLanguage: null,
+            mode: TextSearchMode.Natural,
+            isFailed: false,
+        };
+        search.isFailed = search.terms.append(terms).isErr();
+        for (name in columns) {
+            search.isFailed = search.columns.push(col(name).intoExpr()).isErr() || search.isFailed;
+        }
+        return search;
+    }
+
+    /// PostgreSQL's text search configuration, which splits the columns and the terms into words: `english` unless
+    /// set. It may hold only letters, digits and `_`. MySQL ignores it and uses its index's parser.
+    public fn language(this, language: StringView) -> TextSearch {
+        var me = this;
+        match (String.from(language)) {
+            Ok(l) => { me.searchLanguage = Some(l); }
+            Err(_) => { me.isFailed = true; }
+        }
+        return me;
+    }
+
+    /// On PostgreSQL, matches the terms as a phrase: the words next to each other, in order. Fails on MySQL.
+    public fn phrase(this) -> TextSearch => this.inMode(TextSearchMode.Phrase);
+
+    /// On PostgreSQL, reads the terms as a web search engine does: quotes mark a phrase, `or` joins alternatives, and
+    /// `-` before a word excludes it. Fails on MySQL.
+    public fn websearch(this) -> TextSearch => this.inMode(TextSearchMode.Websearch);
+
+    /// On MySQL, reads the terms in boolean mode: `+` before a word requires it, `-` excludes it, and `*` after a
+    /// word matches it as a prefix. Fails on PostgreSQL.
+    public fn boolean(this) -> TextSearch => this.inMode(TextSearchMode.Boolean);
+
+    /// On MySQL, runs the search a second time with words added from the best matches. Fails on PostgreSQL.
+    public fn expanded(this) -> TextSearch => this.inMode(TextSearchMode.Expanded);
+
+    fn inMode(this, mode: TextSearchMode) -> TextSearch {
+        var me = this;
+        me.mode = mode;
+        return me;
+    }
+
+    /// How well each row matches, as a number to select or order by: a higher one is a better match. Ordering by the
+    /// search itself orders by it, best first.
+    public fn relevance(borrow this) -> Expr => match (this.boxed()) {
+        Ok(search) => Expr.of(ExprKind.Relevance(search)),
+        Err(_) => Expr.failed(),
+    };
+
+    fn boxed(borrow this) -> Result<Box<TextSearch>, AllocError> => Box.create(this.copied()?);
+
+    /// A copy of the search, to filter by it and order by it too.
+    public fn copied(borrow this) -> Result<TextSearch, AllocError> => Ok(TextSearch {
+        columns: copyOfExprs(borrow this.columns)?,
+        terms: String.from(this.terms.view())?,
+        searchLanguage: match (borrow this.searchLanguage) {
+            Some(l) => Some(String.from(l.view())?),
+            null => null,
+        },
+        mode: this.mode,
+        isFailed: this.isFailed,
+    });
+
+    /// The search as a condition, to join with others: `found.condition().and(col("draft").eq(false))`.
+    public fn condition(this) -> Condition => Condition.of(ConditionKind.Search(this));
+}
+
+impl IntoCondition for TextSearch {
+    fn intoCondition(this) -> Condition? => Some(this.condition());
+}
+
+/// Orders by the search's relevance, the most relevant rows first.
+impl IntoOrder for TextSearch {
+    fn intoOrder(this) -> Order => match (Box.create(this)) {
+        Ok(search) => Expr.of(ExprKind.Relevance(search)).desc(),
+        Err(_) => Expr.failed().desc(),
+    };
+}
+
+impl Expr {
+    /// An embedding as a vector value, to store in a vector column: `Values.create().set("embedding",
+    /// Expr.vector(embedding.view()))`. Laravel for Rust's `db::vector`. On PostgreSQL with pgvector and MariaDB 11.7
+    /// or later.
+    public fn vector(embedding: Slice<f32>) -> Expr {
+        var components = Vector<f32>.create();
+        for (component in embedding) {
+            if (components.push(component).isErr()) {
+                return Expr.failed();
+            }
+        }
+        return Expr.of(ExprKind.Vector(components));
+    }
+
+    /// The cosine distance between this vector column and `embedding`: 0 when they point the same way, 1 when they
+    /// are unrelated, 2 when they are opposite. A null vector has no distance, and ordering by the distance puts
+    /// those rows last in both directions. Laravel for Rust's `cosine_distance`.
+    ///
+    /// ```ceesafe
+    /// let nearest = DB.table("documents").orderBy(col("embedding").cosineDistance(embedding.view())).limit(5);
+    /// ```
+    public fn cosineDistance(this, embedding: Slice<f32>) -> Expr {
+        let left = Box.create(this).ok() ?? { return Expr.failed(); };
+        let right = Box.create(Expr.vector(embedding)).ok() ?? { return Expr.failed(); };
+        return Expr.of(ExprKind.CosineDistance(left, right));
+    }
+}
+
+impl Builder {
+    /// Keeps the rows whose vector `column` has a cosine similarity of at least `minSimilarity` to `embedding`, most
+    /// similar first. The similarity is 1 minus the cosine distance. `embedding` must have as many dimensions as the
+    /// column: if not, PostgreSQL fails the query and MariaDB returns no rows. Laravel for Rust's `similar_to`.
+    public fn similarTo(this, column: StringView, embedding: Slice<f32>, minSimilarity: f64) -> Builder =>
+        this.filter(col(column).cosineDistance(embedding).le(1.0 - minSimilarity)).orderBy(
+            col(column).cosineDistance(embedding),
+        );
+}
+
+/// A vector as the text pgvector and MariaDB's `vec_fromtext` read: `[0.1,0.2]`.
+fn vectorText(embedding: Slice<f32>) -> Result<String, AllocError> {
+    var text = String.create();
+    text.append("[")?;
+    for (i in 0..embedding.length) {
+        if (i > 0) {
+            text.append(",")?;
+        }
+        let component = embedding[i].toString()?;
+        text.append(component.view())?;
+    }
+    text.append("]")?;
+    return Ok(text);
+}
+
+fn vectorsUnsupported() -> DbError =>
+    DbError.create("vectors run only on PostgreSQL with pgvector and on MariaDB 11.7 or later");
+
+fn searchModeError(mode: StringView, driver: StringView) -> DbError =>
+    fail(String.format($"`{mode}` full-text search runs only on {driver}"));
+
+impl Compiler {
+    /// A search as a condition, or as its relevance when `relevance` is set. MySQL's `match` is both: a score, which
+    /// is true when it isn't zero.
+    fn search(borrow mut this, search: borrow TextSearch, relevance: bool) -> Result<void, DbError> {
+        if (search.isFailed) {
+            return Err(DbError.outOfMemory());
+        }
+        if (search.columns.length == 0) {
+            return Err(DbError.create("`TextSearch.of` needs at least one column"));
+        }
+        let terms = Value.text(search.terms.view()).mapErr(allocFailed)?;
+        if (this.driver == Driver.Postgres) {
+            let query = match (search.mode) {
+                TextSearchMode.Natural => "plainto_tsquery",
+                TextSearchMode.Phrase => "phraseto_tsquery",
+                TextSearchMode.Websearch => "websearch_to_tsquery",
+                TextSearchMode.Boolean => { return Err(searchModeError("boolean", "MySQL")); },
+                TextSearchMode.Expanded => { return Err(searchModeError("expanded", "MySQL")); },
+            };
+            let language = sqlName(match (borrow search.searchLanguage) {
+                Some(l) => l.view(),
+                null => "english",
+            })?;
+            this.put(if (relevance) "ts_rank(" else "(")?;
+            for (i in 0..search.columns.length) {
+                if (i > 0) {
+                    this.put(" || ")?;
+                }
+                // A null column would make the whole vector null.
+                this.put("to_tsvector('")?;
+                this.put(language)?;
+                this.put("', coalesce(")?;
+                this.expr(borrow search.columns[i])?;
+                this.put(", ''))")?;
+            }
+            this.put(if (relevance) ", " else ") @@ ")?;
+            this.put(query)?;
+            this.put("('")?;
+            this.put(language)?;
+            this.put("', ")?;
+            this.bind(terms)?;
+            return this.put(if (relevance) "))" else ")");
+        }
+        if (this.driver == Driver.Sqlite) {
+            return Err(DbError.create("full-text search runs only on PostgreSQL and MySQL, not SQLite"));
+        }
+        let mode = match (search.mode) {
+            TextSearchMode.Natural => " in natural language mode",
+            TextSearchMode.Boolean => " in boolean mode",
+            TextSearchMode.Expanded => " in natural language mode with query expansion",
+            TextSearchMode.Phrase => { return Err(searchModeError("phrase", "PostgreSQL")); },
+            TextSearchMode.Websearch => { return Err(searchModeError("websearch", "PostgreSQL")); },
+        };
+        this.put("match (")?;
+        for (i in 0..search.columns.length) {
+            if (i > 0) {
+                this.put(", ")?;
+            }
+            this.expr(borrow search.columns[i])?;
+        }
+        this.put(") against (")?;
+        this.bind(terms)?;
+        this.put(mode)?;
+        return this.put(")");
+    }
+
+    /// pgvector reads a vector from text such as `[0.1,0.2]`, and so does MariaDB's `vec_fromtext`.
+    fn vector(borrow mut this, embedding: Slice<f32>) -> Result<void, DbError> {
+        let text = Value.Text(vectorText(embedding).mapErr(allocFailed)?);
+        if (this.driver == Driver.Postgres) {
+            this.bind(text)?;
+            return this.put("::vector");
+        }
+        if (this.driver == Driver.MariaDb) {
+            this.put("vec_fromtext(")?;
+            this.bind(text)?;
+            return this.put(")");
+        }
+        return Err(vectorsUnsupported());
+    }
+
+    fn cosineDistance(borrow mut this, left: borrow Expr, right: borrow Expr) -> Result<void, DbError> {
+        if (this.driver == Driver.Postgres) {
+            this.put("(")?;
+            this.expr(left)?;
+            this.put(" <=> ")?;
+            this.expr(right)?;
+            return this.put(")");
+        }
+        if (this.driver == Driver.MariaDb) {
+            this.put("vec_distance_cosine(")?;
+            this.expr(left)?;
+            this.put(", ")?;
+            this.expr(right)?;
+            return this.put(")");
+        }
+        return Err(vectorsUnsupported());
+    }
+}
+
+impl Value {
+    /// The embedding of a value read from a vector column: null for a null. PostgreSQL gives pgvector's text,
+    /// `[1,0.5]`, and MariaDB the components' bytes. Laravel for Rust's `db::Vector` as a row gives it.
+    public fn embedding(borrow this) -> Result<Vector<f32>?, DbError> {
+        var components = Vector<f32>.create();
+        match (this) {
+            Value.Null => { return Ok(null); }
+            Value.Text(text) => {
+                let all = text.view().trim();
+                if (all.length < 2 || !all.startsWith("[") || !all.endsWith("]")) {
+                    return Err(DbError.create("the value isn't a vector"));
+                }
+                let inside = all[1..all.length - 1];
+                if (inside.trim().length == 0) {
+                    return Ok(Some(components));
+                }
+                for (part in inside.split(",")) {
+                    let component = part.trim().parseFloat<f32>() ?? {
+                        return Err(DbError.create("the value isn't a vector"));
+                    };
+                    components.push(component).mapErr(allocFailed)?;
+                }
+            }
+            Value.Blob(bytes) => {
+                if (bytes.length % 4 != 0) {
+                    return Err(DbError.create("the value isn't a vector"));
+                }
+                var at: usize = 0;
+                while (at < bytes.length) {
+                    let bits = (bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) |
+                        ((bytes[at + 3] as u32) << 24);
+                    components.push(f32.fromBits(bits)).mapErr(allocFailed)?;
+                    at += 4;
+                }
+            }
+            _ => { return Err(DbError.create("the value isn't a vector")); }
+        }
+        return Ok(Some(components));
+    }
+}

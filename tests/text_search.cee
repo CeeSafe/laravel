@@ -1,0 +1,328 @@
+// Full-text search and vectors in the query builder, against Laravel for Rust's tests/database_query_builder.rs:
+// `full_text_searches_follow_each_dialect`, `vector_distances_follow_each_dialect`, `full_text_search`,
+// `vectors_run_on_mariadb` and `vectors_run_on_postgres_with_pgvector`. tests/query.cee's `runsOn` runs the last
+// three on each database; the vectors run where the server has them.
+
+fn postsTable() -> Builder => DB.table("posts");
+
+fn documentsTable() -> Builder => DB.table("documents");
+
+/// `full_text_searches_follow_each_dialect`.
+@test
+fn fullTextSearchesFollowEachDialect() -> Result<void, TestFailure> {
+    onPostgres(
+        postsTable().filter(TextSearch.of(["body"][..], "rust -java").websearch().language("simple")),
+        "select * from \"posts\" where (to_tsvector('simple', coalesce(\"body\", ''))) @@ websearch_to_tsquery('simple', $1)|'rust -java'",
+    )?;
+    onPostgres(
+        postsTable().filter(TextSearch.of(["title", "body"][..], "query builder").phrase()),
+        "select * from \"posts\" where (to_tsvector('english', coalesce(\"title\", '')) || to_tsvector('english', coalesce(\"body\", ''))) @@ phraseto_tsquery('english', $1)|'query builder'",
+    )?;
+    onMySql(
+        postsTable().filter(TextSearch.of(["title", "body"][..], "web developer").language("german")),
+        "select * from `posts` where match (`title`, `body`) against (? in natural language mode)|'web developer'",
+    )?;
+    onMySql(
+        postsTable().filter(
+            col("draft").eq(false).and(TextSearch.of(["body"][..], "database").expanded().condition().negate()),
+        ),
+        "select * from `posts` where `draft` = ? and not (match (`body`) against (? in natural language mode with query expansion))|false|'database'",
+    )?;
+    onMySql(
+        postsTable().filter(
+            TextSearch.of(["body"][..], "rust")
+                .condition()
+                .and(col("draft").eq(false))
+                .or(TextSearch.of(["title"][..], "java").condition().negate()),
+        ),
+        "select * from `posts` where (match (`body`) against (? in natural language mode) and `draft` = ?) or not (match (`title`) against (? in natural language mode))|'rust'|false|'java'",
+    )?;
+    let found = TextSearch.of(["title"][..], "rust");
+    onPostgres(
+        postsTable()
+            .addSelect(found.relevance().alias("score"))
+            .filter(found.copied().mapErr(noMemory)?)
+            .orderBy(found),
+        "select ts_rank(to_tsvector('english', coalesce(\"title\", '')), plainto_tsquery('english', $1)) as \"score\" from \"posts\" where (to_tsvector('english', coalesce(\"title\", ''))) @@ plainto_tsquery('english', $2) order by ts_rank(to_tsvector('english', coalesce(\"title\", '')), plainto_tsquery('english', $3)) desc|'rust'|'rust'|'rust'",
+    )?;
+    onMariaDb(
+        postsTable().orderBy(TextSearch.of(["title"][..], "+rust").boolean()),
+        "select * from `posts` order by match (`title`) against (? in boolean mode) desc|'+rust'",
+    )?;
+
+    rejected(
+        postsTable().filter(TextSearch.of(["body"][..], "+rust").boolean()),
+        Driver.Postgres,
+        "`boolean` full-text search runs only on MySQL",
+    )?;
+    rejected(
+        postsTable().filter(TextSearch.of(["body"][..], "rust").websearch()),
+        Driver.MySql,
+        "`websearch` full-text search runs only on PostgreSQL",
+    )?;
+    rejected(
+        postsTable().filter(TextSearch.of(["body"][..], "rust").language("english') or ('1")),
+        Driver.Postgres,
+        "`english') or ('1` must contain only letters, digits, and `_`",
+    )?;
+    rejected(
+        postsTable().filter(TextSearch.of([][..], "rust")),
+        Driver.Postgres,
+        "`TextSearch.of` needs at least one column",
+    )?;
+    return rejected(
+        postsTable().filter(TextSearch.of(["body"][..], "rust")),
+        Driver.Sqlite,
+        "full-text search runs only on PostgreSQL and MySQL, not SQLite",
+    );
+}
+
+/// `vector_distances_follow_each_dialect`.
+@test
+fn vectorDistancesFollowEachDialect() -> Result<void, TestFailure> {
+    let embedding: [f32; 3] = [0.5, -1.0, 0.25];
+    onMariaDb(
+        documentsTable()
+            .select(["title"][..])
+            .addSelect(col("embedding").cosineDistance(embedding[..]).alias("distance"))
+            .filter(col("embedding").cosineDistance(embedding[..]).le(0.3)),
+        "select `title`, vec_distance_cosine(`embedding`, vec_fromtext(?)) as `distance` from `documents` where vec_distance_cosine(`embedding`, vec_fromtext(?)) <= ?|'[0.5,-1,0.25]'|'[0.5,-1,0.25]'|0.3",
+    )?;
+    let unit: [f32; 2] = [1.0, 0.0];
+    onMariaDb(
+        documentsTable().orderBy(col("embedding").cosineDistance(unit[..]).desc()),
+        "select * from `documents` order by vec_distance_cosine(`embedding`, vec_fromtext(?)) is null, vec_distance_cosine(`embedding`, vec_fromtext(?)) desc|'[1,0]'|'[1,0]'",
+    )?;
+    onMariaDb(
+        documentsTable().filter(col("embedding").eq(Expr.vector(unit[..]))),
+        "select * from `documents` where `embedding` = vec_fromtext(?)|'[1,0]'",
+    )?;
+    onPostgres(
+        documentsTable().orderBy(col("embedding").cosineDistance(unit[..])),
+        "select * from \"documents\" order by (\"embedding\" <=> $1::vector) asc nulls last|'[1,0]'",
+    )?;
+    onPostgres(
+        documentsTable().similarTo("embedding", unit[..], 0.4).limit(10),
+        "select * from \"documents\" where (\"embedding\" <=> $1::vector) <= $2 order by (\"embedding\" <=> $3::vector) asc nulls last limit 10|'[1,0]'|0.6|'[1,0]'",
+    )?;
+    for (driver in [Driver.MySql, Driver.Sqlite]) {
+        rejected(
+            documentsTable().orderBy(col("embedding").cosineDistance(embedding[..])),
+            driver,
+            "vectors run only on PostgreSQL with pgvector and on MariaDB 11.7 or later",
+        )?;
+        rejected(
+            documentsTable().filter(col("embedding").eq(Expr.vector(unit[..]))),
+            driver,
+            "vectors run only on PostgreSQL with pgvector and on MariaDB 11.7 or later",
+        )?;
+    }
+    return Ok();
+}
+
+/// A value of a vector column reads as its components, from pgvector's text and from MariaDB's bytes.
+@test
+fn vectorValuesReadFromTextAndBytes() -> Result<void, TestFailure> {
+    let text = Value.text("[1,0.5,-2]").mapErr(noMemory)?;
+    let read = text.embedding().mapErr(dbFailed)? ?? { return Check.fail("a vector"); };
+    Check.isTrue(read.length == 3 && read[0] == 1.0 && read[1] == 0.5 && read[2] == -2.0, "pgvector's text")?;
+    var bytes = Vector<u8>.create();
+    for (b in [0u8, 0, 128, 63, 0, 0, 0, 191]) {
+        bytes.push(b).mapErr(noMemory)?;
+    }
+    let stored = Value.Blob(bytes).embedding().mapErr(dbFailed)? ?? { return Check.fail("a vector"); };
+    Check.isTrue(stored.length == 2 && stored[0] == 1.0 && stored[1] == -0.5, "MariaDB's bytes")?;
+    Check.isTrue(Value.Null.embedding().mapErr(dbFailed)?.isNull(), "null")?;
+    Check.isTrue(Value.Integer(3).embedding().isErr(), "a number is no vector")?;
+    let wrong = Value.text("[1,x]").mapErr(noMemory)?;
+    return Check.isTrue(wrong.embedding().isErr(), "text that is no vector");
+}
+
+/// The texts of `values`, with commas between them.
+fn textsOf(values: Slice<Value>) -> Result<String, DbError> {
+    var out = String.create();
+    for (i in 0..values.length) {
+        if (i > 0) {
+            out.append(",").mapErr(allocFailed)?;
+        }
+        out.append(values[i].textView() ?? "?").mapErr(allocFailed)?;
+    }
+    return Ok(out);
+}
+
+fn article(title: StringView, body: StringView?) -> Values => match (body) {
+    Some(text) => Values.create().set("title", title).set("body", text),
+    null => Values.create().set("title", title).set("body", Value.Null),
+};
+
+async fn foundTitles(db: borrow mut Connection, search: TextSearch) -> Result<String, DbError> {
+    let found = await DB.table("qb_articles").orderBy("id").filter(search).pluck(db, "title")?;
+    return textsOf(found.view());
+}
+
+/// `full_text_search`. MySQL can't build a full-text index on a temporary table, so the table is an ordinary one.
+async fn fullTextSearchRuns(db: borrow mut Connection) -> Result<void, DbError> {
+    let none = Vector<Value>.create();
+    let driver = db.driver();
+    if (driver == Driver.Sqlite) {
+        return Ok();
+    }
+    let _ = await db.statement("drop table if exists qb_articles", none.view())?;
+    let create = if (driver == Driver.Postgres) "create table qb_articles (id bigserial primary key, title text not null, body text)"
+        else "create table qb_articles (id bigint auto_increment primary key, title varchar(255) not null, body text, fulltext (title, body)) engine = InnoDB";
+    let _ = await db.statement(create, none.view())?;
+    var rows = Vector<Values>.create();
+    rows.push(article("Rust databases", "Building a query builder in Rust")).mapErr(allocFailed)?;
+    rows.push(article("Java databases", "Connection pools in Java and Rust")).mapErr(allocFailed)?;
+    rows.push(article("Gardening", "Growing tomatoes in summer")).mapErr(allocFailed)?;
+    rows.push(article("Rust tips", "Rust ownership, Rust lifetimes, and Rust traits")).mapErr(allocFailed)?;
+    rows.push(article("Weekly digest", null)).mapErr(allocFailed)?;
+    let _ = await DB.table("qb_articles").insertAll(db, rows)?;
+    let both = ["title", "body"];
+
+    let databases = await foundTitles(db, TextSearch.of(both[..], "databases"))?;
+    same("a word of two titles", "Rust databases,Java databases", databases.view())?;
+    let tomatoes = await foundTitles(db, TextSearch.of(both[..], "tomatoes"))?;
+    same("a word of one body", "Gardening", tomatoes.view())?;
+    let digest = await foundTitles(db, TextSearch.of(both[..], "digest"))?;
+    same("a row with a null body", "Weekly digest", digest.view())?;
+    let withoutJava = if (driver == Driver.Postgres) TextSearch.of(both[..], "rust -java").websearch()
+        else TextSearch.of(both[..], "+rust -java").boolean();
+    let rustOnly = await foundTitles(db, withoutJava)?;
+    same("a word without another", "Rust databases,Rust tips", rustOnly.view())?;
+
+    let rust = TextSearch.of(both[..], "rust");
+    let ranked = await DB.table("qb_articles")
+        .filter(rust.copied().mapErr(allocFailed)?)
+        .orderBy(rust.copied().mapErr(allocFailed)?)
+        .pluck(db, "title")?;
+    same("the most relevant first", "Rust tips,Rust databases,Java databases", textsOf(ranked.view())?.view())?;
+    let scores = await DB.table("qb_articles")
+        .addSelect(rust.relevance().alias("score"))
+        .filter(rust.copied().mapErr(allocFailed)?)
+        .orderBy(rust)
+        .pluck(db, "score")?;
+    sameCount("a score for each match", 3, scores.length as u64)?;
+    for (i in 1..scores.length) {
+        let higher = scoreOf(borrow scores[i - 1])?;
+        let lower = scoreOf(borrow scores[i])?;
+        if (!(higher > lower)) {
+            return Err(DbError.create("the scores don't fall"));
+        }
+    }
+    if (driver == Driver.Postgres) {
+        let phrase = await foundTitles(db, TextSearch.of(["body"][..], "query builder").phrase())?;
+        same("a phrase", "Rust databases", phrase.view())?;
+        let reversed = await foundTitles(db, TextSearch.of(["body"][..], "builder query").phrase())?;
+        same("a phrase in another order", "", reversed.view())?;
+    }
+    let _ = await db.statement("drop table qb_articles", none.view())?;
+    return Ok();
+}
+
+fn scoreOf(value: borrow Value) -> Result<f64, DbError> => match (value) {
+    Value.Real(x) => Ok(x),
+    Value.Text(t) => match (t.view().parseFloat<f64>()) {
+        Some(x) => Ok(x),
+        null => Err(DbError.create("a score isn't a number")),
+    },
+    _ => Err(DbError.create("a score isn't a number")),
+};
+
+/// Whether the server has vectors: pgvector on PostgreSQL, and MariaDB 11.7 or later.
+async fn hasVectors(db: borrow mut Connection) -> Result<bool, DbError> {
+    let none = Vector<Value>.create();
+    if (db.driver() == Driver.Postgres) {
+        if ((await db.statement("create extension if not exists vector", none.view())).isErr()) {
+            let _ = await AsyncConsole.writeLine("skipped: PostgreSQL has no pgvector extension");
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    if (db.driver() != Driver.MariaDb) {
+        return Ok(false);
+    }
+    let version = await db.scalar("select version()", none.view())?;
+    let text = match (borrow version) {
+        Some(v) => v.textView() ?? "",
+        null => "",
+    };
+    var numbers = text.split(".");
+    let major = (numbers.next() ?? "").parseInt<i64>() ?? 0;
+    let minor = (numbers.next() ?? "").parseInt<i64>() ?? 0;
+    if (major < 11 || (major == 11 && minor < 7)) {
+        let _ = await AsyncConsole.writeLine("skipped: MariaDB is older than 11.7, so it has no vectors");
+        return Ok(false);
+    }
+    return Ok(true);
+}
+
+fn document(title: StringView, embedding: Slice<f32>) -> Values =>
+    Values.create().set("title", title).set("embedding", Expr.vector(embedding));
+
+async fn nearTitles(db: borrow mut Connection, query: Builder) -> Result<String, DbError> {
+    let found = await query.pluck(db, "title")?;
+    return textsOf(found.view());
+}
+
+/// `vectors_run_on_postgres_with_pgvector` and `vectors_run_on_mariadb`.
+async fn vectorsRun(db: borrow mut Connection) -> Result<void, DbError> {
+    if (!await hasVectors(db)?) {
+        return Ok();
+    }
+    let none = Vector<Value>.create();
+    let postgres = db.driver() == Driver.Postgres;
+    let _ = await db.statement("drop table if exists qb_documents", none.view())?;
+    let create = if (postgres) "create table qb_documents (id bigserial primary key, title text not null, embedding vector(3))"
+        else "create table qb_documents (id bigint auto_increment primary key, title text not null, embedding vector(3) null)";
+    let _ = await db.statement(create, none.view())?;
+    let same3: [f32; 3] = [1.0, 0.0, 0.0];
+    let close: [f32; 3] = [1.0, 1.0, 0.0];
+    let unrelated: [f32; 3] = [0.0, 0.0, 1.0];
+    let opposite: [f32; 3] = [-1.0, 0.0, 0.0];
+    let other: [f32; 3] = [0.0, 1.0, 0.0];
+    var rows = Vector<Values>.create();
+    rows.push(document("same", same3[..])).mapErr(allocFailed)?;
+    rows.push(document("close", close[..])).mapErr(allocFailed)?;
+    rows.push(document("unrelated", unrelated[..])).mapErr(allocFailed)?;
+    rows.push(document("opposite", opposite[..])).mapErr(allocFailed)?;
+    rows.push(document("unembedded", other[..])).mapErr(allocFailed)?;
+    let _ = await DB.table("qb_documents").insertAll(db, rows)?;
+    let cleared = await DB.table("qb_documents")
+        .filter(col("title").eq("unembedded"))
+        .update(db, Values.create().set("embedding", Value.Null))?;
+    sameCount("a vector set to null", 1, cleared)?;
+
+    let nearest = await nearTitles(db, DB.table("qb_documents").orderBy(col("embedding").cosineDistance(same3[..])))?;
+    same("the nearest first, null last", "same,close,unrelated,opposite,unembedded", nearest.view())?;
+    let farthest = await nearTitles(
+        db,
+        DB.table("qb_documents").orderBy(col("embedding").cosineDistance(same3[..]).desc()),
+    )?;
+    same("the farthest first, null last", "opposite,unrelated,close,same,unembedded", farthest.view())?;
+    let similar = await nearTitles(db, DB.table("qb_documents").similarTo("embedding", same3[..], 0.5))?;
+    same("similar ones", "same,close", similar.view())?;
+
+    let stored = await DB.table("qb_documents").filter(col("title").eq("close")).value(db, "embedding")?;
+    let read = match (borrow stored) {
+        Some(v) => v.embedding()?,
+        null => null,
+    };
+    let components = read ?? { return Err(DbError.create("the stored vector reads as null")); };
+    if (!(components.length == 3 && components[0] == 1.0 && components[1] == 1.0 && components[2] == 0.0)) {
+        return Err(DbError.create("the stored vector reads as other components"));
+    }
+    let _ = await DB.table("qb_documents").insert(db, document("copy", components.view()))?;
+    let copies = await DB.table("qb_documents").filter(col("embedding").eq(Expr.vector(close[..]))).count(db)?;
+    sameCount("a vector written back", 2, copies)?;
+    let missing = await DB.table("qb_documents").filter(col("title").eq("unembedded")).value(db, "embedding")?;
+    let absent = match (borrow missing) {
+        Some(v) => v.embedding()?,
+        null => null,
+    };
+    if (absent.isSome()) {
+        return Err(DbError.create("a null vector reads as a vector"));
+    }
+    let _ = await db.statement("drop table qb_documents", none.view())?;
+    return Ok();
+}

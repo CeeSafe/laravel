@@ -119,6 +119,14 @@ scheduled tasks may be async functions and closures (`Route.of`, `Route.owning`,
     `negate`, and arithmetic is `plus`, `minus`, `times`, `dividedBy` and `remainder`. `truncate` empties a table
     and resets its counter (`truncate .. restart identity cascade` on PostgreSQL, `delete from` and `sqlite_sequence`
     on SQLite) and refuses a query that chooses rows.
+  - Full-text search and vectors in the query builder. `TextSearch.of(["title", "body"][..], "rust -java")` is a
+    condition for `filter` and an ordering for `orderBy` (the most relevant first; `copied()` gives the second one),
+    with `websearch()` and `phrase()` on PostgreSQL, `boolean()` and `expanded()` on MySQL, `language("simple")` for
+    PostgreSQL's configuration, `relevance()` for the score and `condition()` to join it with others. It fails on
+    SQLite. `Expr.vector(embedding)` is a value for a vector column, `col("embedding").cosineDistance(embedding)` the
+    distance to filter, order (null vectors last) or select by, and `similarTo("embedding", embedding, 0.5)` keeps the
+    similar rows, most similar first: on PostgreSQL with pgvector and MariaDB 11.7 or later. A vector read from a row
+    is `value.embedding()`, a `Vector<f32>` or null.
   - A query a page at a time: `chunk(100)` (by limit and offset, in the query's order), `chunkById(100, "id")` and
     `lazyById` (each page after the last key of the one before, so the loop may change the rows), and `cursor()`,
     each a value whose `await pages.next(mut db)` reads the next page or row, and the same on `User.query()` for
@@ -1111,8 +1119,10 @@ async fn theApiReportsLaravelsVersion() -> Result<void, TestFailure> {
   page holds `Row`s, not a type of the application's own (`paginate::<User>`). `cursor()` reads the query's rows
   whole on its first `next`, as a connection's queries here read their rows whole; `lazyById` holds a page at a time.
   Cursors hold integers, floats, text, booleans and times, not bytes.
-- The query builder has no full-text search (`db::search`, `relevance`), vectors (`cosine_distance`, pgvector and
-  MariaDB vector values), `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`). A query is cloned with `copied()`, which can fail, not `clone()`.
+- The query builder has no `json_contains`, `json_has_key`, `json_length` or clock checks (`is_past`, `is_today`).
+  A full-text search is a `TextSearch`, joined to other conditions with `condition()`, not with `&` and `|`; a vector
+  is a `Vector<f32>` that `Value.embedding()` reads, not a `db::Vector` type, raw SQL takes one as its text with
+  `?::vector` or `vec_fromtext(?)`, and models have no typed vector columns. A query is cloned with `copied()`, which can fail, not `clone()`.
   Rows come as `Rows`, not as a type. An aggregate of a distinct or limited query that joins needs its columns named,
   and one of a union can't name a member's table (`sum("peer.id")`): both are errors, where Laravel for Rust reads the
   columns' names from the database first. A `String` goes into a condition as `text.view()` (CEESAFE_GAPS.md).
