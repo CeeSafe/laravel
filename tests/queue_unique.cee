@@ -3,7 +3,7 @@
 import json;
 
 /// Unique by its ID for an hour. `then` is `fail`, `retry`, `release`, `again` (dispatches one like it while it runs)
-/// or `append` (chains one like it).
+/// or `append` (chains one like it) or `append-step` (chains another job).
 struct ImportFeed {
     id: i64;
     then: String;
@@ -55,6 +55,8 @@ impl Job for ImportFeed {
             await recordLine(app, String.from(if (held.view() == attempt.id()) "still unique" else "not unique"))?;
         } else if (then == "append") {
             attempt.appendToChain(feed(id));
+        } else if (then == "append-step") {
+            attempt.appendToChain(step("next"));
         } else if (then == "fail") {
             attempt.fail(JobError.create("the feed is gone"));
         } else if (then == "retry") {
@@ -105,7 +107,36 @@ impl Job for RebuildIndex {
     }
 }
 
+/// Dispatches another import of a feed whose import failed.
+struct ReplaceFeed {
+    id: i64;
+}
+
+impl ToJson for ReplaceFeed {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.i64(this.id)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for ReplaceFeed {
+    fn fromJson(value: borrow JsonValue) -> Result<ReplaceFeed, DecodeError> =>
+        Ok(ReplaceFeed { id: Decode.field<i64>(value, "id")? });
+}
+
+impl ChainCatch for ReplaceFeed {
+    @effects() fn name() -> StringView => "feeds.replace";
+
+    async fn catch(borrow this, error: borrow JobError, app: borrow AppState) -> Result<void, JobError> {
+        let _ = await Queue.dispatch(feed(this.id)).send(app)?;
+        return Ok();
+    }
+}
+
 fn registerUniqueJobs(jobs: borrow mut Jobs) {
+    jobs.callback<ReplaceFeed>();
     jobs.register<ImportFeed>();
     jobs.register<RebuildIndex>();
     jobs.register<ChainStep>();
@@ -123,13 +154,16 @@ fn uniqueApp(connection: StringView, cache: StringView) -> Result<Application, T
         .mapErr((e) => TestFailure.create("the application could not be created"));
 }
 
-fn uniqueWorkerApp(url: StringView) -> Result<Application, TestFailure> {
+fn uniqueWorkerApp(url: StringView) -> Result<Application, TestFailure> => uniqueWorkerAppOn(url, "database");
+
+fn uniqueWorkerAppOn(url: StringView, connection: StringView) -> Result<Application, TestFailure> {
     var env = Env.create();
     let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
-        env.set("QUEUE_CONNECTION", "database").isOk() && env.set("APP_ENV", "local").isOk();
+        env.set("QUEUE_CONNECTION", connection).isOk() && env.set("APP_ENV", "local").isOk();
     Check.isTrue(set, "the environment")?;
     var app = Application.configure()
         .withEnv(env)
+        .withConfig((config) => { chainConnections(mut config); })
         .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
         .withJobs((jobs) => { registerUniqueJobs(mut jobs); })
         .create()
@@ -276,6 +310,36 @@ fn uniqueChainsOn(url: StringView) -> Result<void, TestFailure> {
     let _ = worked(app, "")?;
     Check.equalText("a on database/default | import 2 attempt 1", records(app)?.view())?;
     return Check.isTrue(!feedLocked(app, 1)? && !feedLocked(app, 2)?, "no lock is left");
+}
+
+fn uniqueAfterABrokenChainOn(url: StringView) -> Result<void, TestFailure> {
+    var app = uniqueWorkerAppOn(url, "broken")?;
+    var ids = Vector<String>.create();
+    for (then in ["append", "append-step"][..]) {
+        let id = truncate<i64>(ids.length) + 1;
+        let sent = Async.run(Queue.dispatch(feedThen(id, then)).onConnection("database").send(app.app.state()));
+        ids.push(sent.mapErr(jobFailed)?).mapErr(queueMemory)?;
+    }
+    errorShows(worked(app, "database")?, " retrying  ")?;
+    // Neither next job could be dispatched, so both will run again, and are still the only ones of their kind.
+    Check.equalText(ids[0].view(), pushedNow(app, feed(1))?.view())?;
+    Check.equalText(ids[1].view(), pushedNow(app, feed(2))?.view())?;
+    app.travelTo(workerAt(WORKER_NOW + 10));
+    errorShows(worked(app, "database")?, " failed  ")?;
+    return Check.isTrue(!feedLocked(app, 1)? && !feedLocked(app, 2)?, "no lock is left");
+}
+
+@test
+fn aUniqueJobStaysUniqueWhenItsNextJobCantBeDispatched() -> Result<void, TestFailure> =>
+    withSqliteQueue(uniqueAfterABrokenChainOn);
+
+@test
+fn aFailedUniqueJobsCallbackCanDispatchAnotherLikeIt() -> Result<void, TestFailure> {
+    let app = uniqueApp("sync", "memory")?;
+    let chain = Queue.chain(feedThen(1, "retry")).catch(ReplaceFeed { id: 1 });
+    Check.equalText("the feed is slow", chainFailure(app, chain)?.view())?;
+    Check.equalText("import 1 attempt 1 | import 1 attempt 1", records(app)?.view())?;
+    return Check.isTrue(!feedLocked(app, 1)?, "no lock is left");
 }
 
 @test
