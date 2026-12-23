@@ -81,6 +81,14 @@ struct EventPayload {
 /// A listener of some event type.
 interface ErasedListener {
     async fn call(borrow this, event: borrow EventPayload, app: borrow AppState) -> Result<void, EventError>;
+
+    /// `call` during a dispatch within `db`'s open transaction: a queued listener's job waits for the commit.
+    async fn callIn(
+        borrow this,
+        db: borrow mut Connection,
+        event: borrow EventPayload,
+        app: borrow AppState,
+    ) -> Result<void, EventError>;
 }
 
 struct TypedListener<E, L> {
@@ -92,6 +100,13 @@ impl<E: Any, L: EventListener<E>> ErasedListener for TypedListener<E, L> {
         let typed = event.read<E>() ?? { return Ok(); };
         return await this.listener.handle(typed, app);
     }
+
+    async fn callIn(
+        borrow this,
+        db: borrow mut Connection,
+        event: borrow EventPayload,
+        app: borrow AppState,
+    ) -> Result<void, EventError> => await this.call(event, app);
 }
 
 struct ListenerEntry {
@@ -195,11 +210,12 @@ impl<E: FromJson, L> FromJson for Queued<E, L> {
 /// The listener `listenQueued` registers: it pushes the event's `Queued<E, L>` job.
 struct QueuedPush<E, L> {}
 
-impl<E: Any + ToJson + FromJson + Send + Share, L: QueuedListener<E> + Send + Share> ErasedListener for QueuedPush<E, L> {
-    async fn call(borrow this, event: borrow EventPayload, app: borrow AppState) -> Result<void, EventError> {
-        let typed = event.read<E>() ?? { return Ok(); };
+impl<E: Any + ToJson + FromJson + Send + Share, L: QueuedListener<E> + Send + Share> QueuedPush<E, L> {
+    /// The job for `event`, or null when the listener doesn't want one.
+    fn pending(event: borrow EventPayload) -> Result<PendingDispatch<Queued<E, L>>?, EventError> {
+        let typed = event.read<E>() ?? { return Ok(null); };
         if (!L.shouldQueue(typed)) {
-            return Ok();
+            return Ok(null);
         }
         // The job owns a copy of the event, made through its JSON as the queue keeps it.
         let encoded = Json.encode(typed).mapErr((e) => EventError.create(e.message()))?;
@@ -215,10 +231,26 @@ impl<E: Any + ToJson + FromJson + Send + Share, L: QueuedListener<E> + Send + Sh
             Some(span) => { pending = pending.delay(span); }
             null => {}
         }
-        match (await pending.send(app)) {
-            Ok(_) => { return Ok(); }
-            Err(e) => { return Err(EventError.create(e.message())); }
-        }
+        return Ok(Some(pending));
+    }
+}
+
+impl<E: Any + ToJson + FromJson + Send + Share, L: QueuedListener<E> + Send + Share> ErasedListener for QueuedPush<E, L> {
+    async fn call(borrow this, event: borrow EventPayload, app: borrow AppState) -> Result<void, EventError> {
+        let pending = QueuedPush<E, L>.pending(event)? ?? { return Ok(); };
+        let _ = (await pending.send(app)).mapErr((e) => EventError.create(e.message()))?;
+        return Ok();
+    }
+
+    async fn callIn(
+        borrow this,
+        db: borrow mut Connection,
+        event: borrow EventPayload,
+        app: borrow AppState,
+    ) -> Result<void, EventError> {
+        let pending = QueuedPush<E, L>.pending(event)? ?? { return Ok(); };
+        let _ = (await pending.sendIn(db, app)).mapErr((e) => EventError.create(e.message()))?;
+        return Ok();
     }
 }
 
@@ -296,7 +328,8 @@ public struct Events {
     }
 
     /// Runs every listener of events of type `E` during the dispatch, inside the transaction, as if each were registered
-    /// with `listenAtDispatch`. Laravel for Rust's `#[event(at_dispatch)]`.
+    /// with `listenAtDispatch`; the jobs of its queued listeners and of its broadcast still wait for the commit. Laravel
+    /// for Rust's `#[event(at_dispatch)]`.
     public fn atDispatch<E: Any>(borrow mut this) {
         if (!hasType(this.atDispatchEvents.view(), typeId<E>()) && this.atDispatchEvents.push(typeId<E>()).isErr()) {
             this.failed = true;
@@ -524,6 +557,25 @@ struct Dispatcher {
         return await this.runListeners(app, id, payload, choice);
     }
 
+    /// Broadcasts the event and runs all its listeners within `db`'s open transaction, whose commit the jobs that this
+    /// queues wait for.
+    async fn deliverIn(
+        borrow this,
+        app: borrow AppState,
+        db: borrow mut Connection,
+        id: TypeId,
+        payload: borrow EventPayload,
+        options: borrow BroadcastOptions,
+    ) -> Result<void, EventError> {
+        (await this.broadcasts.dispatchIn(app, db, id, payload, options)).mapErr((e) => e.toEvent())?;
+        for (i in 0..this.listeners.length) {
+            if (this.listeners[i].event == id) {
+                await this.listeners[i].listener.callIn(db, payload, app)?;
+            }
+        }
+        return Ok();
+    }
+
     async fn runListeners(
         borrow this,
         app: borrow AppState,
@@ -553,8 +605,9 @@ struct Dispatcher {
 
     /// Dispatches `event` within `db`'s open transaction: Laravel for Rust's `event::dispatch` inside a transaction.
     /// The `listenAtDispatch` listeners run now; the broadcast and the other listeners wait until the outermost
-    /// transaction commits, and a rollback drops them. A faked event is recorded at the commit. Outside a transaction,
-    /// and for an `atDispatch` event, it is `dispatch`.
+    /// transaction commits, and a rollback drops them. A faked event is recorded at the commit. An `atDispatch` event is
+    /// broadcast and heard now, or recorded in its fake, and only the jobs that this queues wait. Outside a transaction,
+    /// it is `dispatch`.
     async fn dispatchIn<E: Any + Send + Share>(
         borrow this,
         app: borrow AppState,
@@ -563,11 +616,17 @@ struct Dispatcher {
         options: BroadcastOptions,
     ) -> Result<void, EventError> {
         let id = typeId<E>();
-        if (!db.inTransaction() || this.runsAtDispatch(id)) {
+        if (!db.inTransaction()) {
             return await this.dispatchWith<E>(app, event, options);
         }
         let payload = EventPayload.of(event).mapErr(eventMemory)?;
         let whole = this.fakeFor(id).isSome();
+        if (this.runsAtDispatch(id)) {
+            if (whole) {
+                return await this.run<E>(app, payload, borrow options);
+            }
+            return await this.deliverIn(app, db, id, borrow payload, borrow options);
+        }
         if (!whole) {
             await this.runListeners(app, id, borrow payload, ListenerChoice.AtDispatch)?;
         }

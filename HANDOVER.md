@@ -47,7 +47,7 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 - ceesafec **0.95.113** (`ceesafec = ">=0.95.113"` in every manifest).
 - `ceesafec check`, `ceesafec fmt --check`, and
   `ceesafec test --jobs 4 --cc clang --cflag -O0` in the library, `skeleton/`, `gen/` and `gen/fixture/`.
-- Counts on 2026-12-23: library 871, of which 15 need a server, skeleton 24, gen 20, gen/fixture 15.
+- Counts on 2026-12-23: library 873, of which 15 need a server, skeleton 24, gen 20, gen/fixture 15.
 - Builds are slow: with ceesafec 0.95.118 on a Mac a library check takes about 10 seconds, but a library test build 11 to
   13 minutes, with `--filter` too. A build reads the
   sources during its first minutes, so don't edit files while one starts.
