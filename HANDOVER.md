@@ -83,7 +83,9 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   403 (`InvalidAccessKeyId`, `UnrecognizedClientException`), and the `s3` disk refuses a server whose certificate the
   system doesn't trust. The clients take the system's roots only, so a private certificate can't be tried without them.
 - Database connections are pooled since 2026-12-23 (`src/db_pool.cee`). That day the posts example served 61,137 requests
-  in 20 seconds to 40 clients over 3 PostgreSQL 17 connections, without an error; `compare.py` still gave 44 of 45.
+  in 20 seconds to 40 clients over 3 PostgreSQL 17 connections, without an error; `compare.py` still gave 44 of 45. Waiting tasks get a connection
+  first come, first served since `pool` moved to CeeSafeLibs ff78040. The other CeeSafeLibs packages stay at 4cb2fed, as
+  PostgresClient names `sha256` there and a package can have only one source.
 - Reads go to `DB_READ_HOSTS` since 2026-12-23 (`src/db_routing.cee`): what a request, command or job wrote is in the
   task-local `DB_ROUTING`, so code that starts work of its own must bind a new one, as `runWaiting` does. Framework code
   whose read decides a write opens its connection with `useWriteConnection()`.
