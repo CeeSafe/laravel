@@ -1046,7 +1046,7 @@ differences.
   key or foreign key) aren't ported. `migrate` creates a missing PostgreSQL database, but not a missing MySQL or MariaDB one. On MySQL
   and MariaDB, a change to a table's definition commits as it runs, so a failed migration keeps the tables it made
   (not its record); there is no `algorithm=instant` or `lock=` option on a change (`instant`, `lock`), and the
-  tests ran on MariaDB 10.11 and MySQL 8.4, though not `schema:dump` on MySQL. Laravel for Rust's
+  tests ran on MariaDB 10.11 and MySQL 8.4. Laravel for Rust's
   migrations only go forward; `down` and `migrate:rollback`, `reset` and `refresh` follow PHP Laravel.
 - Pagination reads the page from a `PageRequest` that the handler gives, not from the current request, and a query's
   page holds `Row`s, not a type of the application's own (`paginate::<User>`). `cursor()` reads the query's rows
