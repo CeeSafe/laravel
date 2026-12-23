@@ -1301,7 +1301,27 @@ public struct PendingDispatch<J: Job + ToJson + Send + Share> {
     /// Dispatches the job, and returns its ID. While a test fakes the queue (`Application.fakeQueue`), the job is
     /// recorded instead; on the `sync` connection it runs at once, and its failure is the error. A unique job
     /// (`JobOptions.uniqueFor`) isn't dispatched while one like it is queued or running: the ID is then that job's.
-    public async fn send(this, app: borrow AppState) -> Result<String, JobError> {
+    public async fn send(this, app: borrow AppState) -> Result<String, JobError> =>
+        await sendReady<J>(app, this.prepared(app)?);
+
+    /// `send` within `db`'s open transaction: the job waits until the outermost transaction commits, so that a worker
+    /// never sees it before the data it is about, and a rollback drops it. Laravel for Rust's `dispatch` inside a
+    /// transaction. A connection that isn't defined fails here; a failure to queue the job at the commit, or the job's
+    /// own on `sync`, is the commit's after-commit error (`DbError.isAfterCommitError`), and the data stays committed. A
+    /// delay counts from the commit. A unique job takes its lock only at the commit, so the ID is this job's even if one
+    /// like it is there by then. Outside a transaction, this is `send`.
+    public async fn sendIn(this, db: borrow mut Connection, app: borrow AppState) -> Result<String, JobError> {
+        let ready = this.prepared(app)?;
+        if (!db.inTransaction()) {
+            return await sendReady<J>(app, ready);
+        }
+        let id = String.from(ready.payload.id.view()).mapErr(jobMemory)?;
+        let held = HeldDispatch<J> { app: app.copied().mapErr(jobMemory)?, ready: Some(ready) };
+        (await db.afterCommit(held)).mapErr(jobDatabase)?;
+        return Ok(id);
+    }
+
+    fn prepared(this, app: borrow AppState) -> Result<ReadyDispatch<J>, JobError> {
         if (this.outOfMemory) {
             return Err(JobError.outOfMemory());
         }
@@ -1317,25 +1337,63 @@ public struct PendingDispatch<J: Job + ToJson + Send + Share> {
         payload.group = this.group;
         payload.deduplicationId = this.deduplication;
         payload.displayName = this.display;
-        match (await claimUnique(app, mut payload, uniqueClaimOf<J>(borrow this.job)?)?) {
-            Some(holder) => { return Ok(holder); }
-            null => {}
+        return Ok(ReadyDispatch<J> {
+            job: this.job,
+            payload: payload,
+            route: route,
+            delay: this.delayBy ?? Span.zero(),
+        });
+    }
+}
+
+/// A dispatch whose route is known and whose job is encoded.
+struct ReadyDispatch<J> {
+    job: J;
+    payload: JobPayload;
+    route: QueueRoute;
+    delay: Span;
+}
+
+async fn sendReady<J: Job + ToJson + Send + Share>(
+    app: borrow AppState,
+    ready: ReadyDispatch<J>,
+) -> Result<String, JobError> {
+    var payload = ready.payload;
+    let route = ready.route;
+    match (await claimUnique(app, mut payload, uniqueClaimOf<J>(borrow ready.job)?)?) {
+        Some(holder) => { return Ok(holder); }
+        null => {}
+    }
+    let id = String.from(payload.id.view()).mapErr(jobMemory)?;
+    match (await storeJob(app, borrow payload, borrow route, ready.delay)?) {
+        Some(connection) => {
+            let run = TypedRun<J> { job: ready.job };
+            let next = await runInline<TypedRun<J>>(
+                borrow run,
+                app,
+                borrow payload,
+                connection.view(),
+                route.queue.view(),
+            )?;
+            await sendNext(app, next)?;
         }
-        match (await storeJob(app, borrow payload, borrow route, this.delayBy ?? Span.zero())?) {
-            Some(connection) => {
-                let run = TypedRun<J> { job: this.job };
-                let next = await runInline<TypedRun<J>>(
-                    borrow run,
-                    app,
-                    borrow payload,
-                    connection.view(),
-                    route.queue.view(),
-                )?;
-                await sendNext(app, next)?;
-            }
-            null => {}
-        }
-        return Ok(id);
+        null => {}
+    }
+    return Ok(id);
+}
+
+/// A dispatch that waits for a transaction to commit.
+struct HeldDispatch<J> {
+    app: AppState;
+    /// The dispatch, until it is sent.
+    ready: ReadyDispatch<J>?;
+}
+
+impl<J: Job + ToJson + Send + Share> AfterCommit for HeldDispatch<J> {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let ready = this.ready.take() ?? { return Ok(); };
+        let _ = (await sendReady<J>(borrow this.app, ready)).mapErr((e) => DbError.create(e.message()))?;
+        return Ok();
     }
 }
 
@@ -1421,8 +1479,8 @@ public struct Queue {
     public fn chainEach<J: Job + ToJson>(jobs: Slice<J>) -> PendingChain => PendingChain.create().thenEach<J>(jobs);
 
     /// Runs `job` now, in this process, as the `sync` connection does, on its own queue else `default`: Laravel for
-    /// Rust's `dispatch_sync`. A fake records it instead. The jobs it adds to its chain are dispatched as usual. A
-    /// unique job runs though one like it is queued, as in PHP's Laravel.
+    /// Rust's `dispatch_sync`. It doesn't wait for a transaction to commit. A fake records it instead. The jobs it adds
+    /// to its chain are dispatched as usual. A unique job runs though one like it is queued, as in PHP's Laravel.
     public async fn dispatchSync<J: Job + ToJson + Send + Share>(
         app: borrow AppState,
         job: J,

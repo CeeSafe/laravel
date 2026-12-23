@@ -568,6 +568,13 @@ differences.
   again. In tests, a fake's `assertChained<Download>([Transcribe.name(), Publish.name()][..])` and
   `assertPushedWithoutChain<J>()`, a pushed job's `chain()` (`count()`, `nameAt(i)`, `get<J>(i)`) and `catches(names)`,
   and a test run's `chain()` and `assertChained(names)`.
+- Jobs in a transaction: `await ctx.state().dispatchJobIn(tx, ProcessPodcast { id: id })` inside
+  `db.transaction(async (tx) => ..)`, and `sendIn(tx, app)` in place of `send(app)` for a `Queue.dispatch(..)` or a
+  `Queue.chain(..)`, make the job wait until the outermost transaction commits, on any queue connection, and a rollback
+  drops it (that of a savepoint, those dispatched in it), as Laravel for Rust's `dispatch` does inside a transaction.
+  A fake records the job at the commit. If it can't be queued then, or fails on `sync`, the transaction's error is an
+  after-commit error (`isAfterCommitError`) and the data stays; an undefined connection fails at once. `send`,
+  `dispatchJob` and `dispatchSync` never wait.
 - Unique jobs, after PHP Laravel's `ShouldBeUnique`: `options.uniqueFor(Span.hours(1))` allows one job with each
   `uniqueId()` (by default, one of the type) from its dispatch until it succeeds, deletes itself or fails for good, and
   `options.uniqueUntilProcessing(..)` until a worker starts it. A dispatch meanwhile does nothing and returns the ID of
@@ -910,13 +917,16 @@ differences.
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
   SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, debounced jobs, job middleware, `max_errors`,
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
+  A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
+  `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md); queued mail and notifications
+  and a workflow's start take no transaction, so they don't wait: send those from `db.afterCommit`.
   A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
   A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its
   hold lapses. The worker logs its failures at `error` on `laravel::errors`, as there are no error reporters, and
   failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
-  a copy read back from its JSON, except a chain's jobs, which are always read back. A chain can't hold a batch, take
-  its jobs as a tuple (`then` adds each) or be dispatched only once a transaction commits; its jobs and callbacks
+  a copy read back from its JSON, except a chain's jobs, which are always read back. A chain can't hold a batch or take
+  its jobs as a tuple (`then` adds each); its jobs and callbacks
   must be registered, which `send` checks; and `prependToChain` takes one job, so several of different types are added
   last first. Unique jobs are an addition, after PHP Laravel's: Laravel for Rust has none. A Laravel for Rust worker on
   the same queue would run one without releasing its lock, which then lasts its whole time.

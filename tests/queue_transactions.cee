@@ -1,0 +1,257 @@
+// Jobs and chains dispatched within a database transaction, against Laravel for Rust's `transaction_contract` and
+// `sync_jobs_in_a_transaction_run_once_it_commits_and_dispatch_sync_runs_at_once` in tests/queue.rs, and
+// `a_chain_dispatched_in_a_transaction_waits_for_the_commit` in tests/queue_chains.rs. The dispatch is given the
+// transaction (`sendIn`), where Laravel for Rust's finds the one around it. The jobs are those of tests/queue_chains.cee
+// and tests/queue_unique.cee.
+
+fn inTransaction(e: JobError) -> DbError => DbError.create(e.message());
+
+fn transactionApp(url: StringView, connection: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
+        env.set("QUEUE_CONNECTION", connection).isOk() && env.set("APP_ENV", "local").isOk();
+    Check.isTrue(set, "the environment")?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => { chainConnections(mut config); })
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withJobs((jobs) => {
+            registerChainJobs(mut jobs);
+            jobs.register<ImportFeed>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let _ = succeeded(app, "migrate --force")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+async fn transactionConnection(app: borrow Application) -> Result<Connection, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    return await manager.defaultConnection();
+}
+
+/// The number of queued jobs, as `db` sees them.
+async fn jobsSeen(db: borrow mut Connection) -> Result<i64, DbError> {
+    let none = Vector<Value>.create();
+    match (await db.scalar("SELECT COUNT(*) FROM jobs", none.view())?) {
+        Some(Value.Integer(n)) => { return Ok(n); }
+        _ => { return Err(DbError.create("no count")); }
+    }
+}
+
+async fn waitingJob(app: borrow Application, rejected: bool) -> Result<i64, DbError> {
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<i64>(async (tx) => {
+        let _ = (await app.dispatchJobIn(tx, publish(if (rejected) "never" else "a"))).mapErr(inTransaction)?;
+        let during = await jobsSeen(tx)?;
+        if (rejected) {
+            return Err(DbError.create("rolled back"));
+        }
+        return Ok(during);
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn jobsWaitOn(url: StringView) -> Result<void, TestFailure> {
+    let app = transactionApp(url, "database")?;
+    Check.equalI64(0, Async.run(waitingJob(app, false)).mapErr(dbFailed)?)?;
+    Check.isTrue(Async.run(waitingJob(app, true)).isErr(), "the second transaction rolls back")?;
+    Check.equalText("podcasts 0 0", queueRows(app)?.view())?;
+    let _ = chainWorked(app)?;
+    return Check.equalText("publish a on database/podcasts", records(app)?.view());
+}
+
+@test
+fn aJobDispatchedInATransactionWaitsForTheCommit() -> Result<void, TestFailure> => withSqliteQueue(jobsWaitOn);
+
+async fn waitingChain(app: borrow Application, rejected: bool) -> Result<i64, DbError> {
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<i64>(async (tx) => {
+        let chain = Queue.chain(step(if (rejected) "never" else "a")).then(step("b"));
+        let _ = (await chain.sendIn(tx, app.app.state())).mapErr(inTransaction)?;
+        let during = await jobsSeen(tx)?;
+        if (rejected) {
+            return Err(DbError.create("rolled back"));
+        }
+        return Ok(during);
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn chainsWaitOn(url: StringView) -> Result<void, TestFailure> {
+    let app = transactionApp(url, "database")?;
+    Check.isTrue(Async.run(waitingChain(app, true)).isErr(), "the first transaction rolls back")?;
+    Check.equalI64(0, Async.run(waitingChain(app, false)).mapErr(dbFailed)?)?;
+    Check.equalText("default 0 0", queueRows(app)?.view())?;
+    let _ = chainWorked(app)?;
+    return Check.equalText("a on database/default | b on database/default", records(app)?.view());
+}
+
+@test
+fn aChainDispatchedInATransactionWaitsForTheCommit() -> Result<void, TestFailure> => withSqliteQueue(chainsWaitOn);
+
+/// What the jobs noted before the commit.
+async fn syncInTransaction(app: borrow Application) -> Result<String, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<String>(async (tx) => {
+        let _ = (await Queue.dispatch(step("waits")).sendIn(tx, state)).mapErr(inTransaction)?;
+        (await Queue.dispatchSync(state, step("now"))).mapErr(inTransaction)?;
+        let noted = (await app.cache().get<Names>("records")).mapErr((e) => DbError.create(e.message()))?;
+        let names = noted ?? { return Err(DbError.create("nothing ran")); };
+        if (names.list.length != 1) {
+            return Err(DbError.create("one job should have run"));
+        }
+        return String.from(names.list[0].view()).mapErr((e) => DbError.outOfMemory());
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn syncWaitsOn(url: StringView) -> Result<void, TestFailure> {
+    let app = transactionApp(url, "sync")?;
+    Check.equalText("now on sync/default", Async.run(syncInTransaction(app)).mapErr(dbFailed)?.view())?;
+    return Check.equalText("now on sync/default | waits on sync/default", records(app)?.view());
+}
+
+@test
+fn syncJobsInATransactionRunOnceItCommitsAndDispatchSyncRunsAtOnce() -> Result<void, TestFailure> =>
+    withSqliteQueue(syncWaitsOn);
+
+async fn savepoints(app: borrow Application) -> Result<void, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        let _ = (await app.dispatchJobIn(tx, step("root"))).mapErr(inTransaction)?;
+        await tx.transaction<void>(async (kept) => {
+            let _ = (await app.dispatchJobIn(kept, step("kept"))).mapErr(inTransaction)?;
+            return Ok();
+        })?;
+        let dropped = await tx.transaction<void>(async (lost) => {
+            let _ = (await app.dispatchJobIn(lost, step("lost"))).mapErr(inTransaction)?;
+            let _ = (await Queue.chain(step("lost")).sendIn(lost, state)).mapErr(inTransaction)?;
+            return Err(DbError.create("roll back the savepoint"));
+        });
+        if (dropped.isOk() || await jobsSeen(tx)? != 0) {
+            return Err(DbError.create("the savepoint should roll back, and no job be queued yet"));
+        }
+        return Ok();
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn savepointsOn(url: StringView) -> Result<void, TestFailure> {
+    let app = transactionApp(url, "database")?;
+    Async.run(savepoints(app)).mapErr(dbFailed)?;
+    let _ = chainWorked(app)?;
+    return Check.equalText("kept on database/default | root on database/default", records(app)?.view());
+}
+
+@test
+fn jobsOfAReleasedSavepointWaitForTheRootAndThoseOfARolledBackOneAreDropped() -> Result<void, TestFailure> =>
+    withSqliteQueue(savepointsOn);
+
+/// Dispatches to `connection` after writing a row that says whether the transaction committed.
+async fn dispatchedTo(app: borrow Application, connection: StringView, chained: bool) -> Result<void, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        let _ = await tx.statement("CREATE TABLE IF NOT EXISTS written (id INTEGER)", Vector<Value>.create().view())?;
+        let _ = await tx.statement("INSERT INTO written (id) VALUES (1)", Vector<Value>.create().view())?;
+        let sent = if (chained) await Queue.chain(step("a")).then(step("b")).onConnection(connection).sendIn(
+            tx,
+            state,
+        ) else await Queue.dispatch(step("a")).onConnection(connection).sendIn(tx, state);
+        let _ = sent.mapErr(inTransaction)?;
+        return Ok();
+    });
+    let _ = await db.close();
+    return result;
+}
+
+async fn rowsWritten(app: borrow Application) -> Result<i64, DbError> {
+    var db = await transactionConnection(app)?;
+    let found = await db.scalar("SELECT COUNT(*) FROM written", Vector<Value>.create().view());
+    let _ = await db.close();
+    match (found?) {
+        Some(Value.Integer(n)) => { return Ok(n); }
+        _ => { return Err(DbError.create("no count")); }
+    }
+}
+
+fn failuresOn(url: StringView) -> Result<void, TestFailure> {
+    let app = transactionApp(url, "database")?;
+    for (chained in [false, true][..]) {
+        match (Async.run(dispatchedTo(app, "broken", chained))) {
+            Ok() => { return Err(TestFailure.create("the queue is broken")); }
+            Err(e) => {
+                Check.isTrue(e.isAfterCommitError(), e.message())?;
+                Check.isTrue(e.message().contains("missing_jobs"), e.message())?;
+            }
+        }
+    }
+    Check.equalI64(2, Async.run(rowsWritten(app)).mapErr(dbFailed)?)?;
+    // A connection that isn't there is known before the commit, so the transaction can still roll back.
+    match (Async.run(dispatchedTo(app, "beanstalkd", false))) {
+        Ok() => { return Err(TestFailure.create("there is no such connection")); }
+        Err(e) => { Check.isTrue(!e.isAfterCommitError(), e.message())?; }
+    }
+    return Check.equalI64(2, Async.run(rowsWritten(app)).mapErr(dbFailed)?);
+}
+
+@test
+fn aJobThatCantBeQueuedAtTheCommitIsAnAfterCommitError() -> Result<void, TestFailure> => withSqliteQueue(failuresOn);
+
+async fn outsideATransaction(app: borrow Application) -> Result<void, JobError> {
+    var db = (await transactionConnection(app)).mapErr(jobDatabase)?;
+    let first = await app.dispatchJobIn(mut db, stepThen("a", "fail"));
+    let second = await Queue.chain(step("b")).then(step("c")).sendIn(mut db, app.app.state());
+    let _ = await db.close();
+    let _ = second?;
+    let _ = first?;
+    return Ok();
+}
+
+fn outsideOn(url: StringView) -> Result<void, TestFailure> {
+    let app = transactionApp(url, "sync")?;
+    match (Async.run(outsideATransaction(app))) {
+        Ok() => { return Err(TestFailure.create("the job should fail")); }
+        Err(e) => { Check.equalText("a broke", e.message())?; }
+    }
+    return Check.equalText(
+        "a on sync/default | failed hook for a: a broke | b on sync/default | c on sync/default",
+        records(app)?.view(),
+    );
+}
+
+@test
+fn outsideATransactionSendInSendsAtOnce() -> Result<void, TestFailure> => withSqliteQueue(outsideOn);
+
+/// Dispatches two unique jobs of one kind, and says whether `queue` has recorded any before the commit.
+async fn twoFeeds(app: borrow Application, queue: borrow QueueFake) -> Result<bool, DbError> {
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<bool>(async (tx) => {
+        let _ = (await app.dispatchJobIn(tx, feed(1))).mapErr(inTransaction)?;
+        let _ = (await app.dispatchJobIn(tx, feed(1))).mapErr(inTransaction)?;
+        return Ok(queue.pushedCount<ImportFeed>() > 0);
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn fakesOn(url: StringView) -> Result<void, TestFailure> {
+    let app = transactionApp(url, "database")?;
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    Check.isTrue(Async.run(waitingJob(app, true)).isErr(), "the transaction rolls back")?;
+    queue.assertNothingPushed()?;
+    let early = Async.run(twoFeeds(app, borrow queue)).mapErr(dbFailed)?;
+    Check.isTrue(!early, "a fake records a job at the commit")?;
+    return queue.assertPushedTimes<ImportFeed>(1);
+}
+
+@test
+fn fakesRecordJobsAtTheCommitAndUniqueOnesOnce() -> Result<void, TestFailure> => withSqliteQueue(fakesOn);
