@@ -208,7 +208,7 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 [`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
 their answers: 44 of 45 match, and one differs on purpose.
 
-**Run against real servers:** PostgreSQL 18 with pgvector, MySQL 8.4 (but for `schema:dump`), MariaDB 10.11, and Redis
+**Run against real servers:** PostgreSQL 18 with pgvector, MySQL 8.4, MariaDB 10.11, and Redis
 7.2.5 alone, as a cluster and behind Sentinel.
 
 **Not run against the real service:** AWS (SQS, S3 and SES), Resend, Telnyx, Slack and the hosted search engines. Their

@@ -32,7 +32,7 @@ Public in the CeeSafe organization since 2026-12-22, as this repository is, each
 - **RedisClient** (package `redis`, bd78e58): RESP2/RESP3, TLS, pool, pipelines, transactions, pub/sub, scripts, clusters,
   Sentinel.
 - **MySqlClient** (package `mysql`, e1f5e8d): text and binary protocol, native, caching_sha2, sha256 and clear-text
-  logins, TLS, pool. Live tests ran against MariaDB 10.11; MySQL itself was never run.
+  logins, TLS, pool. Its own live tests ran against MariaDB 10.11 only; the port's ran on MySQL 8.4 too.
 - **AwsClient** (package `aws`, 799ebad): SigV4 (AWS's test vectors match), SQS, S3 and SES v2. Tested against a
   fake AWS only. CeeSafeLibs now has a `sigv4` package too; the two should become one.
 
@@ -68,8 +68,11 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 - Inertia's server-side rendering was run by hand on 2026-12-22 with the skeleton's real renderer, `vp build --ssr` and
   `node bootstrap/ssr/app.js`, up, down and stopped, and with Vite's dev server. In Chrome,
   React kept the server's elements and a button's clicks counted, with nothing on the console. The tests use a fake one.
-- On 2026-12-22 every PostgreSQL and MySQL test ran on PostgreSQL 18 with pgvector and MySQL 8.4, in Docker, but for the
-  `schema:dump` round trip on MySQL, as `mysqldump` wasn't installed.
+- On 2026-12-23 every PostgreSQL and MySQL test ran on f179616 with PostgreSQL 18 with pgvector and MySQL 8.4, in Docker,
+  with `pg_dump` 18.6 and `mysqldump` 8.4.13. A built program also dumped its schema on MySQL and loaded it into an empty
+  database.
+- That day a built program's `queue:work` ran jobs that start background work: the jobs didn't wait for it, and the
+  worker did before it exited, with `--stop-when-empty` and on `SIGTERM`.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).
@@ -81,4 +84,4 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 ## What's left
 
 REFERENCE.md's "Not yet, or different" section is the full list, and CEESAFE_GAPS.md lists the CeeSafe gaps behind most of it. No
-larger item is listed here now. Not run yet: `schema:dump` on MySQL, which needs `mysqldump`.
+larger item is listed here now.
