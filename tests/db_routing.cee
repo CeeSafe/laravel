@@ -180,6 +180,34 @@ async fn notSticky(app: borrow Application) -> Result<void, DbError> {
     });
 }
 
+/// The read host still has the old title, and nothing is sticky.
+@test
+fn anUpdatedModelIsReadFromTheWriteServer() -> Result<void, TestFailure> =>
+    onSplit(false, (app) => Async.run(updatedModel(app)).mapErr(dbFailed));
+
+async fn updatedModel(app: borrow Application) -> Result<void, DbError> {
+    var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+    for (name in ["writer", "reader"]) {
+        let url = String.format($"sqlite://{name}.sqlite?mode=rwc").mapErr(allocFailed)?;
+        config.addConnection(name, ConnectionConfig.create(url.view()).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    }
+    let servers = DatabaseManager.create(borrow config, app.basePath()).mapErr(allocFailed)?;
+    for (name in ["writer", "reader"]) {
+        var server = await servers.connection(name)?;
+        await server.unprepared("CREATE TABLE articles (id INTEGER PRIMARY KEY, slug TEXT, title TEXT)")?;
+        await server.unprepared("INSERT INTO articles VALUES (1, 'hello', 'Old')")?;
+        await server.close()?;
+    }
+    var db = await takeOne(app)?;
+    return await routedWork<void>(async () => {
+        var page = await ModelQuery<Page>.create().findOrFail(mut db, 1u64)?;
+        await ModelWriter.updateValues<Page>(mut page, mut db, Values.create().set("title", "New"))?;
+        isSo(page.title.view() == "New", "the model has what it wrote")?;
+        await ModelWriter.refresh<Page>(mut page, mut db)?;
+        return isSo(page.title.view() == "Old", "a refresh is a read like any other");
+    });
+}
+
 /// Laravel for Rust's `query_builder_locking_reads_use_the_writer`, and what else must not run on a read host.
 @test
 fn locksAndWritesInSelectsUseTheWriteServer() -> Result<void, TestFailure> =>
@@ -308,6 +336,54 @@ async fn hasMigrations(app: borrow Application) -> Result<void, DbError> {
     });
 }
 
+/// A read host that is the write server shares its connection, and a read host's connection goes back before the write
+/// server's is taken: with one connection for each server, neither may wait for the other.
+@test
+fn readsAndWritesNeedOneConnectionAtATime() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let result = Async.run(oneEach(temp.dir.view())).mapErr(dbFailed);
+    removeTree(temp.dir.view());
+    return result;
+}
+
+async fn oneEach(dir: StringView) -> Result<void, DbError> {
+    await fillServers(dir)?;
+    let writer = "sqlite://writer.sqlite?mode=rwc";
+    for (host in [writer, READER]) {
+        var split = ConnectionConfig.create(writer).mapErr(allocFailed)?;
+        split.readHosts.push(String.from(host).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        split.maxConnections = 1;
+        split.acquireTimeout = Span.milliseconds(300);
+        var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+        config.addConnection("primary", split).mapErr(allocFailed)?;
+        let manager = DatabaseManager.create(borrow config, dir).mapErr(allocFailed)?;
+        let read: i64 = if (host == writer) 41 else 7;
+        await routedWork<void>(async () => {
+            var db = await manager.connection("primary")?;
+            sameValue(read, await valueOn(mut db)?, "a read")?;
+            await db.beginTransaction()?;
+            sameValue(41, await valueOn(mut db)?, "a read in a transaction")?;
+            // The read host's connection is free for another while this one writes.
+            var other = await manager.connection("primary")?;
+            if (host != writer) {
+                sameValue(7, await valueOn(mut other)?, "another's read")?;
+            }
+            await other.close()?;
+            await db.commit()?;
+            sameValue(read, await valueOn(mut db)?, "a read afterwards")?;
+            return await db.close();
+        })?;
+        await routedWork<void>(async () => {
+            var db = await manager.connection("primary")?;
+            await db.unprepared("UPDATE records SET value = 41 WHERE id = 1")?;
+            db.setRecordModificationState(false);
+            sameValue(read, await valueOn(mut db)?, "a read after a write")?;
+            return await db.close();
+        })?;
+    }
+    return Ok();
+}
+
 /// Only the write server has the cache's tables here, so a cache read of the read host would fail.
 @test
 fn theDatabaseCacheUsesTheWriteServer() -> Result<void, TestFailure> => onSplit(true, (app) => {
@@ -339,12 +415,14 @@ fn statementsAreKnownByTheirWords() -> Result<void, TestFailure> {
         "select `into` from t",
         "select updated_at, shared from t",
         "show tables",
+        "table records",
         "values (1)",
     ]) {
         Check.isTrue(kindOf(sql) == StatementKind.Reads, sql)?;
     }
     for (sql in [
         "select * from t for update",
+        "TABLE records FOR UPDATE",
         "select * from t FOR NO KEY UPDATE skip locked",
         "select * from t for key share",
         "select * from t lock in share mode",
