@@ -1,0 +1,276 @@
+// Mail, notifications and workflow starts within a database transaction, against Laravel for Rust's
+// `queued_and_background_email_waits_for_the_commit_and_rollbacks_discard_it` in tests/mail.rs, and
+// `a_workflow_fake_records_only_committed_starts` in tests/workflows.rs. Each is given the transaction, where Laravel
+// for Rust's finds the one around it. The mailer and the channel are those of tests/notifications.cee, which note what
+// they send, and the workflows those of tests/workflows.cee.
+
+fn mailInTransaction(e: MailError) -> DbError => DbError.create(e.message());
+
+fn startInTransaction(e: WorkflowError) -> DbError => DbError.create(e.message());
+
+/// `notifyApp` with a database and the queue tests' connections, of which `connection` is the default.
+fn sendingApp(url: StringView, connection: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
+        env.set("QUEUE_CONNECTION", connection).isOk() && env.set("APP_NAME", "Acme").isOk() &&
+        env.set("MAIL_FROM_ADDRESS", "orders@acme.test").isOk() && env.set("APP_KEY", SEVENS).isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withBasePath("tests/fixtures/mail")
+        .withConfig((config) => {
+            chainConnections(mut config);
+            hookMailer(mut config);
+        })
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withMailDriver("notes", HookMailTransport {})
+        .withNotificationChannel("webhook", WebhookChannel {})
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidMail().isNull(), app.invalidMail() ?? "")?;
+    let _ = succeeded(app, "migrate --force")?;
+    return Ok(app);
+}
+
+/// How many messages the noting mailer and channel have sent.
+async fn hooksSeen(app: borrow Application) -> Result<usize, DbError> {
+    let found = (await app.cache().get<Names>("hooks")).mapErr((e) => DbError.create(e.message()))?;
+    match (found) {
+        Some(names) => { return Ok(names.list.length); }
+        null => { return Ok(0); }
+    }
+}
+
+/// Emails Taylor within a transaction, on the queue or in the background, and fails if it is sent before the commit.
+async fn emailWithin(
+    app: borrow Application,
+    background: bool,
+    connection: StringView,
+    commit: bool,
+) -> Result<void, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let before = await hooksSeen(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        let email = Mail.to("taylor@laravel.com");
+        let message = Message.create().subject("Hi").text("Hi");
+        if (background) {
+            (await email.sendBackgroundIn(tx, message, state)).mapErr(mailInTransaction)?;
+        } else {
+            (await email.queue(message).onConnection(connection).sendIn(tx, state)).mapErr(mailInTransaction)?;
+        }
+        if (await hooksSeen(app)? != before) {
+            return Err(DbError.create("the email was sent before the commit"));
+        }
+        return if (commit) Ok() else Err(DbError.create("rolled back"));
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn rolledBack(result: Result<void, DbError>) -> Result<void, TestFailure> {
+    match (result) {
+        Ok() => { return Err(TestFailure.create("the transaction should roll back")); }
+        Err(e) => { return Check.equalText("rolled back", e.message()); }
+    }
+}
+
+fn emailWaitsOn(url: StringView) -> Result<void, TestFailure> {
+    let app = sendingApp(url, "sync")?;
+    for (background in [false, true][..]) {
+        rolledBack(Async.run(emailWithin(app, background, "sync", false)))?;
+    }
+    Check.equalText("", noted(app, "hooks")?.view())?;
+    Async.run(emailWithin(app, false, "sync", true)).mapErr(dbFailed)?;
+    Check.equalText("mail taylor@laravel.com Hi", noted(app, "hooks")?.view())?;
+    Async.run(emailWithin(app, true, "sync", true)).mapErr(dbFailed)?;
+    Check.equalText("mail taylor@laravel.com Hi | mail taylor@laravel.com Hi", noted(app, "hooks")?.view())?;
+
+    let mail = app.fakeMail().mapErr(mailMemoryFailure)?;
+    for (background in [false, true][..]) {
+        rolledBack(Async.run(emailWithin(app, background, "sync", false)))?;
+    }
+    mail.assertNothingSent()?;
+    mail.assertQueuedTimes<Message>(0)?;
+    for (background in [false, true][..]) {
+        Async.run(emailWithin(app, background, "sync", true)).mapErr(dbFailed)?;
+    }
+    mail.assertQueuedTimes<Message>(1)?;
+    return mail.assertSentTimes<Message>(1);
+}
+
+@test
+fn queuedAndBackgroundEmailWaitsForTheCommitAndARollbackDropsIt() -> Result<void, TestFailure> =>
+    withSqliteQueue(emailWaitsOn);
+
+fn emailFailuresOn(url: StringView) -> Result<void, TestFailure> {
+    let app = sendingApp(url, "sync")?;
+    match (Async.run(emailWithin(app, false, "broken", true))) {
+        Ok() => { return Err(TestFailure.create("the queue is broken")); }
+        Err(e) => {
+            Check.isTrue(e.isAfterCommitError(), e.message())?;
+            Check.isTrue(e.message().contains("missing_jobs"), e.message())?;
+        }
+    }
+    // A connection that isn't there is known before the commit, so the transaction can still roll back.
+    match (Async.run(emailWithin(app, false, "beanstalkd", true))) {
+        Ok() => { return Err(TestFailure.create("there is no such connection")); }
+        Err(e) => { Check.isTrue(!e.isAfterCommitError(), e.message())?; }
+    }
+    return Check.equalText("", noted(app, "hooks")?.view());
+}
+
+@test
+fn anEmailThatCantBeQueuedAtTheCommitIsAnAfterCommitError() -> Result<void, TestFailure> =>
+    withSqliteQueue(emailFailuresOn);
+
+const DEPLOYED_THREE_TIMES: StringView =
+    "mail taylor@laravel.com Deployed | https://hooks.example.com/taylor Deployed. | mail james@laravel.com " +
+        "Deployed | mail taylor@laravel.com Deployed | https://hooks.example.com/taylor Deployed.";
+
+/// Notifies both teammates, then the first again, within a transaction.
+async fn notifyWithin(app: borrow Application, team: Slice<Teammate>, commit: bool) -> Result<void, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let before = await hooksSeen(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        (await Notify.queueAllIn(tx, team, Deployed {}, NotificationQueue.create(), state)).mapErr(mailInTransaction)?;
+        (await Notify.queueIn(tx, borrow team[0], Deployed {}, NotificationQueue.create(), state)).mapErr(
+            mailInTransaction,
+        )?;
+        if (await hooksSeen(app)? != before) {
+            return Err(DbError.create("a notification was sent before the commit"));
+        }
+        return if (commit) Ok() else Err(DbError.create("rolled back"));
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn notificationsWaitOn(url: StringView) -> Result<void, TestFailure> {
+    let app = sendingApp(url, "sync")?;
+    var team = Vector<Teammate>.create();
+    team.push(teammate("Taylor", Some("taylor@laravel.com"), Some("https://hooks.example.com/taylor"))?)
+        .mapErr(notifyMemory)?;
+    team.push(teammate("James", Some("james@laravel.com"), null)?).mapErr(notifyMemory)?;
+    {
+        let notifications = app.fakeNotifications().mapErr(notifyMemory)?;
+        rolledBack(Async.run(notifyWithin(app, team.view(), false)))?;
+        notifications.assertNothingSent()?;
+        Async.run(notifyWithin(app, team.view(), true)).mapErr(dbFailed)?;
+        notifications.assertSentTimes<Deployed>(3)?;
+    }
+    rolledBack(Async.run(notifyWithin(app, team.view(), false)))?;
+    Check.equalText("", noted(app, "hooks")?.view())?;
+    Async.run(notifyWithin(app, team.view(), true)).mapErr(dbFailed)?;
+    return Check.equalText(DEPLOYED_THREE_TIMES, noted(app, "hooks")?.view());
+}
+
+@test
+fn queuedNotificationsWaitForTheCommitAndARollbackDropsThem() -> Result<void, TestFailure> =>
+    withSqliteQueue(notificationsWaitOn);
+
+/// Starts `Onboard` for `user` within a transaction, holding `key` and `token`: the start's ID, once checked to be
+/// pending and not saved yet.
+async fn startWithin(
+    app: borrow Application,
+    user: i64,
+    key: StringView,
+    token: StringView,
+    commit: bool,
+) -> Result<String, DbError> {
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<String>(async (tx) => {
+        let started = (await app.workflows().start(
+            Onboard { userId: user },
+        ).unique(key).claim(token).sendIn(tx)).mapErr(
+            startInTransaction,
+        )?;
+        match (borrow started) {
+            Started.Pending(_) => {}
+            _ => { return Err(DbError.create("the start should be pending")); }
+        }
+        if (started.isNew() || (await app.workflows().find(started.id())).mapErr(startInTransaction)?.isSome()) {
+            return Err(DbError.create("the run was saved before the commit"));
+        }
+        if (!commit) {
+            return Err(DbError.create("rolled back"));
+        }
+        return String.from(started.id()).mapErr((e) => DbError.outOfMemory());
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn runsSaved(app: borrow Application) -> Result<u64, TestFailure> =>
+    Ok(Async.run(app.workflows().runs().get()).mapErr(wfFailed)?.length as u64);
+
+fn startsWaitOn(url: StringView) -> Result<void, TestFailure> {
+    let app = databaseWorkflowApp(url, "sync")?;
+    match (Async.run(startWithin(app, 1, "onboard.1", "users.1.subscribed", false))) {
+        Ok(_) => { return Err(TestFailure.create("the transaction should roll back")); }
+        Err(e) => { Check.equalText("rolled back", e.message())?; }
+    }
+    Check.equalU64(0, runsSaved(app)?)?;
+    Check.equalText("", wfRecords(app)?.view())?;
+
+    // The rolled-back start holds neither its key nor its token.
+    let id = Async.run(startWithin(app, 1, "onboard.1", "users.1.subscribed", true)).mapErr(dbFailed)?;
+    Check.isTrue(foundRun(app, id.view())?.steps().length > 0, "the run advances once it is saved")?;
+    Check.equalText("welcome 1", wfRecords(app)?.view())?;
+
+    // An unfinished run with the key drops a start quietly, and one that owns the token fails it after the commit.
+    let _ = Async.run(startWithin(app, 1, "onboard.1", "users.1.again", true)).mapErr(dbFailed)?;
+    Check.equalU64(1, runsSaved(app)?)?;
+    match (Async.run(startWithin(app, 2, "onboard.2", "users.1.subscribed", true))) {
+        Ok(_) => { return Err(TestFailure.create("the token is taken")); }
+        Err(e) => {
+            Check.isTrue(e.isAfterCommitError(), e.message())?;
+            Check.isTrue(e.message().contains("can't claim the token"), e.message())?;
+        }
+    }
+    return Check.equalU64(1, runsSaved(app)?);
+}
+
+@test
+fn aWorkflowStartWaitsForTheCommitAndARollbackDropsIt() -> Result<void, TestFailure> =>
+    withSqliteWorkflows(startsWaitOn);
+
+fn onboards2(run: borrow Onboard) -> bool => run.userId == 2;
+
+fn fakedStartsOn(url: StringView) -> Result<void, TestFailure> {
+    let app = databaseWorkflowApp(url, "sync")?;
+    let workflows = app.fakeWorkflows().mapErr(wfMemory)?;
+    Check.isTrue(Async.run(startWithin(app, 1, "onboard.1", "one", false)).isErr(), "the first rolls back")?;
+    workflows.assertNothingStarted()?;
+    let _ = Async.run(startWithin(app, 2, "onboard.2", "two", true)).mapErr(dbFailed)?;
+    workflows.assertStartedTimes<Onboard>(1)?;
+    return workflows.assertStartedWhere<Onboard>(onboards2);
+}
+
+@test
+fn aWorkflowFakeRecordsOnlyCommittedStarts() -> Result<void, TestFailure> => withSqliteWorkflows(fakedStartsOn);
+
+/// Sends an email and starts a run on a connection with no open transaction: whether both went at once.
+async fn sentOutside(app: borrow Application) -> Result<bool, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let message = Message.create().to("taylor@laravel.com").subject("Hi").text("Hi");
+    let mailed = await Mail.queue(message).sendIn(mut db, state);
+    let started = await app.workflows().start(Onboard { userId: 3 }).sendIn(mut db);
+    let _ = await db.close();
+    mailed.mapErr(mailInTransaction)?;
+    return Ok(started.mapErr(startInTransaction)?.isNew());
+}
+
+fn sentOutsideOn(url: StringView) -> Result<void, TestFailure> {
+    let app = databaseWorkflowApp(url, "sync")?;
+    let mail = app.fakeMail().mapErr(mailMemoryFailure)?;
+    Check.isTrue(Async.run(sentOutside(app)).mapErr(dbFailed)?, "the run is new")?;
+    Check.equalU64(1, runsSaved(app)?)?;
+    return mail.assertQueuedTimes<Message>(1);
+}
+
+@test
+fn outsideATransactionMailAndWorkflowStartsGoAtOnce() -> Result<void, TestFailure> =>
+    withSqliteWorkflows(sentOutsideOn);

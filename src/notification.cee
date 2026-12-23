@@ -392,14 +392,22 @@ public struct Notify {
         placement: NotificationQueue,
         app: borrow AppState,
     ) -> Result<void, MailError> {
-        let shown = borrow notification;
-        let found = await Async.blocking(() => prepareDelivery<N, T>(shown, notifiable, app))?;
-        var deliveries = Vector<NotifiableDelivery>.create();
-        match (found) {
-            Some(d) => { deliveries.push(d).mapErr(mailMemory)?; }
-            null => {}
-        }
-        return await queueDeliveries<T>(notification, deliveries, placement, app);
+        let ready = await readyNotification<N, T>(notifiable, notification, placement, app)?;
+        return await ready.send(app);
+    }
+
+    /// `queue` within `db`'s open transaction: the messages are built and checked now, and their jobs are queued once
+    /// the outermost transaction commits; a rollback drops them, as `PendingDispatch.sendIn` says. A fake records the
+    /// notification at the commit. Laravel for Rust's `queue` inside a transaction. Outside one, this is `queue`.
+    public async fn queueIn<N: Notifiable + Share, T: Notification<N> + Any + Send + Share>(
+        db: borrow mut Connection,
+        notifiable: borrow N,
+        notification: T,
+        placement: NotificationQueue,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let ready = await readyNotification<N, T>(notifiable, notification, placement, app)?;
+        return await ready.sendIn(db, app);
     }
 
     /// Queues `notification` for each of `notifiables`.
@@ -411,8 +419,39 @@ public struct Notify {
     ) -> Result<void, MailError> {
         let shown = borrow notification;
         let deliveries = await Async.blocking(() => prepareAll<N, T>(shown, notifiables, app))?;
-        return await queueDeliveries<T>(notification, deliveries, placement, app);
+        let ready = await readyDeliveries<T>(notification, deliveries, placement, app)?;
+        return await ready.send(app);
     }
+
+    /// `queueAll` within `db`'s open transaction, as `queueIn` says.
+    public async fn queueAllIn<N: Notifiable + Share, T: Notification<N> + Any + Send + Share>(
+        db: borrow mut Connection,
+        notifiables: Slice<N>,
+        notification: T,
+        placement: NotificationQueue,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let shown = borrow notification;
+        let deliveries = await Async.blocking(() => prepareAll<N, T>(shown, notifiables, app))?;
+        let ready = await readyDeliveries<T>(notification, deliveries, placement, app)?;
+        return await ready.sendIn(db, app);
+    }
+}
+
+async fn readyNotification<N: Notifiable + Share, T: Notification<N> + Any + Send + Share>(
+    notifiable: borrow N,
+    notification: T,
+    placement: NotificationQueue,
+    app: borrow AppState,
+) -> Result<ReadyNotification<T>, MailError> {
+    let shown = borrow notification;
+    let found = await Async.blocking(() => prepareDelivery<N, T>(shown, notifiable, app))?;
+    var deliveries = Vector<NotifiableDelivery>.create();
+    match (found) {
+        Some(d) => { deliveries.push(d).mapErr(mailMemory)?; }
+        null => {}
+    }
+    return await readyDeliveries<T>(notification, deliveries, placement, app);
 }
 
 /// Where a queued notification's jobs go: Laravel for Rust's `PendingQueue::on_connection`, `on_queue` and `delay`.
@@ -512,12 +551,13 @@ async fn sendChannelMessages(
     return Ok();
 }
 
-async fn queueDeliveries<T: Any + Send + Share>(
+/// The delivery jobs of `notification`, ready to queue; while a test fakes notifications, its record.
+async fn readyDeliveries<T: Any + Send + Share>(
     notification: T,
     deliveries: Vector<NotifiableDelivery>,
     placement: NotificationQueue,
     app: borrow AppState,
-) -> Result<void, MailError> {
+) -> Result<ReadyNotification<T>, MailError> {
     if (placement.failed) {
         return Err(MailError.outOfMemory());
     }
@@ -539,14 +579,24 @@ async fn queueDeliveries<T: Any + Send + Share>(
     }
     let manager = app.notifications.get();
     match (manager.activeFake()) {
-        Some(recording) => { return recordNotification<T>(recording, notification, deliveries, true); }
+        Some(recording) => {
+            return Ok(ReadyNotification<T>.Record(HeldNotification<T> {
+                recording: recording,
+                notification: Some(notification),
+                deliveries: deliveries,
+            }));
+        }
         null => {}
     }
     let route = routeOf(borrow config.queue, connection, queue).mapErr((e) => MailError.create(e.message()))?;
+    var ready = Vector<ReadyDelivery>.create();
     var pending = deliveries;
     for (delivery in pending.drain()) {
         match (delivery.mail) {
-            Some(m) => { await queueRendered(m, connection, queue, placement.delayBy, app)?; }
+            Some(m) => {
+                let mail = await readyMail(m, connection, queue, placement.delayBy, app)?;
+                ready.push(ReadyDelivery.Mail(mail)).mapErr(mailMemory)?;
+            }
             null => {}
         }
         for (c in 0..delivery.channels.length) {
@@ -558,10 +608,86 @@ async fn queueDeliveries<T: Any + Send + Share>(
                 Some(d) => { dispatch = dispatch.delay(d); }
                 null => {}
             }
-            let _ = (await dispatch.send(app)).mapErr((e) => MailError.create(e.message()))?;
+            ready.push(ReadyDelivery.Message(dispatch)).mapErr(mailMemory)?;
         }
     }
-    return Ok();
+    return Ok(ReadyNotification<T>.Jobs(ready));
+}
+
+/// One delivery job, ready to queue.
+enum ReadyDelivery {
+    Mail(ReadyMail),
+    Message(PendingDispatch<DeliverNotification>),
+}
+
+/// A queued notification whose messages are all built, placed and sealed.
+enum ReadyNotification<T: Any + Send + Share> {
+    Jobs(Vector<ReadyDelivery>),
+    /// What a test's fake records instead.
+    Record(HeldNotification<T>),
+}
+
+impl<T: Any + Send + Share> ReadyNotification<T> {
+    async fn send(this, app: borrow AppState) -> Result<void, MailError> {
+        match (this) {
+            ReadyNotification.Jobs(jobs) => {
+                var pending = jobs;
+                for (job in pending.drain()) {
+                    match (job) {
+                        ReadyDelivery.Mail(mail) => { await mail.send(app)?; }
+                        ReadyDelivery.Message(dispatch) => {
+                            let _ = (await dispatch.send(app)).mapErr((e) => MailError.create(e.message()))?;
+                        }
+                    }
+                }
+                return Ok();
+            }
+            ReadyNotification.Record(held) => {
+                var now = held;
+                return now.keep();
+            }
+        }
+    }
+
+    /// `send` once `db`'s outermost transaction commits, or now outside one.
+    async fn sendIn(this, db: borrow mut Connection, app: borrow AppState) -> Result<void, MailError> {
+        match (this) {
+            ReadyNotification.Jobs(jobs) => {
+                var pending = jobs;
+                for (job in pending.drain()) {
+                    match (job) {
+                        ReadyDelivery.Mail(mail) => { await mail.sendIn(db, app)?; }
+                        ReadyDelivery.Message(dispatch) => {
+                            let _ = (await dispatch.sendIn(db, app)).mapErr((e) => MailError.create(e.message()))?;
+                        }
+                    }
+                }
+                return Ok();
+            }
+            ReadyNotification.Record(held) => {
+                return (await db.afterCommit(held)).mapErr((e) => MailError.create(e.message()));
+            }
+        }
+    }
+}
+
+/// A faked notification, which waits for a transaction to commit when it was queued in one.
+struct HeldNotification<T: Any + Send + Share> {
+    recording: Arc<NotificationRecording>;
+    /// The notification, until it is recorded.
+    notification: T?;
+    deliveries: Vector<NotifiableDelivery>;
+
+    fn keep(borrow mut this) -> Result<void, MailError> {
+        let notification = this.notification.take() ?? { return Ok(); };
+        let deliveries = replace(mut this.deliveries, Vector<NotifiableDelivery>.create());
+        return recordNotification<T>(this.recording.clone(), notification, deliveries, true);
+    }
+}
+
+impl<T: Any + Send + Share> AfterCommit for HeldNotification<T> {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> =>
+        this.keep().mapErr((e) => DbError.create(e.message()));
 }
 
 /// A package channel's route and message, as JSON encrypted with the application's key.
