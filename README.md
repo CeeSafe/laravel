@@ -213,13 +213,12 @@ their answers: 44 of 45 match, and one differs on purpose.
 [CosmoStore](https://github.com/CeeSafe/cosmostore) 0.13.0 over plain HTTP.
 
 **Not run against the real service:** AWS (SQS, S3 and SES), Resend, Telnyx, Slack and the hosted search engines. Their
-tests use fakes.
+tests use fakes. AWS has only been sent requests with made-up keys, over HTTPS, and its refusals are reported as they should be.
 
 **Larger gaps:**
 
 - Database connections aren't pooled, and read replicas aren't used.
 - Queues have no batches, chains or unique jobs, and a worker runs one job at a time.
-- Outside `serve`, background work runs before the call returns.
 - There is no debug page, and no error reporters.
 - A job that panics stops its worker, as CeeSafe can't unwind.
 
