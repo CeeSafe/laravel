@@ -785,16 +785,20 @@ public enum Started {
     New(String),
     /// An unfinished run held the start's unique key, so the start saved nothing: that run's ID.
     Existing(String),
+    /// The start waits for a transaction to commit (`PendingStart.sendIn`): the ID its run is to have.
+    Pending(String),
 }
 
 impl Started {
-    /// The new run's ID, or the ID of the run that holds the key.
+    /// The new run's ID, or the ID of the run that holds the key. A pending start's run has the ID once the transaction
+    /// commits, unless another run holds the key by then.
     public fn id(borrow this) -> StringView => match (this) {
         Started.New(id) => id.view(),
         Started.Existing(id) => id.view(),
+        Started.Pending(id) => id.view(),
     };
 
-    /// Whether the start saved a new run.
+    /// Whether the start saved a new run: false for a pending one, which has saved nothing yet.
     public fn isNew(borrow this) -> bool => match (this) {
         Started.New(_) => true,
         _ => false,
@@ -1110,8 +1114,8 @@ public struct Workflows<region r> {
     /// "users.7.subscribed", borrow subscribed)?`. A run owns a token from when it first waits for it, or from its
     /// start when the start claims it, until it ends; it keeps the values in the order they arrived. When no
     /// unfinished run owns the token, the value goes nowhere: `Resumed.NotFound`. Laravel for Rust's
-    /// `workflow::resume`, which waits for a database transaction to commit; transactions have no such callbacks
-    /// here.
+    /// `workflow::resume`, which waits for a database transaction to commit; this doesn't, so inside one, resume from
+    /// `Connection.afterCommit`.
     public async fn resume<T: ToJson>(
         borrow this,
         token: StringView,
@@ -1378,6 +1382,31 @@ public struct PendingStart<region r, W: Workflow + ToJson> {
     /// Saves the run and queues its first advance. While a test fakes workflows (`Application.fakeWorkflows`), the
     /// start is recorded instead, under an ID no store knows.
     public async fn send(this) -> Result<Started, WorkflowError> {
+        let app = this.state;
+        return await startReady(app, this.prepared()?);
+    }
+
+    /// `send` within `db`'s open transaction: the run is saved, and its first advance queued, once the outermost
+    /// transaction commits, and a rollback drops the start, so that no run works on data that was never stored:
+    /// `await app.workflows().start(ShipOrder { id: id }).sendIn(tx)?` inside `db.transaction(async (tx) => ..)`. The
+    /// answer is `Started.Pending`, with the ID the run is to have. A connection that isn't defined fails here; the
+    /// unique key and the claimed tokens are checked at the commit, where an unfinished run with the key drops the start
+    /// quietly, and a token that is taken, or a failure to save or queue the run, is the commit's after-commit error. A
+    /// delay counts from this call. A fake records the start at the commit. Laravel for Rust's `start` inside a
+    /// transaction. Outside one, this is `send`.
+    public async fn sendIn(this, db: borrow mut Connection) -> Result<Started, WorkflowError> {
+        let app = this.state;
+        let ready = this.prepared()?;
+        if (!db.inTransaction()) {
+            return await startReady(app, ready);
+        }
+        let id = String.from(ready.id()).mapErr(workflowMemory)?;
+        let held = HeldStart { app: app.copied().mapErr(workflowMemory)?, ready: Some(ready) };
+        (await db.afterCommit(held)).mapErr((e) => WorkflowError.create(e.message()))?;
+        return Ok(Started.Pending(id));
+    }
+
+    fn prepared(this) -> Result<ReadyStart, WorkflowError> {
         if (this.outOfMemory) {
             return Err(WorkflowError.outOfMemory());
         }
@@ -1392,14 +1421,16 @@ public struct PendingStart<region r, W: Workflow + ToJson> {
         let manager = app.workflowRuns.get();
         match (manager.activeFake()) {
             Some(recording) => {
-                var starts = locked(borrow recording.get().starts);
-                starts.data().push(RecordedStart {
-                    workflow: String.from(W.name()).mapErr(workflowMemory)?,
-                    input: input,
-                    connection: route.connection,
-                    queue: route.queue,
-                }).mapErr(workflowMemory)?;
-                return Ok(Started.New(id));
+                return Ok(ReadyStart.Record(KeptStart {
+                    id: id,
+                    recording: recording,
+                    start: RecordedStart {
+                        workflow: String.from(W.name()).mapErr(workflowMemory)?,
+                        input: input,
+                        connection: route.connection,
+                        queue: route.queue,
+                    },
+                }));
             }
             null => {}
         }
@@ -1408,41 +1439,89 @@ public struct PendingStart<region r, W: Workflow + ToJson> {
             Some(d) => laterBy(createdAt, d),
             null => createdAt,
         };
-        let run = NewRun {
-            id: String.from(id.view()).mapErr(workflowMemory)?,
+        return Ok(ReadyStart.Run(NewRun {
+            id: id,
             workflow: String.from(W.name()).mapErr(workflowMemory)?,
             input: input,
             context: String.from("{}").mapErr(workflowMemory)?,
-            connection: String.from(route.connection.view()).mapErr(workflowMemory)?,
-            queue: String.from(route.queue.view()).mapErr(workflowMemory)?,
+            connection: route.connection,
+            queue: route.queue,
             createdAt: createdAt,
             wakeAt: wakeAt,
             attributes: this.attributes,
             unique: this.uniqueKey,
             purge: this.purge,
             tokens: this.tokens,
-        };
-        match (await manager.store.create(borrow run)?) {
-            RunCreated.Saved => {}
-            RunCreated.Existing(existing) => { return Ok(Started.Existing(existing)); }
-            RunCreated.Taken(taken) => {
-                let name = W.name();
-                let token = taken.token.view();
-                let owner = taken.owner.view();
-                return Err(WorkflowError.owned(String.format(
-                    $"the workflow `{name}` can't claim the token `{token}`, which the unfinished run `{owner}` owns",
-                )));
-            }
+        }));
+    }
+}
+
+/// A start whose route is known and whose workflow is encoded.
+enum ReadyStart {
+    Run(NewRun),
+    /// What a test's fake records instead.
+    Record(KeptStart),
+}
+
+struct KeptStart {
+    id: String;
+    recording: Arc<WorkflowRecording>;
+    start: RecordedStart;
+}
+
+impl ReadyStart {
+    fn id(borrow this) -> StringView => match (this) {
+        ReadyStart.Run(run) => run.id.view(),
+        ReadyStart.Record(kept) => kept.id.view(),
+    };
+}
+
+/// Saves the run and queues its first advance, or records it in the fake.
+async fn startReady(app: borrow AppState, ready: ReadyStart) -> Result<Started, WorkflowError> {
+    match (ready) {
+        ReadyStart.Record(kept) => {
+            var starts = locked(borrow kept.recording.get().starts);
+            starts.data().push(kept.start).mapErr(workflowMemory)?;
+            return Ok(Started.New(kept.id));
         }
-        await scheduleAdvance(
-            app,
-            id.view(),
-            W.name(),
-            route.connection.view(),
-            route.queue.view(),
-            Some(wakeAt),
-        )?;
-        return Ok(Started.New(id));
+        ReadyStart.Run(run) => {
+            match (await app.workflowRuns.get().store.create(borrow run)?) {
+                RunCreated.Saved => {}
+                RunCreated.Existing(existing) => { return Ok(Started.Existing(existing)); }
+                RunCreated.Taken(taken) => {
+                    let name = run.workflow.view();
+                    let token = taken.token.view();
+                    let owner = taken.owner.view();
+                    return Err(WorkflowError.owned(String.format(
+                        $"the workflow `{name}` can't claim the token `{token}`, which the unfinished run `{owner}` owns",
+                    )));
+                }
+            }
+            await scheduleAdvance(
+                app,
+                run.id.view(),
+                run.workflow.view(),
+                run.connection.view(),
+                run.queue.view(),
+                Some(run.wakeAt),
+            )?;
+            return Ok(Started.New(run.id));
+        }
+    }
+}
+
+/// A start that waits for a transaction to commit.
+struct HeldStart {
+    app: AppState;
+    /// The start, until it is made.
+    ready: ReadyStart?;
+}
+
+impl AfterCommit for HeldStart {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let ready = this.ready.take() ?? { return Ok(); };
+        let _ = (await startReady(borrow this.app, ready)).mapErr((e) => DbError.create(e.message()))?;
+        return Ok();
     }
 }
 

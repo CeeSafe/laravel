@@ -574,7 +574,11 @@ differences.
   drops it (that of a savepoint, those dispatched in it), as Laravel for Rust's `dispatch` does inside a transaction.
   A fake records the job at the commit. If it can't be queued then, or fails on `sync`, the transaction's error is an
   after-commit error (`isAfterCommitError`) and the data stays; an undefined connection fails at once. `send`,
-  `dispatchJob` and `dispatchSync` never wait.
+  `dispatchJob` and `dispatchSync` never wait. Queued mail (`Mail.to(user).queue(mailable).sendIn(tx, app)`),
+  background mail (`sendBackgroundIn(tx, mailable, app)`), queued notifications (`Notify.queueIn(tx, user, ..)` and
+  `queueAllIn`) and workflow starts (`start(workflow).sendIn(tx)`, which answers `Started.Pending` with the run's ID)
+  wait in the same way. Mail and notifications are rendered and checked at the call, and their fakes record at the
+  commit; a workflow's unique key and claimed tokens are checked at the commit.
 - Unique jobs, after PHP Laravel's `ShouldBeUnique`: `options.uniqueFor(Span.hours(1))` allows one job with each
   `uniqueId()` (by default, one of the type) from its dispatch until it succeeds, deletes itself or fails for good, and
   `options.uniqueUntilProcessing(..)` until a worker starts it. A dispatch meanwhile does nothing and returns the ID of
@@ -918,8 +922,9 @@ differences.
   SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, debounced jobs, job middleware, `max_errors`,
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
   A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
-  `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md); queued mail and notifications
-  and a workflow's start take no transaction, so they don't wait: send those from `db.afterCommit`.
+  `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications and
+  workflow starts. A workflow's `resume` and a broadcast sent without an event take no transaction, so they don't
+  wait: send those from `db.afterCommit`.
   A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
   A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its
@@ -934,7 +939,8 @@ differences.
   URL, as it takes the contents. There is no SMTP driver, as in Laravel for Rust. A mail view has the globals
   `app_name`, `app_url`, `mail_logo` and `mail_text`, but not the request's helpers (`route`, `url`). Mailables are written by hand
   (no `#[derive(Mailable)]` or `#[mail(subject = ..)]`), as is their data's JSON. Attachments come from paths, bytes
-  or URLs, not storage disks or uploads, and a URL is handed to Resend to fetch. Queued mail isn't held until a transaction commits. A custom
+  or URLs, not storage disks or uploads, and a URL is handed to Resend to fetch. Queued and background mail wait for a
+  transaction's commit only when given it (`sendIn`, `sendBackgroundIn`). A custom
   driver is one registered instance, not a factory per mailer, and reads its mailer's settings as JSON. The `resend`
   mailer opens a client for each send. A domain beyond ASCII is encoded without IDNA's mapping (CEESAFE_GAPS.md).
 - An upload that outlives its request, or whose request was cancelled, is removed at the end of a later one, or when the
@@ -994,7 +1000,8 @@ differences.
   "awaited something outside a step"), as a task's suspension can't be observed. A run's operations are told that
   the run suspended by an error (`isSuspension`) that `handle` passes on with `?`, where Laravel for Rust leaves the
   future pending; a sleep or wait first waits for the operations beside it to finish. Runs keep no context values
-  (`laravel::context`), as there are none, and a start or resume isn't held until a database transaction commits.
+  (`laravel::context`), as there are none; a start waits for a database transaction's commit only when
+  given it (`sendIn`), and a resume isn't held.
   Tokens are text, not typed `Token<T>`. One store serves the application (`WORKFLOW_STORE`), and the `database`
   store opens a connection for each operation. The resume route isn't listed by `route:list`, and `respond` takes a route's name, where Laravel for Rust's
   takes its handler. Leases run on the system's clock, so `travelTo` doesn't end

@@ -545,20 +545,53 @@ public struct PendingMail {
         app: borrow AppState,
     ) -> Result<void, MailError> {
         let rendered = await this.rendered(mailable, app)?;
-        let manager = app.mail.get();
-        match (manager.activeFake()) {
-            Some(recording) => {
-                recordMail(recording, rendered, manager, null)?;
-                return Ok();
-            }
-            null => {}
+        return await sendRenderedInBackground(rendered, app);
+    }
+
+    /// `sendBackground` within `db`'s open transaction: the email is rendered now, and sent in the background once the
+    /// outermost transaction commits; a rollback drops it. Laravel for Rust's `send_background` inside a transaction.
+    /// Outside one, this is `sendBackground`.
+    public async fn sendBackgroundIn<M: Mailable + Any + Send + Share>(
+        this,
+        db: borrow mut Connection,
+        mailable: M,
+        app: borrow AppState,
+    ) -> Result<void, MailError> {
+        let rendered = await this.rendered(mailable, app)?;
+        if (!db.inTransaction()) {
+            return await sendRenderedInBackground(rendered, app);
         }
-        var held = Vector<RenderedMail>.create();
-        held.push(rendered).mapErr(mailMemory)?;
-        return match (await inBackground(app, BackgroundMail { rendered: held })) {
-            Ok() => Ok(),
-            Err(e) => Err(MailError.create(e.message())),
-        };
+        let held = HeldBackgroundMail { app: app.copied().mapErr(mailMemory)?, rendered: Some(rendered) };
+        return (await db.afterCommit(held)).mapErr((e) => MailError.create(e.message()));
+    }
+}
+
+/// Sends `rendered` in the background, or records it as sent while a test fakes mail.
+async fn sendRenderedInBackground(rendered: RenderedMail, app: borrow AppState) -> Result<void, MailError> {
+    let manager = app.mail.get();
+    match (manager.activeFake()) {
+        Some(recording) => { return keptMail(recording, rendered, manager, null)?.keep(); }
+        null => {}
+    }
+    var held = Vector<RenderedMail>.create();
+    held.push(rendered).mapErr(mailMemory)?;
+    return match (await inBackground(app, BackgroundMail { rendered: held })) {
+        Ok() => Ok(),
+        Err(e) => Err(MailError.create(e.message())),
+    };
+}
+
+/// A background email that waits for a transaction to commit.
+struct HeldBackgroundMail {
+    app: AppState;
+    /// The email, until it is sent.
+    rendered: RenderedMail?;
+}
+
+impl AfterCommit for HeldBackgroundMail {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let rendered = this.rendered.take() ?? { return Ok(); };
+        return (await sendRenderedInBackground(rendered, borrow this.app)).mapErr((e) => DbError.create(e.message()));
     }
 }
 
@@ -568,7 +601,7 @@ async fn sendRendered(rendered: RenderedMail, app: borrow AppState) -> Result<Se
     match (manager.activeFake()) {
         Some(recording) => {
             await findAttachments(borrow rendered.email, app)?;
-            recordMail(recording, rendered, manager, null)?;
+            keptMail(recording, rendered, manager, null)?.keep()?;
             return Ok(SentMessage.none());
         }
         null => {}
@@ -576,15 +609,15 @@ async fn sendRendered(rendered: RenderedMail, app: borrow AppState) -> Result<Se
     return await manager.deliver(rendered.mailer, rendered.email, app);
 }
 
-/// Queues the delivery of `rendered` on `connection` and `queue`, else `MAIL_QUEUE_CONNECTION` and `MAIL_QUEUE`, else
-/// the queue configuration's defaults, or records it while a test fakes mail.
-async fn queueRendered(
+/// The delivery of `rendered`, ready to queue on `connection` and `queue`, else `MAIL_QUEUE_CONNECTION` and
+/// `MAIL_QUEUE`, else the queue configuration's defaults; while a test fakes mail, its record.
+async fn readyMail(
     rendered: RenderedMail,
     connection: StringView?,
     queue: StringView?,
     delay: Span?,
     app: borrow AppState,
-) -> Result<void, MailError> {
+) -> Result<ReadyMail, MailError> {
     let config = app.settings.get();
     let route = routeOf(
         borrow config.queue,
@@ -596,7 +629,7 @@ async fn queueRendered(
         Some(recording) => {
             await findAttachments(borrow rendered.email, app)?;
             let place = QueuedPlace { connection: route.connection, queue: route.queue, delay: delay ?? Span.zero() };
-            return recordMail(recording, rendered, manager, Some(place));
+            return Ok(ReadyMail.Record(keptMail(recording, rendered, manager, Some(place))?));
         }
         null => {}
     }
@@ -612,8 +645,64 @@ async fn queueRendered(
         Some(d) => { dispatch = dispatch.delay(d); }
         null => {}
     }
-    let _ = (await dispatch.send(app)).mapErr((e) => MailError.create(e.message()))?;
-    return Ok();
+    return Ok(ReadyMail.Job(dispatch));
+}
+
+/// A queued email that is rendered, placed and sealed, so that only the queue can still fail.
+enum ReadyMail {
+    Job(PendingDispatch<DeliverMail>),
+    /// What a test's fake records instead.
+    Record(KeptMail),
+}
+
+impl ReadyMail {
+    async fn send(this, app: borrow AppState) -> Result<void, MailError> {
+        match (this) {
+            ReadyMail.Job(dispatch) => {
+                let _ = (await dispatch.send(app)).mapErr((e) => MailError.create(e.message()))?;
+                return Ok();
+            }
+            ReadyMail.Record(kept) => { return kept.keep(); }
+        }
+    }
+
+    /// `send` once `db`'s outermost transaction commits, or now outside one.
+    async fn sendIn(this, db: borrow mut Connection, app: borrow AppState) -> Result<void, MailError> {
+        match (this) {
+            ReadyMail.Job(dispatch) => {
+                let _ = (await dispatch.sendIn(db, app)).mapErr((e) => MailError.create(e.message()))?;
+                return Ok();
+            }
+            ReadyMail.Record(kept) => {
+                return (await db.afterCommit(HeldMailRecord { kept: Some(kept) })).mapErr(
+                    (e) => MailError.create(e.message()),
+                );
+            }
+        }
+    }
+}
+
+/// An email that a test's fake is to record.
+struct KeptMail {
+    recording: Arc<MailRecording>;
+    record: MailRecord;
+
+    fn keep(this) -> Result<void, MailError> {
+        var records = locked(borrow this.recording.get().records);
+        return records.data().push(this.record).mapErr(mailMemory);
+    }
+}
+
+/// A faked email that waits for a transaction to commit.
+struct HeldMailRecord {
+    kept: KeptMail?;
+}
+
+impl AfterCommit for HeldMailRecord {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let kept = this.kept.take() ?? { return Ok(); };
+        return kept.keep().mapErr((e) => DbError.create(e.message()));
+    }
 }
 
 /// Fails when a file attachment of `email` can't be read, or they are over 25 MiB together: what the worker's send
@@ -624,23 +713,24 @@ async fn findAttachments(email: borrow Email, app: borrow AppState) -> Result<vo
     return await Async.blocking(() => copy.loadAttachments(base));
 }
 
-/// Records `rendered` in `recording`, as queued to `placement` or, when null, as sent.
-fn recordMail(
+/// What `recording` is to hold for `rendered`, as queued to `placement` or, when null, as sent.
+fn keptMail(
     recording: Arc<MailRecording>,
     rendered: RenderedMail,
     manager: borrow MailManager,
     placement: QueuedPlace?,
-) -> Result<void, MailError> {
+) -> Result<KeptMail, MailError> {
     let mailer = manager.mailers[rendered.mailer].definition.mailerName.clone().mapErr(mailMemory)?;
-    var records = locked(borrow recording.get().records);
-    records.data().push(MailRecord {
-        mailable: rendered.mailable,
-        mailableName: rendered.mailableName,
-        mailerName: mailer,
-        email: rendered.email,
-        placement: placement,
-    }).mapErr(mailMemory)?;
-    return Ok();
+    return Ok(KeptMail {
+        recording: recording,
+        record: MailRecord {
+            mailable: rendered.mailable,
+            mailableName: rendered.mailableName,
+            mailerName: mailer,
+            email: rendered.email,
+            placement: placement,
+        },
+    });
 }
 
 /// A mailable on its way to the queue: `await Mail.queue(OrderShipped { orderId: 42 }).onQueue("mail").send(app)`.
@@ -683,6 +773,19 @@ public struct PendingQueue<M: Mailable + Any + Send + Share> {
     /// Renders the email and queues its delivery. While a test fakes mail, the email is recorded with where it would
     /// go instead, once its file attachments are found.
     public async fn send(this, app: borrow AppState) -> Result<void, MailError> {
+        let ready = await this.prepared(app)?;
+        return await ready.send(app);
+    }
+
+    /// `send` within `db`'s open transaction: the email is rendered now, and its delivery is queued once the outermost
+    /// transaction commits; a rollback drops it, as `PendingDispatch.sendIn` says. A fake records it at the commit.
+    /// Laravel for Rust's `queue` inside a transaction. Outside one, this is `send`.
+    public async fn sendIn(this, db: borrow mut Connection, app: borrow AppState) -> Result<void, MailError> {
+        let ready = await this.prepared(app)?;
+        return await ready.sendIn(db, app);
+    }
+
+    async fn prepared(this, app: borrow AppState) -> Result<ReadyMail, MailError> {
         if (this.failed) {
             return Err(MailError.outOfMemory());
         }
@@ -694,7 +797,7 @@ public struct PendingQueue<M: Mailable + Any + Send + Share> {
             labelOf(borrow this.queueName) ?? labelOf(borrow config.mail.queue),
         ).mapErr((e) => MailError.create(e.message()))?;
         let rendered = await this.mail.rendered(this.mailable, app)?;
-        return await queueRendered(
+        return await readyMail(
             rendered,
             labelOf(borrow this.connectionName),
             labelOf(borrow this.queueName),
@@ -728,6 +831,13 @@ public struct Mail {
         mailable: M,
         app: borrow AppState,
     ) -> Result<void, MailError> => await PendingMail.create().sendBackground(mailable, app);
+
+    /// `sendBackground` once `db`'s outermost transaction commits, as `PendingMail.sendBackgroundIn` says.
+    public async fn sendBackgroundIn<M: Mailable + Any + Send + Share>(
+        db: borrow mut Connection,
+        mailable: M,
+        app: borrow AppState,
+    ) -> Result<void, MailError> => await PendingMail.create().sendBackgroundIn(db, mailable, app);
 
     /// The email `mailable` renders to, as a preview, without sending it: Laravel for Rust's `mail::render`. It reads
     /// views, so an async caller runs it with `Async.blocking`.
