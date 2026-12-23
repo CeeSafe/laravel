@@ -1,0 +1,176 @@
+// `queue:retry-batch` and `queue:prune-batches`: Laravel for Rust's `queue::commands::batches`.
+
+/// `queue:retry-batch`: retries the failed jobs of batches.
+struct QueueRetryBatchCommand {}
+
+impl Command for QueueRetryBatchCommand {
+    fn signature(borrow this) -> StringView =>
+        "queue:retry-batch {ids* : The IDs of the batches whose failed jobs to retry.}";
+
+    fn description(borrow this) -> StringView => "Retry the failed jobs of batches";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let failed = match (failedStore(app, out)) {
+            Ok(Some(s)) => s,
+            Ok(null) => {
+                out.error(NOT_KEPT_ERROR);
+                return 1;
+            },
+            Err(_) => { return 1; },
+        };
+        let ids = match (input.arguments("ids")) {
+            Ok(i) => i,
+            Err(_) => {
+                out.error("out of memory");
+                return 1;
+            },
+        };
+        match (retryBatches(app, borrow failed, ids.view(), out)) {
+            Ok(failing) => { return if (failing) 1 else 0; }
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            }
+        }
+    }
+}
+
+/// Retries the failed jobs of the batches `ids`, and says of each what became of it: true when one couldn't be.
+fn retryBatches(
+    app: borrow Application,
+    failed: borrow FailedJobs,
+    ids: Slice<StringView>,
+    out: borrow mut Output,
+) -> Result<bool, JobError> {
+    let state = app.app.state();
+    let store = batchStore(state)?;
+    var failing = false;
+    for (id in ids) {
+        let found = if (isJobId(id)) Async.run(store.find(state, id))? else null;
+        let batch = found ?? {
+            written(out, "■", String.format($"no batch has the ID `{id}`"));
+            failing = true;
+            continue;
+        };
+        if (batch.isCancelled()) {
+            written(
+                out,
+                "■",
+                String.format($"batch `{id}` was cancelled, so its failed jobs can't be retried"),
+            );
+            failing = true;
+            continue;
+        }
+        let jobs = Async.run(store.failedJobs(state, id))?;
+        if (jobs.length == 0) {
+            written(out, "●", String.format($"Batch `{id}` has no failed jobs."));
+            continue;
+        }
+        var retried: usize = 0;
+        for (i in 0..jobs.length) {
+            let jobId = jobs[i].view();
+            match (Async.run(failed.find(state, jobId))?) {
+                Some(job) => {
+                    match (Async.run(retryJob(state, failed, borrow job))) {
+                        Ok() => { retried += 1; }
+                        Err(e) => {
+                            let reason = e.message();
+                            written(
+                                out,
+                                "■",
+                                String.format($"failed job `{jobId}` couldn't be retried: {reason}"),
+                            );
+                            failing = true;
+                        }
+                    }
+                }
+                null => {
+                    written(out, "■", String.format($"no failed job has the ID `{jobId}`"));
+                    failing = true;
+                }
+            }
+        }
+        if (retried == 1) {
+            written(out, "◆", String.format($"1 failed job of batch `{id}` retried."));
+        } else if (retried > 1) {
+            written(out, "◆", String.format($"{retried} failed jobs of batch `{id}` retried."));
+        }
+    }
+    return Ok(failing);
+}
+
+/// `queue:prune-batches`: deletes old batches.
+struct QueuePruneBatchesCommand {}
+
+impl Command for QueuePruneBatchesCommand {
+    fn signature(borrow this) -> StringView =>
+        "queue:prune-batches {--hours=24 : Delete finished batches that finished more than this many hours ago.} {--unfinished= : Also delete unfinished batches created more than this many hours ago.} {--cancelled= : Also delete cancelled batches created more than this many hours ago.}";
+
+    fn description(borrow this) -> StringView => "Delete old batches";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let hours = match (numberOption(input, "hours", out)) {
+            Ok(h) => h,
+            Err(_) => { return 2; },
+        };
+        let unfinished = match (numberOption(input, "unfinished", out)) {
+            Ok(h) => h,
+            Err(_) => { return 2; },
+        };
+        let cancelled = match (numberOption(input, "cancelled", out)) {
+            Ok(h) => h,
+            Err(_) => { return 2; },
+        };
+        let pruned = pruneBatches(app, BatchPrune.Finished, Some(hours ?? 24), "finished", out) &&
+            pruneBatches(app, BatchPrune.Unfinished, unfinished, "unfinished", out) &&
+            pruneBatches(app, BatchPrune.Cancelled, cancelled, "cancelled", out);
+        return if (pruned) 0 else 1;
+    }
+}
+
+/// Deletes the batches `prune` selects from more than `hours` ago, if a number was given, and says how many: false when
+/// that failed.
+fn pruneBatches(
+    app: borrow Application,
+    prune: BatchPrune,
+    hours: u64?,
+    kind: StringView,
+    out: borrow mut Output,
+) -> bool {
+    let ago = hours ?? { return true; };
+    let state = app.app.state();
+    let now = app.now();
+    let before = UnixTime {
+        seconds: now.seconds.saturatingSub(saturatingTruncate<i64>(ago.saturatingMul(3600))),
+        nanoseconds: now.nanoseconds,
+    };
+    let store = match (batchStore(state)) {
+        Ok(s) => s,
+        Err(e) => {
+            out.error(e.message());
+            return false;
+        },
+    };
+    match (Async.run(store.prune(state, prune, before))) {
+        Ok(deleted) => {
+            if (deleted == 0) {
+                written(out, "●", String.format($"No {kind} batches found."));
+            } else if (deleted == 1) {
+                written(out, "◆", String.format($"1 {kind} batch deleted."));
+            } else {
+                written(out, "◆", String.format($"{deleted} {kind} batches deleted."));
+            }
+            return true;
+        }
+        Err(e) => {
+            out.error(e.message());
+            return false;
+        }
+    }
+}

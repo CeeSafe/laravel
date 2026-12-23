@@ -24,6 +24,9 @@ public struct JobError {
     text: String;
     kind: JobErrorKind;
     wait: Span;
+    /// Whether it is that of a job that ran inline and failed for good, whose callbacks and hook have run, rather than
+    /// of a dispatch.
+    ofRun: bool;
 
     /// A failure with `reason`: the worker retries the job while it has tries left, then fails it for good.
     public fn create(reason: StringView) -> JobError => JobError.of(JobErrorKind.Failed, reason);
@@ -37,10 +40,10 @@ public struct JobError {
     }
 
     fn of(kind: JobErrorKind, reason: StringView) -> JobError =>
-        JobError { text: String.from(reason).ok() ?? String.create(), kind: kind, wait: Span.zero() };
+        JobError { text: String.from(reason).ok() ?? String.create(), kind: kind, wait: Span.zero(), ofRun: false };
 
     fn owned(kind: JobErrorKind, text: Result<String, AllocError>) -> JobError => match (text) {
-        Ok(t) => JobError { text: t, kind: kind, wait: Span.zero() },
+        Ok(t) => JobError { text: t, kind: kind, wait: Span.zero(), ofRun: false },
         Err(_) => JobError.outOfMemory(),
     };
 
@@ -54,7 +57,7 @@ public struct JobError {
         if (!written) {
             return JobError.outOfMemory();
         }
-        return JobError { text: text, kind: JobErrorKind.TimedOut, wait: Span.zero() };
+        return JobError { text: text, kind: JobErrorKind.TimedOut, wait: Span.zero(), ofRun: false };
     }
 
     /// What went wrong.
@@ -70,6 +73,7 @@ public struct JobError {
     public fn clone(borrow this) -> JobError {
         var copy = JobError.of(this.kind, this.text.view());
         copy.wait = this.wait;
+        copy.ofRun = this.ofRun;
         return copy;
     }
 
@@ -79,7 +83,7 @@ public struct JobError {
         if (text.append(context).isErr() || text.append(": ").isErr() || text.append(this.text.view()).isErr()) {
             return this;
         }
-        return JobError { text: text, kind: this.kind, wait: this.wait };
+        return JobError { text: text, kind: this.kind, wait: this.wait, ofRun: this.ofRun };
     }
 }
 
@@ -309,6 +313,10 @@ public struct Attempt {
     requested: Mutex<Vector<Requested>>;
     /// The jobs this run added to its chain.
     added: Mutex<AddedJobs>;
+    /// The batch the job is in.
+    batch: String?;
+    /// What this run asked of its batch.
+    changes: Mutex<BatchChanges>;
 
     fn create(
         id: StringView,
@@ -316,6 +324,7 @@ public struct Attempt {
         connection: StringView,
         queue: StringView,
         number: u32,
+        batch: borrow String?,
     ) -> Result<Attempt, AllocError> => Ok(Attempt {
         jobId: String.from(id)?,
         jobName: String.from(name)?,
@@ -324,6 +333,8 @@ public struct Attempt {
         count: number,
         requested: Mutex<Vector<Requested>>.create(Vector<Requested>.create())?,
         added: Mutex<AddedJobs>.create(AddedJobs.create())?,
+        batch: copiedText(batch)?,
+        changes: Mutex<BatchChanges>.create(BatchChanges.create())?,
     });
 
     /// The job's ID, given when it was dispatched.
@@ -396,6 +407,82 @@ public struct Attempt {
         }
     }
 
+    /// Runs the jobs of `batch` right after this one, before the rest of its chain, which then waits for all of them.
+    public fn prependBatchToChain(borrow this, batch: PendingBatch) {
+        match (batch.link()) {
+            Ok(link) => { this.adding(link, Some(0)); }
+            Err(e) => { this.fail(e); }
+        }
+    }
+
+    /// Runs the jobs of `batch` after the rest of this one's chain.
+    public fn appendBatchToChain(borrow this, batch: PendingBatch) {
+        match (batch.link()) {
+            Ok(link) => { this.adding(link, null); }
+            Err(e) => { this.fail(e); }
+        }
+    }
+
+    /// The ID of the batch the job is in; null when it is in none. Laravel for Rust's `batch_id`.
+    public fn batchId(borrow this) -> StringView? => labelOf(borrow this.batch);
+
+    /// Adds `job` to this one's batch, which then isn't finished until it has run. It joins only if this run succeeds
+    /// or deletes itself, and goes where the batch's other jobs go. In a job that is in no batch, this fails the job.
+    /// Laravel for Rust's `add_to_batch`.
+    public fn addToBatch<J: Job + ToJson>(borrow this, job: J) => this.joining(Queue.batch<J>(job));
+
+    /// Adds each of `jobs` to this one's batch.
+    public fn addEachToBatch<J: Job + ToJson>(borrow this, jobs: Slice<J>) => this.joining(Queue.batchEach<J>(jobs));
+
+    /// Adds `chain` to this one's batch, whose jobs run one after another.
+    public fn addChainToBatch(borrow this, chain: PendingChain) => this.joining(Queue.batchChain(chain));
+
+    /// Cancels this job's batch once this run ends, however it ends: the jobs of the batch that haven't run are
+    /// skipped, and its `then` callbacks never run. In a job that is in no batch, this does nothing. Laravel for
+    /// Rust's `cancel_batch`.
+    public fn cancelBatch(borrow this) {
+        var guard = locked(borrow this.changes);
+        guard.data().cancel = true;
+    }
+
+    fn joining(borrow this, jobs: PendingBatch) {
+        if (this.batch.isNull()) {
+            let name = this.jobName.view();
+            this.fail(JobError.owned(
+                JobErrorKind.Failed,
+                String.format($"the job `{name}` added jobs to its batch, but it isn't one of a batch's jobs"),
+            ));
+            return;
+        }
+        match (jobs.chains()) {
+            Ok(chains) => {
+                if (!this.keepingChains(chains)) {
+                    this.fail(JobError.outOfMemory());
+                }
+            }
+            Err(e) => { this.fail(e); }
+        }
+    }
+
+    fn keepingChains(borrow this, chains: Vector<JobChain>) -> bool {
+        var moved = chains;
+        var guard = locked(borrow this.changes);
+        let changes = guard.data();
+        for (chain in moved.drain()) {
+            if (changes.added.push(chain).isErr()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// What this run asked of its batch, which is then no longer this attempt's.
+    fn takeChanges(borrow this) -> BatchChanges {
+        var guard = locked(borrow this.changes);
+        let changes = guard.data();
+        return replace(mut changes, BatchChanges.create());
+    }
+
     /// Adds `link` before the rest of the chain, at `place` among those there, or after the rest.
     fn adding(borrow this, link: ChainLink, place: usize?) {
         if (!this.keeping(link, place)) {
@@ -410,6 +497,13 @@ public struct Attempt {
             Some(at) => { return jobs.first.insert(at, link).isOk(); }
             null => { return jobs.last.push(link).isOk(); }
         }
+    }
+
+    /// Whether this run added jobs to its chain.
+    fn hasAdded(borrow this) -> bool {
+        var guard = locked(borrow this.added);
+        let jobs = guard.data();
+        return jobs.first.length > 0 || jobs.last.length > 0;
     }
 
     /// The jobs added so far, which are then no longer this attempt's.
@@ -518,11 +612,14 @@ public struct Jobs {
     list: Vector<RegisteredJob>;
     /// The callbacks that chains call.
     callbacks: Vector<RegisteredCallback>;
+    /// The callbacks that batches call.
+    batchCallbacks: Vector<RegisteredBatchCallback>;
     failed: bool;
 
     fn create() -> Jobs => Jobs {
         list: Vector<RegisteredJob>.create(),
         callbacks: Vector<RegisteredCallback>.create(),
+        batchCallbacks: Vector<RegisteredBatchCallback>.create(),
         failed: false,
     };
 
@@ -565,6 +662,34 @@ public struct Jobs {
         return Ok();
     }
 
+    /// Registers the callback type `C`, for batches' `then`, `catch` and `finally`:
+    /// `jobs.batchCallback<ImportFinished>();`.
+    public fn batchCallback<C: BatchCallback + FromJson + Send + Share>(borrow mut this) {
+        if (this.addingBatchCallback<C>().isErr()) {
+            this.failed = true;
+        }
+    }
+
+    fn addingBatchCallback<C: BatchCallback + FromJson + Send + Share>(borrow mut this) -> Result<void, AllocError> {
+        let runner: Box<dyn ErasedBatchCallback + Send + Share> = Box.create(BatchCallbackType<C> {})?;
+        this.batchCallbacks.push(RegisteredBatchCallback {
+            name: String.from(C.name())?,
+            typeName: String.from(typeName<C>())?,
+            runner: runner,
+        })?;
+        return Ok();
+    }
+
+    /// The place of the batches' callback registered as `name`.
+    fn batchCallbackIndex(borrow this, name: StringView) -> usize? {
+        for (i in 0..this.batchCallbacks.length) {
+            if (this.batchCallbacks[i].name.view() == name) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
     /// The place of the callback registered as `name`.
     fn callbackIndex(borrow this, name: StringView) -> usize? {
         for (i in 0..this.callbacks.length) {
@@ -589,6 +714,9 @@ public struct Jobs {
         }
         for (callback in moved.callbacks.drain()) {
             this.callbacks.push(callback)?;
+        }
+        for (callback in moved.batchCallbacks.drain()) {
+            this.batchCallbacks.push(callback)?;
         }
         return Ok();
     }
@@ -624,6 +752,18 @@ public struct Jobs {
                     let first = this.callbacks[i].typeName.view();
                     let second = this.callbacks[j].typeName.view();
                     let name = this.callbacks[i].name.view();
+                    return Ok(Some(String.format(
+                        $"the callbacks `{first}` and `{second}` are all named `{name}`: give each its own `name()`",
+                    )?));
+                }
+            }
+        }
+        for (i in 0..this.batchCallbacks.length) {
+            for (j in i + 1..this.batchCallbacks.length) {
+                if (this.batchCallbacks[i].name.view() == this.batchCallbacks[j].name.view()) {
+                    let first = this.batchCallbacks[i].typeName.view();
+                    let second = this.batchCallbacks[j].typeName.view();
+                    let name = this.batchCallbacks[i].name.view();
                     return Ok(Some(String.format(
                         $"the callbacks `{first}` and `{second}` are all named `{name}`: give each its own `name()`",
                     )?));
@@ -677,7 +817,7 @@ fn isJobId(text: StringView) -> bool {
 const PAYLOAD_VERSION: u64 = 1;
 
 /// A stored job: its ID, its registered name, its data, and when it was dispatched. Laravel for Rust's `Payload`,
-/// which this writes and reads in the same JSON, without its context, debounce and batch fields, and with
+/// which this writes and reads in the same JSON, without its context and debounce fields, and with
 /// one of its own, `unique`.
 struct JobPayload {
     version: u64;
@@ -694,6 +834,8 @@ struct JobPayload {
     deduplicationId: String?;
     /// The jobs that follow this one: `Queue.chain`.
     chain: JobChain;
+    /// The ID of the batch the job is in: `Queue.batch`.
+    batch: String?;
     /// The lock the job holds while it is unique.
     unique: UniqueHold?;
     /// The W3C trace context of the span that dispatched the job, which each of its attempts continues: Laravel for
@@ -714,6 +856,7 @@ struct JobPayload {
             group: null,
             deduplicationId: null,
             chain: JobChain.create(),
+            batch: null,
             unique: null,
             trace: currentTraceContext().mapErr(jobMemory)?,
         });
@@ -730,6 +873,7 @@ struct JobPayload {
         group: null,
         deduplicationId: null,
         chain: chain,
+        batch: null,
         unique: null,
         trace: currentTraceContext()?,
     });
@@ -777,6 +921,13 @@ struct JobPayload {
         if (!this.chain.isEmpty()) {
             w.key("chain")?;
             this.chain.write(mut w)?;
+        }
+        match (borrow this.batch) {
+            Some(b) => {
+                w.key("batch")?;
+                w.string(b.view())?;
+            }
+            null => {}
         }
         match (borrow this.unique) {
             Some(u) => {
@@ -835,6 +986,7 @@ struct JobPayload {
             group: memberText(borrow value, "group").mapErr(jobMemory)?,
             deduplicationId: memberText(borrow value, "deduplication_id").mapErr(jobMemory)?,
             chain: JobChain.read(borrow value)?,
+            batch: memberText(borrow value, "batch").mapErr(jobMemory)?,
             unique: payloadUnique(borrow value).mapErr(jobMemory)?,
             trace: payloadTrace(borrow value),
         });
@@ -1039,6 +1191,8 @@ enum Outcome {
     FailedForGood(JobError),
     /// A failure the job handled itself: the queue deletes the job and shows the error, and nothing else.
     Settled(JobError),
+    /// It didn't run, as its batch was cancelled: the queue deletes it.
+    Skipped,
 }
 
 /// What a run's request and result come to. Laravel for Rust's `Payload::run`.
@@ -1095,6 +1249,7 @@ struct FakeQueueState {
     only: Vector<String>;
     except: Vector<String>;
     records: Vector<FakeRecord>;
+    batches: Vector<FakeBatch>;
 }
 
 impl FakeQueueState {
@@ -1127,6 +1282,9 @@ struct QueueManager {
     /// The active fakes, the newest last: it decides which jobs are faked.
     fakes: Mutex<Vector<Arc<QueueRecording>>>;
     nextFake: AtomicU64;
+    /// What a batch dispatches and what follows it, behind an interface: a batch's jobs and callbacks can lead to
+    /// another batch, and a task can't contain itself (N0343).
+    batchSteps: Box<dyn BatchSteps + Send + Share>;
     /// What keeps the application from starting: an undefined default connection, or two jobs of one name.
     problem: String?;
 
@@ -1135,8 +1293,10 @@ struct QueueManager {
         if (problem.isNull()) {
             problem = jobs.problem()?;
         }
+        let steps: Box<dyn BatchSteps + Send + Share> = Box.create(QueuedBatchSteps {})?;
         return Ok(QueueManager {
             jobs: jobs,
+            batchSteps: steps,
             fakes: Mutex<Vector<Arc<QueueRecording>>>.create(Vector<Arc<QueueRecording>>.create())?,
             nextFake: AtomicU64.create(1),
             problem: problem,
@@ -1174,6 +1334,54 @@ struct QueueManager {
         return Ok(true);
     }
 
+    /// Records `batch` in the newest fake, whichever jobs it fakes: true then. Laravel for Rust's `record_batch`.
+    fn recordBatch(borrow this, batch: borrow BatchSpec) -> Result<bool, AllocError> {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        if (active.length == 0) {
+            return Ok(false);
+        }
+        let newest = active[active.length - 1].clone();
+        var state = locked(borrow newest.get().state);
+        state.data().batches.push(FakeBatch { spec: batch.copy()?, cancelled: false })?;
+        return Ok(true);
+    }
+
+    /// The batch `id` that an active fake recorded, as it is before any job has run.
+    fn fakeBatch(borrow this, id: StringView, now: UnixTime) -> Result<Batch?, AllocError> {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        for (f in 0..active.length) {
+            let recording = active[f].clone();
+            var state = locked(borrow recording.get().state);
+            let batches = borrow state.data().batches;
+            for (i in 0..batches.length) {
+                if (batches[i].spec.id.view() == id) {
+                    return Ok(Some(Batch.waiting(borrow batches[i].spec, batches[i].cancelled, now)?));
+                }
+            }
+        }
+        return Ok(null);
+    }
+
+    /// Marks the batch `id` as cancelled in the active fake that recorded it: false when none did.
+    fn cancelFakeBatch(borrow this, id: StringView) -> bool {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        for (f in 0..active.length) {
+            let recording = active[f].clone();
+            var state = locked(borrow recording.get().state);
+            let batches = borrow mut state.data().batches;
+            for (i in 0..batches.length) {
+                if (batches[i].spec.id.view() == id) {
+                    batches[i].cancelled = true;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn startFake(borrow this) -> Result<Arc<QueueRecording>, AllocError> {
         let recording = Arc<QueueRecording>.create(QueueRecording {
             id: this.nextFake.fetchAdd(1),
@@ -1181,6 +1389,7 @@ struct QueueManager {
                 only: Vector<String>.create(),
                 except: Vector<String>.create(),
                 records: Vector<FakeRecord>.create(),
+                batches: Vector<FakeBatch>.create(),
             })?,
         })?;
         var fakes = locked(borrow this.fakes);
@@ -1478,6 +1687,42 @@ public struct Queue {
     /// A chain that starts with `jobs`, in their order.
     public fn chainEach<J: Job + ToJson>(jobs: Slice<J>) -> PendingChain => PendingChain.create().thenEach<J>(jobs);
 
+    /// A chain that starts with the jobs of `batch`, and goes on once all of them have run.
+    public fn chainBatch(batch: PendingBatch) -> PendingChain => PendingChain.create().thenBatch(batch);
+
+    /// A batch of `job` and those `add`, `addEach` and `addChain` add, which run side by side, with callbacks for when
+    /// they have run: `await Queue.batchEach<ImportCsv>(chunks.view()).name("Import CSV").then(done).send(app)`.
+    /// Laravel for Rust's `queue::batch`.
+    public fn batch<J: Job + ToJson>(job: J) -> PendingBatch => PendingBatch.create().add<J>(job);
+
+    /// A batch of `jobs`. With none, the batch has finished as soon as it is dispatched.
+    public fn batchEach<J: Job + ToJson>(jobs: Slice<J>) -> PendingBatch => PendingBatch.create().addEach<J>(jobs);
+
+    /// A batch of `chain`, whose jobs run one after another, beside the batch's others.
+    public fn batchChain(chain: PendingChain) -> PendingBatch => PendingBatch.create().addChain(chain);
+
+    /// The batch `id`, such as to show how far along it is; null when there is none, as once `queue:prune-batches` has
+    /// deleted it. While a test fakes the queue, a batch the fake recorded, with every job pending. Laravel for Rust's
+    /// `find_batch`.
+    public async fn findBatch(app: borrow AppState, id: StringView) -> Result<Batch?, JobError> {
+        match (app.queues.get().fakeBatch(id, app.now()).mapErr(jobMemory)?) {
+            Some(b) => { return Ok(Some(b)); }
+            null => {}
+        }
+        let store = BatchStore.of(borrow app.settings.get().queue.batches).mapErr(jobMemory)?;
+        return await store.find(app, id);
+    }
+
+    /// Cancels the batch `id`: its jobs that haven't run yet are skipped, its `then` callbacks never run, and its
+    /// `finally` callbacks run once the jobs that are running have ended. Laravel for Rust's `cancel_batch`.
+    public async fn cancelBatch(app: borrow AppState, id: StringView) -> Result<void, JobError> {
+        if (app.queues.get().cancelFakeBatch(id)) {
+            return Ok();
+        }
+        let store = BatchStore.of(borrow app.settings.get().queue.batches).mapErr(jobMemory)?;
+        return await store.cancel(app, id);
+    }
+
     /// Runs `job` now, in this process, as the `sync` connection does, on its own queue else `default`: Laravel for
     /// Rust's `dispatch_sync`. It doesn't wait for a transaction to commit. A fake records it instead. The jobs it adds
     /// to its chain are dispatched as usual. A unique job runs though one like it is queued, as in PHP's Laravel.
@@ -1571,15 +1816,14 @@ impl InlineRun for StoredRun {
 }
 
 /// Runs the job in `payload` once, as the `sync` connection does: a failure runs its chain's `catch` callbacks and its
-/// `failed` hook and is the error; a release ends the job. The payload of the next job in its chain, if there is one to
-/// dispatch. Laravel for Rust's `Payload::run_once`.
+/// `failed` hook and is the error; a release ends the job. The next step of its chain, if there is one to dispatch. Laravel for Rust's `Payload::run_once`.
 async fn runInline<R: InlineRun>(
     run: borrow R,
     app: borrow AppState,
     payload: borrow JobPayload,
     connection: StringView,
     queue: StringView,
-) -> Result<JobPayload?, JobError> {
+) -> Result<NextStep?, JobError> {
     let span = jobSpan(app, payload.id.view(), payload.job.view(), connection, queue, 1, null).mapErr(jobMemory)?;
     // Not `LOG_SPAN.scope`: a job that dispatches another inline would make that task contain itself (N0343), so the
     // span is entered on the running one's.
@@ -1601,19 +1845,37 @@ async fn runInlineAttempt<R: InlineRun>(
     payload: borrow JobPayload,
     connection: StringView,
     queue: StringView,
-) -> Result<JobPayload?, JobError> {
-    let attempt = Attempt.create(payload.id.view(), payload.job.view(), connection, queue, 1).mapErr(jobMemory)?;
-    await releaseAtStart(app, payload);
-    let result = await run.run(payload, borrow attempt, app);
+) -> Result<NextStep?, JobError> {
+    let attempt = Attempt.create(
+        payload.id.view(),
+        payload.job.view(),
+        connection,
+        queue,
+        1,
+        borrow payload.batch,
+    ).mapErr(jobMemory)?;
+    let outcome = match (await isBatchCancelled(app, payload)) {
+        Ok(true) => Outcome.Skipped,
+        Ok(false) => {
+            await releaseAtStart(app, payload);
+            let result = await run.run(payload, borrow attempt, app);
+            outcomeOf(attempt.take(), result)
+        },
+        Err(e) => Outcome.Failed(e),
+    };
     // Before the callbacks and the hook, which may dispatch another like it.
     await releaseUnique(app, payload);
-    let error = match (outcomeOf(attempt.take(), result)) {
+    let settled = await settleRun(app, payload, borrow attempt, borrow outcome);
+    let error = match (outcome) {
         Outcome.Failed(e) => e,
         Outcome.FailedForGood(e) => e,
-        Outcome.Succeeded => { return payload.chain.next(attempt.takeAdded(), app.now()); },
-        Outcome.Deleted => { return payload.chain.next(attempt.takeAdded(), app.now()); },
-        _ => { return Ok(null); },
+        _ => { return settled; },
     };
+    match (settled) {
+        Ok(_) => {}
+        Err(e) => { await report("a job's batch couldn't be updated", e.message()); }
+    }
+    await settleFailure(app, payload, borrow error);
     await payload.chain.callCatch(app, borrow error);
     match (await run.failed(payload, borrow error, borrow attempt, app)) {
         Ok() => {}
@@ -1623,7 +1885,9 @@ async fn runInlineAttempt<R: InlineRun>(
             await report(labelOf(borrow what) ?? "a job's `failed` hook failed", e.message());
         }
     }
-    return Err(error);
+    var failure = error;
+    failure.ofRun = true;
+    return Err(failure);
 }
 
 // ---- The fake
@@ -1727,8 +1991,8 @@ public struct QueueFake {
                 connectionName: String.from(record.connection.view()).mapErr(fakeMemory)?,
                 queueName: String.from(record.queue.view()).mapErr(fakeMemory)?,
                 delayBy: record.delay,
-                chained: ChainedJobs { links: payload.chain.jobs },
-                calls: payload.chain.calls,
+                calls: copiedCalls(borrow payload.chain.calls).mapErr(fakeMemory)?,
+                chained: ChainedJobs.of(payload.chain),
             }).mapErr(fakeMemory)?;
         }
         return Ok(found);
@@ -1875,12 +2139,69 @@ public struct QueueFake {
                 continue;
             }
             let payload = JobPayload.decode(records[i].payload.view()).mapErr((e) => TestFailure.create(e.message()))?;
-            chains.push(ChainedJobs { links: payload.chain.jobs }).mapErr(fakeMemory)?;
+            chains.push(ChainedJobs.of(payload.chain)).mapErr(fakeMemory)?;
         }
         return Ok(chains);
     }
 
-    /// This fake recorded no job: of the types it fakes, with `only` or `except`.
+    /// The batches dispatched while this fake is active, in order. It records every batch, whatever `only` and `except`
+    /// say, and none of their jobs. Laravel for Rust's `batches()`.
+    public fn batches(borrow this) -> Result<Vector<PushedBatch>, TestFailure> {
+        var found = Vector<PushedBatch>.create();
+        var state = locked(borrow this.recording.get().state);
+        let batches = borrow state.data().batches;
+        for (i in 0..batches.length) {
+            found.push(PushedBatch { spec: batches[i].spec.copy().mapErr(fakeMemory)? }).mapErr(fakeMemory)?;
+        }
+        return Ok(found);
+    }
+
+    /// At least one batch `matches`: `queue.assertBatched((batch) => batch.name() == Some("Import CSV"))?`.
+    public fn assertBatched(
+        borrow this,
+        matches: borrow @effects() fn(borrow PushedBatch) -> bool,
+    ) -> Result<void, TestFailure> {
+        let batches = this.batches()?;
+        for (i in 0..batches.length) {
+            if (matches(borrow batches[i])) {
+                return Ok();
+            }
+        }
+        let count = batches.length;
+        return Err(fakeFailure(String.format(
+            $"expected a batch matching the predicate; recorded {count} batch(es)",
+        )));
+    }
+
+    /// Exactly `expected` batches were dispatched, which may be zero.
+    public fn assertBatchCount(borrow this, expected: usize) -> Result<void, TestFailure> {
+        let actual = this.batches()?.length;
+        if (actual == expected) {
+            return Ok();
+        }
+        return Err(fakeFailure(String.format(
+            $"expected {expected} batch(es) to be dispatched, but recorded {actual}",
+        )));
+    }
+
+    /// No batch was dispatched.
+    public fn assertNothingBatched(borrow this) -> Result<void, TestFailure> {
+        let batches = this.batches()?;
+        if (batches.length == 0) {
+            return Ok();
+        }
+        var shown = Vector<ChainedJobs>.create();
+        for (i in 0..batches.length) {
+            shown.push(batches[i].jobs()?).mapErr(fakeMemory)?;
+        }
+        let names = shownChains(borrow shown).mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"expected no batches to be dispatched; recorded batches of: {names}",
+        )));
+    }
+
+    /// This fake recorded no job: of the types it fakes, with `only` or `except`. Batches don't count
+    /// (`assertNothingBatched`).
     public fn assertNothingPushed(borrow this) -> Result<void, TestFailure> {
         let names = this.recordedNames().mapErr(fakeMemory)?;
         if (names.view() == "[]") {
@@ -1909,9 +2230,18 @@ fn shownChains(chains: borrow Vector<ChainedJobs>) -> Result<String, AllocError>
 public struct TestJob<J: Job + ToJson + FromJson + Send + Share> {
     job: J;
     number: u32;
+    batched: bool;
 
     /// A first attempt at `job`.
-    public fn of(job: J) -> TestJob<J> => TestJob<J> { job: job, number: 1 };
+    public fn of(job: J) -> TestJob<J> => TestJob<J> { job: job, number: 1, batched: false };
+
+    /// Runs the job as one of a batch's: `Attempt.batchId` has an ID, and the job can add jobs to its batch or cancel
+    /// it, which the `JobRun` shows, as no batch is stored. Laravel for Rust's `in_batch`.
+    public fn inBatch(this) -> TestJob<J> {
+        var test = this;
+        test.batched = true;
+        return test;
+    }
 
     /// Runs the attempt `number` instead of the first; at least 1.
     public fn attempt(this, number: u32) -> TestJob<J> {
@@ -1925,15 +2255,23 @@ public struct TestJob<J: Job + ToJson + FromJson + Send + Share> {
     public async fn run(this, app: borrow Application) -> JobRun {
         let state = app.app.state();
         var added = AddedJobs.create();
-        let outcome = await this.attempted(state, mut added);
+        var changes = BatchChanges.create();
+        let outcome = await this.attempted(state, mut added, mut changes);
         return JobRun {
             jobName: String.from(typeName<J>()).ok() ?? String.create(),
             ended: outcome,
-            chained: ChainedJobs { links: added.inOrder() },
+            chained: ChainedJobs { links: added.inOrder(), connection: null, queue: null },
+            cancelled: changes.cancel,
+            joined: changes.firstJobs(),
         };
     }
 
-    async fn attempted(borrow this, app: borrow AppState, added: borrow mut AddedJobs) -> Outcome {
+    async fn attempted(
+        borrow this,
+        app: borrow AppState,
+        added: borrow mut AddedJobs,
+        changes: borrow mut BatchChanges,
+    ) -> Outcome {
         let now = app.now();
         let id = match (newJobId(now)) {
             Ok(i) => i,
@@ -1947,6 +2285,10 @@ public struct TestJob<J: Job + ToJson + FromJson + Send + Share> {
             Ok(j) => j,
             Err(e) => { return Outcome.FailedForGood(e); },
         };
+        var batch: String? = null;
+        if (this.batched) {
+            batch = newJobId(now).ok();
+        }
         let options = JobOptions.of<J>();
         let queue = options.queue() ?? "default";
         let attempt = match (Attempt.create(
@@ -1955,12 +2297,14 @@ public struct TestJob<J: Job + ToJson + FromJson + Send + Share> {
             app.settings.get().queue.default.view(),
             queue,
             this.number,
+            borrow batch,
         )) {
             Ok(a) => a,
             Err(_) => { return Outcome.FailedForGood(JobError.outOfMemory()); },
         };
         let result = await job.handle(borrow attempt, app);
         *added = attempt.takeAdded();
+        *changes = attempt.takeChanges();
         return outcomeOf(attempt.take(), result);
     }
 }
@@ -1971,6 +2315,8 @@ public struct JobRun {
     jobName: String;
     ended: Outcome;
     chained: ChainedJobs;
+    joined: ChainedJobs;
+    cancelled: bool;
 
     /// The jobs it added to its chain, in the order they would run; none of them ran. Laravel for Rust's `chain()`.
     public fn chain(borrow this) -> borrow(this) ChainedJobs => borrow this.chained;
@@ -1985,6 +2331,19 @@ public struct JobRun {
         let expected = shownNames(names).mapErr(fakeMemory)?;
         let shown = this.chained.shown().mapErr(fakeMemory)?;
         return Err(fakeFailure(String.format($"expected job `{name}` to chain {expected}, but it chained {shown}")));
+    }
+
+    /// The jobs it added to its batch, in order: the first of each chain. None of them ran. Laravel for Rust's
+    /// `added_to_batch()`.
+    public fn addedToBatch(borrow this) -> borrow(this) ChainedJobs => borrow this.joined;
+
+    /// The job cancelled its batch.
+    public fn assertBatchCancelled(borrow this) -> Result<void, TestFailure> {
+        if (this.cancelled) {
+            return Ok();
+        }
+        let name = this.jobName.view();
+        return Err(fakeFailure(String.format($"expected job `{name}` to cancel its batch, but it didn't")));
     }
 
     /// Why the job failed, when it did.
@@ -2007,6 +2366,7 @@ public struct JobRun {
                 spanText(mut text, *delay)?;
             }
             Outcome.Deleted => { text.append("was deleted")?; }
+            Outcome.Skipped => { text.append("was skipped")?; }
             Outcome.Failed(e) => {
                 text.append("failed: ")?;
                 text.append(e.message())?;
