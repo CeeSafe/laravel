@@ -147,7 +147,7 @@ impl Worker {
         started: u64,
         span: borrow Arc<LogSpan>,
     ) -> Result<Processed, JobError> {
-        let outcome = await this.attempt(app, run);
+        let outcome = await this.advanced(app, run, await this.attempt(app, run));
         let settled = await this.settle(app, run, outcome)?;
         let took = Clock.monotonicNanos() - started;
         match (borrow settled.error) {
@@ -211,6 +211,7 @@ impl Worker {
             ));
         }
         let index = run.index ?? { return Outcome.FailedForGood(unregisteredJob(run.payload.job.view())); };
+        await releaseAtStart(app, borrow run.payload);
         let limit = run.options.allowedTime();
         let timedOut = JobError.timedOut(run.payload.job.view(), limit);
         let result = await Async.timeout(millisOf(limit), timedOut, async () => await this.beating(app, run, index));
@@ -223,6 +224,45 @@ impl Worker {
                 return outcomeOf(run.attempt.take(), Err(e));
             }
             Ok() => { return outcomeOf(run.attempt.take(), Ok()); }
+        }
+    }
+
+    /// Dispatches the next job of a job's chain once it has ended well, while the job is still on its queue, so that a
+    /// chain isn't lost: when the next can't be dispatched, the job counts as failed and may run again. Laravel for
+    /// Rust's `Payload::finish`.
+    async fn advanced(borrow this, app: borrow AppState, run: borrow WorkerRun, outcome: Outcome) -> Outcome {
+        let ended = match (borrow outcome) {
+            Outcome.Succeeded | Outcome.Deleted => true,
+            _ => false,
+        };
+        if (!ended) {
+            return outcome;
+        }
+        let next = match (run.payload.chain.next(run.attempt.takeAdded(), app.now())) {
+            Ok(Some(payload)) => payload,
+            Ok(null) => { return outcome; },
+            Err(e) => { return Outcome.Failed(e); },
+        };
+        // The job stays unique while it may run again, unless the next job is another of the same unique kind.
+        let handsOver = needsLockOf(app, borrow next, borrow run.payload);
+        if (handsOver) {
+            await releaseUnique(app, borrow run.payload);
+        }
+        let raced: Result<Raced<bool>, JobError> = await Async.race(
+            async move () => {
+                await sendNext(app, Some(next))?;
+                return Ok(true);
+            },
+            async () => await this.heartbeat(app, borrow run.job),
+        );
+        match (raced) {
+            Ok(_) => { return outcome; }
+            Err(e) => {
+                if (handsOver) {
+                    await reclaimUnique(app, borrow run.payload, run.options.uniqueWindow);
+                }
+                return Outcome.Failed(e);
+            }
         }
     }
 
@@ -276,11 +316,11 @@ impl Worker {
     ) -> Result<Settled, JobError> {
         match (outcome) {
             Outcome.Succeeded => {
-                await this.finish(app, borrow run.job, JobOutcome.Succeeded)?;
+                await this.finish(app, run)?;
                 return Ok(Settled { outcome: JobOutcome.Succeeded, error: null });
             }
             Outcome.Deleted => {
-                await this.finish(app, borrow run.job, JobOutcome.Deleted)?;
+                await this.finish(app, run)?;
                 return Ok(Settled { outcome: JobOutcome.Deleted, error: null });
             }
             Outcome.Released(delay) => {
@@ -290,7 +330,7 @@ impl Worker {
             Outcome.Failed(e) => { return await this.retryOrFail(app, run, e, true); }
             Outcome.FailedForGood(e) => { return await this.retryOrFail(app, run, e, false); }
             Outcome.Settled(e) => {
-                await this.finish(app, borrow run.job, JobOutcome.Failed)?;
+                await this.finish(app, run)?;
                 return Ok(Settled { outcome: JobOutcome.Failed, error: Some(e) });
             }
         }
@@ -344,14 +384,11 @@ impl Worker {
         return run.job.attempts >= run.options.allowedTries();
     }
 
-    /// Deletes the job.
-    async fn finish(
-        borrow this,
-        app: borrow AppState,
-        job: borrow ReservedJob,
-        outcome: JobOutcome,
-    ) -> Result<void, JobError> {
-        if (!await this.jobs.delete(app, job)?) {
+    /// Deletes the job, and lets another like it be dispatched when it is unique.
+    async fn finish(borrow this, app: borrow AppState, run: borrow WorkerRun) -> Result<void, JobError> {
+        if (await this.jobs.delete(app, borrow run.job)?) {
+            await releaseUnique(app, borrow run.payload);
+        } else {
             await lost();
         }
         return Ok();
@@ -370,8 +407,8 @@ impl Worker {
         return Ok();
     }
 
-    /// Fails the job for good: deletes it, keeps it in the failed jobs, runs its `failed` hook and dispatches
-    /// `JobFailed`. Laravel for Rust's `Run::fail`.
+    /// Fails the job for good: deletes it, keeps it in the failed jobs, runs its chain's `catch` callbacks and its
+    /// `failed` hook, and dispatches `JobFailed`. Laravel for Rust's `Run::fail`.
     async fn fail(
         borrow this,
         app: borrow AppState,
@@ -383,6 +420,8 @@ impl Worker {
             return Ok();
         }
         await this.record(app, borrow run.job, run.payload.id.view(), error);
+        await releaseUnique(app, borrow run.payload);
+        await this.catching(app, run, error);
         match (run.index) {
             Some(index) => {
                 let manager = app.queues.get();
@@ -411,6 +450,27 @@ impl Worker {
             Err(e) => { await report("a `JobFailed` listener failed", e.message()); }
         }
         return Ok();
+    }
+
+    /// Runs the chain's `catch` callbacks, for as long as the job may run.
+    async fn catching(borrow this, app: borrow AppState, run: borrow WorkerRun, error: borrow JobError) {
+        if (run.payload.chain.calls.length == 0) {
+            return;
+        }
+        let limit = run.options.allowedTime();
+        let timedOut = JobError.timedOut(run.payload.job.view(), limit);
+        let called: Result<void, JobError> = await Async.timeout(
+            millisOf(limit),
+            timedOut,
+            async () => {
+                await run.payload.chain.callCatch(app, error);
+                return Ok();
+            },
+        );
+        match (called) {
+            Ok() => {}
+            Err(e) => { await report("a chain's `catch` callbacks didn't finish", e.message()); }
+        }
     }
 
     /// Keeps the failed job in the failed jobs table, when the application keeps them; a failure to is reported.
@@ -1123,6 +1183,8 @@ async fn retryJob(app: borrow AppState, store: borrow FailedJobs, job: borrow Fa
     let now = app.now();
     payload.dispatchedAt = now.seconds;
     payload.deduplicationId = null;
+    // The failure released the lock, which another job may hold by now.
+    payload.unique = null;
     let text = payload.encode()?;
     let config = borrow app.settings.get().queue;
     let targetName = if (app.isTesting()) config.default.view() else job.connection.view();

@@ -1,0 +1,575 @@
+// Job chains: Laravel for Rust's `queue::chain`. The jobs after a chain's first wait in the payload of the one that
+// runs, so a chain needs no storage of its own: whoever runs a job, a worker or the `sync` connection, dispatches
+// the next once it succeeds.
+import json;
+
+/// A job waiting in a chain, stored under its registered name. Laravel for Rust's `EncodedJob`.
+struct ChainLink {
+    /// The job's ID; empty until its chain is dispatched.
+    id: String;
+    job: String;
+    data: JsonValue;
+
+    fn of<J: Job + ToJson>(job: borrow J) -> Result<ChainLink, JobError> => Ok(ChainLink {
+        id: String.create(),
+        job: String.from(J.name()).mapErr(jobMemory)?,
+        data: storedForm<J>("job", J.name(), job)?,
+    });
+
+    fn copy(borrow this) -> Result<ChainLink, AllocError> => Ok(ChainLink {
+        id: String.from(this.id.view())?,
+        job: String.from(this.job.view())?,
+        data: this.data.clone()?,
+    });
+}
+
+/// A callback of a chain, stored under its registered name. Laravel for Rust's `EncodedCallback`.
+struct ChainCall {
+    callback: String;
+    data: JsonValue;
+
+    fn copy(borrow this) -> Result<ChainCall, AllocError> =>
+        Ok(ChainCall { callback: String.from(this.callback.view())?, data: this.data.clone()? });
+}
+
+/// `value`, the `what` (`job` or `callback`) named `name`, as its JSON.
+fn storedForm<T: ToJson>(what: StringView, name: StringView, value: borrow T) -> Result<JsonValue, JobError> {
+    match (Json.encode(value)) {
+        Ok(bytes) => {
+            match (Json.parse(bytes.view())) {
+                Ok(data) => { return Ok(data); }
+                Err(_) => {}
+            }
+        }
+        Err(_) => {}
+    }
+    return Err(JobError.owned(JobErrorKind.Failed, String.format($"the {what} `{name}` couldn't be encoded")));
+}
+
+/// The rest of a chain, which the payload of its running job carries: the jobs still to run, where they go, and what
+/// to call when one fails for good. Laravel for Rust's `Chain`.
+struct JobChain {
+    jobs: Vector<ChainLink>;
+    connection: String?;
+    queue: String?;
+    calls: Vector<ChainCall>;
+
+    fn create() -> JobChain => JobChain {
+        jobs: Vector<ChainLink>.create(),
+        connection: null,
+        queue: null,
+        calls: Vector<ChainCall>.create(),
+    };
+
+    fn isEmpty(borrow this) -> bool =>
+        this.jobs.length == 0 && this.calls.length == 0 && this.connection.isNull() && this.queue.isNull();
+
+    /// Writes the chain as a payload's `chain`, without its empty fields.
+    fn write(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        if (this.jobs.length > 0) {
+            w.key("jobs")?;
+            w.beginArray()?;
+            for (i in 0..this.jobs.length) {
+                w.beginObject()?;
+                w.key("id")?;
+                w.string(this.jobs[i].id.view())?;
+                w.key("job")?;
+                w.string(this.jobs[i].job.view())?;
+                w.key("data")?;
+                w.json(borrow this.jobs[i].data)?;
+                w.endObject()?;
+            }
+            w.endArray()?;
+        }
+        match (borrow this.connection) {
+            Some(c) => {
+                w.key("connection")?;
+                w.string(c.view())?;
+            }
+            null => {}
+        }
+        match (borrow this.queue) {
+            Some(q) => {
+                w.key("queue")?;
+                w.string(q.view())?;
+            }
+            null => {}
+        }
+        if (this.calls.length > 0) {
+            w.key("catch")?;
+            w.beginArray()?;
+            for (i in 0..this.calls.length) {
+                w.beginObject()?;
+                w.key("callback")?;
+                w.string(this.calls[i].callback.view())?;
+                w.key("data")?;
+                w.json(borrow this.calls[i].data)?;
+                w.endObject()?;
+            }
+            w.endArray()?;
+        }
+        return w.endObject();
+    }
+
+    /// The chain a stored payload carries: an empty one when it has none.
+    fn read(payload: borrow JsonValue) -> Result<JobChain, JobError> {
+        var chain = JobChain.create();
+        let value = payload.get("chain") ?? { return Ok(chain); };
+        chain.connection = memberText(value, "connection").mapErr(jobMemory)?;
+        chain.queue = memberText(value, "queue").mapErr(jobMemory)?;
+        match (value.get("jobs")) {
+            Some(jobs) => {
+                for (link in (jobs.asArray() ?? { return Err(unreadableChain()); }).view()) {
+                    // A batch in a chain, which Laravel for Rust can store, has no `job`.
+                    chain.jobs.push(ChainLink {
+                        id: memberText(link, "id").mapErr(jobMemory)? ?? String.create(),
+                        job: memberText(link, "job").mapErr(jobMemory)? ?? {
+                            return Err(unreadableChain());
+                        },
+                        data: (link.get("data") ?? { return Err(unreadableChain()); }).clone().mapErr(
+                            jobMemory,
+                        )?,
+                    }).mapErr(jobMemory)?;
+                }
+            }
+            null => {}
+        }
+        match (value.get("catch")) {
+            Some(calls) => {
+                for (call in (calls.asArray() ?? { return Err(unreadableChain()); }).view()) {
+                    chain.calls.push(ChainCall {
+                        callback: memberText(call, "callback").mapErr(jobMemory)? ?? {
+                            return Err(unreadableChain());
+                        },
+                        data: (call.get("data") ?? { return Err(unreadableChain()); }).clone().mapErr(
+                            jobMemory,
+                        )?,
+                    }).mapErr(jobMemory)?;
+                }
+            }
+            null => {}
+        }
+        return Ok(chain);
+    }
+
+    /// The payload of the job that follows the one that carried this chain and that added `added` as it ran, with the
+    /// rest of the chain in it; null at the chain's end.
+    fn next(borrow this, added: AddedJobs, now: UnixTime) -> Result<JobPayload?, JobError> {
+        var jobs = added;
+        var links = Vector<ChainLink>.create();
+        for (link in jobs.first.drain()) {
+            links.push(link).mapErr(jobMemory)?;
+        }
+        for (i in 0..this.jobs.length) {
+            links.push(this.jobs[i].copy().mapErr(jobMemory)?).mapErr(jobMemory)?;
+        }
+        for (link in jobs.last.drain()) {
+            links.push(link).mapErr(jobMemory)?;
+        }
+        if (links.length == 0) {
+            return Ok(null);
+        }
+        var rest = JobChain.create();
+        rest.connection = copiedText(borrow this.connection).mapErr(jobMemory)?;
+        rest.queue = copiedText(borrow this.queue).mapErr(jobMemory)?;
+        for (i in 0..this.calls.length) {
+            rest.calls.push(this.calls[i].copy().mapErr(jobMemory)?).mapErr(jobMemory)?;
+        }
+        rest.jobs = links;
+        return Ok(Some(rest.start(now)?));
+    }
+
+    /// The payload of this chain's first job, which carries the others. Each gets its ID here, if it has none.
+    fn start(this, now: UnixTime) -> Result<JobPayload, JobError> {
+        var chain = this;
+        if (chain.jobs.length == 0) {
+            return Err(JobError.create("the chain has no jobs to dispatch"));
+        }
+        for (i in 0..chain.jobs.length) {
+            if (chain.jobs[i].id.length == 0) {
+                chain.jobs[i].id = newJobId(now)?;
+            }
+        }
+        let first = chain.jobs.remove(0);
+        return Ok(JobPayload.stored(first, chain, now).mapErr(jobMemory)?);
+    }
+
+    /// Runs the chain's `catch` callbacks, in order, once `error` has failed one of its jobs for good. A callback that
+    /// fails is reported, and the next one runs. Laravel for Rust's `Chain::call_catch`.
+    async fn callCatch(borrow this, app: borrow AppState, error: borrow JobError) {
+        for (i in 0..this.calls.length) {
+            match (await this.calling(app, borrow this.calls[i], error)) {
+                Ok() => {}
+                Err(e) => { await report("a chain's `catch` callback failed", e.message()); }
+            }
+        }
+    }
+
+    async fn calling(
+        borrow this,
+        app: borrow AppState,
+        call: borrow ChainCall,
+        error: borrow JobError,
+    ) -> Result<void, JobError> {
+        let manager = app.queues.get();
+        let index = manager.jobs.callbackIndex(call.callback.view()) ?? {
+            return Err(unregisteredCallback(call.callback.view()));
+        };
+        return await manager.jobs.callbacks[index].runner.run(borrow call.data, error, app);
+    }
+}
+
+fn unreadableChain() -> JobError => JobError.of(
+    JobErrorKind.Unrestorable,
+    "a queued job couldn't be read: its chain has a step this application can't run",
+);
+
+fn unregisteredCallback(name: StringView) -> JobError => JobError.owned(
+    JobErrorKind.Unrestorable,
+    String.format($"no callback named `{name}` is registered: was it renamed, or removed, after it was dispatched?"),
+);
+
+/// The jobs a running job added to its chain: those to run before the rest of it, and those to run after.
+struct AddedJobs {
+    first: Vector<ChainLink>;
+    last: Vector<ChainLink>;
+
+    fn create() -> AddedJobs => AddedJobs { first: Vector<ChainLink>.create(), last: Vector<ChainLink>.create() };
+
+    /// The added jobs in the order they run when nothing else is chained.
+    fn inOrder(this) -> Vector<ChainLink> {
+        var jobs = this;
+        for (link in jobs.last.drain()) {
+            if (jobs.first.push(link).isErr()) {
+                // Out of memory: the test sees the jobs before this one.
+            }
+        }
+        return jobs.first;
+    }
+}
+
+// ---- Callbacks
+
+/// What a chain calls when one of its jobs fails for good: a struct whose fields are its data, which the chain keeps
+/// as JSON. The application registers it with `jobs.callback<AlertTeam>()` in `withJobs`. Laravel for Rust's
+/// `#[callback]` with a `catch` method.
+///
+/// ```
+/// impl ChainCatch for AlertTeam {
+///     fn name() -> StringView => "podcasts.alert-team";
+///
+///     async fn catch(borrow this, error: borrow JobError, app: borrow AppState) -> Result<void, JobError> {
+///         // ...
+///         return Ok();
+///     }
+/// }
+/// ```
+public interface ChainCatch {
+    /// The name a chain stores the callback under: Laravel for Rust's `#[callback(name = "..")]`.
+    @effects() fn name() -> StringView;
+
+    /// Handles `error`, which failed one of the chain's jobs. It runs once, where the job ran and before the job's
+    /// `failed` hook; its own error is reported.
+    async fn catch(borrow this, error: borrow JobError, app: borrow AppState) -> Result<void, JobError>;
+}
+
+/// A callback type that a chain's stored data can run.
+interface ErasedChainCatch {
+    async fn run(
+        borrow this,
+        data: borrow JsonValue,
+        error: borrow JobError,
+        app: borrow AppState,
+    ) -> Result<void, JobError>;
+}
+
+struct ChainCatchType<C> {}
+
+impl<C: ChainCatch + FromJson> ErasedChainCatch for ChainCatchType<C> {
+    async fn run(
+        borrow this,
+        data: borrow JsonValue,
+        error: borrow JobError,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let callback = match (C.fromJson(data)) {
+            Ok(c) => c,
+            Err(e) => {
+                let name = C.name();
+                let reason = e.message().ok() ?? String.create();
+                return Err(JobError.owned(
+                    JobErrorKind.Unrestorable,
+                    String.format($"the callback `{name}` couldn't be read back from its data: {reason}"),
+                ));
+            },
+        };
+        return await callback.catch(error, app);
+    }
+}
+
+struct RegisteredCallback {
+    name: String;
+    typeName: String;
+    runner: Box<dyn ErasedChainCatch + Send + Share>;
+}
+
+// ---- Dispatching a chain
+
+/// Jobs to run one after another, each once the one before it succeeds:
+/// `await Queue.chain(download).then(transcribe).then(publish).catch(alert).send(app)`. Laravel for Rust's
+/// `PendingChain`. Every job and callback in it must be registered with `withJobs`.
+public struct PendingChain {
+    chain: JobChain;
+    delayBy: Span?;
+    /// The first job or callback that couldn't be stored, which `send` returns.
+    problem: JobError?;
+
+    fn create() -> PendingChain => PendingChain { chain: JobChain.create(), delayBy: null, problem: null };
+
+    fn failing(borrow mut this, error: JobError) {
+        if (this.problem.isNull()) {
+            this.problem = Some(error);
+        }
+    }
+
+    fn add<J: Job + ToJson>(borrow mut this, job: borrow J) {
+        match (ChainLink.of<J>(job)) {
+            Ok(link) => {
+                if (this.chain.jobs.push(link).isErr()) {
+                    this.failing(JobError.outOfMemory());
+                }
+            }
+            Err(e) => { this.failing(e); }
+        }
+    }
+
+    /// Runs `job` after the jobs before it.
+    public fn then<J: Job + ToJson>(this, job: J) -> PendingChain {
+        var pending = this;
+        pending.add<J>(borrow job);
+        return pending;
+    }
+
+    /// Runs each of `jobs`, in order, after the jobs before them.
+    public fn thenEach<J: Job + ToJson>(this, jobs: Slice<J>) -> PendingChain {
+        var pending = this;
+        for (i in 0..jobs.length) {
+            pending.add<J>(borrow jobs[i]);
+        }
+        return pending;
+    }
+
+    /// Sends the chain's jobs to the connection `name` instead of the default one.
+    public fn onConnection(this, name: StringView) -> PendingChain {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.chain.connection = Some(n); }
+            Err(_) => { pending.failing(JobError.outOfMemory()); }
+        }
+        return pending;
+    }
+
+    /// Sends the chain's jobs to the queue `name` instead of each to its own or the connection's.
+    public fn onQueue(this, name: StringView) -> PendingChain {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.chain.queue = Some(n); }
+            Err(_) => { pending.failing(JobError.outOfMemory()); }
+        }
+        return pending;
+    }
+
+    /// Makes the first job wait `by` before a worker may take it; the others follow without a delay.
+    public fn delay(this, by: Span) -> PendingChain {
+        var pending = this;
+        pending.delayBy = Some(by);
+        return pending;
+    }
+
+    /// Calls `callback` when a job of the chain fails for good; more of them run in the order they were added.
+    public fn catch<C: ChainCatch + ToJson>(this, callback: C) -> PendingChain {
+        var pending = this;
+        match (pending.calling<C>(borrow callback)) {
+            Ok() => {}
+            Err(e) => { pending.failing(e); }
+        }
+        return pending;
+    }
+
+    fn calling<C: ChainCatch + ToJson>(borrow mut this, callback: borrow C) -> Result<void, JobError> {
+        let call = ChainCall {
+            callback: String.from(C.name()).mapErr(jobMemory)?,
+            data: storedForm<C>("callback", C.name(), callback)?,
+        };
+        return this.chain.calls.push(call).mapErr(jobMemory);
+    }
+
+    /// Dispatches the chain's first job, which carries the others, and returns its ID. While a test fakes the queue,
+    /// the first job is recorded with its chain; on the `sync` connection the jobs run at once, and the failure of one
+    /// is the error. When the first job is unique and one like it is already waiting or running, nothing is
+    /// dispatched and the ID is the other job's.
+    public async fn send(this, app: borrow AppState) -> Result<String, JobError> {
+        var pending = this;
+        match (pending.problem.take()) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        pending.registered(app)?;
+        let delay = pending.delayBy ?? Span.zero();
+        let payload = pending.takeChain().start(app.now())?;
+        return await sendStored(app, payload, delay);
+    }
+
+    fn takeChain(this) -> JobChain => this.chain;
+
+    /// Fails unless the application has registered every job and callback, rather than leave it to the worker that
+    /// reaches one that isn't.
+    fn registered(borrow this, app: borrow AppState) -> Result<void, JobError> {
+        let known = borrow app.queues.get().jobs;
+        for (i in 0..this.chain.jobs.length) {
+            let name = this.chain.jobs[i].job.view();
+            if (known.indexOf(name).isNull()) {
+                return Err(unregisteredInChain("job", name));
+            }
+        }
+        for (i in 0..this.chain.calls.length) {
+            let name = this.chain.calls[i].callback.view();
+            if (known.callbackIndex(name).isNull()) {
+                return Err(unregisteredInChain("callback", name));
+            }
+        }
+        return Ok();
+    }
+}
+
+fn unregisteredInChain(what: StringView, name: StringView) -> JobError => JobError.owned(
+    JobErrorKind.Failed,
+    String.format($"the chain's {what} `{name}` isn't registered: register it in `withJobs`"),
+);
+
+/// Dispatches the stored job `first`, and returns its ID; on the `sync` connection, runs it and the jobs chained after
+/// it that go there too. Laravel for Rust's `Chain::dispatch`.
+async fn sendStored(app: borrow AppState, first: JobPayload, delay: Span) -> Result<String, JobError> {
+    let id = String.from(first.id.view()).mapErr(jobMemory)?;
+    var payload = first;
+    var wait = delay;
+    var started = false;
+    while (true) {
+        let manager = app.queues.get();
+        let index = manager.jobs.indexOf(payload.job.view()) ?? { return Err(unregisteredJob(payload.job.view())); };
+        let registered = borrow manager.jobs.list[index];
+        let route = routeOf(
+            borrow app.settings.get().queue,
+            labelOf(borrow payload.chain.connection),
+            labelOf(borrow payload.chain.queue) ?? registered.options.queue(),
+        )?;
+        let unique = registered.runner.uniqueLock(borrow payload.data)?;
+        match (await claimUnique(app, mut payload, unique)?) {
+            Some(holder) => {
+                if (!started) {
+                    return Ok(holder);
+                }
+                await Log.warn("A chain ended early: its next job is unique, and one like it is already queued")
+                    .target("laravel::queue").text("job", payload.job.view()).text("queued", holder.view()).write();
+                return Ok(id);
+            }
+            null => {}
+        }
+        let connection = match (await storeJob(app, borrow payload, borrow route, wait)?) {
+            Some(c) => c,
+            null => { return Ok(id); },
+        };
+        let run = StoredRun { index: index };
+        match (await runInline<StoredRun>(borrow run, app, borrow payload, connection.view(), route.queue.view())?) {
+            Some(next) => { payload = next; }
+            null => { return Ok(id); }
+        }
+        wait = Span.zero();
+        started = true;
+    }
+    return Ok(id);
+}
+
+/// Dispatches the job that follows one that ended well, when its chain has one. An error is the next job's: it
+/// couldn't be dispatched, or it ran at once, on the `sync` connection, and failed. A next job that is unique, and has
+/// one like it queued already, isn't dispatched, which ends the chain, as in PHP's Laravel.
+async fn sendNext(app: borrow AppState, next: JobPayload?) -> Result<void, JobError> {
+    let payload = next ?? { return Ok(); };
+    let id = String.from(payload.id.view()).mapErr(jobMemory)?;
+    let sent = await sendStored(app, payload, Span.zero())?;
+    if (sent.view() != id.view()) {
+        await Log.warn("A chain ended early: its next job is unique, and one like it is already queued").target(
+            "laravel::queue",
+        ).text("queued", sent.view()).write();
+    }
+    return Ok();
+}
+
+// ---- A chain in a test
+
+/// The jobs waiting in a chain, as a test sees them. Laravel for Rust's `JobList`.
+public struct ChainedJobs {
+    links: Vector<ChainLink>;
+
+    /// The number of jobs.
+    public fn count(borrow this) -> usize => this.links.length;
+
+    /// The name of the job at `index`, or an empty text past the end.
+    public fn nameAt(borrow this, index: usize) -> StringView =>
+        if (index < this.links.length) this.links[index].job.view() else "";
+
+    /// The job at `index`, read back from its data; null when there is none, or it isn't a `J`.
+    public fn get<J: Job + FromJson>(borrow this, index: usize) -> Result<J?, TestFailure> {
+        if (index >= this.links.length || this.links[index].job.view() != J.name()) {
+            return Ok(null);
+        }
+        return Ok(Some(restored<J>(borrow this.links[index].data).mapErr((e) => TestFailure.create(e.message()))?));
+    }
+
+    /// Whether the jobs are those named `names`, in order.
+    public fn areNamed(borrow this, names: Slice<StringView>) -> bool => linksAreNamed(borrow this.links, names);
+
+    /// The jobs' names, as `["podcasts.transcribe", "podcasts.publish"]`.
+    fn shown(borrow this) -> Result<String, AllocError> => shownLinks(borrow this.links);
+}
+
+fn linksAreNamed(links: borrow Vector<ChainLink>, names: Slice<StringView>) -> bool {
+    if (links.length != names.length) {
+        return false;
+    }
+    for (i in 0..links.length) {
+        if (links[i].job.view() != names[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn shownLinks(links: borrow Vector<ChainLink>) -> Result<String, AllocError> {
+    var text = String.from("[")?;
+    for (i in 0..links.length) {
+        if (i > 0) {
+            text.append(", ")?;
+        }
+        text.append("\"")?;
+        text.append(links[i].job.view())?;
+        text.append("\"")?;
+    }
+    text.append("]")?;
+    return Ok(text);
+}
+
+fn shownNames(names: Slice<StringView>) -> Result<String, AllocError> {
+    var text = String.from("[")?;
+    for (i in 0..names.length) {
+        if (i > 0) {
+            text.append(", ")?;
+        }
+        text.append("\"")?;
+        text.append(names[i])?;
+        text.append("\"")?;
+    }
+    text.append("]")?;
+    return Ok(text);
+}
