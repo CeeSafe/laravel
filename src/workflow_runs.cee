@@ -777,6 +777,8 @@ public enum Resumed {
     Delivered,
     /// No unfinished run owns the token, so the value went nowhere.
     NotFound,
+    /// The resume waits for a transaction to commit (`Workflows.resumeIn`).
+    Pending,
 }
 
 /// What a start did. Laravel for Rust's `Started`.
@@ -1114,8 +1116,7 @@ public struct Workflows<region r> {
     /// "users.7.subscribed", borrow subscribed)?`. A run owns a token from when it first waits for it, or from its
     /// start when the start claims it, until it ends; it keeps the values in the order they arrived. When no
     /// unfinished run owns the token, the value goes nowhere: `Resumed.NotFound`. Laravel for Rust's
-    /// `workflow::resume`, which waits for a database transaction to commit; this doesn't, so inside one, resume from
-    /// `Connection.afterCommit`.
+    /// `workflow::resume` outside a database transaction; inside one, use `resumeIn`.
     public async fn resume<T: ToJson>(
         borrow this,
         token: StringView,
@@ -1123,6 +1124,31 @@ public struct Workflows<region r> {
     ) -> Result<Resumed, WorkflowError> {
         let text = workflowJsonText(value)?;
         return await this.resumeText(token, text.view());
+    }
+
+    /// `resume` within `db`'s open transaction: the value is encoded now, and given to the run once the outermost
+    /// transaction commits; a rollback drops it, so that no run goes on with a decision that was never stored: `await
+    /// app.workflows().resumeIn(tx, "expenses.42.decision", borrow decision)?` inside `db.transaction(async (tx) =>
+    /// ..)`. The answer is `Resumed.Pending`: when no unfinished run owns the token at the commit, the value goes
+    /// nowhere, quietly, and a failure to store it or to queue the run's advance is the commit's after-commit error.
+    /// Laravel for Rust's `workflow::resume` inside a transaction. Outside one, this is `resume`.
+    public async fn resumeIn<T: ToJson>(
+        borrow this,
+        db: borrow mut Connection,
+        token: StringView,
+        value: borrow T,
+    ) -> Result<Resumed, WorkflowError> {
+        let text = workflowJsonText(value)?;
+        if (!db.inTransaction()) {
+            return await this.resumeText(token, text.view());
+        }
+        let held = HeldResume {
+            app: this.state.copied().mapErr(workflowMemory)?,
+            token: String.from(token).mapErr(workflowMemory)?,
+            value: text,
+        };
+        (await db.afterCommit(held)).mapErr((e) => WorkflowError.create(e.message()))?;
+        return Ok(Resumed.Pending);
     }
 
     /// `resume` with the value as JSON text.
@@ -1182,6 +1208,24 @@ public struct Workflows<region r> {
     /// .send()?`. Laravel for Rust's `workflow::cancel`.
     public fn cancel(borrow this, id: StringView) -> PendingCancel =>
         PendingCancel { state: this.state, runId: String.from(id).ok() ?? String.create(), why: null };
+}
+
+/// A resume that waits for a transaction to commit.
+struct HeldResume {
+    app: AppState;
+    token: String;
+    /// The value, as JSON text.
+    value: String;
+}
+
+impl AfterCommit for HeldResume {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let workflows = this.app.workflows();
+        let _ = (await workflows.resumeText(this.token.view(), this.value.view())).mapErr(
+            (e) => DbError.create(e.message()),
+        )?;
+        return Ok();
+    }
 }
 
 /// Queues the failed run again.

@@ -567,6 +567,20 @@ public struct PendingBroadcast<E: Broadcast + Any + Send + Share> {
     /// Dispatches the event: broadcasts it, then runs its listeners. Fails for a malformed socket to leave out, for an
     /// event type that isn't registered for broadcasting, and as the dispatch fails.
     public async fn dispatch(this, app: borrow AppState) -> Result<void, EventError> {
+        this.check(app)?;
+        return await app.events.get().dispatchWith<E>(app, this.value, this.options);
+    }
+
+    /// `dispatch` within `db`'s transaction, as `AppState.dispatchIn` dispatches an event: the broadcast and the
+    /// listeners that don't run at dispatch wait until the outermost transaction commits, and a rollback drops them.
+    /// Outside a transaction, this is `dispatch`.
+    public async fn dispatchIn(this, db: borrow mut Connection, app: borrow AppState) -> Result<void, EventError> {
+        this.check(app)?;
+        return await app.events.get().dispatchIn<E>(app, db, this.value, this.options);
+    }
+
+    /// Checks the socket to leave out and that the event's type is registered.
+    fn check(borrow this, app: borrow AppState) -> Result<void, EventError> {
         let _ = this.options.socket().mapErr((e) => e.toEvent())?;
         let dispatcher = app.events.get();
         if (dispatcher.broadcasts.registration(typeId<E>()).isNull()) {
@@ -577,7 +591,7 @@ public struct PendingBroadcast<E: Broadcast + Any + Send + Share> {
                 ),
             ));
         }
-        return await dispatcher.dispatchWith<E>(app, this.value, this.options);
+        return Ok();
     }
 }
 
@@ -648,6 +662,20 @@ public struct PendingSend {
     /// payload isn't a JSON object, when the connection isn't configured, or when the job can't be queued; `sendNow`
     /// also fails when publishing does.
     public async fn dispatch(this, app: borrow AppState) -> Result<void, BroadcastError> {
+        let ready = this.prepared(app)?;
+        return await ready.send(app);
+    }
+
+    /// `dispatch` within `db`'s open transaction: the message is checked and encoded now, and its delivery job is queued
+    /// once the outermost transaction commits; a rollback drops it, as `PendingDispatch.sendIn` says. A fake records it
+    /// at the commit. `sendNow` publishes at once all the same, and a rollback doesn't take that back. Laravel for
+    /// Rust's `send` inside a transaction. Outside one, this is `dispatch`.
+    public async fn dispatchIn(this, db: borrow mut Connection, app: borrow AppState) -> Result<void, BroadcastError> {
+        let ready = this.prepared(app)?;
+        return await ready.sendIn(db, app);
+    }
+
+    fn prepared(this, app: borrow AppState) -> Result<ReadyBroadcast, BroadcastError> {
         let channel = this.channel?;
         let socket = this.options.socket()?;
         let name = this.name ?? { return Err(BroadcastError.outOfMemory()); };
@@ -664,20 +692,20 @@ public struct PendingSend {
         let data = String.from(StringView.fromUtf8(bytes.view()) ?? "").mapErr(broadcastMemory)?;
         var message = BroadcastMessage.create(name.view(), channels, data)?;
         message.socket = socket;
-        return await deliverBroadcast(app, message, borrow this.options, this.now, null);
+        return readyBroadcast(app, message, borrow this.options, this.now, null);
     }
 }
 
-/// Delivers `message`, its socket already resolved: records it in the newest fake, publishes it now, or queues its
+/// The delivery of `message`, its socket already resolved: its record in the newest fake, its publishing, or its
 /// delivery job. Laravel for Rust's `broadcast::deliver`. The connection and the queue are checked first, so a fake
 /// refuses what publishing would.
-async fn deliverBroadcast(
+fn readyBroadcast(
     app: borrow AppState,
     message: BroadcastMessage,
     options: borrow BroadcastOptions,
     now: bool,
     event: TypeId?,
-) -> Result<void, BroadcastError> {
+) -> Result<ReadyBroadcast, BroadcastError> {
     let config = borrow app.settings.get().broadcasting;
     let name = labelOf(borrow options.connection) ?? config.default.view();
     let connection = config.usable(name)?;
@@ -701,21 +729,94 @@ async fn deliverBroadcast(
                 connectionName: String.from(name).mapErr(broadcastMemory)?,
                 wasQueued: !now,
             };
-            var records = locked(borrow recording.get().records);
-            records.data().push(RecordedBroadcast { event: event, record: record }).mapErr(broadcastMemory)?;
-            return Ok();
+            return Ok(ReadyBroadcast.Record(KeptBroadcast {
+                recording: recording,
+                recorded: RecordedBroadcast { event: event, record: record },
+            }));
         }
         null => {}
     }
     match (route) {
-        null => { return await publishBroadcast(borrow connection, borrow message, app); }
+        null => { return Ok(ReadyBroadcast.Publish(DirectBroadcast { connection: connection, message: message })); }
         Some(r) => {
             let job = DeliverBroadcast { connection: String.from(name).mapErr(broadcastMemory)?, message: message };
-            let _ = (await Queue.dispatch(job).onConnection(
-                r.connection.view(),
-            ).onQueue(r.queue.view()).send(app)).mapErr(broadcastJob)?;
-            return Ok();
+            return Ok(ReadyBroadcast.Job(
+                Queue.dispatch(job).onConnection(r.connection.view()).onQueue(r.queue.view()),
+            ));
         }
+    }
+}
+
+/// A broadcast that is checked and placed.
+enum ReadyBroadcast {
+    /// To publish without a job.
+    Publish(DirectBroadcast),
+    Job(PendingDispatch<DeliverBroadcast>),
+    /// What a test's fake records instead.
+    Record(KeptBroadcast),
+}
+
+struct DirectBroadcast {
+    connection: BroadcastConnectionKind;
+    message: BroadcastMessage;
+}
+
+impl ReadyBroadcast {
+    async fn send(this, app: borrow AppState) -> Result<void, BroadcastError> {
+        match (this) {
+            ReadyBroadcast.Publish(direct) => {
+                return await publishBroadcast(borrow direct.connection, borrow direct.message, app);
+            }
+            ReadyBroadcast.Job(dispatch) => {
+                let _ = (await dispatch.send(app)).mapErr(broadcastJob)?;
+                return Ok();
+            }
+            ReadyBroadcast.Record(kept) => { return kept.keep(); }
+        }
+    }
+
+    /// `send` once `db`'s outermost transaction commits, or now outside one; a message to publish without a job goes now.
+    async fn sendIn(this, db: borrow mut Connection, app: borrow AppState) -> Result<void, BroadcastError> {
+        match (this) {
+            ReadyBroadcast.Publish(direct) => {
+                return await publishBroadcast(borrow direct.connection, borrow direct.message, app);
+            }
+            ReadyBroadcast.Job(dispatch) => {
+                let _ = (await dispatch.sendIn(db, app)).mapErr(broadcastJob)?;
+                return Ok();
+            }
+            ReadyBroadcast.Record(kept) => {
+                if (!kept.recorded.record.wasQueued) {
+                    return kept.keep();
+                }
+                return (await db.afterCommit(HeldBroadcastRecord { kept: Some(kept) })).mapErr(
+                    (e) => BroadcastError.create(e.message()),
+                );
+            }
+        }
+    }
+}
+
+/// A broadcast that a test's fake is to record.
+struct KeptBroadcast {
+    recording: Arc<BroadcastRecording>;
+    recorded: RecordedBroadcast;
+
+    fn keep(this) -> Result<void, BroadcastError> {
+        var records = locked(borrow this.recording.get().records);
+        return records.data().push(this.recorded).mapErr(broadcastMemory);
+    }
+}
+
+/// A faked broadcast that waits for a transaction to commit.
+struct HeldBroadcastRecord {
+    kept: KeptBroadcast?;
+}
+
+impl AfterCommit for HeldBroadcastRecord {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let kept = this.kept.take() ?? { return Ok(); };
+        return kept.keep().mapErr((e) => DbError.create(e.message()));
     }
 }
 
@@ -867,7 +968,8 @@ struct Broadcaster {
         let registration = this.registration(id) ?? { return Ok(); };
         var message = registration.preparer.prepare(event)? ?? { return Ok(); };
         message.socket = options.socket()?;
-        return await deliverBroadcast(app, message, options, registration.now, Some(id));
+        let ready = readyBroadcast(app, message, options, registration.now, Some(id))?;
+        return await ready.send(app);
     }
 
     fn activeFake(borrow this) -> Arc<BroadcastRecording>? {

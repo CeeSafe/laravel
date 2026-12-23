@@ -1,8 +1,8 @@
-// Mail, notifications and workflow starts within a database transaction, against Laravel for Rust's
+// Mail, notifications, and workflow starts and resumes within a database transaction, against Laravel for Rust's
 // `queued_and_background_email_waits_for_the_commit_and_rollbacks_discard_it` in tests/mail.rs, and
-// `a_workflow_fake_records_only_committed_starts` in tests/workflows.rs. Each is given the transaction, where Laravel
-// for Rust's finds the one around it. The mailer and the channel are those of tests/notifications.cee, which note what
-// they send, and the workflows those of tests/workflows.cee.
+// `a_workflow_fake_records_only_committed_starts` and the rolled-back resume in tests/workflows.rs. Each is
+// given the transaction, where Laravel for Rust's finds the one around it. The mailer and the channel are those of
+// tests/notifications.cee, which note what they send, and the workflows those of tests/workflows.cee.
 
 fn mailInTransaction(e: MailError) -> DbError => DbError.create(e.message());
 
@@ -274,3 +274,48 @@ fn sentOutsideOn(url: StringView) -> Result<void, TestFailure> {
 @test
 fn outsideATransactionMailAndWorkflowStartsGoAtOnce() -> Result<void, TestFailure> =>
     withSqliteWorkflows(sentOutsideOn);
+
+/// Resumes the run that owns `token` with the plan `name`, within a transaction.
+async fn resumeWithin(
+    app: borrow Application,
+    token: StringView,
+    plan: borrow SubscribedPlan,
+    commit: bool,
+) -> Result<void, DbError> {
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        match ((await app.workflows().resumeIn(tx, token, plan)).mapErr(startInTransaction)?) {
+            Resumed.Pending => {}
+            _ => { return Err(DbError.create("the resume should be pending")); }
+        }
+        return if (commit) Ok() else Err(DbError.create("rolled back"));
+    });
+    let _ = await db.close();
+    return result;
+}
+
+async fn resumeOutside(app: borrow Application, token: StringView, plan: borrow SubscribedPlan) -> Result<Resumed, DbError> {
+    var db = await transactionConnection(app)?;
+    let resumed = await app.workflows().resumeIn(mut db, token, plan);
+    let _ = await db.close();
+    return resumed.mapErr(startInTransaction);
+}
+
+fn resumesWaitOn(url: StringView) -> Result<void, TestFailure> {
+    var app = databaseWorkflowApp(url, "sync")?;
+    let token = "users.2.subscribed";
+    var run = TestWorkflow.of(Onboard { userId: 2 }).claim(token).start(app)?;
+    rolledBack(Async.run(resumeWithin(app, token, borrow planOf("rolled back")?, false)))?;
+    Async.run(resumeWithin(app, token, borrow planOf("committed")?, true)).mapErr(dbFailed)?;
+    travel(mut app, Span.days(3));
+    run.advance(app)?;
+    run.assertCompletedWith(borrow text("committed")?)?;
+
+    // Once the run has ended, a resume at the commit finds none, quietly; outside a transaction it says so.
+    Async.run(resumeWithin(app, token, borrow planOf("late")?, true)).mapErr(dbFailed)?;
+    return sameResume(Async.run(resumeOutside(app, token, borrow planOf("late")?)).mapErr(dbFailed)?, Resumed.NotFound);
+}
+
+@test
+fn aWorkflowResumeWaitsForTheCommitAndARollbackDropsIt() -> Result<void, TestFailure> =>
+    withSqliteWorkflows(resumesWaitOn);

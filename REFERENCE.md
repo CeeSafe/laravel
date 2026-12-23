@@ -451,7 +451,8 @@ differences.
   `shouldQueue`, `handle`, `failed`, functions of the type), registered with
   `events.listenQueued<OrderPlaced, SendReceipt>()`, which also registers its job, `Queued<OrderPlaced,
   SendReceipt>`, holding the event as JSON (the event needs `ToJson` and `FromJson`); on the `sync` connection it
-  runs during the dispatch and its error fails the dispatch, inside a transaction the job waits for the commit, and
+  runs during the dispatch and its error fails the dispatch, inside a transaction (`dispatchIn`) the job waits for
+  the commit unless the event is marked `atDispatch`, and
   a queue fake records it.
 - Background work: `await ctx.state().dispatchBackground(OrderPlaced { id: 7 })?`, Laravel for Rust's
   `dispatch_background`, answers without waiting for the event's broadcast and listeners, and `dispatchBackgroundIn(tx,
@@ -576,9 +577,11 @@ differences.
   after-commit error (`isAfterCommitError`) and the data stays; an undefined connection fails at once. `send`,
   `dispatchJob` and `dispatchSync` never wait. Queued mail (`Mail.to(user).queue(mailable).sendIn(tx, app)`),
   background mail (`sendBackgroundIn(tx, mailable, app)`), queued notifications (`Notify.queueIn(tx, user, ..)` and
-  `queueAllIn`) and workflow starts (`start(workflow).sendIn(tx)`, which answers `Started.Pending` with the run's ID)
-  wait in the same way. Mail and notifications are rendered and checked at the call, and their fakes record at the
-  commit; a workflow's unique key and claimed tokens are checked at the commit.
+  `queueAllIn`), workflow starts (`start(workflow).sendIn(tx)`, which answers `Started.Pending` with the run's ID) and
+  resumes (`resumeIn(tx, token, value)`, which answers `Resumed.Pending`), and broadcasts (`dispatchIn(tx, app)` on
+  what `Broadcasting` builds; `sendNow` publishes at once all the same) wait in the same way. Mail and notifications
+  are rendered and checked at the call, and their fakes record at the commit; a workflow's unique key and claimed
+  tokens are checked at the commit.
 - Unique jobs, after PHP Laravel's `ShouldBeUnique`: `options.uniqueFor(Span.hours(1))` allows one job with each
   `uniqueId()` (by default, one of the type) from its dispatch until it succeeds, deletes itself or fails for good, and
   `options.uniqueUntilProcessing(..)` until a worker starts it. A dispatch meanwhile does nothing and returns the ID of
@@ -922,9 +925,9 @@ differences.
   SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, debounced jobs, job middleware, `max_errors`,
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
   A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
-  `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications and
-  workflow starts. A workflow's `resume` and a broadcast sent without an event take no transaction, so they don't
-  wait: send those from `db.afterCommit`.
+  `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications,
+  broadcasts, and workflow starts and resumes. An event marked `events.atDispatch<E>()` doesn't hold its queued
+  broadcast and queued listeners, which go at once and survive a rollback; Laravel for Rust's wait for the commit.
   A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
   A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its
@@ -972,7 +975,8 @@ differences.
 - Broadcasting has no `redis` or Pusher connections, as in Laravel for Rust, whose connections are `reverb`, `log` and
   `discard`. Events are registered by hand rather than with
   `#[event(broadcast(..))]`, so there is no shorthand that broadcasts an event's public fields on interpolated
-  channels, and a `Broadcast` implementation may allocate but not do I/O (CEESAFE_GAPS.md). Broadcasts aren't held until a transaction commits, there are no Inertia broadcast
+  channels, and a `Broadcast` implementation may allocate but not do I/O (CEESAFE_GAPS.md). Broadcasts wait for a
+  transaction's commit only when given it (`dispatchIn`), there are no Inertia broadcast
   props, and the payload is written when the event is dispatched, not when it is delivered. Channel callbacks are
   structs that read `ChannelParams` (`get`, `number`), not closures with extractors, so a parameter isn't bound to a
   model and there is no guest check before a callback runs. Encrypted channels (`private-encrypted-`) are refused, as
@@ -1001,7 +1005,7 @@ differences.
   the run suspended by an error (`isSuspension`) that `handle` passes on with `?`, where Laravel for Rust leaves the
   future pending; a sleep or wait first waits for the operations beside it to finish. Runs keep no context values
   (`laravel::context`), as there are none; a start waits for a database transaction's commit only when
-  given it (`sendIn`), and a resume isn't held.
+  given it (`sendIn`), as a resume does (`resumeIn`).
   Tokens are text, not typed `Token<T>`. One store serves the application (`WORKFLOW_STORE`), and the `database`
   store opens a connection for each operation. The resume route isn't listed by `route:list`, and `respond` takes a route's name, where Laravel for Rust's
   takes its handler. Leases run on the system's clock, so `travelTo` doesn't end

@@ -1,0 +1,169 @@
+// Broadcasts sent with `Broadcasting` within a database transaction, against the `transactions` module of Laravel for
+// Rust's tests/broadcast.rs: `one_off_queued_messages_follow_commit_and_savepoints_but_immediate_messages_survive_
+// rollback`, and the held event broadcasts, here with options. Each is given the transaction, where Laravel for Rust's
+// finds the one around it. The events are those of tests/broadcast.cee.
+import json;
+
+fn castInTransaction(e: BroadcastError) -> DbError => DbError.create(e.message());
+
+/// `broadcastingApp` with a database and the queue tests' connections.
+fn castTransactionApp(
+    url: StringView,
+    listen: borrow @effects(alloc) fn(borrow mut Events),
+) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk();
+    Check.isTrue(set, "the environment")?;
+    return broadcastingApp(env, chainConnectionsOnly, listen);
+}
+
+fn chainConnectionsOnly(config: borrow mut Config) {
+    chainConnections(config);
+}
+
+fn castNumber(id: u64) -> Result<JsonValue, DbError> {
+    var object = JsonValue.object();
+    let _ = object.insert("id", JsonValue.fromU64(id)).mapErr((e) => DbError.outOfMemory())?;
+    return Ok(object);
+}
+
+fn progressSeen(broadcasts: borrow BroadcastFake) -> Result<usize, DbError> =>
+    Ok(broadcasts.broadcastNamed("progress").mapErr((e) => DbError.outOfMemory())?.length);
+
+async fn progressWithin(app: borrow Application, broadcasts: borrow BroadcastFake) -> Result<void, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        (await Broadcasting.privateChannel("orders.42").send("progress", castNumber(1)?).dispatchIn(tx, state)).mapErr(
+            castInTransaction,
+        )?;
+        await tx.transaction<void>(async (kept) => {
+            let sent = await Broadcasting.publicChannel("updates").send("progress", castNumber(2)?).dispatchIn(kept, state);
+            return sent.mapErr(castInTransaction);
+        })?;
+        let dropped = await tx.transaction<void>(async (lost) => {
+            (await Broadcasting.publicChannel("updates").send("progress", castNumber(3)?).dispatchIn(lost, state)).mapErr(
+                castInTransaction,
+            )?;
+            return Err(DbError.create("roll back the savepoint"));
+        });
+        if (dropped.isOk() || progressSeen(broadcasts)? != 0) {
+            return Err(DbError.create("the savepoint should roll back, and nothing be broadcast yet"));
+        }
+        return Ok();
+    });
+    let _ = await db.close();
+    return result;
+}
+
+/// Sends one queued message and one immediate one, then rolls back.
+async fn progressRolledBack(app: borrow Application, broadcasts: borrow BroadcastFake) -> Result<void, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        let channel = Broadcasting.publicChannel("updates");
+        (await channel.send("progress", castNumber(4)?).dispatchIn(tx, state)).mapErr(castInTransaction)?;
+        let direct = Broadcasting.publicChannel("updates");
+        (await direct.sendNow("progress", castNumber(5)?).dispatchIn(tx, state)).mapErr(castInTransaction)?;
+        if (progressSeen(broadcasts)? != 3) {
+            return Err(DbError.create("only the immediate message should be broadcast"));
+        }
+        return Err(DbError.create("rolled back"));
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn messagesWaitOn(url: StringView) -> Result<void, TestFailure> {
+    let app = castTransactionApp(url, noListeners)?;
+    let broadcasts = app.fakeBroadcasts().mapErr(castMemory)?;
+    Async.run(progressWithin(app, borrow broadcasts)).mapErr(dbFailed)?;
+    let records = broadcasts.broadcastNamed("progress").mapErr(castMemory)?;
+    Check.equalU64(2, records.length as u64)?;
+    Check.equalText("updates", channelsOf(borrow records[0])?.view())?;
+    sameJson("{\"id\": 2}", records[0].payload())?;
+    Check.equalText("private-orders.42", channelsOf(borrow records[1])?.view())?;
+    sameJson("{\"id\": 1}", records[1].payload())?;
+    Check.isTrue(records[0].queued() && records[1].queued(), "both are queued")?;
+
+    rolledBack(Async.run(progressRolledBack(app, borrow broadcasts)))?;
+    let after = broadcasts.broadcastNamed("progress").mapErr(castMemory)?;
+    Check.equalU64(3, after.length as u64)?;
+    sameJson("{\"id\": 5}", after[2].payload())?;
+    return Check.isFalse(after[2].queued(), "sendNow isn't queued");
+}
+
+@test
+fn queuedMessagesFollowTheCommitAndSavepointsButImmediateOnesSurviveARollback() -> Result<void, TestFailure> =>
+    withSqliteQueue(messagesWaitOn);
+
+/// Dispatches an event that leaves out the socket `1.2`, and fails if it is broadcast or heard before the commit.
+async fn stockWithin(
+    app: borrow Application,
+    broadcasts: borrow BroadcastFake,
+    calls: borrow Arc<AtomicU64>,
+    commit: bool,
+) -> Result<void, DbError> {
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        let event = Broadcasting.event(StockUpdated { id: 8 }).exceptSocket("1.2");
+        (await event.dispatchIn(tx, app.app.state())).mapErr((e) => DbError.create(e.message()))?;
+        if (broadcasts.broadcastedCount<StockUpdated>() != 0 || calls.get().load() != 0) {
+            return Err(DbError.create("the event should wait for the commit"));
+        }
+        return if (commit) Ok() else Err(DbError.create("rolled back"));
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn eventsWaitOn(url: StringView) -> Result<void, TestFailure> {
+    let calls = counter()?;
+    let app = castTransactionApp(url, (events) => {
+        events.listen<StockUpdated, CountsUpdates>(CountsUpdates { calls: calls.clone(), fails: false });
+    })?;
+    let broadcasts = app.fakeBroadcasts().mapErr(castMemory)?;
+    rolledBack(Async.run(stockWithin(app, borrow broadcasts, borrow calls, false)))?;
+    broadcasts.assertNothingBroadcasted()?;
+    Async.run(stockWithin(app, borrow broadcasts, borrow calls, true)).mapErr(dbFailed)?;
+    let records = broadcasts.broadcasted<StockUpdated>().mapErr(castMemory)?;
+    Check.equalU64(1, records.length as u64)?;
+    Check.equalText("1.2", records[0].socket() ?? "none")?;
+    return Check.equalU64(1, calls.get().load());
+}
+
+@test
+fn anEventBroadcastWithOptionsKeepsThemUntilTheCommit() -> Result<void, TestFailure> => withSqliteQueue(eventsWaitOn);
+
+async fn castOn(app: borrow Application, channel: StringView, connection: StringView) -> Result<void, DbError> {
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        let message = Broadcasting.publicChannel(channel).send("progress", castNumber(1)?).onConnection(connection);
+        return (await message.dispatchIn(tx, app.app.state())).mapErr(castInTransaction);
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn castFailuresOn(url: StringView) -> Result<void, TestFailure> {
+    let app = castTransactionApp(url, noListeners)?;
+    match (Async.run(castOn(app, "updates", "broken"))) {
+        Ok() => { return Err(TestFailure.create("the queue is broken")); }
+        Err(e) => {
+            Check.isTrue(e.isAfterCommitError(), e.message())?;
+            Check.isTrue(e.message().contains("missing_jobs"), e.message())?;
+        }
+    }
+    // An invalid channel name is known before the commit, so the transaction can still roll back.
+    match (Async.run(castOn(app, "not a channel", "sync"))) {
+        Ok() => { return Err(TestFailure.create("the channel name is invalid")); }
+        Err(e) => { Check.isTrue(!e.isAfterCommitError(), e.message())?; }
+    }
+    let queue = app.fakeQueue().mapErr(castMemory)?;
+    Async.run(castOn(app, "updates", "sync")).mapErr(dbFailed)?;
+    return queue.assertPushedTimes<DeliverBroadcast>(1);
+}
+
+@test
+fn aBroadcastThatCantBeQueuedAtTheCommitIsAnAfterCommitError() -> Result<void, TestFailure> =>
+    withSqliteQueue(castFailuresOn);
