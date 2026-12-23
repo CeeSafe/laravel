@@ -78,8 +78,10 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).
 - `tests/aws_live.cee` has a live test each for S3, SQS and SES. On 2026-12-23 the S3 one passed against CosmoStore
   0.13.0 (`cosmostore serve <dir> 9017 <credentials>`, plain HTTP, path-style addresses), which checks signatures. The
-  SQS and SES ones have never run: they need an AWS account, which `tests/aws-live.sh up` prepares; the script and
-  `tests/aws-live.yaml` haven't been run either.
+  SQS and SES ones have never passed: they need an AWS account, which `tests/aws-live.sh up` prepares; the script and
+  `tests/aws-live.yaml` haven't been run either. With made-up keys all three reach the real AWS over HTTPS and report its
+  403 (`InvalidAccessKeyId`, `UnrecognizedClientException`), and the `s3` disk refuses a server whose certificate the
+  system doesn't trust. The clients take the system's roots only, so a private certificate can't be tried without them.
 - A skipped live test counts as passed, so a run without the servers says nothing about those drivers.
 - The named time zone test needs the system's tz database (Debian's and Ubuntu's `tzdata`).
 - The root `ceesafe.toml` has a `[patch]` so that one build has one ceetls, web_core, web_transport, json and
