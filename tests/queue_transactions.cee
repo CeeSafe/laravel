@@ -2,15 +2,12 @@
 // `sync_jobs_in_a_transaction_run_once_it_commits_and_dispatch_sync_runs_at_once` in tests/queue.rs, and
 // `a_chain_dispatched_in_a_transaction_waits_for_the_commit` in tests/queue_chains.rs. The dispatch is given the
 // transaction (`sendIn`), where Laravel for Rust's finds the one around it. The jobs are those of tests/queue_chains.cee
-// and tests/queue_unique.cee.
+// and tests/queue_unique.cee. The last tests keep the jobs in Redis, where redis-server is installed.
 
 fn inTransaction(e: JobError) -> DbError => DbError.create(e.message());
 
-fn transactionApp(url: StringView, connection: StringView) -> Result<Application, TestFailure> {
-    var env = Env.create();
-    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
-        env.set("QUEUE_CONNECTION", connection).isOk() && env.set("APP_ENV", "local").isOk();
-    Check.isTrue(set, "the environment")?;
+fn transactionApp(at: borrow QueuePlace, connection: StringView) -> Result<Application, TestFailure> {
+    let env = at.env(connection)?;
     var app = Application.configure()
         .withEnv(env)
         .withConfig((config) => { chainConnections(mut config); })
@@ -31,8 +28,22 @@ async fn transactionConnection(app: borrow Application) -> Result<Connection, Db
     return await manager.defaultConnection();
 }
 
-/// The number of queued jobs, as `db` sees them.
-async fn jobsSeen(db: borrow mut Connection) -> Result<i64, DbError> {
+/// The number of jobs in Redis that a worker of the queues `default` and `podcasts` can take.
+async fn redisJobs(app: borrow Application) -> Result<u64, JobError> {
+    var lease = (await app.redis().acquire("default")).mapErr(jobRedis)?;
+    let c = lease.connection();
+    var count = 0u64;
+    for (key in ["queues:{default}", "queues:{podcasts}"]) {
+        count += (await c.llen(key)).mapErr((e) => JobError.create(redis.RedisErrors.describe(e)))?;
+    }
+    return Ok(count);
+}
+
+/// The number of queued jobs: in Redis, or as `db` sees them.
+async fn jobsSeen(app: borrow Application, at: borrow QueuePlace, db: borrow mut Connection) -> Result<i64, DbError> {
+    if (at.redis.isSome()) {
+        return Ok(truncate<i64>((await redisJobs(app)).mapErr(inTransaction)?));
+    }
     let none = Vector<Value>.create();
     match (await db.scalar("SELECT COUNT(*) FROM jobs", none.view())?) {
         Some(Value.Integer(n)) => { return Ok(n); }
@@ -40,11 +51,25 @@ async fn jobsSeen(db: borrow mut Connection) -> Result<i64, DbError> {
     }
 }
 
-async fn waitingJob(app: borrow Application, rejected: bool) -> Result<i64, DbError> {
+/// Works the queues of `at` until they are empty.
+fn waitedWorked(app: borrow Application, at: borrow QueuePlace) -> Result<CommandResult, TestFailure> {
+    let queue = at.queue();
+    return worked(app, String.format($"{queue} --queue=default,podcasts").mapErr(queueMemory)?.view());
+}
+
+/// Checks the one job queued after the commits: its row in a database, and that it is alone in Redis.
+fn queuedAfter(app: borrow Application, at: borrow QueuePlace, row: StringView) -> Result<void, TestFailure> {
+    if (at.redis.isSome()) {
+        return Check.equalU64(1, Async.run(redisJobs(app)).mapErr(jobFailed)?);
+    }
+    return Check.equalText(row, queueRows(app)?.view());
+}
+
+async fn waitingJob(app: borrow Application, at: borrow QueuePlace, rejected: bool) -> Result<i64, DbError> {
     var db = await transactionConnection(app)?;
     let result = await db.transaction<i64>(async (tx) => {
         let _ = (await app.dispatchJobIn(tx, publish(if (rejected) "never" else "a"))).mapErr(inTransaction)?;
-        let during = await jobsSeen(tx)?;
+        let during = await jobsSeen(app, at, tx)?;
         if (rejected) {
             return Err(DbError.create("rolled back"));
         }
@@ -54,24 +79,26 @@ async fn waitingJob(app: borrow Application, rejected: bool) -> Result<i64, DbEr
     return result;
 }
 
-fn jobsWaitOn(url: StringView) -> Result<void, TestFailure> {
-    let app = transactionApp(url, "database")?;
-    Check.equalI64(0, Async.run(waitingJob(app, false)).mapErr(dbFailed)?)?;
-    Check.isTrue(Async.run(waitingJob(app, true)).isErr(), "the second transaction rolls back")?;
-    Check.equalText("podcasts 0 0", queueRows(app)?.view())?;
-    let _ = chainWorked(app)?;
-    return Check.equalText("publish a on database/podcasts", records(app)?.view());
+fn jobsWaitOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = transactionApp(at, at.queue())?;
+    Check.equalI64(0, Async.run(waitingJob(app, at, false)).mapErr(dbFailed)?)?;
+    Check.isTrue(Async.run(waitingJob(app, at, true)).isErr(), "the second transaction rolls back")?;
+    queuedAfter(app, at, "podcasts 0 0")?;
+    let _ = waitedWorked(app, at)?;
+    let queue = at.queue();
+    let ran = String.format($"publish a on {queue}/podcasts").mapErr(queueMemory)?;
+    return Check.equalText(ran.view(), records(app)?.view());
 }
 
 @test
-fn aJobDispatchedInATransactionWaitsForTheCommit() -> Result<void, TestFailure> => withSqliteQueue(jobsWaitOn);
+fn aJobDispatchedInATransactionWaitsForTheCommit() -> Result<void, TestFailure> => withSqlitePlace(jobsWaitOn);
 
-async fn waitingChain(app: borrow Application, rejected: bool) -> Result<i64, DbError> {
+async fn waitingChain(app: borrow Application, at: borrow QueuePlace, rejected: bool) -> Result<i64, DbError> {
     var db = await transactionConnection(app)?;
     let result = await db.transaction<i64>(async (tx) => {
         let chain = Queue.chain(step(if (rejected) "never" else "a")).then(step("b"));
         let _ = (await chain.sendIn(tx, app.app.state())).mapErr(inTransaction)?;
-        let during = await jobsSeen(tx)?;
+        let during = await jobsSeen(app, at, tx)?;
         if (rejected) {
             return Err(DbError.create("rolled back"));
         }
@@ -81,17 +108,19 @@ async fn waitingChain(app: borrow Application, rejected: bool) -> Result<i64, Db
     return result;
 }
 
-fn chainsWaitOn(url: StringView) -> Result<void, TestFailure> {
-    let app = transactionApp(url, "database")?;
-    Check.isTrue(Async.run(waitingChain(app, true)).isErr(), "the first transaction rolls back")?;
-    Check.equalI64(0, Async.run(waitingChain(app, false)).mapErr(dbFailed)?)?;
-    Check.equalText("default 0 0", queueRows(app)?.view())?;
-    let _ = chainWorked(app)?;
-    return Check.equalText("a on database/default | b on database/default", records(app)?.view());
+fn chainsWaitOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = transactionApp(at, at.queue())?;
+    Check.isTrue(Async.run(waitingChain(app, at, true)).isErr(), "the first transaction rolls back")?;
+    Check.equalI64(0, Async.run(waitingChain(app, at, false)).mapErr(dbFailed)?)?;
+    queuedAfter(app, at, "default 0 0")?;
+    let _ = waitedWorked(app, at)?;
+    let queue = at.queue();
+    let ran = String.format($"a on {queue}/default | b on {queue}/default").mapErr(queueMemory)?;
+    return Check.equalText(ran.view(), records(app)?.view());
 }
 
 @test
-fn aChainDispatchedInATransactionWaitsForTheCommit() -> Result<void, TestFailure> => withSqliteQueue(chainsWaitOn);
+fn aChainDispatchedInATransactionWaitsForTheCommit() -> Result<void, TestFailure> => withSqlitePlace(chainsWaitOn);
 
 /// What the jobs noted before the commit.
 async fn syncInTransaction(app: borrow Application) -> Result<String, DbError> {
@@ -111,17 +140,17 @@ async fn syncInTransaction(app: borrow Application) -> Result<String, DbError> {
     return result;
 }
 
-fn syncWaitsOn(url: StringView) -> Result<void, TestFailure> {
-    let app = transactionApp(url, "sync")?;
+fn syncWaitsOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = transactionApp(at, "sync")?;
     Check.equalText("now on sync/default", Async.run(syncInTransaction(app)).mapErr(dbFailed)?.view())?;
     return Check.equalText("now on sync/default | waits on sync/default", records(app)?.view());
 }
 
 @test
 fn syncJobsInATransactionRunOnceItCommitsAndDispatchSyncRunsAtOnce() -> Result<void, TestFailure> =>
-    withSqliteQueue(syncWaitsOn);
+    withSqlitePlace(syncWaitsOn);
 
-async fn savepoints(app: borrow Application) -> Result<void, DbError> {
+async fn savepoints(app: borrow Application, at: borrow QueuePlace) -> Result<void, DbError> {
     let state = app.app.state();
     var db = await transactionConnection(app)?;
     let result = await db.transaction<void>(async (tx) => {
@@ -135,7 +164,7 @@ async fn savepoints(app: borrow Application) -> Result<void, DbError> {
             let _ = (await Queue.chain(step("lost")).sendIn(lost, state)).mapErr(inTransaction)?;
             return Err(DbError.create("roll back the savepoint"));
         });
-        if (dropped.isOk() || await jobsSeen(tx)? != 0) {
+        if (dropped.isOk() || await jobsSeen(app, at, tx)? != 0) {
             return Err(DbError.create("the savepoint should roll back, and no job be queued yet"));
         }
         return Ok();
@@ -144,16 +173,18 @@ async fn savepoints(app: borrow Application) -> Result<void, DbError> {
     return result;
 }
 
-fn savepointsOn(url: StringView) -> Result<void, TestFailure> {
-    let app = transactionApp(url, "database")?;
-    Async.run(savepoints(app)).mapErr(dbFailed)?;
-    let _ = chainWorked(app)?;
-    return Check.equalText("kept on database/default | root on database/default", records(app)?.view());
+fn savepointsOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = transactionApp(at, at.queue())?;
+    Async.run(savepoints(app, at)).mapErr(dbFailed)?;
+    let _ = waitedWorked(app, at)?;
+    let queue = at.queue();
+    let ran = String.format($"kept on {queue}/default | root on {queue}/default").mapErr(queueMemory)?;
+    return Check.equalText(ran.view(), records(app)?.view());
 }
 
 @test
 fn jobsOfAReleasedSavepointWaitForTheRootAndThoseOfARolledBackOneAreDropped() -> Result<void, TestFailure> =>
-    withSqliteQueue(savepointsOn);
+    withSqlitePlace(savepointsOn);
 
 /// Dispatches to `connection` after writing a row that says whether the transaction committed.
 async fn dispatchedTo(app: borrow Application, connection: StringView, chained: bool) -> Result<void, DbError> {
@@ -183,8 +214,8 @@ async fn rowsWritten(app: borrow Application) -> Result<i64, DbError> {
     }
 }
 
-fn failuresOn(url: StringView) -> Result<void, TestFailure> {
-    let app = transactionApp(url, "database")?;
+fn failuresOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = transactionApp(at, at.queue())?;
     for (chained in [false, true][..]) {
         match (Async.run(dispatchedTo(app, "broken", chained))) {
             Ok() => { return Err(TestFailure.create("the queue is broken")); }
@@ -204,7 +235,7 @@ fn failuresOn(url: StringView) -> Result<void, TestFailure> {
 }
 
 @test
-fn aJobThatCantBeQueuedAtTheCommitIsAnAfterCommitError() -> Result<void, TestFailure> => withSqliteQueue(failuresOn);
+fn aJobThatCantBeQueuedAtTheCommitIsAnAfterCommitError() -> Result<void, TestFailure> => withSqlitePlace(failuresOn);
 
 async fn outsideATransaction(app: borrow Application) -> Result<void, JobError> {
     var db = (await transactionConnection(app)).mapErr(jobDatabase)?;
@@ -216,8 +247,8 @@ async fn outsideATransaction(app: borrow Application) -> Result<void, JobError> 
     return Ok();
 }
 
-fn outsideOn(url: StringView) -> Result<void, TestFailure> {
-    let app = transactionApp(url, "sync")?;
+fn outsideOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = transactionApp(at, "sync")?;
     match (Async.run(outsideATransaction(app))) {
         Ok() => { return Err(TestFailure.create("the job should fail")); }
         Err(e) => { Check.equalText("a broke", e.message())?; }
@@ -229,7 +260,7 @@ fn outsideOn(url: StringView) -> Result<void, TestFailure> {
 }
 
 @test
-fn outsideATransactionSendInSendsAtOnce() -> Result<void, TestFailure> => withSqliteQueue(outsideOn);
+fn outsideATransactionSendInSendsAtOnce() -> Result<void, TestFailure> => withSqlitePlace(outsideOn);
 
 /// Dispatches two unique jobs of one kind, and says whether `queue` has recorded any before the commit.
 async fn twoFeeds(app: borrow Application, queue: borrow QueueFake) -> Result<bool, DbError> {
@@ -243,10 +274,10 @@ async fn twoFeeds(app: borrow Application, queue: borrow QueueFake) -> Result<bo
     return result;
 }
 
-fn fakesOn(url: StringView) -> Result<void, TestFailure> {
-    let app = transactionApp(url, "database")?;
+fn fakesOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = transactionApp(at, at.queue())?;
     let queue = app.fakeQueue().mapErr(queueMemory)?;
-    Check.isTrue(Async.run(waitingJob(app, true)).isErr(), "the transaction rolls back")?;
+    Check.isTrue(Async.run(waitingJob(app, at, true)).isErr(), "the transaction rolls back")?;
     queue.assertNothingPushed()?;
     let early = Async.run(twoFeeds(app, borrow queue)).mapErr(dbFailed)?;
     Check.isTrue(!early, "a fake records a job at the commit")?;
@@ -254,4 +285,35 @@ fn fakesOn(url: StringView) -> Result<void, TestFailure> {
 }
 
 @test
-fn fakesRecordJobsAtTheCommitAndUniqueOnesOnce() -> Result<void, TestFailure> => withSqliteQueue(fakesOn);
+fn fakesRecordJobsAtTheCommitAndUniqueOnesOnce() -> Result<void, TestFailure> => withSqlitePlace(fakesOn);
+
+@test
+fn jobsAndChainsInATransactionWaitForTheCommitOnRedis() -> Result<void, TestFailure> {
+    for (body in [jobsWaitOn, chainsWaitOn, savepointsOn]) {
+        withRedisPlace(body)?;
+    }
+    return Ok();
+}
+
+/// The data is committed when Redis can't be reached at the commit, and the error says so.
+fn unreachableOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let nowhere = QueuePlace {
+        url: String.from(at.url.view()).mapErr(queueMemory)?,
+        redis: Some(String.from("redis://127.0.0.1:1").mapErr(queueMemory)?),
+    };
+    let app = transactionApp(borrow nowhere, "redis")?;
+    for (chained in [false, true][..]) {
+        match (Async.run(dispatchedTo(app, "redis", chained))) {
+            Ok() => { return Err(TestFailure.create("Redis can't be reached")); }
+            Err(e) => {
+                Check.isTrue(e.isAfterCommitError(), e.message())?;
+                Check.isTrue(e.message().contains("Redis"), e.message())?;
+            }
+        }
+    }
+    return Check.equalI64(2, Async.run(rowsWritten(app)).mapErr(dbFailed)?);
+}
+
+@test
+fn aJobThatRedisCantTakeAtTheCommitIsAnAfterCommitError() -> Result<void, TestFailure> =>
+    withSqlitePlace(unreachableOn);

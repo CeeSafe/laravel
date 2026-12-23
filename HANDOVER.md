@@ -61,7 +61,9 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   without them they are skipped.
 - `differential/posts/compare.py` was last run on 2026-12-22: 44 of 45 answers match Laravel for Rust's, `405`, `OPTIONS`,
   `HEAD` and malformed JSON included, and one differs on purpose. Its docstring says what it leaves out.
-- The Redis tests start their own `redis-server`: the installed one, or the one `REDIS_SERVER` names.
+- The Redis tests start their own `redis-server`: the installed one, or the one `REDIS_SERVER` names. Without it they
+  are skipped, and count as passed. Job batches, and jobs and chains that wait for a commit, run on Redis too since
+  2026-12-24 (`batchesRunOnRedis`, tests/queue_transactions.cee); on SQS they haven't been run.
   `LARAVEL_TEST_REDIS_CLUSTER_URL` names a node of a disposable cluster, and `LARAVEL_TEST_REDIS_SENTINEL_URL` a
   Sentinel that watches `mymaster`. All of them ran, none skipped, on 2026-12-22 with Redis 7.2.5. RedisClient's own
   tests start a real cluster and a Sentinel, with failovers.
