@@ -556,6 +556,26 @@ differences.
   messages (`assertPushed`, `assertPushedWhere`, `assertPushedTimes`, `assertNotPushed`, `assertNotPushedWhere`,
   `assertNothingPushed`). `app.runJob(job)` and `TestJob<J>.of(job).attempt(2).run(app)` run one attempt in a test,
   with `assertSucceeded`, `assertReleased`, `assertReleasedAfter`, `assertDeleted` and `assertFailed`.
+- Job chains: `await Queue.chain(download).then(transcribe).then(publish).catch(alert).send(app)` runs each job once
+  the one before it succeeds or deletes itself, on every connection; `chainEach` and `thenEach` take a list, and
+  `onConnection`, `onQueue` and `delay` (of the first job) say where and when, else each job goes to its own queue.
+  The jobs to come wait in the running one's payload, as Laravel for Rust stores them. A release pauses the chain (on
+  `sync`, which runs nothing again, it ends it) and a final failure stops it: its `catch` callbacks run, in order, before the job's `failed` hook, and `queue:retry` of
+  the failed job resumes the chain. A callback is a struct with `impl ChainCatch` (`name()` and `catch(error, app)`)
+  and JSON, registered with `jobs.callback<AlertTeam>()` in `withJobs`. A running job adds to its chain, or starts
+  one, with `attempt.prependToChain(job)`, `appendToChain(job)`, `prependEachToChain` and `appendEachToChain`, which
+  count only if it ends well. When the next job can't be dispatched, the finished one counts as failed, and may run
+  again. In tests, a fake's `assertChained<Download>([Transcribe.name(), Publish.name()][..])` and
+  `assertPushedWithoutChain<J>()`, a pushed job's `chain()` (`count()`, `nameAt(i)`, `get<J>(i)`) and `catches(names)`,
+  and a test run's `chain()` and `assertChained(names)`.
+- Unique jobs, after PHP Laravel's `ShouldBeUnique`: `options.uniqueFor(Span.hours(1))` allows one job with each
+  `uniqueId()` (by default, one of the type) from its dispatch until it succeeds, deletes itself or fails for good, and
+  `options.uniqueUntilProcessing(..)` until a worker starts it. A dispatch meanwhile does nothing and returns the ID of
+  the job that is there. The lock is in the default cache store, which the processes that dispatch and work the job
+  must share (so not `memory`, but for `sync`), and lasts the given time at most, in case the job is lost or
+  `queue:clear` removes it. A chain whose first job is held off isn't dispatched, and one whose next job is held off
+  ends there, with a warning in the log. `queue:retry` and `dispatchSync` take no lock, and a fake records a unique
+  job once.
 - Mail: the `mail` section of the configuration (`MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME`,
   `MAIL_QUEUE_CONNECTION`, `MAIL_QUEUE`, `MAIL_LOGO_URL` and `RESEND_API_KEY`, as Laravel for Rust reads them), with
   its mailers: `resend` (the default), `ses`, `log` and `failover`, and custom drivers registered with
@@ -888,14 +908,18 @@ differences.
   join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
-  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, chains, unique or debounced jobs, job middleware, `max_errors`,
+  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, debounced jobs, job middleware, `max_errors`,
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
   A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
   A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its
   hold lapses. The worker logs its failures at `error` on `laravel::errors`, as there are no error reporters, and
   failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
-  a copy read back from its JSON.
+  a copy read back from its JSON, except a chain's jobs, which are always read back. A chain can't hold a batch, take
+  its jobs as a tuple (`then` adds each) or be dispatched only once a transaction commits; its jobs and callbacks
+  must be registered, which `send` checks; and `prependToChain` takes one job, so several of different types are added
+  last first. Unique jobs are an addition, after PHP Laravel's: Laravel for Rust has none. A Laravel for Rust worker on
+  the same queue would run one without releasing its lock, which then lasts its whole time.
 - The `ses` mailer signs with the AWS keys alone, as the `sqs` driver does, and can't send an attachment given by
   URL, as it takes the contents. There is no SMTP driver, as in Laravel for Rust. A mail view has the globals
   `app_name`, `app_url`, `mail_logo` and `mail_text`, but not the request's helpers (`route`, `url`). Mailables are written by hand

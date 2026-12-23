@@ -205,7 +205,7 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 
 ## Status
 
-**Checked:** the package's 833 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.119.
+**Checked:** the package's 852 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.119.
 [`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
 their answers: 44 of 45 match, and one differs on purpose.
 
@@ -218,7 +218,7 @@ tests use fakes. AWS has only been sent requests with made-up keys, over HTTPS, 
 
 **Larger gaps:**
 
-- Queues have no batches, chains or unique jobs, and a worker runs one job at a time.
+- Queues have no batches or debounced jobs, and a worker runs one job at a time.
 - There is no debug page, and no error reporters.
 - A job that panics stops its worker, as CeeSafe can't unwind.
 

@@ -112,6 +112,9 @@ public struct JobOptions {
     delays: Vector<Span>;
     timeoutAfter: Span?;
     retryWindow: Span?;
+    /// How long the lock that makes the job unique lasts, when it is unique.
+    uniqueWindow: Span?;
+    untilProcessing: bool;
     outOfMemory: bool;
 
     fn create() -> JobOptions => JobOptions {
@@ -120,6 +123,8 @@ public struct JobOptions {
         delays: Vector<Span>.create(),
         timeoutAfter: null,
         retryWindow: null,
+        uniqueWindow: null,
+        untilProcessing: false,
         outOfMemory: false,
     };
 
@@ -170,6 +175,25 @@ public struct JobOptions {
         return this;
     }
 
+    /// Allows one job with each `uniqueId` at a time, from its dispatch until it has succeeded, deleted itself or
+    /// failed for good; a dispatch while there is one does nothing, and returns that job's ID. The lock behind this is
+    /// in the default cache store, which every process that dispatches or works the job must share, and lasts `window`
+    /// at most, in case the job is lost: make that longer than the job may wait and run. PHP Laravel's
+    /// `ShouldBeUnique`, with its `uniqueFor`.
+    public fn uniqueFor(borrow mut this, window: Span) -> borrow mut(this) JobOptions {
+        this.uniqueWindow = Some(window);
+        this.untilProcessing = false;
+        return this;
+    }
+
+    /// As `uniqueFor`, but only until a worker starts the job, so that another may be dispatched while it runs: PHP
+    /// Laravel's `ShouldBeUniqueUntilProcessing`.
+    public fn uniqueUntilProcessing(borrow mut this, window: Span) -> borrow mut(this) JobOptions {
+        this.uniqueWindow = Some(window);
+        this.untilProcessing = true;
+        return this;
+    }
+
     fn copy(borrow this) -> Result<JobOptions, AllocError> {
         var options = JobOptions.create();
         match (borrow this.queueName) {
@@ -182,6 +206,8 @@ public struct JobOptions {
         }
         options.timeoutAfter = this.timeoutAfter;
         options.retryWindow = this.retryWindow;
+        options.uniqueWindow = this.uniqueWindow;
+        options.untilProcessing = this.untilProcessing;
         return Ok(options);
     }
 
@@ -237,6 +263,10 @@ public interface Job {
     /// Sets the job's queue, tries, backoff and timeout; none by default, so the worker's defaults apply.
     fn options(options: borrow mut JobOptions) {}
 
+    /// What tells the jobs of a unique type apart, such as the ID of the podcast one processes: `options.uniqueFor`
+    /// allows one job at a time for each. Empty by default, so there is one of the type. PHP Laravel's `uniqueId`.
+    @effects(alloc) fn uniqueId(borrow this) -> Result<String, AllocError> => Ok(String.create());
+
     /// Runs the job. An error fails the attempt: the worker retries the job after its backoff, or fails it for good
     /// once it has no tries left. `attempt` can release the job, delete it or fail it instead.
     async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError>;
@@ -277,6 +307,8 @@ public struct Attempt {
     count: u32;
     /// The latest request, if any: a vector of one, as a guard's value can't be replaced in place.
     requested: Mutex<Vector<Requested>>;
+    /// The jobs this run added to its chain.
+    added: Mutex<AddedJobs>;
 
     fn create(
         id: StringView,
@@ -291,6 +323,7 @@ public struct Attempt {
         queueName: String.from(queue)?,
         count: number,
         requested: Mutex<Vector<Requested>>.create(Vector<Requested>.create())?,
+        added: Mutex<AddedJobs>.create(AddedJobs.create())?,
     });
 
     /// The job's ID, given when it was dispatched.
@@ -323,6 +356,68 @@ public struct Attempt {
     /// with the failed jobs, running its `failed` hook or dispatching `JobFailed`. Laravel for Rust's
     /// `fail_settled`.
     fn failSettled(borrow this, error: JobError) => this.request(Requested.Settle(error));
+
+    /// Runs `job` right after this one, before the rest of its chain; without a chain, this starts one. The job is
+    /// dispatched only if this run succeeds or deletes itself. To add several, add the last first, or use
+    /// `prependEachToChain`. Laravel for Rust's `prepend_to_chain`.
+    public fn prependToChain<J: Job + ToJson>(borrow this, job: J) {
+        match (ChainLink.of<J>(borrow job)) {
+            Ok(link) => { this.adding(link, Some(0)); }
+            Err(e) => { this.fail(e); }
+        }
+    }
+
+    /// Runs `jobs`, in their order, right after this one, before the rest of its chain.
+    public fn prependEachToChain<J: Job + ToJson>(borrow this, jobs: Slice<J>) {
+        for (i in 0..jobs.length) {
+            match (ChainLink.of<J>(borrow jobs[i])) {
+                Ok(link) => { this.adding(link, Some(i)); }
+                Err(e) => { this.fail(e); }
+            }
+        }
+    }
+
+    /// Runs `job` after the rest of this one's chain; without a chain, this starts one. The job is dispatched only if
+    /// this run succeeds or deletes itself. Laravel for Rust's `append_to_chain`.
+    public fn appendToChain<J: Job + ToJson>(borrow this, job: J) {
+        match (ChainLink.of<J>(borrow job)) {
+            Ok(link) => { this.adding(link, null); }
+            Err(e) => { this.fail(e); }
+        }
+    }
+
+    /// Runs `jobs`, in their order, after the rest of this one's chain.
+    public fn appendEachToChain<J: Job + ToJson>(borrow this, jobs: Slice<J>) {
+        for (i in 0..jobs.length) {
+            match (ChainLink.of<J>(borrow jobs[i])) {
+                Ok(link) => { this.adding(link, null); }
+                Err(e) => { this.fail(e); }
+            }
+        }
+    }
+
+    /// Adds `link` before the rest of the chain, at `place` among those there, or after the rest.
+    fn adding(borrow this, link: ChainLink, place: usize?) {
+        if (!this.keeping(link, place)) {
+            this.fail(JobError.outOfMemory());
+        }
+    }
+
+    fn keeping(borrow this, link: ChainLink, place: usize?) -> bool {
+        var guard = locked(borrow this.added);
+        let jobs = guard.data();
+        match (place) {
+            Some(at) => { return jobs.first.insert(at, link).isOk(); }
+            null => { return jobs.last.push(link).isOk(); }
+        }
+    }
+
+    /// The jobs added so far, which are then no longer this attempt's.
+    fn takeAdded(borrow this) -> AddedJobs {
+        var guard = locked(borrow this.added);
+        let jobs = guard.data();
+        return replace(mut jobs, AddedJobs.create());
+    }
 
     fn request(borrow this, requested: Requested) {
         var guard = locked(borrow this.requested);
@@ -357,6 +452,9 @@ interface ErasedJobType {
         attempt: borrow Attempt,
         app: borrow AppState,
     ) -> Result<void, JobError>;
+
+    /// The lock the job stored as `data` needs, when its type is unique.
+    @effects(alloc) fn uniqueLock(borrow this, data: borrow JsonValue) -> Result<UniqueClaim?, JobError>;
 }
 
 struct JobType<J> {}
@@ -381,6 +479,14 @@ impl<J: Job + FromJson> ErasedJobType for JobType<J> {
     ) -> Result<void, JobError> {
         let job = restored<J>(data)?;
         return await job.failed(error, attempt, app);
+    }
+
+    @effects(alloc) fn uniqueLock(borrow this, data: borrow JsonValue) -> Result<UniqueClaim?, JobError> {
+        if (JobOptions.of<J>().uniqueWindow.isNull()) {
+            return Ok(null);
+        }
+        let job = restored<J>(data)?;
+        return uniqueClaimOf<J>(borrow job);
     }
 }
 
@@ -410,9 +516,15 @@ struct RegisteredJob {
 /// job's type by its name. Laravel for Rust collects the types `#[job]` marks by itself.
 public struct Jobs {
     list: Vector<RegisteredJob>;
+    /// The callbacks that chains call.
+    callbacks: Vector<RegisteredCallback>;
     failed: bool;
 
-    fn create() -> Jobs => Jobs { list: Vector<RegisteredJob>.create(), failed: false };
+    fn create() -> Jobs => Jobs {
+        list: Vector<RegisteredJob>.create(),
+        callbacks: Vector<RegisteredCallback>.create(),
+        failed: false,
+    };
 
     /// Registers the job type `J`: `jobs.register<ProcessPodcast>();`.
     public fn register<J: Job + FromJson + Send + Share>(borrow mut this) {
@@ -436,6 +548,33 @@ public struct Jobs {
         return Ok();
     }
 
+    /// Registers the callback type `C`, for chains' `catch`: `jobs.callback<AlertTeam>();`.
+    public fn callback<C: ChainCatch + FromJson + Send + Share>(borrow mut this) {
+        if (this.addingCallback<C>().isErr()) {
+            this.failed = true;
+        }
+    }
+
+    fn addingCallback<C: ChainCatch + FromJson + Send + Share>(borrow mut this) -> Result<void, AllocError> {
+        let runner: Box<dyn ErasedChainCatch + Send + Share> = Box.create(ChainCatchType<C> {})?;
+        this.callbacks.push(RegisteredCallback {
+            name: String.from(C.name())?,
+            typeName: String.from(typeName<C>())?,
+            runner: runner,
+        })?;
+        return Ok();
+    }
+
+    /// The place of the callback registered as `name`.
+    fn callbackIndex(borrow this, name: StringView) -> usize? {
+        for (i in 0..this.callbacks.length) {
+            if (this.callbacks[i].name.view() == name) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
     /// The number of job types.
     public fn count(borrow this) -> usize => this.list.length;
 
@@ -447,6 +586,9 @@ public struct Jobs {
         }
         for (job in moved.list.drain()) {
             this.list.push(job)?;
+        }
+        for (callback in moved.callbacks.drain()) {
+            this.callbacks.push(callback)?;
         }
         return Ok();
     }
@@ -461,7 +603,7 @@ public struct Jobs {
         return null;
     }
 
-    /// Two types registered under one name, which keeps the application from starting: Laravel for Rust's
+    /// Two jobs, or two callbacks, registered under one name, which keeps the application from starting: Laravel for Rust's
     /// `duplicate_names`.
     fn problem(borrow this) -> Result<String?, AllocError> {
         for (i in 0..this.list.length) {
@@ -472,6 +614,18 @@ public struct Jobs {
                     let name = this.list[i].name.view();
                     return Ok(Some(String.format(
                         $"the jobs `{first}` and `{second}` are all named `{name}`: give each its own `name()`",
+                    )?));
+                }
+            }
+        }
+        for (i in 0..this.callbacks.length) {
+            for (j in i + 1..this.callbacks.length) {
+                if (this.callbacks[i].name.view() == this.callbacks[j].name.view()) {
+                    let first = this.callbacks[i].typeName.view();
+                    let second = this.callbacks[j].typeName.view();
+                    let name = this.callbacks[i].name.view();
+                    return Ok(Some(String.format(
+                        $"the callbacks `{first}` and `{second}` are all named `{name}`: give each its own `name()`",
                     )?));
                 }
             }
@@ -523,7 +677,8 @@ fn isJobId(text: StringView) -> bool {
 const PAYLOAD_VERSION: u64 = 1;
 
 /// A stored job: its ID, its registered name, its data, and when it was dispatched. Laravel for Rust's `Payload`,
-/// which this writes and reads in the same JSON, without its context, unique, chain and batch fields.
+/// which this writes and reads in the same JSON, without its context, debounce and batch fields, and with
+/// one of its own, `unique`.
 struct JobPayload {
     version: u64;
     id: String;
@@ -537,6 +692,10 @@ struct JobPayload {
     group: String?;
     /// The job's deduplication ID on an SQS FIFO queue: `PendingDispatch.deduplicationId`.
     deduplicationId: String?;
+    /// The jobs that follow this one: `Queue.chain`.
+    chain: JobChain;
+    /// The lock the job holds while it is unique.
+    unique: UniqueHold?;
     /// The W3C trace context of the span that dispatched the job, which each of its attempts continues: Laravel for
     /// Rust's `trace`, written as `{"traceparent": .., "tracestate": ..}`.
     trace: TraceContext?;
@@ -554,9 +713,26 @@ struct JobPayload {
             displayName: null,
             group: null,
             deduplicationId: null,
+            chain: JobChain.create(),
+            unique: null,
             trace: currentTraceContext().mapErr(jobMemory)?,
         });
     }
+
+    /// The payload of the chained job `link`, dispatched at `now`, with the rest of its `chain`.
+    fn stored(link: ChainLink, chain: JobChain, now: UnixTime) -> Result<JobPayload, AllocError> => Ok(JobPayload {
+        version: PAYLOAD_VERSION,
+        id: link.id,
+        job: link.job,
+        data: link.data,
+        dispatchedAt: now.seconds,
+        displayName: null,
+        group: null,
+        deduplicationId: null,
+        chain: chain,
+        unique: null,
+        trace: currentTraceContext()?,
+    });
 
     fn encode(borrow this) -> Result<String, JobError> {
         let written = this.written().mapErr((e) => JobError.create("a job couldn't be encoded"))?;
@@ -595,6 +771,22 @@ struct JobPayload {
             Some(d) => {
                 w.key("deduplication_id")?;
                 w.string(d.view())?;
+            }
+            null => {}
+        }
+        if (!this.chain.isEmpty()) {
+            w.key("chain")?;
+            this.chain.write(mut w)?;
+        }
+        match (borrow this.unique) {
+            Some(u) => {
+                w.key("unique")?;
+                w.beginObject()?;
+                w.key("lock")?;
+                w.string(u.lock.view())?;
+                w.key("until_processing")?;
+                w.bool(u.untilProcessing)?;
+                w.endObject()?;
             }
             null => {}
         }
@@ -642,9 +834,22 @@ struct JobPayload {
             displayName: memberText(borrow value, "display_name").mapErr(jobMemory)?,
             group: memberText(borrow value, "group").mapErr(jobMemory)?,
             deduplicationId: memberText(borrow value, "deduplication_id").mapErr(jobMemory)?,
+            chain: JobChain.read(borrow value)?,
+            unique: payloadUnique(borrow value).mapErr(jobMemory)?,
             trace: payloadTrace(borrow value),
         });
     }
+}
+
+/// The lock a payload's `unique` names, when it has one.
+fn payloadUnique(value: borrow JsonValue) -> Result<UniqueHold?, AllocError> {
+    let unique = value.get("unique") ?? { return Ok(null); };
+    let lock = memberText(unique, "lock")? ?? { return Ok(null); };
+    let until = match (unique.get("until_processing")) {
+        Some(u) => u.asBool() ?? false,
+        null => false,
+    };
+    return Ok(Some(UniqueHold { lock: lock, untilProcessing: until }));
 }
 
 /// The trace context a payload's `trace` object carries, if it is valid.
@@ -1094,15 +1299,15 @@ public struct PendingDispatch<J: Job + ToJson + Send + Share> {
     }
 
     /// Dispatches the job, and returns its ID. While a test fakes the queue (`Application.fakeQueue`), the job is
-    /// recorded instead; on the `sync` connection it runs at once, and its failure is the error.
+    /// recorded instead; on the `sync` connection it runs at once, and its failure is the error. A unique job
+    /// (`JobOptions.uniqueFor`) isn't dispatched while one like it is queued or running: the ID is then that job's.
     public async fn send(this, app: borrow AppState) -> Result<String, JobError> {
         if (this.outOfMemory) {
             return Err(JobError.outOfMemory());
         }
         let options = JobOptions.of<J>();
-        let config = borrow app.settings.get().queue;
         let route = routeOf(
-            config,
+            borrow app.settings.get().queue,
             labelOf(borrow this.connectionName),
             labelOf(borrow this.queueName) ?? options.queue(),
         )?;
@@ -1112,47 +1317,85 @@ public struct PendingDispatch<J: Job + ToJson + Send + Share> {
         payload.group = this.group;
         payload.deduplicationId = this.deduplication;
         payload.displayName = this.display;
-        let text = payload.encode()?;
-        let delay = this.delayBy ?? Span.zero();
-        let manager = app.queues.get();
-        let recorded = manager.record(
-            J.name(),
-            id.view(),
-            text.view(),
-            route.connection.view(),
-            route.queue.view(),
-            delay,
-        );
-        if (recorded.mapErr(jobMemory)?) {
-            return Ok(id);
+        match (await claimUnique(app, mut payload, uniqueClaimOf<J>(borrow this.job)?)?) {
+            Some(holder) => { return Ok(holder); }
+            null => {}
         }
-        // In the `testing` environment, every job goes to the default connection, where tests needn't run a worker:
-        // Laravel for Rust's `QueueManager::target`.
-        let targetName = if (app.isTesting()) config.default.view() else route.connection.view();
-        let target = config.connection(targetName) ?? { return Err(undefinedConnection(targetName)); };
-        match (borrow target.kind) {
-            QueueConnectionKind.Discard => { return Ok(id); }
-            QueueConnectionKind.Sync => {
-                await runInline<J>(borrow this.job, app, id.view(), target.name.view(), route.queue.view())?;
-                return Ok(id);
+        match (await storeJob(app, borrow payload, borrow route, this.delayBy ?? Span.zero())?) {
+            Some(connection) => {
+                let run = TypedRun<J> { job: this.job };
+                let next = await runInline<TypedRun<J>>(
+                    borrow run,
+                    app,
+                    borrow payload,
+                    connection.view(),
+                    route.queue.view(),
+                )?;
+                await sendNext(app, next)?;
             }
-            QueueConnectionKind.Database(database) => {
-                let jobs = DatabaseJobs.of(database).mapErr(jobMemory)?;
-                await jobs.push(app, route.queue.view(), text.view(), delay, now)?;
-                return Ok(id);
-            }
-            QueueConnectionKind.Redis(r) => {
-                let jobs = RedisJobs.of(r).mapErr(jobMemory)?;
-                await jobs.push(app, route.queue.view(), text.view(), delay, now)?;
-                return Ok(id);
-            }
-            QueueConnectionKind.Sqs(q) => {
-                let jobs = SqsJobs.of(q).mapErr(jobMemory)?;
-                await jobs.push(app, route.queue.view(), text.view(), delay, now)?;
-                return Ok(id);
-            }
+            null => {}
+        }
+        return Ok(id);
+    }
+}
+
+/// Hands the job in `payload` to the connection and queue `route` names, or to the fake that records it; the name of
+/// the connection when that is a `sync` one, and the caller must run the job. A unique job that isn't kept gives up its
+/// lock.
+async fn storeJob(
+    app: borrow AppState,
+    payload: borrow JobPayload,
+    route: borrow QueueRoute,
+    delay: Span,
+) -> Result<String?, JobError> {
+    let stored = await storingJob(app, payload, route, delay);
+    if (stored.isErr()) {
+        await releaseUnique(app, payload);
+    }
+    return stored;
+}
+
+async fn storingJob(
+    app: borrow AppState,
+    payload: borrow JobPayload,
+    route: borrow QueueRoute,
+    delay: Span,
+) -> Result<String?, JobError> {
+    let text = payload.encode()?;
+    let recorded = app.queues.get().record(
+        payload.job.view(),
+        payload.id.view(),
+        text.view(),
+        route.connection.view(),
+        route.queue.view(),
+        delay,
+    );
+    if (recorded.mapErr(jobMemory)?) {
+        return Ok(null);
+    }
+    // In the `testing` environment, every job goes to the default connection, where tests needn't run a worker:
+    // Laravel for Rust's `QueueManager::target`.
+    let config = borrow app.settings.get().queue;
+    let targetName = if (app.isTesting()) config.default.view() else route.connection.view();
+    let target = config.connection(targetName) ?? { return Err(undefinedConnection(targetName)); };
+    let now = app.now();
+    match (borrow target.kind) {
+        QueueConnectionKind.Discard => { await releaseUnique(app, payload); }
+        QueueConnectionKind.Sync => { return Ok(Some(String.from(target.name.view()).mapErr(jobMemory)?)); }
+        QueueConnectionKind.Database(database) => {
+            let jobs = DatabaseJobs.of(database).mapErr(jobMemory)?;
+            await jobs.push(app, route.queue.view(), text.view(), delay, now)?;
+        }
+        QueueConnectionKind.Redis(r) => {
+            let jobs = RedisJobs.of(r).mapErr(jobMemory)?;
+            await jobs.push(app, route.queue.view(), text.view(), delay, now)?;
+        }
+        QueueConnectionKind.Sqs(q) => {
+            let jobs = SqsJobs.of(q).mapErr(jobMemory)?;
+            await jobs.push(app, route.queue.view(), text.view(), delay, now)?;
         }
     }
+    return Ok(null);
 }
 
 /// Dispatching jobs. Laravel for Rust's `laravel::queue::dispatch` and the `dispatch()` that `#[job]` adds.
@@ -1170,8 +1413,16 @@ public struct Queue {
             outOfMemory: false,
         };
 
+    /// A chain that starts with `job`, whose jobs run one after another, each once the one before it succeeds:
+    /// `await Queue.chain(download).then(transcribe).catch(alert).send(app)`. Laravel for Rust's `queue::chain`.
+    public fn chain<J: Job + ToJson>(job: J) -> PendingChain => PendingChain.create().then<J>(job);
+
+    /// A chain that starts with `jobs`, in their order.
+    public fn chainEach<J: Job + ToJson>(jobs: Slice<J>) -> PendingChain => PendingChain.create().thenEach<J>(jobs);
+
     /// Runs `job` now, in this process, as the `sync` connection does, on its own queue else `default`: Laravel for
-    /// Rust's `dispatch_sync`. A fake records it instead.
+    /// Rust's `dispatch_sync`. A fake records it instead. The jobs it adds to its chain are dispatched as usual. A
+    /// unique job runs though one like it is queued, as in PHP's Laravel.
     public async fn dispatchSync<J: Job + ToJson + Send + Share>(
         app: borrow AppState,
         job: J,
@@ -1186,52 +1437,129 @@ public struct Queue {
         if (recorded.mapErr(jobMemory)?) {
             return Ok();
         }
-        return await runInline<J>(borrow job, app, id.view(), "sync", queue);
+        let run = TypedRun<J> { job: job };
+        return await sendNext(app, await runInline<TypedRun<J>>(borrow run, app, borrow payload, "sync", queue)?);
     }
 }
 
-/// Runs `job` once, as the `sync` connection does: a failure runs its `failed` hook and is the error; a release is
-/// ignored. Laravel for Rust's `Payload::run_once`. The job runs as dispatched, rather than read back from its data.
-async fn runInline<J: Job>(
-    job: borrow J,
+/// A job that the `sync` connection runs.
+interface InlineRun {
+    async fn run(
+        borrow this,
+        payload: borrow JobPayload,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError>;
+
+    async fn failed(
+        borrow this,
+        payload: borrow JobPayload,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError>;
+}
+
+/// A job run as it was dispatched, rather than read back from its data.
+struct TypedRun<J> {
+    job: J;
+}
+
+impl<J: Job + Send + Share> InlineRun for TypedRun<J> {
+    async fn run(
+        borrow this,
+        payload: borrow JobPayload,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> => await this.job.handle(attempt, app);
+
+    async fn failed(
+        borrow this,
+        payload: borrow JobPayload,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> => await this.job.failed(error, attempt, app);
+}
+
+/// A chained job, read back from its data by the registered type at `index`.
+struct StoredRun {
+    index: usize;
+}
+
+impl InlineRun for StoredRun {
+    async fn run(
+        borrow this,
+        payload: borrow JobPayload,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let manager = app.queues.get();
+        let registered = borrow manager.jobs.list[this.index];
+        return await registered.runner.run(borrow payload.data, attempt, app);
+    }
+
+    async fn failed(
+        borrow this,
+        payload: borrow JobPayload,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let manager = app.queues.get();
+        let registered = borrow manager.jobs.list[this.index];
+        return await registered.runner.failed(borrow payload.data, error, attempt, app);
+    }
+}
+
+/// Runs the job in `payload` once, as the `sync` connection does: a failure runs its chain's `catch` callbacks and its
+/// `failed` hook and is the error; a release ends the job. The payload of the next job in its chain, if there is one to
+/// dispatch. Laravel for Rust's `Payload::run_once`.
+async fn runInline<R: InlineRun>(
+    run: borrow R,
     app: borrow AppState,
-    id: StringView,
+    payload: borrow JobPayload,
     connection: StringView,
     queue: StringView,
-) -> Result<void, JobError> {
-    let span = jobSpan(app, id, J.name(), connection, queue, 1, null).mapErr(jobMemory)?;
+) -> Result<JobPayload?, JobError> {
+    let span = jobSpan(app, payload.id.view(), payload.job.view(), connection, queue, 1, null).mapErr(jobMemory)?;
     // Not `LOG_SPAN.scope`: a job that dispatches another inline would make that task contain itself (N0343), so the
     // span is entered on the running one's.
     let entered = enterSpan(borrow span);
-    let ran = await runInlineAttempt<J>(job, app, id, connection, queue);
+    let ran = await runInlineAttempt<R>(run, app, payload, connection, queue);
+    await releaseUnique(app, payload);
     leaveSpan(borrow entered);
     match (borrow ran) {
         Err(e) => { failJobSpan(borrow span, e); }
-        Ok() => {}
+        Ok(_) => {}
     }
     span.get().end();
     return ran;
 }
 
 /// `runInline`'s attempt, in its span.
-async fn runInlineAttempt<J: Job>(
-    job: borrow J,
+async fn runInlineAttempt<R: InlineRun>(
+    run: borrow R,
     app: borrow AppState,
-    id: StringView,
+    payload: borrow JobPayload,
     connection: StringView,
     queue: StringView,
-) -> Result<void, JobError> {
-    let attempt = Attempt.create(id, J.name(), connection, queue, 1).mapErr(jobMemory)?;
-    let result = await job.handle(borrow attempt, app);
+) -> Result<JobPayload?, JobError> {
+    let attempt = Attempt.create(payload.id.view(), payload.job.view(), connection, queue, 1).mapErr(jobMemory)?;
+    await releaseAtStart(app, payload);
+    let result = await run.run(payload, borrow attempt, app);
     let error = match (outcomeOf(attempt.take(), result)) {
         Outcome.Failed(e) => e,
         Outcome.FailedForGood(e) => e,
-        _ => { return Ok(); },
+        Outcome.Succeeded => { return payload.chain.next(attempt.takeAdded(), app.now()); },
+        Outcome.Deleted => { return payload.chain.next(attempt.takeAdded(), app.now()); },
+        _ => { return Ok(null); },
     };
-    match (await job.failed(borrow error, borrow attempt, app)) {
+    await payload.chain.callCatch(app, borrow error);
+    match (await run.failed(payload, borrow error, borrow attempt, app)) {
         Ok() => {}
         Err(e) => {
-            let name = J.name();
+            let name = payload.job.view();
             let what = String.format($"the `failed` hook of `{name}` failed").ok();
             await report(labelOf(borrow what) ?? "a job's `failed` hook failed", e.message());
         }
@@ -1249,6 +1577,8 @@ public struct Pushed<J> {
     connectionName: String;
     queueName: String;
     delayBy: Span;
+    chained: ChainedJobs;
+    calls: Vector<ChainCall>;
 
     /// The job.
     public fn job(borrow this) -> borrow(this) J => borrow this.value;
@@ -1264,6 +1594,23 @@ public struct Pushed<J> {
 
     /// How long the job was delayed: zero when it wasn't.
     public fn delay(borrow this) -> Span => this.delayBy;
+
+    /// The jobs chained after this one, in the order they will run.
+    public fn chain(borrow this) -> borrow(this) ChainedJobs => borrow this.chained;
+
+    /// Whether the chain's `catch` callbacks are those named `names`, in order. Laravel for Rust's
+    /// `chain_catch().names()`.
+    public fn catches(borrow this, names: Slice<StringView>) -> bool {
+        if (this.calls.length != names.length) {
+            return false;
+        }
+        for (i in 0..names.length) {
+            if (this.calls[i].callback.view() != names[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 /// An active queue fake: the application's jobs are recorded instead of pushed or run, until it is dropped.
@@ -1321,6 +1668,8 @@ public struct QueueFake {
                 connectionName: String.from(record.connection.view()).mapErr(fakeMemory)?,
                 queueName: String.from(record.queue.view()).mapErr(fakeMemory)?,
                 delayBy: record.delay,
+                chained: ChainedJobs { links: payload.chain.jobs },
+                calls: payload.chain.calls,
             }).mapErr(fakeMemory)?;
         }
         return Ok(found);
@@ -1424,6 +1773,54 @@ public struct QueueFake {
         )));
     }
 
+    /// A job of type `J` was dispatched with the jobs named `names` chained after it, in order:
+    /// `queue.assertChained<Download>([Transcribe.name(), Publish.name()][..])?`. For the jobs' data, see
+    /// `Pushed.chain`. Laravel for Rust's `assert_chained::<(Download, Transcribe, Publish)>()`.
+    public fn assertChained<J: Job>(borrow this, names: Slice<StringView>) -> Result<void, TestFailure> {
+        let chains = this.chainsOf(J.name())?;
+        for (i in 0..chains.length) {
+            if (chains[i].areNamed(names)) {
+                return Ok();
+            }
+        }
+        let name = typeName<J>();
+        let expected = shownNames(names).mapErr(fakeMemory)?;
+        let shown = shownChains(borrow chains).mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"expected job `{name}` to be pushed with the chain {expected}; recorded chains of `{name}`: {shown}",
+        )));
+    }
+
+    /// A job of type `J` was dispatched without a chain.
+    public fn assertPushedWithoutChain<J: Job>(borrow this) -> Result<void, TestFailure> {
+        let chains = this.chainsOf(J.name())?;
+        for (i in 0..chains.length) {
+            if (chains[i].count() == 0) {
+                return Ok();
+            }
+        }
+        let name = typeName<J>();
+        let shown = shownChains(borrow chains).mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format(
+            $"expected job `{name}` to be pushed without a chain; recorded chains of `{name}`: {shown}",
+        )));
+    }
+
+    /// The chain of each recorded job named `name`.
+    fn chainsOf(borrow this, name: StringView) -> Result<Vector<ChainedJobs>, TestFailure> {
+        var chains = Vector<ChainedJobs>.create();
+        var state = locked(borrow this.recording.get().state);
+        let records = borrow state.data().records;
+        for (i in 0..records.length) {
+            if (records[i].name.view() != name) {
+                continue;
+            }
+            let payload = JobPayload.decode(records[i].payload.view()).mapErr((e) => TestFailure.create(e.message()))?;
+            chains.push(ChainedJobs { links: payload.chain.jobs }).mapErr(fakeMemory)?;
+        }
+        return Ok(chains);
+    }
+
     /// This fake recorded no job: of the types it fakes, with `only` or `except`.
     public fn assertNothingPushed(borrow this) -> Result<void, TestFailure> {
         let names = this.recordedNames().mapErr(fakeMemory)?;
@@ -1432,6 +1829,18 @@ public struct QueueFake {
         }
         return Err(fakeFailure(String.format($"expected no jobs to be pushed; recorded jobs: {names}")));
     }
+}
+
+fn shownChains(chains: borrow Vector<ChainedJobs>) -> Result<String, AllocError> {
+    var text = String.from("[")?;
+    for (i in 0..chains.length) {
+        if (i > 0) {
+            text.append(", ")?;
+        }
+        text.append(chains[i].shown()?.view())?;
+    }
+    text.append("]")?;
+    return Ok(text);
 }
 
 // ---- Running a job in a test
@@ -1456,11 +1865,16 @@ public struct TestJob<J: Job + ToJson + FromJson + Send + Share> {
     /// how the attempt ended. Its `failed` hook doesn't run.
     public async fn run(this, app: borrow Application) -> JobRun {
         let state = app.app.state();
-        let outcome = await this.attempted(state);
-        return JobRun { jobName: String.from(typeName<J>()).ok() ?? String.create(), ended: outcome };
+        var added = AddedJobs.create();
+        let outcome = await this.attempted(state, mut added);
+        return JobRun {
+            jobName: String.from(typeName<J>()).ok() ?? String.create(),
+            ended: outcome,
+            chained: ChainedJobs { links: added.inOrder() },
+        };
     }
 
-    async fn attempted(borrow this, app: borrow AppState) -> Outcome {
+    async fn attempted(borrow this, app: borrow AppState, added: borrow mut AddedJobs) -> Outcome {
         let now = app.now();
         let id = match (newJobId(now)) {
             Ok(i) => i,
@@ -1487,6 +1901,7 @@ public struct TestJob<J: Job + ToJson + FromJson + Send + Share> {
             Err(_) => { return Outcome.FailedForGood(JobError.outOfMemory()); },
         };
         let result = await job.handle(borrow attempt, app);
+        *added = attempt.takeAdded();
         return outcomeOf(attempt.take(), result);
     }
 }
@@ -1496,6 +1911,22 @@ public struct TestJob<J: Job + ToJson + FromJson + Send + Share> {
 public struct JobRun {
     jobName: String;
     ended: Outcome;
+    chained: ChainedJobs;
+
+    /// The jobs it added to its chain, in the order they would run; none of them ran. Laravel for Rust's `chain()`.
+    public fn chain(borrow this) -> borrow(this) ChainedJobs => borrow this.chained;
+
+    /// The job added the jobs named `names` to its chain, in order, and no other: `run.assertChained([Publish.name()]
+    /// [..])?`. Laravel for Rust's `assert_chained::<Publish>()`.
+    public fn assertChained(borrow this, names: Slice<StringView>) -> Result<void, TestFailure> {
+        if (this.chained.areNamed(names)) {
+            return Ok();
+        }
+        let name = this.jobName.view();
+        let expected = shownNames(names).mapErr(fakeMemory)?;
+        let shown = this.chained.shown().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"expected job `{name}` to chain {expected}, but it chained {shown}")));
+    }
 
     /// Why the job failed, when it did.
     public fn error(borrow this) -> borrow(this) JobError? {

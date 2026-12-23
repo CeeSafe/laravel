@@ -1,0 +1,95 @@
+// Unique jobs: PHP Laravel's `ShouldBeUnique` and `ShouldBeUniqueUntilProcessing`, which Laravel for Rust doesn't
+// have. A dispatch takes a lock in the default cache store, whose owner is the job's ID; the job's payload names the
+// lock, and whoever ends the job releases it.
+
+/// The lock a unique job needs before it may be dispatched.
+struct UniqueClaim {
+    lock: String;
+    lasts: Span;
+    untilProcessing: bool;
+}
+
+/// The lock that a dispatched job holds, which its payload carries.
+struct UniqueHold {
+    lock: String;
+    /// Whether the job gives the lock up as it starts, rather than once it ends.
+    untilProcessing: bool;
+}
+
+/// The lock `job` needs, when its options make it unique.
+fn uniqueClaimOf<J: Job>(job: borrow J) -> Result<UniqueClaim?, JobError> {
+    let options = JobOptions.of<J>();
+    let lasts = options.uniqueWindow ?? { return Ok(null); };
+    let name = J.name();
+    let id = job.uniqueId().mapErr(jobMemory)?;
+    return Ok(Some(UniqueClaim {
+        lock: String.format($"unique-job:{name}:{id}").mapErr(jobMemory)?,
+        lasts: lasts,
+        untilProcessing: options.untilProcessing,
+    }));
+}
+
+/// Takes the lock `claim` for the job in `payload`, which then carries it. When a job like it holds the lock, that
+/// job's ID: this one isn't to be dispatched.
+async fn claimUnique(
+    app: borrow AppState,
+    payload: borrow mut JobPayload,
+    claim: UniqueClaim?,
+) -> Result<String?, JobError> {
+    let wanted = claim ?? { return Ok(null); };
+    let cache = app.cache();
+    let owner = String.from(payload.id.view()).mapErr(jobMemory)?;
+    let lock = cache.lockOwned(wanted.lock.view(), wanted.lasts, owner).mapErr(jobCache)?;
+    // The holder may let go between the two calls: then the lock is free to take.
+    for (_ in 0..CLAIM_ATTEMPTS) {
+        if ((await lock.acquire()).mapErr(jobCache)?) {
+            payload.unique = Some(UniqueHold { lock: wanted.lock, untilProcessing: wanted.untilProcessing });
+            return Ok(null);
+        }
+        match ((await lock.holder()).mapErr(jobCache)?) {
+            Some(holder) => { return Ok(Some(holder)); }
+            null => {}
+        }
+    }
+    let name = payload.job.view();
+    return Err(JobError.owned(
+        JobErrorKind.Failed,
+        String.format(
+            $"the unique job `{name}` couldn't be dispatched: its lock can't be taken, though no job holds it",
+        ),
+    ));
+}
+
+const CLAIM_ATTEMPTS: usize = 5;
+
+/// Releases the lock the job in `payload` holds, if it is unique and still holds it: another job's lock is left alone.
+/// A failure is reported, and the lock then lasts until its time is up.
+async fn releaseUnique(app: borrow AppState, payload: borrow JobPayload) {
+    match (borrow payload.unique) {
+        Some(hold) => {
+            match (await releasingUnique(app, hold.lock.view(), payload.id.view())) {
+                Ok() => {}
+                Err(e) => { await report("a unique job's lock couldn't be released", e.message()); }
+            }
+        }
+        null => {}
+    }
+}
+
+async fn releasingUnique(app: borrow AppState, lock: StringView, owner: StringView) -> Result<void, CacheError> {
+    let cache = app.cache();
+    let held = cache.restoreLock(lock, owner)?;
+    let _ = await held.release()?;
+    return Ok();
+}
+
+/// Releases the lock of a job that is unique only until it starts.
+async fn releaseAtStart(app: borrow AppState, payload: borrow JobPayload) {
+    let starting = match (borrow payload.unique) {
+        Some(hold) => hold.untilProcessing,
+        null => false,
+    };
+    if (starting) {
+        await releaseUnique(app, payload);
+    }
+}
