@@ -1,0 +1,208 @@
+// The `s3` disk, the `sqs` queue connection and the `ses` mailer against the real AWS. tests/aws-live.yaml makes a
+// bucket, a queue and a user that may use only those. The settings have names of their own, so that keys meant for an
+// application are never used here; without them the tests pass without running. The S3 test also runs against another
+// server that speaks S3's API, such as CosmoStore, at `LARAVEL_TEST_AWS_S3_ENDPOINT`.
+import httpclient.Method;
+
+/// Where Amazon SES takes email and delivers it to nobody.
+const LIVE_SES_INBOX: StringView = "success@simulator.amazonses.com";
+
+/// What the name of a queue must start with: the worker takes and deletes whatever waits on it.
+const LIVE_QUEUE_PREFIX: StringView = "laravel-test-";
+
+/// An application's environment with the live keys and region, or null, with a line that says so, when they or
+/// `needed` aren't set.
+fn liveAwsEnv(needed: StringView) -> Result<Env?, TestFailure> {
+    var process = Env.fromProcessOnly();
+    var env = Env.create();
+    let from = [
+        "LARAVEL_TEST_AWS_ACCESS_KEY_ID",
+        "LARAVEL_TEST_AWS_SECRET_ACCESS_KEY",
+        "LARAVEL_TEST_AWS_REGION",
+        needed,
+    ];
+    let to = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION", "LIVE_RESOURCE"];
+    for (i in 0..from.length) {
+        let name = from[i];
+        let value = process.text(name) ?? {
+            Console.writeLine($"skipped: {name} is not set");
+            return Ok(null);
+        };
+        Check.isTrue(env.set(to[i], value).isOk(), "the environment")?;
+    }
+    match (process.text("LARAVEL_TEST_AWS_SESSION_TOKEN")) {
+        Some(token) => { Check.isTrue(env.set("AWS_SESSION_TOKEN", token).isOk(), "the environment")?; }
+        null => {}
+    }
+    return Ok(Some(env));
+}
+
+fn liveResource(env: borrow mut Env) -> Result<String, TestFailure> =>
+    String.from(env.text("LIVE_RESOURCE") ?? "").mapErr(queueMemory);
+
+@test
+fn liveS3KeepsReadsListsAndDeletesObjects() -> Result<void, TestFailure> {
+    var env = liveAwsEnv("LARAVEL_TEST_AWS_BUCKET")? ?? { return Ok(); };
+    let bucket = liveResource(mut env)?;
+    // A directory of this run's own, so that nothing else in the bucket is touched.
+    let run = Clock.now().nanoseconds;
+    let second = Clock.now().seconds;
+    let prefix = String.format($"laravel-test/{second}-{run}").mapErr(queueMemory)?;
+    Check.isTrue(env.set("AWS_BUCKET", bucket.view()).isOk() && env.set("AWS_PREFIX", prefix.view()).isOk(), "set")?;
+    var process = Env.fromProcessOnly();
+    match (process.text("LARAVEL_TEST_AWS_S3_ENDPOINT")) {
+        Some(e) => {
+            Check.isTrue(
+                env.set("AWS_ENDPOINT", e).isOk() && env.set("AWS_USE_PATH_STYLE_ENDPOINT", "true").isOk(),
+                "set",
+            )?;
+        }
+        null => {}
+    }
+    let app = Application.configure()
+        .withEnv(env)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let disk = app.disk("s3").mapErr(storageFailed)?;
+    let outcome = Async.run(liveS3Objects(borrow disk));
+    // Whatever happened, nothing stays behind.
+    let cleaned = Async.run(disk.deleteDirectory("files"));
+    outcome?;
+    cleaned.mapErr(storageFailed)?;
+    let left = Async.run(disk.allFiles("")).mapErr(storageFailed)?;
+    return Check.equalU64(0, left.length as u64);
+}
+
+async fn liveS3Objects(disk: borrow Disk) -> Result<void, TestFailure> {
+    let name = "files/a b+c é.txt";
+    (await disk.put(name, "hello from CeeSafe".bytes())).mapErr(storageFailed)?;
+    Check.equalText("hello from CeeSafe", (await disk.getText(name)).mapErr(storageFailed)?.view())?;
+    let described = (await disk.metadata(name)).mapErr(storageFailed)?;
+    Check.equalU64(18, described.size)?;
+    Check.equalText("text/plain", labelOf(borrow described.mimeType) ?? "")?;
+    Check.isFalse((await disk.exists("files/gone.txt")).mapErr(storageFailed)?, "a missing object doesn't exist")?;
+    match (await disk.get("files/gone.txt")) {
+        Ok(_) => { return Check.fail("a missing object was read"); }
+        Err(e) => { Check.isTrue(e.isNotFound(), e.message())?; }
+    }
+
+    // Over 8 MiB, so in two parts.
+    var big = Vector<u8>.create();
+    for (i in 0..8388708) {
+        big.push(truncate<u8>(i % 251)).mapErr(queueMemory)?;
+    }
+    (await disk.put("files/big/parts.bin", big.view())).mapErr(storageFailed)?;
+    match (await disk.get("files/big/parts.bin")) {
+        Ok(_) => { return Check.fail("an object over the read limit was read"); }
+        Err(e) => { Check.isTrue(e.isTooLarge(), e.message())?; }
+    }
+    let whole = (await disk.getWithLimit("files/big/parts.bin", 16777216)).mapErr(storageFailed)?;
+    Check.equalU64(big.length as u64, whole.length as u64)?;
+    var same = true;
+    for (i in 0..big.length) {
+        same = same && big[i] == whole[i];
+    }
+    Check.isTrue(same, "the parts arrive in order")?;
+
+    (await disk.copy(name, "files/copy.txt")).mapErr(storageFailed)?;
+    (await disk.moveTo("files/copy.txt", "files/moved.txt")).mapErr(storageFailed)?;
+    Check.isTrue((await disk.missing("files/copy.txt")).mapErr(storageFailed)?, "a moved object leaves its place")?;
+    Check.equalU64(2, (await disk.files("files")).mapErr(storageFailed)?.length as u64)?;
+    Check.equalU64(3, (await disk.allFiles("files")).mapErr(storageFailed)?.length as u64)?;
+    let directories = (await disk.directories("files")).mapErr(storageFailed)?;
+    Check.equalU64(1, directories.length as u64)?;
+    Check.equalText("files/big", directories[0].view())?;
+
+    // The presigned URL needs no keys, and the URL without its signature gives nothing.
+    let signed = (await disk.temporaryUrl(name, Span.minutes(5))).mapErr(storageFailed)?;
+    let fetched = (await SearchCall.of(
+        Method.Get,
+        signed.clone().mapErr(queueMemory)?,
+    ).send()).mapErr(liveFetchFailed)?;
+    Check.equalU64(200, fetched.status as u64)?;
+    Check.equalText("hello from CeeSafe", fetched.text())?;
+    let bare = String.from(withoutQuery(signed.view())).mapErr(queueMemory)?;
+    let refused = (await SearchCall.of(Method.Get, bare).send()).mapErr(liveFetchFailed)?;
+    return Check.equalU64(403, refused.status as u64);
+}
+
+fn liveFetchFailed(e: SearchError) -> TestFailure => TestFailure.create(e.message());
+
+/// Takes over a minute, so it needs `ceesafec test --timeout 180`.
+@test
+fn liveSqsJobsRunAreRetriedAndDeleted() -> Result<void, TestFailure> {
+    var env = liveAwsEnv("LARAVEL_TEST_AWS_QUEUE_URL")? ?? { return Ok(); };
+    let url = liveResource(mut env)?;
+    let queue = lastSegment(url.view());
+    Check.isTrue(
+        queue.startsWith(LIVE_QUEUE_PREFIX),
+        "LARAVEL_TEST_AWS_QUEUE_URL must name a queue that starts with `laravel-test-`, as the test empties it",
+    )?;
+    let prefix = url.view()[0..url.length - queue.length];
+    Check.isTrue(
+        env.set("QUEUE_CONNECTION", "sqs").isOk() && env.set("SQS_PREFIX", prefix).isOk() &&
+            env.set("SQS_QUEUE", queue).isOk(),
+        "the environment",
+    )?;
+    let app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => { discardFailed(mut config, false); })
+        .withJobs((jobs) => {
+            jobs.register<Flaky>();
+            jobs.register<Note>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidQueue().isNull(), app.invalidQueue() ?? "")?;
+    // Jobs of this run's own, as one that failed may have left some on the queue.
+    let run = truncate<u32>(Clock.now().seconds);
+    let later = String.format($"note {run} two seconds later").mapErr(queueMemory)?;
+    let first = String.format($"flaky {run} ran as attempt 1").mapErr(queueMemory)?;
+    let second = String.format($"flaky {run} ran as attempt 2").mapErr(queueMemory)?;
+    let waiting = Queue.dispatch(noteOf(later.view())?).delay(Span.seconds(2));
+    let _ = Async.run(waiting.send(app.app.state())).mapErr(jobFailed)?;
+    let _ = Async.run(Queue.dispatch(Flaky { id: run, failures: 1 }).send(app.app.state())).mapErr(jobFailed)?;
+    // The retry is hidden for 10 seconds, and an empty answer from SQS doesn't mean that nothing waits.
+    let began = Clock.monotonicNanos();
+    while (Clock.monotonicNanos() - began < 60000000000) {
+        let _ = worked(borrow app, "")?;
+        let soFar = noted(borrow app, "records")?;
+        if (soFar.view().contains(later.view()) && soFar.view().contains(second.view())) {
+            break;
+        }
+        let _ = Async.run(Timer.sleep(1000));
+    }
+    let records = noted(borrow app, "records")?;
+    Check.equalI64(1, countOf(records.view(), later.view()))?;
+    Check.equalI64(1, countOf(records.view(), first.view()))?;
+    Check.equalI64(1, countOf(records.view(), second.view()))?;
+    let cleared = app.command("queue:clear --force");
+    Check.isTrue(cleared.exitCode == 0, cleared.errorOutput.view())?;
+    // SQS takes up to a minute to purge, and may delete what is sent meanwhile: the jobs of a run right after this one.
+    let _ = Async.run(Timer.sleep(61000));
+    return Ok();
+}
+
+@test
+fn liveSesTakesAnEmail() -> Result<void, TestFailure> {
+    var env = liveAwsEnv("LARAVEL_TEST_AWS_MAIL_FROM")? ?? { return Ok(); };
+    let sender = liveResource(mut env)?;
+    Check.isTrue(
+        env.set("MAIL_MAILER", "ses").isOk() && env.set("MAIL_FROM_ADDRESS", sender.view()).isOk() &&
+            env.set("MAIL_FROM_NAME", "Laravel für CeeSafe").isOk(),
+        "the environment",
+    )?;
+    let app = Application.configure()
+        .withEnv(env)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let data = Attachment.fromBytes([0u8, 159, 146, 150][..], "data.bin").mapErr(mailMemoryFailure)?;
+    let message = Message.create()
+        .subject("A live test ✓")
+        .text("Sent by a test.")
+        .html("<p>Sent by a test.</p>")
+        .attach(data);
+    let sent = Async.run(sendTo(LIVE_SES_INBOX, message, app.app.state()));
+    let id = sentIdOf(borrow sent)?;
+    return Check.isTrue(id.length > 0, "SES gives the message's id");
+}

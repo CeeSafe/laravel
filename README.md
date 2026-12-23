@@ -209,7 +209,8 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 their answers: 44 of 45 match, and one differs on purpose.
 
 **Run against real servers:** PostgreSQL 18 with pgvector, MySQL 8.4, MariaDB 10.11, and Redis
-7.2.5 alone, as a cluster and behind Sentinel.
+7.2.5 alone, as a cluster and behind Sentinel. The `s3` disk ran against
+[CosmoStore](https://github.com/CeeSafe/cosmostore) 0.13.0 over plain HTTP.
 
 **Not run against the real service:** AWS (SQS, S3 and SES), Resend, Telnyx, Slack and the hosted search engines. Their
 tests use fakes.
@@ -262,6 +263,8 @@ tests empty them. Unset any `AWS_*` variables first.
 | `REDIS_SERVER` | The `redis-server` program, when it isn't installed in the usual place |
 | `LARAVEL_TEST_REDIS_CLUSTER_URL` | A node of a Redis cluster |
 | `LARAVEL_TEST_REDIS_SENTINEL_URL` | A Sentinel that watches `mymaster` |
+| `LARAVEL_TEST_AWS_*` | An AWS user, bucket, queue and sender, which `tests/aws-live.sh up you@example.com` makes and writes to a file to source; `down` removes them. Add `--timeout 180`, as the SQS test takes over a minute |
+| `LARAVEL_TEST_AWS_S3_ENDPOINT` | Another server for the S3 test, such as [CosmoStore](https://github.com/CeeSafe/cosmostore), with its keys, region and bucket in the variables above |
 
 The schema dump tests also need `sqlite3`, `pg_dump` and `psql`, and `mysqldump` and `mysql`. Give each package a
 database of its own if you run their tests at the same time.
