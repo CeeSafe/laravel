@@ -1,0 +1,982 @@
+// Job batches, against Laravel for Rust's tests/queue_batches.rs, on the `sync` connection and on the `database`
+// connection on SQLite. The jobs and callbacks note what they ran in the application's cache. The tests that need two
+// workers at once, `--concurrency` or context values aren't ported: a job that runs twice is queued twice here, and jobs
+// that end at once end through the batches' store.
+import json;
+
+/// Notes its title, then does what `then` says: `fail`, `cancel`, `add:x,y`, `append:x,y`, or `fail,` and one of the others
+/// once `repaired`.
+struct BatchItem {
+    title: String;
+    then: String;
+}
+
+fn item(title: StringView) -> BatchItem => itemThen(title, "");
+
+fn itemThen(title: StringView, then: StringView) -> BatchItem =>
+    BatchItem { title: String.from(title)!, then: String.from(then)! };
+
+/// The items named in `titles`, with commas between them.
+fn items(titles: StringView) -> Vector<BatchItem> {
+    var list = Vector<BatchItem>.create();
+    for (title in titles.split(",")) {
+        list.push(item(title))!;
+    }
+    return list;
+}
+
+impl ToJson for BatchItem {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("title")?;
+        w.string(this.title.view())?;
+        w.key("then")?;
+        w.string(this.then.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for BatchItem {
+    fn fromJson(value: borrow JsonValue) -> Result<BatchItem, DecodeError> => Ok(BatchItem {
+        title: Decode.field<String>(value, "title")?,
+        then: Decode.field<String>(value, "then")?,
+    });
+}
+
+impl Job for BatchItem {
+    @effects() fn name() -> StringView => "batch.item";
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let title = this.title.view();
+        await recordLine(app, String.from(title))?;
+        var then = this.then.view();
+        if (then.startsWith("fail")) {
+            if (!await repaired(app)?) {
+                return Err(JobError.owned(JobErrorKind.Failed, String.format($"{title} broke")));
+            }
+            then = then["fail".length..];
+            if (then.startsWith(",")) {
+                then = then[1..];
+            }
+        }
+        if (then == "cancel") {
+            attempt.cancelBatch();
+        } else if (then == "cancel-and-fail") {
+            attempt.cancelBatch();
+            return Err(JobError.owned(JobErrorKind.Failed, String.format($"{title} broke")));
+        } else if (then == "place") {
+            let connection = attempt.connection();
+            let queue = attempt.queue();
+            await recordLine(app, String.format($"{title} on {connection}/{queue}"))?;
+        } else if (then.startsWith("add:")) {
+            let added = items(then["add:".length..]);
+            attempt.addEachToBatch<BatchItem>(added.view());
+        } else if (then.startsWith("append:")) {
+            let added = items(then["append:".length..]);
+            attempt.appendEachToChain<BatchItem>(added.view());
+        } else if (then.startsWith("batch:")) {
+            let added = items(then["batch:".length..]);
+            attempt.prependBatchToChain(Queue.batchEach<BatchItem>(added.view()));
+        }
+        return Ok();
+    }
+
+    async fn failed(
+        borrow this,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let title = this.title.view();
+        return await recordLine(app, String.format($"failed {title}"));
+    }
+}
+
+/// Notes its title at each point of a batch, with the counts of the batch in `counted`, and with the error in `errors`.
+struct BatchNote {
+    title: String;
+}
+
+fn batchNote(title: StringView) -> BatchNote => BatchNote { title: String.from(title)! };
+
+impl ToJson for BatchNote {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("title")?;
+        w.string(this.title.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for BatchNote {
+    fn fromJson(value: borrow JsonValue) -> Result<BatchNote, DecodeError> =>
+        Ok(BatchNote { title: Decode.field<String>(value, "title")? });
+}
+
+impl BatchNote {
+    async fn noting(borrow this, batch: borrow Batch, app: borrow AppState) -> Result<void, JobError> {
+        await recordLine(app, String.from(this.title.view()))?;
+        let title = this.title.view();
+        let id = batch.id();
+        return (await note(app, "called", String.format($"{title} {id}").mapErr(jobMemory)?.view())).mapErr(jobCache);
+    }
+}
+
+impl BatchCallback for BatchNote {
+    @effects() fn name() -> StringView => "batch.note";
+
+    async fn then(borrow this, batch: borrow Batch, app: borrow AppState) -> Result<void, JobError> =>
+        await this.noting(batch, app);
+
+    async fn catch(
+        borrow this,
+        batch: borrow Batch,
+        error: borrow JobError,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        await this.noting(batch, app)?;
+        return (await note(app, "errors", error.message())).mapErr(jobCache);
+    }
+
+    async fn finally(borrow this, batch: borrow Batch, app: borrow AppState) -> Result<void, JobError> =>
+        await this.noting(batch, app);
+}
+
+/// Has only a `then`, which fails unless the batch has finished.
+struct Picky {}
+
+impl ToJson for Picky {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Picky {
+    fn fromJson(value: borrow JsonValue) -> Result<Picky, DecodeError> => Ok(Picky {});
+}
+
+impl BatchCallback for Picky {
+    @effects() fn name() -> StringView => "batch.picky";
+
+    async fn then(borrow this, batch: borrow Batch, app: borrow AppState) -> Result<void, JobError> {
+        if (batch.isCancelled()) {
+            return Err(JobError.create("a cancelled batch never calls then"));
+        }
+        if (!batch.isFinished()) {
+            let done = batch.processedJobs();
+            let total = batch.totalJobs();
+            return Err(JobError.owned(
+                JobErrorKind.Failed,
+                String.format($"{done} of {total} jobs processed, unfinished"),
+            ));
+        }
+        return Ok();
+    }
+}
+
+struct CreateBatchTables {}
+
+impl Migration for CreateBatchTables {
+    @effects() fn name(borrow this) -> StringView => "0001_01_01_000004_create_batch_tables";
+
+    async fn up(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        await Schema.create(db, "job_batches", (table) => {
+            table.string("id").length(36).primary();
+            table.string("name").nullable();
+            table.integer("total_jobs");
+            table.integer("pending_jobs");
+            table.integer("failed_jobs");
+            table.longText("options");
+            table.timestamp("created_at");
+            table.timestamp("cancelled_at").nullable();
+            table.timestamp("finished_at").nullable();
+        })?;
+        return await Schema.create(db, "job_batch_jobs", (table) => {
+            table.string("batch_id").length(36);
+            table.string("job_id").length(36);
+            table.string("status").length(16);
+            table.primary(["batch_id", "job_id"][..]);
+        });
+    }
+
+    async fn down(borrow this, db: borrow mut Connection) -> Result<void, DbError> {
+        await Schema.dropIfExists(db, "job_batch_jobs")?;
+        return await Schema.dropIfExists(db, "job_batches");
+    }
+}
+
+fn batchAppOn(url: StringView, connection: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
+        env.set("QUEUE_CONNECTION", connection).isOk() && env.set("APP_ENV", "local").isOk();
+    Check.isTrue(set, "the environment")?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => { chainConnections(mut config); })
+        .withMigrations((migrations) => {
+            migrations.add(CreateQueueTables {});
+            migrations.add(CreateBatchTables {});
+        })
+        .withJobs((jobs) => {
+            registerChainJobs(mut jobs);
+            jobs.register<BatchItem>();
+            jobs.register<ImportFeed>();
+            jobs.batchCallback<BatchNote>();
+            jobs.batchCallback<Picky>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidQueue().isNull(), app.invalidQueue() ?? "")?;
+    let _ = succeeded(app, "migrate --force")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+fn sendBatch(app: borrow Application, batch: PendingBatch) -> Result<String, TestFailure> {
+    forgetRecords(app)?;
+    return Async.run(batch.send(app.app.state())).mapErr(jobFailed);
+}
+
+fn batchOf(app: borrow Application, id: StringView) -> Result<Batch, TestFailure> {
+    let found = Async.run(Queue.findBatch(app.app.state(), id)).mapErr(jobFailed)?;
+    return Ok(found ?? { return Err(TestFailure.create("the batch isn't stored")); });
+}
+
+/// The batch's counts, `total pending failed`, and ` cancelled` and ` finished` when it is.
+fn batchState(app: borrow Application, id: StringView) -> Result<String, TestFailure> {
+    let batch = batchOf(app, id)?;
+    let total = batch.totalJobs();
+    let pending = batch.pendingJobs();
+    let failed = batch.failedJobs();
+    let cancelled = if (batch.isCancelled()) " cancelled" else "";
+    let finished = if (batch.isFinished()) " finished" else "";
+    return String.format($"{total} {pending} {failed}{cancelled}{finished}").mapErr(queueMemory);
+}
+
+fn batchIs(app: borrow Application, id: borrow String, expected: StringView) -> Result<void, TestFailure> =>
+    Check.equalText(expected, batchState(app, id.view())?.view());
+
+fn ranWere(app: borrow Application, expected: StringView) -> Result<void, TestFailure> =>
+    Check.equalText(expected, records(app)?.view());
+
+/// Works the queue until it is empty, and checks what ran since the records were last forgotten.
+fn worksThrough(app: borrow Application, expected: StringView) -> Result<void, TestFailure> {
+    let _ = worked(app, "")?;
+    return ranWere(app, expected);
+}
+
+fn repair(app: borrow Application) -> Result<void, TestFailure> =>
+    Async.run(note(app.app.state(), "repaired", "yes")).mapErr((e) => TestFailure.create(e.message()));
+
+fn withNotes(batch: PendingBatch) -> PendingBatch =>
+    batch.then(batchNote("then")).catch(batchNote("catch")).finally(batchNote("finally"));
+
+fn syncBatchesOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "sync")?;
+    let id = sendBatch(app, withNotes(Queue.batchEach<BatchItem>(items("a,b").view()).name("letters")))?;
+    ranWere(app, "a | b | then | finally")?;
+    let batch = batchOf(app, id.view())?;
+    Check.equalText("letters", batch.name() ?? "")?;
+    batchIs(app, borrow id, "2 0 0 finished")?;
+    Check.isTrue(batch.processedJobs() == 2 && batch.progress() == 100, "the batch is processed")?;
+    let shown = id.view();
+    let called = String.format($"then {shown} | finally {shown}").mapErr(queueMemory)?;
+    Check.equalText(called.view(), noted(app, "called")?.view())?;
+
+    let failing = withNotes(Queue.batch(item("a")).add(itemThen("b", "fail")).add(item("c")));
+    let failed = sendBatch(app, failing)?;
+    ranWere(app, "a | b | catch | failed b | finally")?;
+    Check.equalText("b broke", noted(app, "errors")?.view())?;
+    batchIs(app, borrow failed, "3 1 1 cancelled finished")?;
+    Check.isTrue(batchOf(app, failed.view())?.hasFailures(), "the batch has failures")?;
+
+    let allowing = withNotes(Queue.batch(item("a")).add(itemThen("b", "fail")).add(item("c")).allowFailures());
+    let allowed = sendBatch(app, allowing)?;
+    ranWere(app, "a | b | catch | failed b | c | finally")?;
+    batchIs(app, borrow allowed, "3 1 1 finished")?;
+
+    let none = Vector<BatchItem>.create();
+    let empty = sendBatch(app, withNotes(Queue.batchEach<BatchItem>(none.view())))?;
+    ranWere(app, "then | finally")?;
+    batchIs(app, borrow empty, "0 0 0 finished")?;
+    let missing = Async.run(Queue.findBatch(app.app.state(), "0190a5b0-0000-7000-8000-000000000001"));
+    return Check.isTrue(missing.mapErr(jobFailed)?.isNull(), "no batch has that ID");
+}
+
+@test
+fn syncBatchesRunTheirJobsThenCallTheirCallbacks() -> Result<void, TestFailure> => withSqliteQueue(syncBatchesOn);
+
+/// The nested batches of the next two tests.
+fn nestedBatches() -> PendingChain {
+    let inner = Queue.batchEach<BatchItem>(items("bb1,bb2").view()).then(batchNote("inner then"));
+    let outer = Queue.batch(item("b1"))
+        .addChain(Queue.chain(item("bc1")).thenBatch(inner).then(item("bc2")))
+        .then(batchNote("outer then"));
+    return Queue.chain(item("c1")).thenBatch(outer).then(item("c2"));
+}
+
+async fn batchTotalsOf(app: borrow Application) -> Result<String, DbError> {
+    var db = await transactionConnection(app)?;
+    let none = Vector<Value>.create();
+    let result = await db.select(
+        "SELECT total_jobs, pending_jobs, failed_jobs FROM job_batches ORDER BY total_jobs DESC",
+        none.view(),
+    );
+    let _ = await db.close();
+    let rows = result?;
+    var text = String.create();
+    for (r in 0..rows.count()) {
+        let total = rows.at(r, 0).integer() ?? -1;
+        let pending = rows.at(r, 1).integer() ?? -1;
+        let failed = rows.at(r, 2).integer() ?? -1;
+        text.append(String.format($"[{total} {pending} {failed}]").mapErr(dbMemory)?.view()).mapErr(dbMemory)?;
+    }
+    return Ok(text);
+}
+
+fn nestedOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let _ = Async.run(nestedBatches().send(app.app.state())).mapErr(jobFailed)?;
+    worksThrough(app, "c1 | b1 | bc1 | bb1 | bb2 | inner then | bc2 | outer then | c2")?;
+    // The inner batch counts as one job of the outer one.
+    return Check.equalText("[4 0 0][2 0 0]", Async.run(batchTotalsOf(app)).mapErr(dbFailed)?.view());
+}
+
+@test
+fn chainsInBatchesAndBatchesInChainsRunInOrder() -> Result<void, TestFailure> => withSqliteQueue(nestedOn);
+
+fn nestedInlineOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "sync")?;
+    let _ = Async.run(nestedBatches().send(app.app.state())).mapErr(jobFailed)?;
+    ranWere(app, "c1 | b1 | bc1 | bb1 | bb2 | inner then | bc2 | outer then | c2")?;
+    Check.equalText("[4 0 0][2 0 0]", Async.run(batchTotalsOf(app)).mapErr(dbFailed)?.view())?;
+
+    // A job after a batch that fails, on `sync`, calls the chain's callbacks once.
+    forgetRecords(app)?;
+    let failing = Queue.chainBatch(Queue.batch(item("b"))).then(itemThen("last", "fail")).catch(alert("x"));
+    let id = sendBatch(app, Queue.batchChain(failing).finally(batchNote("finally")))?;
+    ranWere(app, "b | last | alert x: last broke | failed last | finally")?;
+    return batchIs(app, borrow id, "2 1 1 cancelled finished");
+}
+
+@test
+fn nestedBatchesRunInlineOnSync() -> Result<void, TestFailure> => withSqliteQueue(nestedInlineOn);
+
+fn leadingOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let chain = Queue.chainBatch(Queue.batchEach<BatchItem>(items("first,second").view())).then(item("after"));
+    let id = Async.run(chain.send(app.app.state())).mapErr(jobFailed)?;
+    ranWere(app, "")?;
+    batchIs(app, borrow id, "2 2 0")?;
+    let _ = worked(app, "--max-jobs=1")?;
+    ranWere(app, "first")?;
+    Check.isTrue(batchOf(app, id.view())?.progress() == 50, "half of the batch is processed")?;
+    worksThrough(app, "first | second | after")?;
+    return batchIs(app, borrow id, "2 0 0 finished");
+}
+
+@test
+fn aChainCanStartWithABatchAndWaitsForIt() -> Result<void, TestFailure> => withSqliteQueue(leadingOn);
+
+fn emptyLeadingOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "sync")?;
+    let state = app.app.state();
+    let none = Vector<BatchItem>.create();
+    let empty = Queue.chainBatch(Queue.batchEach<BatchItem>(none.view())).then(item("after empty"));
+    let _ = Async.run(empty.send(state)).mapErr(jobFailed)?;
+    ranWere(app, "after empty")?;
+
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    let delayed = Queue.chainBatch(Queue.batch(item("never"))).delay(Span.zero());
+    match (Async.run(delayed.send(state))) {
+        Ok(_) => { return Err(TestFailure.create("a delayed batch should be refused")); }
+        Err(e) => { Check.equalText("a chain starting with a batch can't have a delay", e.message())?; }
+    }
+    let inside = Queue.batchChain(Queue.chain(item("never")).delay(Span.seconds(1)));
+    match (Async.run(inside.send(state))) {
+        Ok(_) => { return Err(TestFailure.create("a delayed chain in a batch should be refused")); }
+        Err(e) => { Check.equalText("a chain in a batch can't have a delay", e.message())?; }
+    }
+    queue.assertNothingPushed()?;
+    return queue.assertNothingBatched();
+}
+
+@test
+fn anEmptyLeadingBatchContinuesButADelayedOneIsRefused() -> Result<void, TestFailure> =>
+    withSqliteQueue(emptyLeadingOn);
+
+fn breaking() -> PendingBatch => Queue.batch(item("b1")).add(itemThen("b2", "fail")).add(item("b3"));
+
+fn failingInChainOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let state = app.app.state();
+    let stopping = Queue.chain(item("c1")).thenBatch(breaking().catch(batchNote("batch catch"))).then(
+        item("c2"),
+    ).catch(alert("chain"));
+    let _ = Async.run(stopping.send(state)).mapErr(jobFailed)?;
+    worksThrough(app, "c1 | b1 | b2 | batch catch | alert chain: b2 broke | failed b2")?;
+
+    forgetRecords(app)?;
+    let allowing = Queue.chain(item("c1")).thenBatch(
+        breaking().catch(batchNote("batch catch")).allowFailures(),
+    ).then(item("c2")).catch(alert("chain"));
+    let _ = Async.run(allowing.send(state)).mapErr(jobFailed)?;
+    worksThrough(app, "c1 | b1 | b2 | batch catch | failed b2 | b3 | c2")?;
+
+    forgetRecords(app)?;
+    let leading = Queue.chainBatch(breaking().catch(batchNote("batch catch"))).then(item("never")).catch(alert("x"));
+    let _ = Async.run(leading.send(state)).mapErr(jobFailed)?;
+    worksThrough(app, "b1 | b2 | batch catch | alert x: b2 broke | failed b2")?;
+
+    forgetRecords(app)?;
+    let _ = Async.run(Queue.chainBatch(breaking().allowFailures()).then(item("after")).send(state)).mapErr(jobFailed)?;
+    return worksThrough(app, "b1 | b2 | failed b2 | b3 | after");
+}
+
+@test
+fn aFailingBatchStopsItsChainUnlessItAllowsFailures() -> Result<void, TestFailure> =>
+    withSqliteQueue(failingInChainOn);
+
+fn undispatchableOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let state = app.app.state();
+    let lost = Queue.batch(item("a")).addChain(Queue.chain(item("b")).then(item("c")).onConnection("missing")).add(
+        item("d"),
+    ).finally(batchNote("finally"));
+    match (Async.run(lost.send(state))) {
+        Ok(_) => { return Err(TestFailure.create("the batch should not be dispatched")); }
+        Err(e) => { Check.equalText("queue connection `missing` isn't defined", e.message())?; }
+    }
+    // The batch is cancelled and its jobs are skipped, so it has finished.
+    Check.equalText("[4 0 0]", Async.run(batchTotalsOf(app)).mapErr(dbFailed)?.view())?;
+    worksThrough(app, "finally")?;
+
+    // A table that is missing fails the push, after the batch was stored.
+    forgetRecords(app)?;
+    let broken = Queue.batch(item("a")).add(item("b")).onConnection("broken").finally(batchNote("finally"));
+    Check.isTrue(Async.run(broken.send(state)).isErr(), "the jobs can't be pushed")?;
+    ranWere(app, "finally")?;
+
+    forgetRecords(app)?;
+    let chain = Queue.chain(item("x")).thenBatch(Queue.batch(item("a")).onConnection("missing")).then(
+        item("never"),
+    ).catch(alert("y"));
+    let _ = Async.run(chain.send(state)).mapErr(jobFailed)?;
+    return worksThrough(app, "x | alert y: queue connection `missing` isn't defined");
+}
+
+@test
+fn aBatchThatCantDispatchAJobIsCancelledAndStopsItsChainOnce() -> Result<void, TestFailure> =>
+    withSqliteQueue(undispatchableOn);
+
+fn stuckOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let chain = Queue.chainBatch(Queue.batch(item("inner")).onConnection("database")).then(
+        item("never"),
+    ).onConnection("missing").catch(alert("x"));
+    let id = sendBatch(app, Queue.batchChain(chain).finally(batchNote("finally")))?;
+    worksThrough(app, "inner | alert x: queue connection `missing` isn't defined | finally")?;
+    // The chain's steps settle as one failure.
+    return batchIs(app, borrow id, "2 1 1 cancelled finished");
+}
+
+@test
+fn aChainThatCantGoOnAfterItsBatchFinishesItsOwnBatch() -> Result<void, TestFailure> => withSqliteQueue(stuckOn);
+
+fn runningOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let growing = sendBatch(app, Queue.batch(itemThen("loader", "add:x,y")).then(batchNote("then")))?;
+    worksThrough(app, "loader | x | y | then")?;
+    batchIs(app, borrow growing, "3 0 0 finished")?;
+
+    let stopped = sendBatch(app, withNotes(Queue.batch(itemThen("a", "cancel")).add(item("b"))))?;
+    let result = worked(app, "")?;
+    errorShows(borrow result, " deleted  ")?;
+    ranWere(app, "a | finally")?;
+    batchIs(app, borrow stopped, "2 0 0 cancelled finished")?;
+
+    // A run that fails cancels the batch all the same, even one that allows failures.
+    let both = Queue.batch(itemThen("a", "cancel-and-fail")).add(item("b")).allowFailures();
+    let failing = sendBatch(app, both)?;
+    worksThrough(app, "a | failed a")?;
+    batchIs(app, borrow failing, "2 1 1 cancelled finished")?;
+
+    let id = sendBatch(app, withNotes(Queue.batch(item("a")).add(itemThen("b", "fail")).allowFailures()))?;
+    worksThrough(app, "a | b | catch | finally | failed b")?;
+    batchIs(app, borrow id, "2 1 1 finished")?;
+    forgetRecords(app)?;
+    statement(app, "DELETE FROM failed_jobs WHERE payload LIKE '%cancel-and-fail%'")?;
+    repair(app)?;
+    let _ = succeeded(app, "queue:retry all")?;
+    // The retry succeeds, so every job has.
+    worksThrough(app, "b | then")?;
+    return batchIs(app, borrow id, "2 0 0 finished");
+}
+
+@test
+fn jobsAddToAndCancelTheirBatchAndARetryClearsAFailure() -> Result<void, TestFailure> => withSqliteQueue(runningOn);
+
+fn retriesBatch(app: borrow Application, id: borrow String) -> Result<CommandResult, TestFailure> {
+    let shown = id.view();
+    return succeeded(app, String.format($"queue:retry-batch {shown}").mapErr(queueMemory)?.view());
+}
+
+fn growingChainOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let growing = sendBatch(app, Queue.batch(itemThen("a", "append:b,c")).then(batchNote("then")))?;
+    worksThrough(app, "a | b | c | then")?;
+    batchIs(app, borrow growing, "3 0 0 finished")?;
+
+    // A batch that a batch's job adds to its chain is one more job of it.
+    let deeper = sendBatch(app, Queue.batch(itemThen("a", "batch:b,c")).then(batchNote("then")))?;
+    worksThrough(app, "a | b | c | then")?;
+    batchIs(app, borrow deeper, "2 0 0 finished")?;
+
+    let chain = Queue.chain(itemThen("x", "fail")).then(item("y"));
+    let allowing = Queue.batchChain(chain).allowFailures().then(batchNote("then")).finally(batchNote("finally"));
+    let id = sendBatch(app, allowing)?;
+    worksThrough(app, "x | finally | failed x")?;
+    batchIs(app, borrow id, "2 1 1 finished")?;
+
+    forgetRecords(app)?;
+    repair(app)?;
+    let _ = retriesBatch(app, borrow id)?;
+    let _ = worked(app, "--max-jobs=1")?;
+    ranWere(app, "x")?;
+    // The retry made y pending again.
+    batchIs(app, borrow id, "2 1 0")?;
+    worksThrough(app, "x | y | then | finally")?;
+    return batchIs(app, borrow id, "2 0 0 finished");
+}
+
+@test
+fn jobsAddedToAChainAndARetriedChainCountAsTheBatchsJobs() -> Result<void, TestFailure> =>
+    withSqliteQueue(growingChainOn);
+
+fn reopeningOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let adding = Queue.batch(itemThen("a", "fail,add:b")).allowFailures();
+    let id = sendBatch(app, adding.then(batchNote("then")).finally(batchNote("finally")))?;
+    worksThrough(app, "a | finally | failed a")?;
+    forgetRecords(app)?;
+    repair(app)?;
+    let _ = retriesBatch(app, borrow id)?;
+    let _ = worked(app, "--max-jobs=1")?;
+    ranWere(app, "a")?;
+    batchIs(app, borrow id, "2 1 0")?;
+    worksThrough(app, "a | b | then | finally")?;
+    return batchIs(app, borrow id, "2 0 0 finished");
+}
+
+@test
+fn aRetriedJobThatAddsJobsReopensItsFinishedBatch() -> Result<void, TestFailure> => withSqliteQueue(reopeningOn);
+
+fn twiceOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let id = sendBatch(app, Queue.batch(item("twice")).add(item("once")).then(batchNote("then")))?;
+    statement(
+        app,
+        "INSERT INTO jobs (queue, payload, attempts, available_at, created_at) SELECT queue, payload, attempts, available_at, created_at FROM jobs WHERE payload LIKE '%twice%'",
+    )?;
+    worksThrough(app, "twice | once | then | twice")?;
+    return batchIs(app, borrow id, "2 0 0 finished");
+}
+
+@test
+fn aJobThatRunsTwiceIsCountedOnce() -> Result<void, TestFailure> => withSqliteQueue(twiceOn);
+
+/// Ends the jobs `members` of the batch `id` one after another, and adds one to `reached` each time it reaches `then`,
+/// and 100 each time it reaches `finally`.
+async fn endingEach(
+    app: borrow AppState,
+    id: StringView,
+    members: Slice<String>,
+    reached: borrow AtomicU64,
+) -> Result<void, JobError> {
+    let store = batchStore(app)?;
+    let none = Vector<String>.create();
+    for (i in 0..members.length) {
+        match (await store.record(app, id, members[i].view(), BatchEnd.Succeeded, none.view(), none.view())?) {
+            Some(r) => {
+                if (r.callsThen) {
+                    let _ = reached.fetchAdd(1);
+                }
+                if (r.callsFinally) {
+                    let _ = reached.fetchAdd(100);
+                }
+            }
+            null => {}
+        }
+    }
+    return Ok();
+}
+
+async fn endingAtOnce(app: borrow AppState, id: StringView, members: Slice<String>) -> Result<u64, JobError> {
+    let reached = AtomicU64.create(0);
+    let half = members.length / 2;
+    let first = members[..half];
+    let second = members[half..];
+    await Async.all(
+        async () => await endingEach(app, id, first, borrow reached),
+        async () => await endingEach(app, id, second, borrow reached),
+    )?;
+    return Ok(reached.load());
+}
+
+fn atOnceOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    var many = Vector<BatchItem>.create();
+    for (_ in 0..250) {
+        many.push(item("job")).mapErr(queueMemory)?;
+    }
+    let id = sendBatch(app, Queue.batchEach<BatchItem>(many.view()))?;
+    // More jobs than one statement inserts.
+    batchIs(app, borrow id, "250 250 0")?;
+    statement(app, "DELETE FROM job_batch_jobs WHERE job_id NOT IN (SELECT job_id FROM job_batch_jobs LIMIT 30)")?;
+    statement(app, "UPDATE job_batches SET total_jobs = 30, pending_jobs = 30")?;
+    let members = Async.run(membersOf(app)).mapErr(dbFailed)?;
+    Check.isTrue(members.length == 30, "30 jobs are left")?;
+    let reached = Async.run(endingAtOnce(app.app.state(), id.view(), members.view())).mapErr(jobFailed)?;
+    Check.isTrue(reached == 101, "`then` and `finally` are reached once each")?;
+    return batchIs(app, borrow id, "30 0 0 finished");
+}
+
+async fn membersOf(app: borrow Application) -> Result<Vector<String>, DbError> {
+    var db = await transactionConnection(app)?;
+    let found = await DB.table("job_batch_jobs").pluck(mut db, "job_id");
+    let _ = await db.close();
+    let values = found?;
+    return columnTexts(borrow values).mapErr(dbMemory);
+}
+
+@test
+fn aBatchFinishesOnceWhenItsJobsEndTogether() -> Result<void, TestFailure> => withSqliteQueue(atOnceOn);
+
+/// The number of batches, as `db` sees them.
+async fn batchesSeen(db: borrow mut Connection) -> Result<u64, DbError> => await DB.table("job_batches").count(db);
+
+async fn heldBatch(app: borrow Application, rejected: bool, leading: bool) -> Result<u64, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<u64>(async (tx) => {
+        let batch = Queue.batch(item(if (rejected) "never" else "a")).then(batchNote("then"));
+        if (leading) {
+            let _ = (await Queue.chainBatch(batch).then(item("after")).sendIn(tx, state)).mapErr(inTransaction)?;
+        } else {
+            let _ = (await batch.sendIn(tx, state)).mapErr(inTransaction)?;
+        }
+        let during = await batchesSeen(tx)?;
+        if (rejected) {
+            return Err(DbError.create("rolled back"));
+        }
+        return Ok(during);
+    });
+    let _ = await db.close();
+    return result;
+}
+
+fn heldOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    for (leading in [false, true]) {
+        forgetRecords(app)?;
+        Check.isTrue(Async.run(heldBatch(app, true, leading)).isErr(), "the first transaction rolls back")?;
+        Check.isTrue(Async.run(heldBatch(app, false, leading)).mapErr(dbFailed)? == (if (leading) 1 else 0), "it waits")?;
+        worksThrough(app, if (leading) "a | then | after" else "a | then")?;
+    }
+    Check.equalText("[1 0 0][1 0 0]", Async.run(batchTotalsOf(app)).mapErr(dbFailed)?.view())?;
+
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    let _ = Async.run(heldBatch(app, true, false));
+    queue.assertNothingBatched()?;
+    let _ = Async.run(heldBatch(app, false, true)).mapErr(dbFailed)?;
+    queue.assertBatchCount(1)?;
+    return queue.assertNothingPushed();
+}
+
+@test
+fn batchesInATransactionWaitForTheCommitAndARollbackDropsThem() -> Result<void, TestFailure> => withSqliteQueue(heldOn);
+
+/// An application without a database.
+fn batchFakeApp() -> Result<Application, TestFailure> {
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withConfig((config) => { chainConnections(mut config); })
+        .withJobs((jobs) => {
+            registerChainJobs(mut jobs);
+            jobs.register<BatchItem>();
+            jobs.batchCallback<BatchNote>();
+            jobs.batchCallback<Picky>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    return Ok(app);
+}
+
+@test
+fn theFakeRecordsBatchesWithoutRunningThem() -> Result<void, TestFailure> {
+    let app = batchFakeApp()?;
+    let state = app.app.state();
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    queue.assertNothingBatched()?;
+    let letters = Queue.batch(item("a")).addChain(Queue.chain(item("b")).then(item("c"))).name("letters").onQueue(
+        "post",
+    ).allowFailures().then(batchNote("then"));
+    let id = Async.run(letters.send(state)).mapErr(jobFailed)?;
+    let chain = Queue.chain(item("first")).thenBatch(Queue.batchEach<BatchItem>(items("x,y").view()));
+    let _ = Async.run(chain.send(state)).mapErr(jobFailed)?;
+
+    queue.assertBatchCount(1)?;
+    queue.assertBatched((batch) => batch.name() == Some("letters") && batch.queue() == Some("post") &&
+        batch.connection().isNull() && batch.allowsFailures() && batch.count() == 2 &&
+        batch.callsThen([BatchNote.name()][..]) && batch.callsCatch([][..]) && batch.callsFinally([][..]))?;
+    Check.isTrue(queue.assertBatched((batch) => batch.count() == 3).isErr(), "no batch has three jobs")?;
+    Check.isTrue(queue.assertNothingBatched().isErr(), "a batch was dispatched")?;
+    let batches = queue.batches()?;
+    Check.equalText(id.view(), batches[0].id())?;
+    let jobs = batches[0].jobs()?;
+    Check.isTrue(jobs.areNamed([BatchItem.name(), BatchItem.name()][..]), "the batch's jobs")?;
+    let second = jobs.get<BatchItem>(1)? ?? { return Err(TestFailure.create("no second job")); };
+    Check.equalText("b", second.title.view())?;
+    Check.isTrue(batches[0].chain(0)?.count() == 0, "the first job has no chain")?;
+    let chained = batches[0].chain(1)?.get<BatchItem>(0)? ?? { return Err(TestFailure.create("no chained job")); };
+    Check.equalText("c", chained.title.view())?;
+
+    queue.assertPushedTimes<BatchItem>(1)?;
+    queue.assertChained<BatchItem>(["batch"][..])?;
+    let first = queue.pushed<BatchItem>()?;
+    let inner = first[0].chain().batch(0)? ?? { return Err(TestFailure.create("no batch in the chain")); };
+    Check.isTrue(inner.count() == 2, "the chain's batch has two jobs")?;
+
+    let batch = batchOf(app, id.view())?;
+    Check.isTrue(batch.totalJobs() == 3 && batch.pendingJobs() == 3 && batch.progress() == 0, "nothing has run")?;
+    let encoded = Json.encode(borrow batch).mapErr((e) => TestFailure.create("the batch doesn't encode"))?;
+    let text = StringView.fromUtf8(encoded.view()) ?? "";
+    Check.isTrue(
+        text.contains("\"name\":\"letters\",\"total_jobs\":3,\"pending_jobs\":3,\"failed_jobs\":0,\"processed_jobs\":0,\"progress\":0,\"created_at\":\"") &&
+            text.contains("\"cancelled_at\":null,\"finished_at\":null"),
+        text,
+    )?;
+    Async.run(Queue.cancelBatch(state, id.view())).mapErr(jobFailed)?;
+    return Check.isTrue(batchOf(app, id.view())?.isCancelled(), "the fake cancels a batch it recorded");
+}
+
+@test
+fn aBatchInAChainTakesTheChainsPlaceUnlessItHasItsOwn() -> Result<void, TestFailure> {
+    let app = batchFakeApp()?;
+    let state = app.app.state();
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    let _ = Async.run(
+        Queue.chainBatch(Queue.batch(item("x")).name("inherits")).onConnection("other").onQueue("emails").send(state),
+    ).mapErr(jobFailed)?;
+    let _ = Async.run(
+        Queue.chainBatch(Queue.batch(item("y")).name("overrides").onQueue("priority")).onConnection("other")
+            .onQueue("emails").send(state),
+    ).mapErr(jobFailed)?;
+    queue.assertBatched((batch) => batch.name() == Some("inherits") && batch.connection() == Some("other") &&
+        batch.queue() == Some("emails"))?;
+    queue.assertBatched((batch) => batch.name() == Some("overrides") && batch.connection() == Some("other") &&
+        batch.queue() == Some("priority"))?;
+
+    let outer = Queue.batchChain(Queue.chain(item("first")).thenBatch(Queue.batch(item("nested")))).addChain(
+        Queue.chainBatch(Queue.batch(item("lead"))),
+    ).name("outer").onConnection("other").onQueue("emails");
+    let _ = Async.run(outer.send(state)).mapErr(jobFailed)?;
+    let batches = queue.batches()?;
+    let later = batches[2].chain(0)?.batch(0)? ?? { return Err(TestFailure.create("no batch later")); };
+    Check.isTrue(later.connection() == Some("other") && later.queue() == Some("emails"), "the later batch")?;
+    let lead = batches[2].jobs()?.batch(1)? ?? { return Err(TestFailure.create("no leading batch")); };
+    return Check.isTrue(lead.connection() == Some("other") && lead.queue() == Some("emails"), "the leading batch");
+}
+
+fn placedOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "sync")?;
+    let _ = sendBatch(
+        app,
+        Queue.batch(itemThen("a", "place")).addChain(
+            Queue.chain(itemThen("b", "place")).thenBatch(Queue.batch(itemThen("c", "place")).onQueue("own")).then(
+                itemThen("d", "place"),
+            ),
+        ).onConnection("other").onQueue("emails"),
+    )?;
+    return ranWere(
+        app,
+        "a | a on other/emails | b | b on other/emails | c | c on other/own | d | d on other/emails",
+    );
+}
+
+@test
+fn aBatchsJobsRunWhereItSendsThem() -> Result<void, TestFailure> => withSqliteQueue(placedOn);
+
+@test
+fn unregisteredJobsAndCallbacksRefuseABatch() -> Result<void, TestFailure> {
+    let app = chainApp("sync")?;
+    match (Async.run(Queue.batch(step("a")).add(item("b")).send(app.app.state()))) {
+        Ok(_) => { return Err(TestFailure.create("the batch should be refused")); }
+        Err(e) => {
+            Check.equalText(
+                "the batch's job `batch.item` isn't registered: register it in `withJobs`",
+                e.message(),
+            )?;
+        }
+    }
+    match (Async.run(Queue.batch(step("a")).then(batchNote("then")).send(app.app.state()))) {
+        Ok(_) => { return Err(TestFailure.create("the batch should be refused")); }
+        Err(e) => {
+            return Check.equalText(
+                "the batch's callback `batch.note` isn't registered: register it in `withJobs`",
+                e.message(),
+            );
+        }
+    }
+}
+
+@test
+async fn testCallbacksRunWithABatchOfTheirOwn() -> Result<void, TestFailure> {
+    let app = batchFakeApp()?;
+    (await TestCallback.of(batchNote("then")).then(app)).mapErr(jobFailed)?;
+    (await TestCallback.of(batchNote("catch")).catch(app, JobError.create("row 812 is invalid"))).mapErr(jobFailed)?;
+    let ending = TestCallback.of(batchNote("finally")).totalJobs(3).failedJobs(1).cancelled();
+    (await ending.finally(app)).mapErr(jobFailed)?;
+    (await TestCallback.of(Picky {}).then(app)).mapErr(jobFailed)?;
+    match (await TestCallback.of(Picky {}).totalJobs(4).pendingJobs(1).then(app)) {
+        Ok() => { return Err(TestFailure.create("the callback should fail")); }
+        Err(e) => { Check.equalText("3 of 4 jobs processed, unfinished", e.message())?; }
+    }
+    match (await TestCallback.of(Picky {}).finally(app)) {
+        Ok() => { return Err(TestFailure.create("the callback has no `finally`")); }
+        Err(e) => { return Check.equalText("the callback has no `finally` method", e.message()); }
+    }
+}
+
+@test
+async fn testRunsInABatchShowWhatTheJobAskedOfIt() -> Result<void, TestFailure> {
+    let app = batchFakeApp()?;
+    let loading = await TestJob.of(itemThen("loader", "add:x,y")).inBatch().run(app);
+    loading.assertSucceeded()?;
+    let added = loading.addedToBatch();
+    Check.isTrue(added.areNamed([BatchItem.name(), BatchItem.name()][..]), "two jobs are added")?;
+    let second = added.get<BatchItem>(1)? ?? { return Err(TestFailure.create("no second job")); };
+    Check.equalText("y", second.title.view())?;
+    Check.isTrue(loading.assertBatchCancelled().isErr(), "the batch isn't cancelled")?;
+    (await TestJob.of(itemThen("a", "cancel")).inBatch().run(app)).assertBatchCancelled()?;
+
+    let outside = await TestJob.of(itemThen("loader", "add:x")).run(app);
+    outside.assertFailed()?;
+    let error = outside.error() ?? { return Err(TestFailure.create("no error")); };
+    return Check.equalText(
+        "the job `batch.item` added jobs to its batch, but it isn't one of a batch's jobs",
+        error.message(),
+    );
+}
+
+fn retryBatchOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let cancelled = sendBatch(app, Queue.batch(itemThen("x", "fail")))?;
+    let failing = Queue.batch(item("a")).add(itemThen("b", "fail")).add(itemThen("c", "fail"));
+    let id = sendBatch(app, failing.allowFailures().then(batchNote("then")))?;
+    let _ = worked(app, "")?;
+    batchIs(app, borrow id, "3 2 2 finished")?;
+
+    forgetRecords(app)?;
+    repair(app)?;
+    let shown = id.view();
+    let stopped = cancelled.view();
+    let line = String.format($"queue:retry-batch {shown} {stopped} missing").mapErr(queueMemory)?;
+    let result = exitsWith(app, line.view(), 1)?;
+    let retried = String.format($"2 failed jobs of batch `{shown}` retried.").mapErr(queueMemory)?;
+    let refused = String.format($"batch `{stopped}` was cancelled, so its failed jobs can't be retried").mapErr(
+        queueMemory,
+    )?;
+    errorShows(borrow result, retried.view())?;
+    errorShows(borrow result, refused.view())?;
+    errorShows(borrow result, "no batch has the ID `missing`")?;
+    let _ = worked(app, "")?;
+    let ran = records(app)?;
+    Check.isTrue(ran.view() == "b | c | then" || ran.view() == "c | b | then", ran.view())?;
+    batchIs(app, borrow id, "3 0 0 finished")?;
+    let none = String.format($"Batch `{shown}` has no failed jobs.").mapErr(queueMemory)?;
+    errorShows(borrow retriesBatch(app, borrow id)?, none.view())?;
+    return Check.isTrue(keptFailures(app)?.length == 1, "the cancelled batch's failed job is kept");
+}
+
+@test
+fn retryBatchPushesBackTheFailedJobsOfBatchesThatWerentCancelled() -> Result<void, TestFailure> =>
+    withSqliteQueue(retryBatchOn);
+
+async fn batchNamesOf(app: borrow Application) -> Result<String, DbError> {
+    var db = await transactionConnection(app)?;
+    let none = Vector<Value>.create();
+    let result = await db.select(
+        "SELECT name, (SELECT COUNT(*) FROM job_batch_jobs WHERE batch_id = job_batches.id), (SELECT COUNT(*) FROM job_batch_jobs WHERE batch_id NOT IN (SELECT id FROM job_batches)) FROM job_batches ORDER BY name",
+        none.view(),
+    );
+    let _ = await db.close();
+    let rows = result?;
+    var text = String.create();
+    for (r in 0..rows.count()) {
+        let name = rows.at(r, 0).textView() ?? "";
+        let jobs = rows.at(r, 1).integer() ?? -1;
+        let orphans = rows.at(r, 2).integer() ?? -1;
+        text.append(String.format($"[{name} {jobs} {orphans}]").mapErr(dbMemory)?.view()).mapErr(dbMemory)?;
+    }
+    return Ok(text);
+}
+
+fn pruneOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    let old = WORKER_NOW - 48 * 3600;
+    let recent = WORKER_NOW - 3600;
+    for (name in ["old cancelled", "old finished", "old unfinished", "recent finished"]) {
+        let _ = sendBatch(app, Queue.batchEach<BatchItem>(items("a,b").view()).name(name))?;
+    }
+    statementAt(app, "UPDATE job_batches SET created_at = ?", old)?;
+    statementAt(app, "UPDATE job_batches SET finished_at = ? WHERE name = 'old finished'", old)?;
+    statementAt(app, "UPDATE job_batches SET finished_at = ? WHERE name IN ('recent finished', 'old cancelled')", recent)?;
+    statementAt(app, "UPDATE job_batches SET cancelled_at = ? WHERE name = 'old cancelled'", recent)?;
+
+    errorShows(borrow succeeded(app, "queue:prune-batches")?, "1 finished batch deleted.")?;
+    Check.equalText(
+        "[old cancelled 2 0][old unfinished 2 0][recent finished 2 0]",
+        Async.run(batchNamesOf(app)).mapErr(dbFailed)?.view(),
+    )?;
+    let result = succeeded(app, "queue:prune-batches --unfinished=24 --cancelled=24")?;
+    errorShows(borrow result, "No finished batches found.")?;
+    errorShows(borrow result, "1 unfinished batch deleted.")?;
+    errorShows(borrow result, "1 cancelled batch deleted.")?;
+    let _ = exitsWith(app, "queue:prune-batches --hours=soon", 2)?;
+    return Check.equalText("[recent finished 2 0]", Async.run(batchNamesOf(app)).mapErr(dbFailed)?.view());
+}
+
+@test
+fn pruneBatchesDeletesOldBatchesWithTheirJobs() -> Result<void, TestFailure> => withSqliteQueue(pruneOn);
+
+fn uniqueInBatchOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    // Two like each other: outside a batch, the second isn't dispatched.
+    let id = sendBatch(app, Queue.batch(feed(1)).add(feed(1)))?;
+    let _ = worked(app, "")?;
+    return batchIs(app, borrow id, "2 0 0 finished");
+}
+
+@test
+fn uniqueJobsArentHeldOffInABatch() -> Result<void, TestFailure> => withSqliteQueue(uniqueInBatchOn);
+
+@test
+fn aBatchInAPayloadIsStoredAsLaravelForRustStoresIt() -> Result<void, TestFailure> {
+    let app = batchFakeApp()?;
+    let queue = app.fakeQueue().mapErr(queueMemory)?;
+    let batch = Queue.batch(item("b")).name("n").allowFailures().then(batchNote("t")).onQueue("q");
+    let _ = Async.run(Queue.chain(item("a")).thenBatch(batch).send(app.app.state())).mapErr(jobFailed)?;
+    let stored = storedPayloads(borrow queue)?;
+    let payload = JobPayload.decode(stored[0].view()).mapErr(jobFailed)?;
+    let step = borrow payload.chain.jobs[0];
+    let spec = borrow step.batch ?? { return Err(TestFailure.create("no batch in the payload")); };
+    let id = spec.id.view();
+    let member = spec.jobs[0].jobs[0].id.view();
+    let expected = String.format(
+        $"\"chain\":\{\"jobs\":[\{\"batch\":\{\"id\":\"{id}\",\"name\":\"n\",\"jobs\":[\{\"jobs\":[\{\"id\":\"{member}\",\"job\":\"batch.item\",\"data\":\{\"title\":\"b\",\"then\":\"\"\}\}]\}],\"options\":\{\"queue\":\"q\",\"allow_failures\":true,\"then\":[\{\"callback\":\"batch.note\",\"data\":\{\"title\":\"t\"\}\}]\}\}\}]\}",
+    ).mapErr(queueMemory)?;
+    Check.isTrue(stored[0].view().contains(expected.view()), stored[0].view())?;
+    return Check.isTrue(isJobId(id) && isJobId(member) && step.id.view() == id, "each step has its ID");
+}

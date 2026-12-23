@@ -3,33 +3,140 @@
 // the next once it succeeds.
 import json;
 
-/// A job waiting in a chain, stored under its registered name. Laravel for Rust's `EncodedJob`.
+/// A step waiting in a chain: a job, stored under its registered name, or a batch. Laravel for Rust's `Link` and
+/// `EncodedJob`.
 struct ChainLink {
-    /// The job's ID; empty until its chain is dispatched.
+    /// The job's ID, or the batch's; empty until its chain is dispatched.
     id: String;
+    /// The job's name; `batch` for a batch.
     job: String;
+    /// The job's data; null for a batch.
     data: JsonValue;
+    batch: BatchSpec?;
 
     fn of<J: Job + ToJson>(job: borrow J) -> Result<ChainLink, JobError> => Ok(ChainLink {
         id: String.create(),
         job: String.from(J.name()).mapErr(jobMemory)?,
         data: storedForm<J>("job", J.name(), job)?,
+        batch: null,
+    });
+
+    fn ofBatch(spec: BatchSpec) -> Result<ChainLink, AllocError> => Ok(ChainLink {
+        id: String.from(spec.id.view())?,
+        job: String.from("batch")?,
+        data: JsonValue.Null,
+        batch: Some(spec),
     });
 
     fn copy(borrow this) -> Result<ChainLink, AllocError> => Ok(ChainLink {
         id: String.from(this.id.view())?,
         job: String.from(this.job.view())?,
         data: this.data.clone()?,
+        batch: match (borrow this.batch) {
+            Some(b) => Some(b.copy()?),
+            null => null,
+        },
     });
+
+    /// Gives the step, and every step of a batch, its ID, if it has none.
+    fn identify(borrow mut this, now: UnixTime) -> Result<void, JobError> {
+        match (borrow mut this.batch) {
+            Some(b) => {
+                b.identify(now)?;
+                this.id = String.from(b.id.view()).mapErr(jobMemory)?;
+            }
+            null => {
+                if (this.id.length == 0) {
+                    this.id = newJobId(now)?;
+                }
+            }
+        }
+        return Ok();
+    }
+
+    fn write(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        match (borrow this.batch) {
+            Some(b) => {
+                w.key("batch")?;
+                b.write(w)?;
+            }
+            null => {
+                w.key("id")?;
+                w.string(this.id.view())?;
+                w.key("job")?;
+                w.string(this.job.view())?;
+                w.key("data")?;
+                w.json(borrow this.data)?;
+            }
+        }
+        return w.endObject();
+    }
+
+    fn read(link: borrow JsonValue) -> Result<ChainLink, JobError> {
+        match (link.get("batch")) {
+            Some(batch) => { return ChainLink.ofBatch(BatchSpec.read(batch)?).mapErr(jobMemory); }
+            null => {}
+        }
+        return Ok(ChainLink {
+            id: memberText(link, "id").mapErr(jobMemory)? ?? String.create(),
+            job: memberText(link, "job").mapErr(jobMemory)? ?? { return Err(unreadableChain()); },
+            data: (link.get("data") ?? { return Err(unreadableChain()); }).clone().mapErr(jobMemory)?,
+            batch: null,
+        });
+    }
 }
 
-/// A callback of a chain, stored under its registered name. Laravel for Rust's `EncodedCallback`.
+/// A callback of a chain or a batch, stored under its registered name. Laravel for Rust's `EncodedCallback`.
 struct ChainCall {
     callback: String;
     data: JsonValue;
 
     fn copy(borrow this) -> Result<ChainCall, AllocError> =>
         Ok(ChainCall { callback: String.from(this.callback.view())?, data: this.data.clone()? });
+}
+
+/// Writes `calls` as the array `key`, unless there are none.
+fn writeCalls(
+    calls: borrow Vector<ChainCall>,
+    key: StringView,
+    w: borrow mut JsonWriter,
+) -> Result<void, JsonWriteError> {
+    if (calls.length == 0) {
+        return Ok();
+    }
+    w.key(key)?;
+    w.beginArray()?;
+    for (i in 0..calls.length) {
+        w.beginObject()?;
+        w.key("callback")?;
+        w.string(calls[i].callback.view())?;
+        w.key("data")?;
+        w.json(borrow calls[i].data)?;
+        w.endObject()?;
+    }
+    return w.endArray();
+}
+
+/// The callbacks in the array `key` of `value`, if it has one.
+fn readCalls(value: borrow JsonValue, key: StringView) -> Result<Vector<ChainCall>, JobError> {
+    var found = Vector<ChainCall>.create();
+    let calls = value.get(key) ?? { return Ok(found); };
+    for (call in (calls.asArray() ?? { return Err(unreadableChain()); }).view()) {
+        found.push(ChainCall {
+            callback: memberText(call, "callback").mapErr(jobMemory)? ?? { return Err(unreadableChain()); },
+            data: (call.get("data") ?? { return Err(unreadableChain()); }).clone().mapErr(jobMemory)?,
+        }).mapErr(jobMemory)?;
+    }
+    return Ok(found);
+}
+
+fn copiedCalls(calls: borrow Vector<ChainCall>) -> Result<Vector<ChainCall>, AllocError> {
+    var copies = Vector<ChainCall>.create();
+    for (i in 0..calls.length) {
+        copies.push(calls[i].copy()?)?;
+    }
+    return Ok(copies);
 }
 
 /// `value`, the `what` (`job` or `callback`) named `name`, as its JSON.
@@ -71,14 +178,7 @@ struct JobChain {
             w.key("jobs")?;
             w.beginArray()?;
             for (i in 0..this.jobs.length) {
-                w.beginObject()?;
-                w.key("id")?;
-                w.string(this.jobs[i].id.view())?;
-                w.key("job")?;
-                w.string(this.jobs[i].job.view())?;
-                w.key("data")?;
-                w.json(borrow this.jobs[i].data)?;
-                w.endObject()?;
+                this.jobs[i].write(w)?;
             }
             w.endArray()?;
         }
@@ -96,66 +196,67 @@ struct JobChain {
             }
             null => {}
         }
-        if (this.calls.length > 0) {
-            w.key("catch")?;
-            w.beginArray()?;
-            for (i in 0..this.calls.length) {
-                w.beginObject()?;
-                w.key("callback")?;
-                w.string(this.calls[i].callback.view())?;
-                w.key("data")?;
-                w.json(borrow this.calls[i].data)?;
-                w.endObject()?;
-            }
-            w.endArray()?;
-        }
+        writeCalls(borrow this.calls, "catch", w)?;
         return w.endObject();
     }
 
     /// The chain a stored payload carries: an empty one when it has none.
     fn read(payload: borrow JsonValue) -> Result<JobChain, JobError> {
+        let value = payload.get("chain") ?? { return Ok(JobChain.create()); };
+        return JobChain.readValue(value);
+    }
+
+    fn readValue(value: borrow JsonValue) -> Result<JobChain, JobError> {
         var chain = JobChain.create();
-        let value = payload.get("chain") ?? { return Ok(chain); };
         chain.connection = memberText(value, "connection").mapErr(jobMemory)?;
         chain.queue = memberText(value, "queue").mapErr(jobMemory)?;
         match (value.get("jobs")) {
             Some(jobs) => {
                 for (link in (jobs.asArray() ?? { return Err(unreadableChain()); }).view()) {
-                    // A batch in a chain, which Laravel for Rust can store, has no `job`.
-                    chain.jobs.push(ChainLink {
-                        id: memberText(link, "id").mapErr(jobMemory)? ?? String.create(),
-                        job: memberText(link, "job").mapErr(jobMemory)? ?? {
-                            return Err(unreadableChain());
-                        },
-                        data: (link.get("data") ?? { return Err(unreadableChain()); }).clone().mapErr(
-                            jobMemory,
-                        )?,
-                    }).mapErr(jobMemory)?;
+                    chain.jobs.push(ChainLink.read(link)?).mapErr(jobMemory)?;
                 }
             }
             null => {}
         }
-        match (value.get("catch")) {
-            Some(calls) => {
-                for (call in (calls.asArray() ?? { return Err(unreadableChain()); }).view()) {
-                    chain.calls.push(ChainCall {
-                        callback: memberText(call, "callback").mapErr(jobMemory)? ?? {
-                            return Err(unreadableChain());
-                        },
-                        data: (call.get("data") ?? { return Err(unreadableChain()); }).clone().mapErr(
-                            jobMemory,
-                        )?,
-                    }).mapErr(jobMemory)?;
-                }
-            }
-            null => {}
-        }
+        chain.calls = readCalls(value, "catch")?;
         return Ok(chain);
     }
 
-    /// The payload of the job that follows the one that carried this chain and that added `added` as it ran, with the
-    /// rest of the chain in it; null at the chain's end.
-    fn next(borrow this, added: AddedJobs, now: UnixTime) -> Result<JobPayload?, JobError> {
+    fn copy(borrow this) -> Result<JobChain, AllocError> {
+        var copied = JobChain.create();
+        for (i in 0..this.jobs.length) {
+            copied.jobs.push(this.jobs[i].copy()?)?;
+        }
+        copied.connection = copiedText(borrow this.connection)?;
+        copied.queue = copiedText(borrow this.queue)?;
+        copied.calls = copiedCalls(borrow this.calls)?;
+        return Ok(copied);
+    }
+
+    /// Gives each of the chain's steps its ID, if it has none.
+    fn identify(borrow mut this, now: UnixTime) -> Result<void, JobError> {
+        for (i in 0..this.jobs.length) {
+            this.jobs[i].identify(now)?;
+        }
+        return Ok();
+    }
+
+    /// Adds the IDs of the chain's steps to `ids`: a batch counts as one. Laravel for Rust's `Chain::member_ids`.
+    fn addIds(borrow this, ids: borrow mut Vector<String>) -> Result<void, AllocError> {
+        for (i in 0..this.jobs.length) {
+            ids.push(String.from(this.jobs[i].id.view())?)?;
+        }
+        return Ok();
+    }
+
+    /// What follows the job that carried this chain and that added `added` as it ran, with the rest of the chain; null
+    /// at the chain's end. The jobs of a chain in a batch belong to it: `memberOf`.
+    fn next(
+        borrow this,
+        added: AddedJobs,
+        memberOf: borrow String?,
+        now: UnixTime,
+    ) -> Result<NextStep?, JobError> {
         var jobs = added;
         var links = Vector<ChainLink>.create();
         for (link in jobs.first.drain()) {
@@ -173,26 +274,31 @@ struct JobChain {
         var rest = JobChain.create();
         rest.connection = copiedText(borrow this.connection).mapErr(jobMemory)?;
         rest.queue = copiedText(borrow this.queue).mapErr(jobMemory)?;
-        for (i in 0..this.calls.length) {
-            rest.calls.push(this.calls[i].copy().mapErr(jobMemory)?).mapErr(jobMemory)?;
-        }
+        rest.calls = copiedCalls(borrow this.calls).mapErr(jobMemory)?;
         rest.jobs = links;
-        return Ok(Some(rest.start(now)?));
+        return Ok(Some(rest.start(copiedText(memberOf).mapErr(jobMemory)?, now)?));
     }
 
-    /// The payload of this chain's first job, which carries the others. Each gets its ID here, if it has none.
-    fn start(this, now: UnixTime) -> Result<JobPayload, JobError> {
+    /// The chain's first step, which carries the others. Each gets its ID here, if it has none.
+    fn start(this, memberOf: String?, now: UnixTime) -> Result<NextStep, JobError> {
         var chain = this;
         if (chain.jobs.length == 0) {
             return Err(JobError.create("the chain has no jobs to dispatch"));
         }
-        for (i in 0..chain.jobs.length) {
-            if (chain.jobs[i].id.length == 0) {
-                chain.jobs[i].id = newJobId(now)?;
+        chain.identify(now)?;
+        var first = chain.jobs.remove(0);
+        match (first.batch.take()) {
+            Some(spec) => {
+                var batch = spec;
+                batch.inherit(borrow chain.connection, borrow chain.queue).mapErr(jobMemory)?;
+                batch.options.continuation = Some(BatchContinuation { chain: chain, memberOf: memberOf });
+                return Ok(NextStep.Batch(batch));
             }
+            null => {}
         }
-        let first = chain.jobs.remove(0);
-        return Ok(JobPayload.stored(first, chain, now).mapErr(jobMemory)?);
+        var payload = JobPayload.stored(first, chain, now).mapErr(jobMemory)?;
+        payload.batch = memberOf;
+        return Ok(NextStep.Job(payload));
     }
 
     /// Runs the chain's `catch` callbacks, in order, once `error` has failed one of its jobs for good. A callback that
@@ -220,6 +326,21 @@ struct JobChain {
     }
 }
 
+/// What a chain dispatches next: a job, which carries the rest of the chain, or a batch, which continues the chain
+/// once it has finished.
+enum NextStep {
+    Job(JobPayload),
+    Batch(BatchSpec),
+}
+
+impl NextStep {
+    /// The job's ID, or the batch's.
+    fn id(borrow this) -> StringView => match (this) {
+        NextStep.Job(p) => p.id.view(),
+        NextStep.Batch(b) => b.id.view(),
+    };
+}
+
 fn unreadableChain() -> JobError => JobError.of(
     JobErrorKind.Unrestorable,
     "a queued job couldn't be read: its chain has a step this application can't run",
@@ -236,6 +357,20 @@ struct AddedJobs {
     last: Vector<ChainLink>;
 
     fn create() -> AddedJobs => AddedJobs { first: Vector<ChainLink>.create(), last: Vector<ChainLink>.create() };
+
+    /// Gives each of the jobs its ID, and returns their IDs.
+    fn identify(borrow mut this, now: UnixTime) -> Result<Vector<String>, JobError> {
+        var ids = Vector<String>.create();
+        for (i in 0..this.first.length) {
+            this.first[i].identify(now)?;
+            ids.push(String.from(this.first[i].id.view()).mapErr(jobMemory)?).mapErr(jobMemory)?;
+        }
+        for (i in 0..this.last.length) {
+            this.last[i].identify(now)?;
+            ids.push(String.from(this.last[i].id.view()).mapErr(jobMemory)?).mapErr(jobMemory)?;
+        }
+        return Ok(ids);
+    }
 
     /// The added jobs in the order they run when nothing else is chained.
     fn inOrder(this) -> Vector<ChainLink> {
@@ -360,6 +495,38 @@ public struct PendingChain {
         return pending;
     }
 
+    /// Runs the jobs of `batch`, side by side, after the jobs before it; the chain goes on once all of them have run. A
+    /// batch that is cancelled, as when one of its jobs fails and it doesn't allow failures, ends the chain and runs its
+    /// `catch` callbacks. The batch goes to the chain's connection and queue, unless it names its own.
+    public fn thenBatch(this, batch: PendingBatch) -> PendingChain {
+        var pending = this;
+        match (batch.link()) {
+            Ok(link) => {
+                if (pending.chain.jobs.push(link).isErr()) {
+                    pending.failing(JobError.outOfMemory());
+                }
+            }
+            Err(e) => { pending.failing(e); }
+        }
+        return pending;
+    }
+
+    /// The chain, as one job of a batch.
+    fn batched(this) -> Result<JobChain, JobError> {
+        var pending = this;
+        match (pending.problem.take()) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        if (pending.chain.jobs.length == 0) {
+            return Err(JobError.create("the chain has no jobs to dispatch"));
+        }
+        if (pending.delayBy.isSome()) {
+            return Err(JobError.create("a chain in a batch can't have a delay"));
+        }
+        return Ok(pending.takeChain());
+    }
+
     /// Sends the chain's jobs to the connection `name` instead of the default one.
     public fn onConnection(this, name: StringView) -> PendingChain {
         var pending = this;
@@ -408,10 +575,10 @@ public struct PendingChain {
     /// Dispatches the chain's first job, which carries the others, and returns its ID. While a test fakes the queue,
     /// the first job is recorded with its chain; on the `sync` connection the jobs run at once, and the failure of one
     /// is the error. When the first job is unique and one like it is already waiting or running, nothing is
-    /// dispatched and the ID is the other job's.
+    /// dispatched and the ID is the other job's. A chain that starts with a batch returns the batch's ID.
     public async fn send(this, app: borrow AppState) -> Result<String, JobError> {
         let delay = this.delayBy ?? Span.zero();
-        return await sendStored(app, this.prepared(app)?, delay);
+        return await sendStep(app, this.prepared(app)?, delay);
     }
 
     /// `send` within `db`'s open transaction: the chain waits until the outermost transaction commits, and a rollback
@@ -420,72 +587,87 @@ public struct PendingChain {
         let delay = this.delayBy ?? Span.zero();
         let first = this.prepared(app)?;
         if (!db.inTransaction()) {
-            return await sendStored(app, first, delay);
+            return await sendStep(app, first, delay);
         }
-        let id = String.from(first.id.view()).mapErr(jobMemory)?;
+        let id = String.from(first.id()).mapErr(jobMemory)?;
         let held = HeldChain { app: app.copied().mapErr(jobMemory)?, first: Some(first), delay: delay };
         (await db.afterCommit(held)).mapErr(jobDatabase)?;
         return Ok(id);
     }
 
-    /// The payload of the first job, which carries the others.
-    fn prepared(this, app: borrow AppState) -> Result<JobPayload, JobError> {
+    /// The first step, which carries the others.
+    fn prepared(this, app: borrow AppState) -> Result<NextStep, JobError> {
         var pending = this;
         match (pending.problem.take()) {
             Some(e) => { return Err(e); }
             null => {}
         }
-        pending.registered(app)?;
-        return pending.takeChain().start(app.now());
+        checkRegistered(borrow app.queues.get().jobs, borrow pending.chain, "chain")?;
+        if (pending.delayBy.isSome() && pending.chain.jobs.length > 0 && pending.chain.jobs[0].batch.isSome()) {
+            return Err(JobError.create("a chain starting with a batch can't have a delay"));
+        }
+        return pending.takeChain().start(null, app.now());
     }
 
     fn takeChain(this) -> JobChain => this.chain;
-
-    /// Fails unless the application has registered every job and callback, rather than leave it to the worker that
-    /// reaches one that isn't.
-    fn registered(borrow this, app: borrow AppState) -> Result<void, JobError> {
-        let known = borrow app.queues.get().jobs;
-        for (i in 0..this.chain.jobs.length) {
-            let name = this.chain.jobs[i].job.view();
-            if (known.indexOf(name).isNull()) {
-                return Err(unregisteredInChain("job", name));
-            }
-        }
-        for (i in 0..this.chain.calls.length) {
-            let name = this.chain.calls[i].callback.view();
-            if (known.callbackIndex(name).isNull()) {
-                return Err(unregisteredInChain("callback", name));
-            }
-        }
-        return Ok();
-    }
 }
 
-fn unregisteredInChain(what: StringView, name: StringView) -> JobError => JobError.owned(
+/// Fails unless the application has registered every job and callback of `chain`, a `chain` or a job of a `batch`
+/// (`of`), rather than leave it to the worker that reaches one that isn't.
+fn checkRegistered(known: borrow Jobs, chain: borrow JobChain, of: StringView) -> Result<void, JobError> {
+    for (i in 0..chain.jobs.length) {
+        match (borrow chain.jobs[i].batch) {
+            Some(b) => { b.checkRegistered(known)?; }
+            null => {
+                let name = chain.jobs[i].job.view();
+                if (known.indexOf(name).isNull()) {
+                    return Err(unregisteredIn(of, "job", name));
+                }
+            }
+        }
+    }
+    for (i in 0..chain.calls.length) {
+        let name = chain.calls[i].callback.view();
+        if (known.callbackIndex(name).isNull()) {
+            return Err(unregisteredIn("chain", "callback", name));
+        }
+    }
+    return Ok();
+}
+
+fn unregisteredIn(of: StringView, what: StringView, name: StringView) -> JobError => JobError.owned(
     JobErrorKind.Failed,
-    String.format($"the chain's {what} `{name}` isn't registered: register it in `withJobs`"),
+    String.format($"the {of}'s {what} `{name}` isn't registered: register it in `withJobs`"),
 );
 
 /// A chain that waits for a transaction to commit.
 struct HeldChain {
     app: AppState;
-    /// Its first job, until it is sent.
-    first: JobPayload?;
+    /// Its first step, until it is sent.
+    first: NextStep?;
     delay: Span;
 }
 
 impl AfterCommit for HeldChain {
     async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
         let first = this.first.take() ?? { return Ok(); };
-        let _ = (await sendStored(borrow this.app, first, this.delay)).mapErr(
+        let _ = (await sendStep(borrow this.app, first, this.delay)).mapErr(
             (e) => DbError.create(e.message()),
         )?;
         return Ok();
     }
 }
 
+/// Dispatches a chain's first or next step, and returns its ID.
+async fn sendStep(app: borrow AppState, step: NextStep, delay: Span) -> Result<String, JobError> {
+    match (step) {
+        NextStep.Job(payload) => { return await sendStored(app, payload, delay); }
+        NextStep.Batch(batch) => { return await dispatchBatch(app, batch); }
+    }
+}
+
 /// Dispatches the stored job `first`, and returns its ID; on the `sync` connection, runs it and the jobs chained after
-/// it that go there too. Laravel for Rust's `Chain::dispatch`.
+/// it that go there too. Laravel for Rust's `Chain::dispatch`. A batch's jobs aren't unique, as in PHP's Laravel.
 async fn sendStored(app: borrow AppState, first: JobPayload, delay: Span) -> Result<String, JobError> {
     let id = String.from(first.id.view()).mapErr(jobMemory)?;
     var payload = first;
@@ -500,7 +682,7 @@ async fn sendStored(app: borrow AppState, first: JobPayload, delay: Span) -> Res
             labelOf(borrow payload.chain.connection),
             labelOf(borrow payload.chain.queue) ?? registered.options.queue(),
         )?;
-        let unique = registered.runner.uniqueLock(borrow payload.data)?;
+        let unique = if (payload.batch.isSome()) null else registered.runner.uniqueLock(borrow payload.data)?;
         match (await claimUnique(app, mut payload, unique)?) {
             Some(holder) => {
                 if (!started) {
@@ -518,7 +700,11 @@ async fn sendStored(app: borrow AppState, first: JobPayload, delay: Span) -> Res
         };
         let run = StoredRun { index: index };
         match (await runInline<StoredRun>(borrow run, app, borrow payload, connection.view(), route.queue.view())?) {
-            Some(next) => { payload = next; }
+            Some(NextStep.Job(next)) => { payload = next; }
+            Some(NextStep.Batch(batch)) => {
+                let _ = await dispatchBatch(app, batch)?;
+                return Ok(id);
+            }
             null => { return Ok(id); }
         }
         wait = Span.zero();
@@ -530,10 +716,10 @@ async fn sendStored(app: borrow AppState, first: JobPayload, delay: Span) -> Res
 /// Dispatches the job that follows one that ended well, when its chain has one. An error is the next job's: it
 /// couldn't be dispatched, or it ran at once, on the `sync` connection, and failed. A next job that is unique, and has
 /// one like it queued already, isn't dispatched, which ends the chain, as in PHP's Laravel.
-async fn sendNext(app: borrow AppState, next: JobPayload?) -> Result<void, JobError> {
-    let payload = next ?? { return Ok(); };
-    let id = String.from(payload.id.view()).mapErr(jobMemory)?;
-    let sent = await sendStored(app, payload, Span.zero())?;
+async fn sendNext(app: borrow AppState, next: NextStep?) -> Result<void, JobError> {
+    let step = next ?? { return Ok(); };
+    let id = String.from(step.id()).mapErr(jobMemory)?;
+    let sent = await sendStep(app, step, Span.zero())?;
     if (sent.view() != id.view()) {
         await Log.warn("A chain ended early: its next job is unique, and one like it is already queued").target(
             "laravel::queue",
@@ -544,14 +730,20 @@ async fn sendNext(app: borrow AppState, next: JobPayload?) -> Result<void, JobEr
 
 // ---- A chain in a test
 
-/// The jobs waiting in a chain, as a test sees them. Laravel for Rust's `JobList`.
+/// The jobs waiting in a chain or a batch, as a test sees them. Laravel for Rust's `JobList`.
 public struct ChainedJobs {
     links: Vector<ChainLink>;
+    /// Where the chain sends its jobs, which a batch in it inherits.
+    connection: String?;
+    queue: String?;
+
+    fn of(chain: JobChain) -> ChainedJobs =>
+        ChainedJobs { links: chain.jobs, connection: chain.connection, queue: chain.queue };
 
     /// The number of jobs.
     public fn count(borrow this) -> usize => this.links.length;
 
-    /// The name of the job at `index`, or an empty text past the end.
+    /// The name of the job at `index`, `batch` for a batch, or an empty text past the end.
     public fn nameAt(borrow this, index: usize) -> StringView =>
         if (index < this.links.length) this.links[index].job.view() else "";
 
@@ -561,6 +753,21 @@ public struct ChainedJobs {
             return Ok(null);
         }
         return Ok(Some(restored<J>(borrow this.links[index].data).mapErr((e) => TestFailure.create(e.message()))?));
+    }
+
+    /// The batch at `index`; null when there is none.
+    public fn batch(borrow this, index: usize) -> Result<PushedBatch?, TestFailure> {
+        if (index >= this.links.length) {
+            return Ok(null);
+        }
+        match (borrow this.links[index].batch) {
+            Some(b) => {
+                var spec = b.copy().mapErr(fakeMemory)?;
+                spec.inherit(borrow this.connection, borrow this.queue).mapErr(fakeMemory)?;
+                return Ok(Some(PushedBatch { spec: spec }));
+            }
+            null => { return Ok(null); }
+        }
     }
 
     /// Whether the jobs are those named `names`, in order.

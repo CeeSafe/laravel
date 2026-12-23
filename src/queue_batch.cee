@@ -1,0 +1,1819 @@
+// Job batches: Laravel for Rust's `queue::batch`. A batch's jobs run side by side, on as many workers as take them, and
+// two tables count them: `job_batches` has a row for each batch, and `job_batch_jobs` one for each of its jobs. Whoever
+// ends a job, a worker or the `sync` connection, records how it ended, and whoever ends the last one calls the batch's
+// callbacks and continues the chain the batch is a step of.
+import json;
+
+// ---- A batch as it is stored
+
+/// A batch: its jobs, each of which is a chain, most often of one job, and its options. Laravel for Rust's `BatchSpec`.
+struct BatchSpec {
+    /// Empty until the batch is dispatched.
+    id: String;
+    name: String?;
+    jobs: Vector<JobChain>;
+    options: BatchOptions;
+
+    fn create() -> BatchSpec => BatchSpec {
+        id: String.create(),
+        name: null,
+        jobs: Vector<JobChain>.create(),
+        options: BatchOptions.create(),
+    };
+
+    fn copy(borrow this) -> Result<BatchSpec, AllocError> {
+        var jobs = Vector<JobChain>.create();
+        for (i in 0..this.jobs.length) {
+            jobs.push(this.jobs[i].copy()?)?;
+        }
+        return Ok(BatchSpec {
+            id: String.from(this.id.view())?,
+            name: copiedText(borrow this.name)?,
+            jobs: jobs,
+            options: this.options.copy()?,
+        });
+    }
+
+    /// Gives the batch and each of its jobs an ID, if it has none.
+    fn identify(borrow mut this, now: UnixTime) -> Result<void, JobError> {
+        if (this.id.length == 0) {
+            this.id = newJobId(now)?;
+        }
+        for (i in 0..this.jobs.length) {
+            this.jobs[i].identify(now)?;
+        }
+        return Ok();
+    }
+
+    /// The IDs of its jobs, those that wait in its chains included.
+    fn memberIds(borrow this) -> Result<Vector<String>, AllocError> => idsOfChains(borrow this.jobs);
+
+    /// Goes to the chain's `connection` and `queue`, unless it names its own.
+    fn inherit(borrow mut this, connection: borrow String?, queue: borrow String?) -> Result<void, AllocError> {
+        if (this.options.connection.isNull()) {
+            this.options.connection = copiedText(connection)?;
+        }
+        if (this.options.queue.isNull()) {
+            this.options.queue = copiedText(queue)?;
+        }
+        return Ok();
+    }
+
+    fn checkRegistered(borrow this, known: borrow Jobs) -> Result<void, JobError> {
+        for (i in 0..this.jobs.length) {
+            checkRegistered(known, borrow this.jobs[i], "batch")?;
+        }
+        checkBatchCalls(known, borrow this.options.thenCalls)?;
+        checkBatchCalls(known, borrow this.options.catchCalls)?;
+        return checkBatchCalls(known, borrow this.options.finallyCalls);
+    }
+
+    fn write(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.string(this.id.view())?;
+        writeMember(borrow this.name, "name", w)?;
+        w.key("jobs")?;
+        w.beginArray()?;
+        for (i in 0..this.jobs.length) {
+            this.jobs[i].write(w)?;
+        }
+        w.endArray()?;
+        w.key("options")?;
+        this.options.write(w)?;
+        return w.endObject();
+    }
+
+    fn read(value: borrow JsonValue) -> Result<BatchSpec, JobError> {
+        var batch = BatchSpec.create();
+        batch.id = memberText(value, "id").mapErr(jobMemory)? ?? { return Err(unreadableChain()); };
+        batch.name = memberText(value, "name").mapErr(jobMemory)?;
+        let jobs = value.get("jobs") ?? { return Err(unreadableChain()); };
+        for (chain in (jobs.asArray() ?? { return Err(unreadableChain()); }).view()) {
+            batch.jobs.push(JobChain.readValue(chain)?).mapErr(jobMemory)?;
+        }
+        match (value.get("options")) {
+            Some(options) => { batch.options = BatchOptions.read(options)?; }
+            null => {}
+        }
+        return Ok(batch);
+    }
+}
+
+/// Where a batch's jobs go, what it calls, and whether a failure cancels it: `job_batches.options`. Laravel for Rust's
+/// `Options`, which this writes and reads in the same JSON.
+struct BatchOptions {
+    connection: String?;
+    queue: String?;
+    allowsFailures: bool;
+    thenCalls: Vector<ChainCall>;
+    catchCalls: Vector<ChainCall>;
+    finallyCalls: Vector<ChainCall>;
+    /// The rest of the chain the batch is a step of.
+    continuation: BatchContinuation?;
+
+    fn create() -> BatchOptions => BatchOptions {
+        connection: null,
+        queue: null,
+        allowsFailures: false,
+        thenCalls: Vector<ChainCall>.create(),
+        catchCalls: Vector<ChainCall>.create(),
+        finallyCalls: Vector<ChainCall>.create(),
+        continuation: null,
+    };
+
+    fn copy(borrow this) -> Result<BatchOptions, AllocError> => Ok(BatchOptions {
+        connection: copiedText(borrow this.connection)?,
+        queue: copiedText(borrow this.queue)?,
+        allowsFailures: this.allowsFailures,
+        thenCalls: copiedCalls(borrow this.thenCalls)?,
+        catchCalls: copiedCalls(borrow this.catchCalls)?,
+        finallyCalls: copiedCalls(borrow this.finallyCalls)?,
+        continuation: match (borrow this.continuation) {
+            Some(c) => Some(BatchContinuation { chain: c.chain.copy()?, memberOf: copiedText(borrow c.memberOf)? }),
+            null => null,
+        },
+    });
+
+    fn write(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        writeMember(borrow this.connection, "connection", w)?;
+        writeMember(borrow this.queue, "queue", w)?;
+        if (this.allowsFailures) {
+            w.key("allow_failures")?;
+            w.bool(true)?;
+        }
+        writeCalls(borrow this.thenCalls, "then", w)?;
+        writeCalls(borrow this.catchCalls, "catch", w)?;
+        writeCalls(borrow this.finallyCalls, "finally", w)?;
+        match (borrow this.continuation) {
+            Some(c) => {
+                w.key("continuation")?;
+                w.beginObject()?;
+                w.key("chain")?;
+                c.chain.write(w)?;
+                writeMember(borrow c.memberOf, "member_of", w)?;
+                w.endObject()?;
+            }
+            null => {}
+        }
+        return w.endObject();
+    }
+
+    fn read(value: borrow JsonValue) -> Result<BatchOptions, JobError> {
+        var options = BatchOptions.create();
+        options.connection = memberText(value, "connection").mapErr(jobMemory)?;
+        options.queue = memberText(value, "queue").mapErr(jobMemory)?;
+        options.allowsFailures = match (value.get("allow_failures")) {
+            Some(a) => a.asBool() ?? false,
+            null => false,
+        };
+        options.thenCalls = readCalls(value, "then")?;
+        options.catchCalls = readCalls(value, "catch")?;
+        options.finallyCalls = readCalls(value, "finally")?;
+        match (value.get("continuation")) {
+            Some(c) => {
+                let chain = c.get("chain") ?? { return Err(unreadableChain()); };
+                options.continuation = Some(BatchContinuation {
+                    chain: JobChain.readValue(chain)?,
+                    memberOf: memberText(c, "member_of").mapErr(jobMemory)?,
+                });
+            }
+            null => {}
+        }
+        return Ok(options);
+    }
+
+    fn encode(borrow this) -> Result<String, JobError> {
+        var w = JsonWriter.compact();
+        this.write(mut w).mapErr((e) => JobError.create("the batch couldn't be encoded"))?;
+        let written = w.finish().mapErr((e) => JobError.create("the batch couldn't be encoded"))?;
+        let text = StringView.fromUtf8(written.view()) ?? {
+            return Err(JobError.create("the batch couldn't be encoded"));
+        };
+        return String.from(text).mapErr(jobMemory);
+    }
+
+    fn decode(text: StringView) -> Result<BatchOptions, JobError> {
+        match (Json.parse(text.bytes())) {
+            Ok(value) => { return BatchOptions.read(borrow value); }
+            Err(e) => {
+                let reason = e.message();
+                return Err(JobError.owned(
+                    JobErrorKind.Failed,
+                    String.format($"a batch's options couldn't be read: {reason}"),
+                ));
+            }
+        }
+    }
+}
+
+/// The rest of the chain a batch is a step of, and the batch that chain is in, if it is in one.
+struct BatchContinuation {
+    chain: JobChain;
+    memberOf: String?;
+}
+
+/// Writes `text` as `key`, unless it is null.
+fn writeMember(text: borrow String?, key: StringView, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+    match (text) {
+        Some(t) => {
+            w.key(key)?;
+            w.string(t.view())?;
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+fn idsOfChains(chains: borrow Vector<JobChain>) -> Result<Vector<String>, AllocError> {
+    var ids = Vector<String>.create();
+    for (i in 0..chains.length) {
+        chains[i].addIds(mut ids)?;
+    }
+    return Ok(ids);
+}
+
+fn idsOfChain(chain: borrow JobChain) -> Result<Vector<String>, AllocError> {
+    var ids = Vector<String>.create();
+    chain.addIds(mut ids)?;
+    return Ok(ids);
+}
+
+fn checkBatchCalls(known: borrow Jobs, calls: borrow Vector<ChainCall>) -> Result<void, JobError> {
+    for (i in 0..calls.length) {
+        let name = calls[i].callback.view();
+        if (known.batchCallbackIndex(name).isNull()) {
+            return Err(unregisteredIn("batch", "callback", name));
+        }
+    }
+    return Ok();
+}
+
+// ---- A batch as the application sees it
+
+/// A batch at the time it was read: its counts of jobs, and when it was dispatched, cancelled and finished. As JSON, it
+/// is what a route returns to show a batch's progress. Laravel for Rust's `Batch`.
+public struct Batch {
+    idText: String;
+    nameText: String?;
+    total: u64;
+    pending: u64;
+    failed: u64;
+    created: UnixTime;
+    cancelled: UnixTime?;
+    finished: UnixTime?;
+
+    /// The batch `spec` before any of its jobs has run.
+    fn waiting(spec: borrow BatchSpec, cancelled: bool, now: UnixTime) -> Result<Batch, AllocError> {
+        let total = spec.memberIds()?.length as u64;
+        return Ok(Batch {
+            idText: String.from(spec.id.view())?,
+            nameText: copiedText(borrow spec.name)?,
+            total: total,
+            pending: total,
+            failed: 0,
+            created: now,
+            cancelled: if (cancelled) Some(now) else null,
+            finished: null,
+        });
+    }
+
+    /// The batch's ID.
+    public fn id(borrow this) -> StringView => this.idText.view();
+
+    /// The name it was dispatched with, if any.
+    public fn name(borrow this) -> StringView? => labelOf(borrow this.nameText);
+
+    /// The number of its jobs, with those that wait in its chains and those added to it.
+    public fn totalJobs(borrow this) -> u64 => this.total;
+
+    /// The number of its jobs that haven't succeeded or been skipped. A failed job counts until a retry succeeds.
+    public fn pendingJobs(borrow this) -> u64 => this.pending;
+
+    /// The number of its jobs that failed for good, and haven't succeeded on a retry since.
+    public fn failedJobs(borrow this) -> u64 => this.failed;
+
+    /// The number of its jobs that succeeded or were skipped.
+    public fn processedJobs(borrow this) -> u64 => this.total.saturatingSub(this.pending);
+
+    /// How many of its jobs, in a hundred, have been processed: 0 to 100.
+    public fn progress(borrow this) -> u32 {
+        if (this.total == 0) {
+            return 0;
+        }
+        return saturatingTruncate<u32>((this.processedJobs() * 100 + this.total / 2) / this.total);
+    }
+
+    /// When it was dispatched.
+    public fn createdAt(borrow this) -> UnixTime => this.created;
+
+    /// When it was cancelled, if it was.
+    public fn cancelledAt(borrow this) -> UnixTime? => this.cancelled;
+
+    /// When the last of its jobs had run; null while some haven't.
+    public fn finishedAt(borrow this) -> UnixTime? => this.finished;
+
+    /// Whether each of its jobs has succeeded, failed or been skipped.
+    public fn isFinished(borrow this) -> bool => this.finished.isSome();
+
+    /// Whether it was cancelled.
+    public fn isCancelled(borrow this) -> bool => this.cancelled.isSome();
+
+    /// Whether any of its jobs failed for good.
+    public fn hasFailures(borrow this) -> bool => this.failed > 0;
+}
+
+impl ToJson for Batch {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.string(this.idText.view())?;
+        w.key("name")?;
+        match (borrow this.nameText) {
+            Some(n) => { w.string(n.view())?; }
+            null => { w.nullValue()?; }
+        }
+        w.key("total_jobs")?;
+        w.u64(this.total)?;
+        w.key("pending_jobs")?;
+        w.u64(this.pending)?;
+        w.key("failed_jobs")?;
+        w.u64(this.failed)?;
+        w.key("processed_jobs")?;
+        w.u64(this.processedJobs())?;
+        w.key("progress")?;
+        w.u64(this.progress() as u64)?;
+        w.key("created_at")?;
+        writeBatchTime(Some(this.created), w)?;
+        w.key("cancelled_at")?;
+        writeBatchTime(this.cancelled, w)?;
+        w.key("finished_at")?;
+        writeBatchTime(this.finished, w)?;
+        return w.endObject();
+    }
+}
+
+fn writeBatchTime(at: UnixTime?, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+    match (at) {
+        Some(t) => {
+            let text = jsonTimeText(t).mapErr((e) => JsonWriteError.OutOfMemory)?;
+            return w.string(text.view());
+        }
+        null => { return w.nullValue(); }
+    }
+}
+
+// ---- Callbacks
+
+/// What a batch calls at the points it was given for: a struct whose fields are its data, which the batch keeps as
+/// JSON. The application registers it with `jobs.batchCallback<ImportFinished>()` in `withJobs`. It has the methods for
+/// the points it is used at; the others are errors. Each runs in the worker that reached the point, and its own error
+/// is reported. Laravel for Rust's `#[callback]`.
+///
+/// ```
+/// impl BatchCallback for ImportFinished {
+///     fn name() -> StringView => "imports.finished";
+///
+///     async fn then(borrow this, batch: borrow Batch, app: borrow AppState) -> Result<void, JobError> {
+///         // ...
+///         return Ok();
+///     }
+/// }
+/// ```
+public interface BatchCallback {
+    /// The name a batch stores the callback under: Laravel for Rust's `#[callback(name = "..")]`.
+    @effects() fn name() -> StringView;
+
+    /// Runs once every job of the batch has succeeded; a cancelled batch never calls it.
+    async fn then(borrow this, batch: borrow Batch, app: borrow AppState) -> Result<void, JobError> =>
+        Err(JobError.create("the callback has no `then` method"));
+
+    /// Runs when the first of the batch's jobs fails for good, with its `error`, before that job's `failed` hook.
+    async fn catch(
+        borrow this,
+        batch: borrow Batch,
+        error: borrow JobError,
+        app: borrow AppState,
+    ) -> Result<void, JobError> => Err(JobError.create("the callback has no `catch` method"));
+
+    /// Runs once every job of the batch has succeeded, failed or been skipped. A retried job that adds jobs to a finished
+    /// batch, or continues its chain, reopens the batch, and this runs again once those have run.
+    async fn finally(borrow this, batch: borrow Batch, app: borrow AppState) -> Result<void, JobError> =>
+        Err(JobError.create("the callback has no `finally` method"));
+}
+
+/// The points at which a batch calls its callbacks.
+enum BatchPoint {
+    Then,
+    Catch,
+    Finally,
+}
+
+/// A callback type that a batch's stored data can run.
+interface ErasedBatchCallback {
+    async fn run(
+        borrow this,
+        data: borrow JsonValue,
+        point: BatchPoint,
+        batch: borrow Batch,
+        error: borrow JobError,
+        app: borrow AppState,
+    ) -> Result<void, JobError>;
+}
+
+struct BatchCallbackType<C> {}
+
+impl<C: BatchCallback + FromJson> ErasedBatchCallback for BatchCallbackType<C> {
+    async fn run(
+        borrow this,
+        data: borrow JsonValue,
+        point: BatchPoint,
+        batch: borrow Batch,
+        error: borrow JobError,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let callback = match (C.fromJson(data)) {
+            Ok(c) => c,
+            Err(e) => {
+                let name = C.name();
+                let reason = e.message().ok() ?? String.create();
+                return Err(JobError.owned(
+                    JobErrorKind.Unrestorable,
+                    String.format($"the callback `{name}` couldn't be read back from its data: {reason}"),
+                ));
+            },
+        };
+        match (point) {
+            BatchPoint.Then => { return await callback.then(batch, app); }
+            BatchPoint.Catch => { return await callback.catch(batch, error, app); }
+            BatchPoint.Finally => { return await callback.finally(batch, app); }
+        }
+    }
+}
+
+struct RegisteredBatchCallback {
+    name: String;
+    typeName: String;
+    runner: Box<dyn ErasedBatchCallback + Send + Share>;
+}
+
+/// Runs `calls`, in order. One that fails is reported, and the next one runs.
+async fn callBatch(
+    app: borrow AppState,
+    calls: borrow Vector<ChainCall>,
+    point: BatchPoint,
+    batch: borrow Batch,
+    error: borrow JobError,
+) {
+    let manager = app.queues.get();
+    for (i in 0..calls.length) {
+        let name = calls[i].callback.view();
+        let ran = match (manager.jobs.batchCallbackIndex(name)) {
+            Some(index) => await manager.jobs.batchCallbacks[index].runner.run(
+                borrow calls[i].data,
+                point,
+                batch,
+                error,
+                app,
+            ),
+            null => Err(unregisteredCallback(name)),
+        };
+        match (ran) {
+            Ok() => {}
+            Err(e) => {
+                let what = String.format($"the batch callback `{name}` failed").ok();
+                await report(labelOf(borrow what) ?? "a batch callback failed", e.message());
+            }
+        }
+    }
+}
+
+// ---- Dispatching a batch
+
+/// Jobs to run side by side, with callbacks for when they have run:
+/// `await Queue.batchEach<ImportCsv>(chunks.view()).name("Import CSV").then(done).catch(failed).send(app)`. When one of
+/// them fails for good, the batch is cancelled and the others are skipped, unless it allows failures. Laravel for
+/// Rust's `PendingBatch`. Every job and callback in it must be registered with `withJobs`.
+public struct PendingBatch {
+    spec: BatchSpec;
+    /// The first job or callback that couldn't be stored, which `send` returns.
+    problem: JobError?;
+
+    fn create() -> PendingBatch => PendingBatch { spec: BatchSpec.create(), problem: null };
+
+    fn failing(borrow mut this, error: JobError) {
+        if (this.problem.isNull()) {
+            this.problem = Some(error);
+        }
+    }
+
+    fn adding<J: Job + ToJson>(borrow mut this, job: borrow J) -> Result<void, JobError> {
+        var chain = JobChain.create();
+        chain.jobs.push(ChainLink.of<J>(job)?).mapErr(jobMemory)?;
+        return this.spec.jobs.push(chain).mapErr(jobMemory);
+    }
+
+    /// Adds `job`.
+    public fn add<J: Job + ToJson>(this, job: J) -> PendingBatch {
+        var pending = this;
+        match (pending.adding<J>(borrow job)) {
+            Ok() => {}
+            Err(e) => { pending.failing(e); }
+        }
+        return pending;
+    }
+
+    /// Adds each of `jobs`.
+    public fn addEach<J: Job + ToJson>(this, jobs: Slice<J>) -> PendingBatch {
+        var pending = this;
+        for (i in 0..jobs.length) {
+            match (pending.adding<J>(borrow jobs[i])) {
+                Ok() => {}
+                Err(e) => { pending.failing(e); }
+            }
+        }
+        return pending;
+    }
+
+    /// Adds `chain`, whose jobs run one after another and each count as one of the batch's. It can't have a delay.
+    public fn addChain(this, chain: PendingChain) -> PendingBatch {
+        var pending = this;
+        match (chain.batched()) {
+            Ok(c) => {
+                if (pending.spec.jobs.push(c).isErr()) {
+                    pending.failing(JobError.outOfMemory());
+                }
+            }
+            Err(e) => { pending.failing(e); }
+        }
+        return pending;
+    }
+
+    /// Names the batch, for `Batch.name`.
+    public fn name(this, name: StringView) -> PendingBatch {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.spec.name = Some(n); }
+            Err(_) => { pending.failing(JobError.outOfMemory()); }
+        }
+        return pending;
+    }
+
+    /// Calls `callback`'s `then` once every job has succeeded; more of them run in the order they were added.
+    public fn then<C: BatchCallback + ToJson>(this, callback: C) -> PendingBatch {
+        var pending = this;
+        match (batchCallOf<C>(borrow callback)) {
+            Ok(call) => {
+                if (pending.spec.options.thenCalls.push(call).isErr()) {
+                    pending.failing(JobError.outOfMemory());
+                }
+            }
+            Err(e) => { pending.failing(e); }
+        }
+        return pending;
+    }
+
+    /// Calls `callback`'s `catch` when the first of the jobs fails for good.
+    public fn catch<C: BatchCallback + ToJson>(this, callback: C) -> PendingBatch {
+        var pending = this;
+        match (batchCallOf<C>(borrow callback)) {
+            Ok(call) => {
+                if (pending.spec.options.catchCalls.push(call).isErr()) {
+                    pending.failing(JobError.outOfMemory());
+                }
+            }
+            Err(e) => { pending.failing(e); }
+        }
+        return pending;
+    }
+
+    /// Calls `callback`'s `finally` once every job has succeeded, failed or been skipped.
+    public fn finally<C: BatchCallback + ToJson>(this, callback: C) -> PendingBatch {
+        var pending = this;
+        match (batchCallOf<C>(borrow callback)) {
+            Ok(call) => {
+                if (pending.spec.options.finallyCalls.push(call).isErr()) {
+                    pending.failing(JobError.outOfMemory());
+                }
+            }
+            Err(e) => { pending.failing(e); }
+        }
+        return pending;
+    }
+
+    /// Keeps the batch running when one of its jobs fails for good, rather than cancelling it.
+    public fn allowFailures(this) -> PendingBatch {
+        var pending = this;
+        pending.spec.options.allowsFailures = true;
+        return pending;
+    }
+
+    /// Sends every job to the connection `name` instead of the default one.
+    public fn onConnection(this, name: StringView) -> PendingBatch {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.spec.options.connection = Some(n); }
+            Err(_) => { pending.failing(JobError.outOfMemory()); }
+        }
+        return pending;
+    }
+
+    /// Sends every job to the queue `name` instead of each to its own or the connection's.
+    public fn onQueue(this, name: StringView) -> PendingBatch {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.spec.options.queue = Some(n); }
+            Err(_) => { pending.failing(JobError.outOfMemory()); }
+        }
+        return pending;
+    }
+
+    /// Dispatches the jobs, and returns the batch's ID, for `Queue.findBatch`. While a test fakes the queue, the batch
+    /// is recorded instead; on the `sync` connection the jobs run at once, one after another, and the failure of one is
+    /// reported rather than returned. When a job can't be dispatched, the batch is cancelled, the jobs already
+    /// dispatched are skipped, and that is the error.
+    public async fn send(this, app: borrow AppState) -> Result<String, JobError> =>
+        await dispatchBatch(app, this.prepared(app)?);
+
+    /// `send` within `db`'s open transaction: the batch waits until the outermost transaction commits, and a rollback
+    /// drops it, as `PendingDispatch.sendIn` says.
+    public async fn sendIn(this, db: borrow mut Connection, app: borrow AppState) -> Result<String, JobError> {
+        let spec = this.prepared(app)?;
+        if (!db.inTransaction()) {
+            return await dispatchBatch(app, spec);
+        }
+        let id = String.from(spec.id.view()).mapErr(jobMemory)?;
+        let held = HeldBatch { app: app.copied().mapErr(jobMemory)?, spec: Some(spec) };
+        (await db.afterCommit(held)).mapErr(jobDatabase)?;
+        return Ok(id);
+    }
+
+    fn prepared(this, app: borrow AppState) -> Result<BatchSpec, JobError> {
+        var spec = this.checked()?;
+        spec.checkRegistered(borrow app.queues.get().jobs)?;
+        spec.identify(app.now())?;
+        return Ok(spec);
+    }
+
+    fn checked(this) -> Result<BatchSpec, JobError> {
+        var pending = this;
+        match (pending.problem.take()) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        return Ok(pending.takeSpec());
+    }
+
+    fn takeSpec(this) -> BatchSpec => this.spec;
+
+    /// The batch as a step of a chain.
+    fn link(this) -> Result<ChainLink, JobError> => ChainLink.ofBatch(this.checked()?).mapErr(jobMemory);
+
+    /// Its jobs alone, to add to another batch.
+    fn chains(this) -> Result<Vector<JobChain>, JobError> => Ok(this.checked()?.jobs);
+}
+
+fn batchCallOf<C: BatchCallback + ToJson>(callback: borrow C) -> Result<ChainCall, JobError> => Ok(ChainCall {
+    callback: String.from(C.name()).mapErr(jobMemory)?,
+    data: storedForm<C>("callback", C.name(), callback)?,
+});
+
+/// A batch that waits for a transaction to commit.
+struct HeldBatch {
+    app: AppState;
+    /// The batch, until it is sent.
+    spec: BatchSpec?;
+}
+
+impl AfterCommit for HeldBatch {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let spec = this.spec.take() ?? { return Ok(); };
+        let _ = (await dispatchBatch(borrow this.app, spec)).mapErr((e) => DbError.create(e.message()))?;
+        return Ok();
+    }
+}
+
+fn batchStore(app: borrow AppState) -> Result<BatchStore, JobError> =>
+    BatchStore.of(borrow app.settings.get().queue.batches).mapErr(jobMemory);
+
+/// Stores `spec`, whose steps have their IDs, and dispatches its jobs, or records it in a fake; returns its ID. A batch
+/// that is a step of a chain and can't dispatch a job reports why and ends the chain, whose `catch` callbacks it calls.
+/// Laravel for Rust's `BatchSpec::dispatch`.
+async fn dispatchBatch(app: borrow AppState, spec: BatchSpec) -> Result<String, JobError> {
+    let id = String.from(spec.id.view()).mapErr(jobMemory)?;
+    if (app.queues.get().recordBatch(borrow spec).mapErr(jobMemory)?) {
+        return Ok(id);
+    }
+    let store = batchStore(app)?;
+    match (await store.create(app, borrow spec)?) {
+        // The job that dispatched it ran twice.
+        BatchCreated.Already => { return Ok(id); }
+        BatchCreated.Empty => {
+            let reached = BatchReached {
+                callsThen: true,
+                callsCatch: false,
+                callsFinally: true,
+                cancelled: false,
+                options: spec.options,
+            };
+            await fireBatch(app, id.view(), reached, null);
+            return Ok(id);
+        }
+        BatchCreated.Pending => {}
+    }
+    let options = spec.options;
+    match (await pushBatch(app, borrow store, id.view(), borrow options, spec.jobs)) {
+        Ok() => {}
+        Err(e) => {
+            match (borrow options.continuation) {
+                Some(rest) => {
+                    await rest.chain.callCatch(app, borrow e);
+                    await report("a chain's batch couldn't be dispatched", e.message());
+                }
+                null => { return Err(e); }
+            }
+        }
+    }
+    return Ok(id);
+}
+
+/// Jobs that go to one queue of one connection, pushed together.
+struct BatchPush {
+    connection: String;
+    queue: String;
+    payloads: Vector<String>;
+    /// The IDs of the jobs, and of those chained after them.
+    members: Vector<String>;
+
+    fn create() -> BatchPush => BatchPush {
+        connection: String.create(),
+        queue: String.create(),
+        payloads: Vector<String>.create(),
+        members: Vector<String>.create(),
+    };
+
+    /// Pushes the jobs. When that fails, they stay in `members`.
+    async fn flush(borrow mut this, app: borrow AppState) -> Result<void, JobError> {
+        if (this.payloads.length == 0) {
+            return Ok();
+        }
+        let name = this.connection.view();
+        let target = app.settings.get().queue.connection(name) ?? { return Err(undefinedConnection(name)); };
+        let jobs = JobStore.of(borrow target.kind).mapErr(jobMemory)? ?? { return Err(undefinedConnection(name)); };
+        await jobs.pushAll(app, this.queue.view(), this.payloads.view(), app.now())?;
+        this.payloads.clear();
+        this.members.clear();
+        return Ok();
+    }
+}
+
+/// Where a batch's job goes.
+enum BatchPlace {
+    /// Nowhere: a fake recorded it, or its connection discards it.
+    Kept,
+    /// It runs here, on a `sync` connection.
+    Inline,
+    /// A queue of a connection that keeps its jobs.
+    Queued(QueueRoute),
+}
+
+fn placeOf(app: borrow AppState, payload: borrow JobPayload, text: StringView) -> Result<BatchPlace, JobError> {
+    let manager = app.queues.get();
+    let index = manager.jobs.indexOf(payload.job.view()) ?? { return Err(unregisteredJob(payload.job.view())); };
+    let config = borrow app.settings.get().queue;
+    let route = routeOf(
+        config,
+        labelOf(borrow payload.chain.connection),
+        labelOf(borrow payload.chain.queue) ?? manager.jobs.list[index].options.queue(),
+    )?;
+    let recorded = manager.record(
+        payload.job.view(),
+        payload.id.view(),
+        text,
+        route.connection.view(),
+        route.queue.view(),
+        Span.zero(),
+    ).mapErr(jobMemory)?;
+    if (recorded) {
+        return Ok(BatchPlace.Kept);
+    }
+    // As in `storingJob`, the `testing` environment has one connection.
+    let targetName = if (app.isTesting()) config.default.view() else route.connection.view();
+    let target = config.connection(targetName) ?? { return Err(undefinedConnection(targetName)); };
+    match (borrow target.kind) {
+        QueueConnectionKind.Discard => { return Ok(BatchPlace.Kept); }
+        QueueConnectionKind.Sync => { return Ok(BatchPlace.Inline); }
+        _ => {
+            return Ok(BatchPlace.Queued(QueueRoute {
+                connection: String.from(targetName).mapErr(jobMemory)?,
+                queue: String.from(route.queue.view()).mapErr(jobMemory)?,
+            }));
+        }
+    }
+}
+
+/// Dispatches `jobs`, whose steps have their IDs, for the batch `id`. When one can't be, the batch is cancelled, that
+/// one and those after it are recorded as skipped, and that is the error. Laravel for Rust's `push`.
+async fn pushBatch(
+    app: borrow AppState,
+    store: borrow BatchStore,
+    id: StringView,
+    options: borrow BatchOptions,
+    jobs: Vector<JobChain>,
+) -> Result<void, JobError> {
+    // The last first, to take each off the end.
+    var rest = Vector<JobChain>.create();
+    var given = jobs;
+    while (given.length > 0) {
+        rest.push(given.pop() ?? { break; }).mapErr(jobMemory)?;
+    }
+    var waiting = BatchPush.create();
+    while (rest.length > 0) {
+        let chain = rest.pop() ?? { break; };
+        let members = idsOfChain(borrow chain).mapErr(jobMemory)?;
+        match (await pushingChain(app, id, options, chain, mut waiting)) {
+            Ok() => {}
+            Err(e) => { return await skipBatch(app, store, id, e, waiting.members, members, borrow rest); }
+        }
+    }
+    match (await waiting.flush(app)) {
+        Ok() => { return Ok(); }
+        Err(e) => { return await skipBatch(app, store, id, e, waiting.members, Vector<String>.create(), borrow rest); }
+    }
+}
+
+/// Dispatches `chain`, or adds it to the jobs `waiting` to be pushed together.
+async fn pushingChain(
+    app: borrow AppState,
+    id: StringView,
+    options: borrow BatchOptions,
+    chain: JobChain,
+    waiting: borrow mut BatchPush,
+) -> Result<void, JobError> {
+    var placed = chain;
+    if (options.connection.isSome()) {
+        placed.connection = copiedText(borrow options.connection).mapErr(jobMemory)?;
+    }
+    if (options.queue.isSome()) {
+        placed.queue = copiedText(borrow options.queue).mapErr(jobMemory)?;
+    }
+    let members = idsOfChain(borrow placed).mapErr(jobMemory)?;
+    let step = placed.start(Some(String.from(id).mapErr(jobMemory)?), app.now())?;
+    match (borrow step) {
+        NextStep.Job(payload) => {
+            let text = payload.encode()?;
+            match (placeOf(app, payload, text.view())?) {
+                BatchPlace.Kept => { return Ok(); }
+                BatchPlace.Queued(route) => {
+                    if (waiting.connection.view() != route.connection.view() ||
+                        waiting.queue.view() != route.queue.view()) {
+                        await waiting.flush(app)?;
+                        waiting.connection = route.connection;
+                        waiting.queue = route.queue;
+                    }
+                    waiting.payloads.push(text).mapErr(jobMemory)?;
+                    var ids = members;
+                    for (member in ids.drain()) {
+                        waiting.members.push(member).mapErr(jobMemory)?;
+                    }
+                    return Ok();
+                }
+                BatchPlace.Inline => {}
+            }
+        }
+        NextStep.Batch(_) => {}
+    }
+    await waiting.flush(app)?;
+    match (await app.queues.get().batchSteps.run(app, step)) {
+        Ok() => { return Ok(); }
+        Err(e) => {
+            // A job that ran and failed has told the batch so itself.
+            if (e.ofRun) {
+                await report("a batch's job failed", e.message());
+                return Ok();
+            }
+            return Err(e);
+        }
+    }
+}
+
+/// Cancels the batch `id`, whose jobs `waiting`, `members` and those in `rest` couldn't be dispatched because of
+/// `error`, records them as skipped, and returns the error. Laravel for Rust's `skip`.
+async fn skipBatch(
+    app: borrow AppState,
+    store: borrow BatchStore,
+    id: StringView,
+    error: JobError,
+    waiting: Vector<String>,
+    members: Vector<String>,
+    rest: borrow Vector<JobChain>,
+) -> Result<void, JobError> {
+    await store.cancel(app, id)?;
+    var skipped = waiting;
+    var others = members;
+    for (member in others.drain()) {
+        skipped.push(member).mapErr(jobMemory)?;
+    }
+    for (i in 0..rest.length) {
+        rest[i].addIds(mut skipped).mapErr(jobMemory)?;
+    }
+    if (skipped.length > 0) {
+        let first = skipped.remove(0);
+        let none = Vector<String>.create();
+        await recordInBatch(app, id, first.view(), BatchEnd.Skipped, null, skipped.view(), none.view())?;
+    }
+    return Err(error);
+}
+
+/// The steps of a batch that lead to other jobs and batches, behind an interface so that no task contains itself.
+interface BatchSteps {
+    /// Dispatches `step`, on a connection that runs it here if it is a job.
+    async fn run(borrow this, app: borrow AppState, step: NextStep) -> Result<void, JobError>;
+
+    /// Continues the chain that the batch `id` is a step of, or ends it when the batch was `cancelled`.
+    async fn goOn(
+        borrow this,
+        app: borrow AppState,
+        id: StringView,
+        rest: BatchContinuation,
+        cancelled: bool,
+    ) -> Result<void, JobError>;
+}
+
+struct QueuedBatchSteps {}
+
+impl BatchSteps for QueuedBatchSteps {
+    async fn run(borrow this, app: borrow AppState, step: NextStep) -> Result<void, JobError> {
+        let _ = await sendStep(app, step, Span.zero())?;
+        return Ok();
+    }
+
+    async fn goOn(
+        borrow this,
+        app: borrow AppState,
+        id: StringView,
+        rest: BatchContinuation,
+        cancelled: bool,
+    ) -> Result<void, JobError> => await continueChain(app, id, rest, cancelled);
+}
+
+// ---- A job's end in its batch
+
+/// What a running job asked of its batch, which counts once the run ends. Laravel for Rust's `BatchChanges`.
+struct BatchChanges {
+    added: Vector<JobChain>;
+    cancel: bool;
+
+    fn create() -> BatchChanges => BatchChanges { added: Vector<JobChain>.create(), cancel: false };
+
+    /// The first job of each chain added.
+    fn firstJobs(this) -> ChainedJobs {
+        var changes = this;
+        var links = Vector<ChainLink>.create();
+        for (chain in changes.added.drain()) {
+            var steps = chain;
+            if (steps.jobs.length > 0 && links.push(steps.jobs.remove(0)).isErr()) {
+                // Out of memory: the test sees the jobs before this one.
+            }
+        }
+        return ChainedJobs { links: links, connection: null, queue: null };
+    }
+}
+
+/// How a job of a batch ended.
+enum BatchEnd {
+    Succeeded,
+    Failed,
+    Skipped,
+}
+
+impl BatchEnd {
+    /// The job's `status` in the table.
+    fn status(this) -> StringView => match (this) {
+        BatchEnd.Succeeded => "succeeded",
+        BatchEnd.Failed => "failed",
+        BatchEnd.Skipped => "skipped",
+    };
+}
+
+/// Whether the job in `payload` is in a batch that was cancelled, so that it must not run.
+async fn isBatchCancelled(app: borrow AppState, payload: borrow JobPayload) -> Result<bool, JobError> {
+    match (borrow payload.batch) {
+        Some(id) => {
+            let store = batchStore(app)?;
+            let batch = await store.find(app, id.view())? ?? { return Ok(false); };
+            return Ok(batch.isCancelled());
+        }
+        null => { return Ok(false); }
+    }
+}
+
+/// Tells the batch of the job in `payload`, if it is in one, how its run ended and what the run asked of it, and returns
+/// the next step of its chain, which is still to be dispatched, once it ended well. A run that ends for another attempt
+/// or in failure only cancels the batch here, when it asked to: `settleFailure` records the failure. Laravel for Rust's
+/// `Payload::finish`.
+async fn settleRun(
+    app: borrow AppState,
+    payload: borrow JobPayload,
+    attempt: borrow Attempt,
+    outcome: borrow Outcome,
+) -> Result<NextStep?, JobError> {
+    var added = attempt.takeAdded();
+    let changes = attempt.takeChanges();
+    var ended: BatchEnd? = null;
+    var error: JobError? = null;
+    match (outcome) {
+        Outcome.Succeeded | Outcome.Deleted => { ended = Some(BatchEnd.Succeeded); }
+        Outcome.Skipped => { ended = Some(BatchEnd.Skipped); }
+        Outcome.Settled(e) => {
+            ended = Some(BatchEnd.Failed);
+            error = Some(e.clone());
+        }
+        Outcome.Released(_) | Outcome.Failed(_) | Outcome.FailedForGood(_) => {}
+    }
+    var next: NextStep? = null;
+    var chained = Vector<String>.create();
+    if (ended == Some(BatchEnd.Succeeded)) {
+        let now = app.now();
+        chained = added.identify(now)?;
+        next = payload.chain.next(added, borrow payload.batch, now)?;
+    }
+    match (borrow payload.batch) {
+        Some(id) => {
+            if (changes.cancel) {
+                let store = batchStore(app)?;
+                await store.cancel(app, id.view())?;
+            }
+            let how = ended ?? { return Ok(next); };
+            if (how == BatchEnd.Succeeded && changes.added.length > 0) {
+                await joinBatch(app, id.view(), changes.added)?;
+            }
+            let rest = idsOfChain(borrow payload.chain).mapErr(jobMemory)?;
+            await recordInBatch(app, id.view(), payload.id.view(), how, error, rest.view(), chained.view())?;
+        }
+        null => {}
+    }
+    return Ok(next);
+}
+
+/// Tells the batch of the job in `payload`, if it is in one, that it failed for good with `error`. That it can't be told
+/// is reported. The batch's callbacks aren't held to the job's timeout, as the batch would then not finish.
+async fn settleFailure(app: borrow AppState, payload: borrow JobPayload, error: borrow JobError) {
+    match (borrow payload.batch) {
+        Some(id) => {
+            match (await failingInBatch(app, id.view(), payload, error)) {
+                Ok() => {}
+                Err(e) => { await report("a failed job's batch couldn't be updated", e.message()); }
+            }
+        }
+        null => {}
+    }
+}
+
+async fn failingInBatch(
+    app: borrow AppState,
+    id: StringView,
+    payload: borrow JobPayload,
+    error: borrow JobError,
+) -> Result<void, JobError> {
+    let rest = idsOfChain(borrow payload.chain).mapErr(jobMemory)?;
+    let none = Vector<String>.create();
+    return await recordInBatch(
+        app,
+        id,
+        payload.id.view(),
+        BatchEnd.Failed,
+        Some(error.clone()),
+        rest.view(),
+        none.view(),
+    );
+}
+
+/// Adds `chains` to the batch `id`, and dispatches them where its other jobs go.
+async fn joinBatch(app: borrow AppState, id: StringView, chains: Vector<JobChain>) -> Result<void, JobError> {
+    let store = batchStore(app)?;
+    var jobs = chains;
+    let now = app.now();
+    let known = borrow app.queues.get().jobs;
+    for (i in 0..jobs.length) {
+        checkRegistered(known, borrow jobs[i], "batch")?;
+        jobs[i].identify(now)?;
+    }
+    let members = idsOfChains(borrow jobs).mapErr(jobMemory)?;
+    let options = await store.add(app, id, members.view())?;
+    return await pushBatch(app, borrow store, id, borrow options, jobs);
+}
+
+/// Records that the job `member` of the batch `id` ended as `ended`, with the jobs chained after it, `rest`, and those it
+/// added to its chain, `joined`, and calls what the batch calls at the point that reached.
+async fn recordInBatch(
+    app: borrow AppState,
+    id: StringView,
+    member: StringView,
+    ended: BatchEnd,
+    error: JobError?,
+    rest: Slice<String>,
+    joined: Slice<String>,
+) -> Result<void, JobError> {
+    let store = batchStore(app)?;
+    match (await store.record(app, id, member, ended, rest, joined)?) {
+        Some(reached) => { await fireBatch(app, id, reached, error); }
+        null => {}
+    }
+    return Ok();
+}
+
+/// Calls the callbacks of the point the batch `id` reached, and continues its chain once it has finished. Laravel for
+/// Rust's `fire`.
+async fn fireBatch(app: borrow AppState, id: StringView, reached: BatchReached, error: JobError?) {
+    let options = reached.options;
+    if (reached.callsThen || reached.callsCatch || reached.callsFinally) {
+        match (await foundBatch(app, id)) {
+            Ok(Some(batch)) => {
+                let why = error ?? JobError.owned(
+                    JobErrorKind.Failed,
+                    String.format($"a batch in a chain of the batch `{id}` was cancelled"),
+                );
+                if (reached.callsCatch) {
+                    await callBatch(app, borrow options.catchCalls, BatchPoint.Catch, borrow batch, borrow why);
+                    if (!options.allowsFailures) {
+                        match (borrow options.continuation) {
+                            Some(rest) => { await rest.chain.callCatch(app, borrow why); }
+                            null => {}
+                        }
+                    }
+                }
+                if (reached.callsThen) {
+                    await callBatch(app, borrow options.thenCalls, BatchPoint.Then, borrow batch, borrow why);
+                }
+                if (reached.callsFinally) {
+                    await callBatch(app, borrow options.finallyCalls, BatchPoint.Finally, borrow batch, borrow why);
+                }
+            }
+            Ok(null) => {}
+            Err(e) => { await report("a batch couldn't be read for its callbacks", e.message()); }
+        }
+    }
+    if (!reached.callsFinally) {
+        return;
+    }
+    match (options.continuation) {
+        Some(rest) => {
+            match (await app.queues.get().batchSteps.goOn(app, id, rest, reached.cancelled)) {
+                Ok() => {}
+                Err(e) => { await report("a chain couldn't go on after its batch", e.message()); }
+            }
+        }
+        null => {}
+    }
+}
+
+async fn foundBatch(app: borrow AppState, id: StringView) -> Result<Batch?, JobError> {
+    let store = batchStore(app)?;
+    return await store.find(app, id);
+}
+
+/// Dispatches what follows the batch `id` in its chain, unless the batch was `cancelled`, and records how the batch ended
+/// as a step of the batch that chain is in. Laravel for Rust's `go_on`.
+async fn continueChain(
+    app: borrow AppState,
+    id: StringView,
+    rest: BatchContinuation,
+    cancelled: bool,
+) -> Result<void, JobError> {
+    let outer = rest.memberOf;
+    let members = idsOfChain(borrow rest.chain).mapErr(jobMemory)?;
+    let none = Vector<String>.create();
+    if (cancelled) {
+        return await recordBatchStep(app, borrow outer, id, BatchEnd.Failed, null, members.view());
+    }
+    if (rest.chain.jobs.length > 0) {
+        var ending = JobChain.create();
+        ending.calls = copiedCalls(borrow rest.chain.calls).mapErr(jobMemory)?;
+        let next = rest.chain.start(copiedText(borrow outer).mapErr(jobMemory)?, app.now())?;
+        match (await sendNext(app, Some(next))) {
+            Ok() => {}
+            Err(e) => {
+                if (e.ofRun) {
+                    // The next job ran here and failed, which it has recorded, and told the chain, itself.
+                    await recordBatchStep(app, borrow outer, id, BatchEnd.Succeeded, null, none.view())?;
+                    return Err(e);
+                }
+                // The batch has finished, so no retry can dispatch the rest: the chain fails here.
+                await ending.callCatch(app, borrow e);
+                await recordBatchStep(app, borrow outer, id, BatchEnd.Failed, Some(e.clone()), members.view())?;
+                return Err(e);
+            }
+        }
+    }
+    return await recordBatchStep(app, borrow outer, id, BatchEnd.Succeeded, null, none.view());
+}
+
+/// Records how the batch `id` ended as a step of the batch `outer`, if its chain is in one.
+async fn recordBatchStep(
+    app: borrow AppState,
+    outer: borrow String?,
+    id: StringView,
+    ended: BatchEnd,
+    error: JobError?,
+    rest: Slice<String>,
+) -> Result<void, JobError> {
+    match (outer) {
+        Some(o) => {
+            let none = Vector<String>.create();
+            return await recordInBatch(app, o.view(), id, ended, error, rest, none.view());
+        }
+        null => { return Ok(); }
+    }
+}
+
+// ---- The tables
+
+/// What became of a new batch.
+enum BatchCreated {
+    /// It was there: the job that dispatched it ran again.
+    Already,
+    /// It has no jobs, so it has finished.
+    Empty,
+    Pending,
+}
+
+/// What a batch calls after one of its jobs ended.
+struct BatchReached {
+    callsThen: bool;
+    callsCatch: bool;
+    callsFinally: bool;
+    cancelled: bool;
+    options: BatchOptions;
+}
+
+/// Which batches `queue:prune-batches` deletes.
+enum BatchPrune {
+    Finished,
+    Unfinished,
+    Cancelled,
+}
+
+/// How many jobs' rows one statement inserts or updates, within every database's limit on placeholders. Laravel for
+/// Rust's `CHUNK`.
+const BATCH_CHUNK: usize = 200;
+
+/// How many times recording a job's end is tried when the database cancels it for a deadlock.
+const BATCH_ATTEMPTS: u32 = 5;
+
+/// The batches' tables. Laravel for Rust's `queue::batch::store::Store`.
+struct BatchStore {
+    connection: String?;
+    table: String;
+    jobsTable: String;
+
+    fn of(config: borrow DatabaseBatchesConfig) -> Result<BatchStore, AllocError> => Ok(BatchStore {
+        connection: copiedText(borrow config.connection)?,
+        table: String.from(config.table.view())?,
+        jobsTable: String.from(config.jobsTable.view())?,
+    });
+
+    async fn open(borrow this, app: borrow AppState) -> Result<Connection, JobError> =>
+        await queueConnection(app, labelOf(borrow this.connection));
+
+    fn batch(borrow this, id: StringView) -> Builder => DB.table(this.table.view()).filter(col("id").eq(id));
+
+    fn jobsOf(borrow this, id: StringView) -> Builder =>
+        DB.table(this.jobsTable.view()).filter(col("batch_id").eq(id));
+
+    /// Stores `spec`, with each of its jobs pending.
+    async fn create(borrow this, app: borrow AppState, spec: borrow BatchSpec) -> Result<BatchCreated, JobError> {
+        let options = spec.options.encode()?;
+        let members = spec.memberIds().mapErr(jobMemory)?;
+        let now = app.now();
+        var db = await this.open(app)?;
+        let created = await this.creating(mut db, spec, options.view(), members.view(), now);
+        return await jobClosing(db, created);
+    }
+
+    async fn creating(
+        borrow this,
+        db: borrow mut Connection,
+        spec: borrow BatchSpec,
+        options: StringView,
+        members: Slice<String>,
+        now: UnixTime,
+    ) -> Result<BatchCreated, DbError> {
+        if (await this.batch(spec.id.view()).exists(db)?) {
+            return Ok(BatchCreated.Already);
+        }
+        let total = saturatingTruncate<i64>(members.length);
+        await db.transaction<void>(async (tx) => {
+            var row = Values.create()
+                .set("id", spec.id.view())
+                .set("total_jobs", total)
+                .set("pending_jobs", total)
+                .set("failed_jobs", 0i64)
+                .set("options", options)
+                .set("created_at", now);
+            match (borrow spec.name) {
+                Some(n) => { row = row.set("name", n.view()); }
+                null => {}
+            }
+            if (total == 0) {
+                row = row.set("finished_at", now);
+            }
+            let _ = await DB.table(this.table.view()).insert(tx, row)?;
+            return await this.insertMembers(tx, spec.id.view(), members);
+        })?;
+        return Ok(if (total == 0) BatchCreated.Empty else BatchCreated.Pending);
+    }
+
+    async fn insertMembers(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        members: Slice<String>,
+    ) -> Result<void, DbError> {
+        var start: usize = 0;
+        while (start < members.length) {
+            let end = (start + BATCH_CHUNK).min(members.length);
+            var rows = Vector<Values>.create();
+            for (i in start..end) {
+                rows.push(
+                    Values.create().set("batch_id", id).set("job_id", members[i].view()).set("status", "pending"),
+                ).mapErr(dbMemory)?;
+            }
+            let _ = await DB.table(this.jobsTable.view()).insertAll(db, rows)?;
+            start = end;
+        }
+        return Ok();
+    }
+
+    /// Adds `members` to the batch `id`, which has then not finished, and returns its options.
+    async fn add(
+        borrow this,
+        app: borrow AppState,
+        id: StringView,
+        members: Slice<String>,
+    ) -> Result<BatchOptions, JobError> {
+        var db = await this.open(app)?;
+        let added = await db.transactionWithAttempts<String?>(
+            BATCH_ATTEMPTS,
+            async (tx) => await this.adding(tx, id, members),
+        );
+        let options = await jobClosing(db, added)? ?? {
+            return Err(JobError.owned(JobErrorKind.Failed, String.format($"the batch `{id}` doesn't exist")));
+        };
+        return BatchOptions.decode(options.view());
+    }
+
+    async fn adding(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        members: Slice<String>,
+    ) -> Result<String?, DbError> {
+        let count = saturatingTruncate<i64>(members.length);
+        let updated = await this.batch(id).update(
+            db,
+            Values.create()
+                .set("total_jobs", col("total_jobs").plus(count))
+                .set("pending_jobs", col("pending_jobs").plus(count))
+                .set("finished_at", Value.Null),
+        )?;
+        if (updated == 0) {
+            return Ok(null);
+        }
+        await this.insertMembers(db, id, members)?;
+        let rows = await this.batch(id).select(["options"][..]).first(db)?;
+        if (rows.count() == 0) {
+            return Ok(null);
+        }
+        return Ok(Some(String.from(rows.at(0, 0).textView() ?? "\{\}").mapErr(dbMemory)?));
+    }
+
+    /// Records that `member` ended as `ended`, once however often it is told, and returns what the batch calls then; null
+    /// when nothing changed. A failure or a skip skips the jobs chained after it, `rest`; the success of a job that had
+    /// failed, on a retry, makes them pending again. The jobs it added to its chain, `joined`, join the batch. Laravel
+    /// for Rust's `Store::record`.
+    async fn record(
+        borrow this,
+        app: borrow AppState,
+        id: StringView,
+        member: StringView,
+        ended: BatchEnd,
+        rest: Slice<String>,
+        joined: Slice<String>,
+    ) -> Result<BatchReached?, JobError> {
+        let now = app.now();
+        var db = await this.open(app)?;
+        let recorded = await db.transactionWithAttempts<BatchReached?>(
+            BATCH_ATTEMPTS,
+            async (tx) => await this.recording(tx, id, member, ended, rest, joined, now),
+        );
+        return await jobClosing(db, recorded);
+    }
+
+    async fn recording(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        member: StringView,
+        ended: BatchEnd,
+        rest: Slice<String>,
+        joined: Slice<String>,
+        now: UnixTime,
+    ) -> Result<BatchReached?, DbError> {
+        let succeeded = ended == BatchEnd.Succeeded;
+        var changed = await this.setStatus(db, id, member, "pending", ended)?;
+        var retried = false;
+        if (succeeded && changed == 0) {
+            changed = await this.setStatus(db, id, member, "failed", ended)?;
+            retried = changed > 0;
+        }
+        var skipped: i64 = 0;
+        var revived: i64 = 0;
+        if (!succeeded) {
+            skipped = await this.moveAll(db, id, rest, "pending", "skipped")?;
+        } else if (retried) {
+            revived = await this.moveAll(db, id, rest, "skipped", "pending")?;
+        }
+        if (changed == 0 && skipped == 0) {
+            return Ok(null);
+        }
+        var joining: i64 = 0;
+        if (succeeded) {
+            await this.insertMembers(db, id, joined)?;
+            joining = saturatingTruncate<i64>(joined.length);
+        }
+        let failing = ended == BatchEnd.Failed;
+        let failedBy = if (failing) changed else if (retried) -1 else 0;
+        let pendingBy = (if (failing) 0 else changed) + skipped - revived - joining;
+        let _ = await this.batch(id).update(
+            db,
+            Values.create()
+                .set("total_jobs", col("total_jobs").plus(joining))
+                .set("pending_jobs", col("pending_jobs").minus(pendingBy))
+                .set("failed_jobs", col("failed_jobs").plus(failedBy)),
+        )?;
+        let rows = await this.batch(id)
+            .select(["pending_jobs", "failed_jobs", "cancelled_at", "finished_at", "options"][..])
+            .first(db)?;
+        if (rows.count() == 0) {
+            return Ok(null);
+        }
+        let pending = rows.at(0, 0).integer() ?? 0;
+        let failed = rows.at(0, 1).integer() ?? 0;
+        var cancelled = !rows.at(0, 2).isNull();
+        let finished = !rows.at(0, 3).isNull();
+        let options = BatchOptions.decode(rows.at(0, 4).textView() ?? "\{\}").mapErr(
+            (e) => DbError.create(e.message()),
+        )?;
+        let failedNow = failing && changed > 0;
+        if (failedNow && !options.allowsFailures && !cancelled) {
+            let _ = await this.batch(id).update(db, Values.create().set("cancelled_at", now))?;
+            cancelled = true;
+        }
+        let finishedNow = pending == failed;
+        if (finishedNow != finished) {
+            let at = if (finishedNow) Value.Timestamp(now) else Value.Null;
+            let _ = await this.batch(id).update(db, Values.create().set("finished_at", at))?;
+        }
+        return Ok(Some(BatchReached {
+            callsThen: !cancelled && pending + pendingBy > 0 && pending == 0,
+            callsCatch: failedNow && failed == failedBy,
+            callsFinally: finishedNow && !finished,
+            cancelled: cancelled,
+            options: options,
+        }));
+    }
+
+    /// Moves `member` from the status `from` to that of `ended`: 1 when it had it, else 0.
+    async fn setStatus(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        member: StringView,
+        from: StringView,
+        ended: BatchEnd,
+    ) -> Result<i64, DbError> {
+        let moved = await this.jobsOf(id)
+            .filter(col("job_id").eq(member))
+            .filter(col("status").eq(from))
+            .update(db, Values.create().set("status", ended.status()))?;
+        return Ok(saturatingTruncate<i64>(moved));
+    }
+
+    /// Moves those of `members` that have the status `from` to `to`, and returns how many had it.
+    async fn moveAll(
+        borrow this,
+        db: borrow mut Connection,
+        id: StringView,
+        members: Slice<String>,
+        from: StringView,
+        to: StringView,
+    ) -> Result<i64, DbError> {
+        var moved: i64 = 0;
+        var start: usize = 0;
+        while (start < members.length) {
+            let end = (start + BATCH_CHUNK).min(members.length);
+            var ids = Vector<StringView>.create();
+            for (i in start..end) {
+                ids.push(members[i].view()).mapErr(dbMemory)?;
+            }
+            let count = await this.jobsOf(id)
+                .filter(col("status").eq(from))
+                .filter(col("job_id").isIn(ids.view()))
+                .update(db, Values.create().set("status", to))?;
+            moved += saturatingTruncate<i64>(count);
+            start = end;
+        }
+        return Ok(moved);
+    }
+
+    /// Cancels the batch `id`, unless it was already.
+    async fn cancel(borrow this, app: borrow AppState, id: StringView) -> Result<void, JobError> {
+        var db = await this.open(app)?;
+        let cancelled = await this.batch(id)
+            .filter(col("cancelled_at").isNull())
+            .update(mut db, Values.create().set("cancelled_at", app.now()));
+        let _ = await jobClosing(db, cancelled)?;
+        return Ok();
+    }
+
+    /// The batch `id`; null when there is none.
+    async fn find(borrow this, app: borrow AppState, id: StringView) -> Result<Batch?, JobError> {
+        var db = await this.open(app)?;
+        let found = await this.batch(id)
+            .select(
+                [
+                    "name",
+                    "total_jobs",
+                    "pending_jobs",
+                    "failed_jobs",
+                    "created_at",
+                    "cancelled_at",
+                    "finished_at",
+                ][..],
+            )
+            .first(mut db);
+        let rows = await jobClosing(db, found)?;
+        if (rows.count() == 0) {
+            return Ok(null);
+        }
+        var name: String? = null;
+        match (rows.at(0, 0).textView()) {
+            Some(n) => { name = Some(String.from(n).mapErr(jobMemory)?); }
+            null => {}
+        }
+        return Ok(Some(Batch {
+            idText: String.from(id).mapErr(jobMemory)?,
+            nameText: name,
+            total: countAt(borrow rows, 1),
+            pending: countAt(borrow rows, 2),
+            failed: countAt(borrow rows, 3),
+            created: failedTime(rows.at(0, 4)),
+            cancelled: if (rows.at(0, 5).isNull()) null else Some(failedTime(rows.at(0, 5))),
+            finished: if (rows.at(0, 6).isNull()) null else Some(failedTime(rows.at(0, 6))),
+        }));
+    }
+
+    /// The IDs of the failed jobs of the batch `id`, in the order they were dispatched.
+    async fn failedJobs(borrow this, app: borrow AppState, id: StringView) -> Result<Vector<String>, JobError> {
+        var db = await this.open(app)?;
+        let found = await this.jobsOf(id).filter(col("status").eq("failed")).oldest("job_id").pluck(mut db, "job_id");
+        let values = await jobClosing(db, found)?;
+        return columnTexts(borrow values).mapErr(jobMemory);
+    }
+
+    /// Deletes the batches that `prune` selects from before `before`, with their jobs' rows, and returns how many there
+    /// were.
+    async fn prune(
+        borrow this,
+        app: borrow AppState,
+        prune: BatchPrune,
+        before: UnixTime,
+    ) -> Result<u64, JobError> {
+        var db = await this.open(app)?;
+        let pruned = await this.pruning(mut db, prune, before);
+        return await jobClosing(db, pruned);
+    }
+
+    async fn pruning(
+        borrow this,
+        db: borrow mut Connection,
+        prune: BatchPrune,
+        before: UnixTime,
+    ) -> Result<u64, DbError> {
+        var deleted: u64 = 0;
+        while (true) {
+            let selected = match (prune) {
+                BatchPrune.Finished => col("finished_at").isNotNull().and(col("finished_at").lt(before)),
+                BatchPrune.Unfinished => col("finished_at").isNull().and(col("created_at").lt(before)),
+                BatchPrune.Cancelled => col("cancelled_at").isNotNull().and(col("created_at").lt(before)),
+            };
+            let values = await DB.table(this.table.view())
+                .filter(selected)
+                .oldest("id")
+                .limit(BATCH_CHUNK as u64)
+                .pluck(db, "id")?;
+            if (values.length == 0) {
+                return Ok(deleted);
+            }
+            let texts = columnTexts(borrow values).mapErr(dbMemory)?;
+            deleted += await db.transaction<u64>(async (tx) => await this.deleting(tx, texts.view()))?;
+        }
+        return Ok(deleted);
+    }
+
+    async fn deleting(borrow this, db: borrow mut Connection, batches: Slice<String>) -> Result<u64, DbError> {
+        var ids = Vector<StringView>.create();
+        for (i in 0..batches.length) {
+            ids.push(batches[i].view()).mapErr(dbMemory)?;
+        }
+        let _ = await DB.table(this.jobsTable.view()).filter(col("batch_id").isIn(ids.view())).delete(db)?;
+        return await DB.table(this.table.view()).filter(col("id").isIn(ids.view())).delete(db);
+    }
+}
+
+fn columnTexts(values: borrow Vector<Value>) -> Result<Vector<String>, AllocError> {
+    var texts = Vector<String>.create();
+    for (i in 0..values.length) {
+        texts.push(String.from(values[i].textView() ?? "")?)?;
+    }
+    return Ok(texts);
+}
+
+fn countAt(rows: borrow Rows, column: usize) -> u64 {
+    let count = rows.at(0, column).integer() ?? 0;
+    return if (count < 0) 0 else saturatingTruncate<u64>(count);
+}
+
+// ---- A batch in a test
+
+/// A batch a fake recorded.
+struct FakeBatch {
+    spec: BatchSpec;
+    cancelled: bool;
+}
+
+/// A batch that a `QueueFake` recorded, or one in a chain, as a test sees it. Laravel for Rust's `PushedBatch`.
+public struct PushedBatch {
+    spec: BatchSpec;
+
+    /// The batch's ID, which its dispatch returned.
+    public fn id(borrow this) -> StringView => this.spec.id.view();
+
+    /// Its name, if it has one.
+    public fn name(borrow this) -> StringView? => labelOf(borrow this.spec.name);
+
+    /// The connection it sends its jobs to, or null when it chose none.
+    public fn connection(borrow this) -> StringView? => labelOf(borrow this.spec.options.connection);
+
+    /// The queue it sends its jobs to, or null when it chose none.
+    public fn queue(borrow this) -> StringView? => labelOf(borrow this.spec.options.queue);
+
+    /// Whether it keeps running when a job fails for good.
+    public fn allowsFailures(borrow this) -> bool => this.spec.options.allowsFailures;
+
+    /// The number of its jobs: a chain counts as one.
+    public fn count(borrow this) -> usize => this.spec.jobs.length;
+
+    /// Its jobs, in order: the first of each chain.
+    public fn jobs(borrow this) -> Result<ChainedJobs, TestFailure> {
+        var links = Vector<ChainLink>.create();
+        for (i in 0..this.spec.jobs.length) {
+            let chain = borrow this.spec.jobs[i];
+            var link = chain.jobs[0].copy().mapErr(fakeMemory)?;
+            match (borrow mut link.batch) {
+                Some(b) => {
+                    b.inherit(borrow this.spec.options.connection, borrow this.spec.options.queue).mapErr(fakeMemory)?;
+                    b.inherit(borrow chain.connection, borrow chain.queue).mapErr(fakeMemory)?;
+                }
+                null => {}
+            }
+            links.push(link).mapErr(fakeMemory)?;
+        }
+        return Ok(ChainedJobs { links: links, connection: null, queue: null });
+    }
+
+    /// The jobs chained after the job at `index`, in the order they run; none past the end.
+    public fn chain(borrow this, index: usize) -> Result<ChainedJobs, TestFailure> {
+        if (index >= this.spec.jobs.length) {
+            return Ok(ChainedJobs.of(JobChain.create()));
+        }
+        var chain = this.spec.jobs[index].copy().mapErr(fakeMemory)?;
+        let _ = chain.jobs.remove(0);
+        if (this.spec.options.connection.isSome()) {
+            chain.connection = copiedText(borrow this.spec.options.connection).mapErr(fakeMemory)?;
+        }
+        if (this.spec.options.queue.isSome()) {
+            chain.queue = copiedText(borrow this.spec.options.queue).mapErr(fakeMemory)?;
+        }
+        return Ok(ChainedJobs.of(chain));
+    }
+
+    /// Whether its `then` callbacks are those named `names`, in order.
+    public fn callsThen(borrow this, names: Slice<StringView>) -> bool =>
+        callsAreNamed(borrow this.spec.options.thenCalls, names);
+
+    /// Whether its `catch` callbacks are those named `names`, in order.
+    public fn callsCatch(borrow this, names: Slice<StringView>) -> bool =>
+        callsAreNamed(borrow this.spec.options.catchCalls, names);
+
+    /// Whether its `finally` callbacks are those named `names`, in order.
+    public fn callsFinally(borrow this, names: Slice<StringView>) -> bool =>
+        callsAreNamed(borrow this.spec.options.finallyCalls, names);
+}
+
+fn callsAreNamed(calls: borrow Vector<ChainCall>, names: Slice<StringView>) -> bool {
+    if (calls.length != names.length) {
+        return false;
+    }
+    for (i in 0..names.length) {
+        if (calls[i].callback.view() != names[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// A batch callback to run in a test, as a worker would at the point it calls, with a batch that exists only for the test:
+/// `await TestCallback.of(ImportFinished { id: 1 }).totalJobs(3).then(app)?`. The batch has one job unless the test says
+/// otherwise, and has finished unless jobs of it are pending. Laravel for Rust's `TestCallback`, which
+/// `app.callback(callback)` starts.
+public struct TestCallback<C: BatchCallback + ToJson + FromJson + Send + Share> {
+    callback: C;
+    total: u64;
+    pending: u64;
+    failed: u64;
+    isCancelled: bool;
+
+    /// A call to `callback`.
+    public fn of(callback: C) -> TestCallback<C> =>
+        TestCallback<C> { callback: callback, total: 1, pending: 0, failed: 0, isCancelled: false };
+
+    /// Gives the batch `count` jobs.
+    public fn totalJobs(this, count: u64) -> TestCallback<C> {
+        var test = this;
+        test.total = count;
+        return test;
+    }
+
+    /// Leaves `count` of the batch's jobs unfinished, besides those that failed.
+    public fn pendingJobs(this, count: u64) -> TestCallback<C> {
+        var test = this;
+        test.pending = count;
+        return test;
+    }
+
+    /// Makes `count` of the batch's jobs failed ones.
+    public fn failedJobs(this, count: u64) -> TestCallback<C> {
+        var test = this;
+        test.failed = count;
+        return test;
+    }
+
+    /// Makes the batch a cancelled one.
+    public fn cancelled(this) -> TestCallback<C> {
+        var test = this;
+        test.isCancelled = true;
+        return test;
+    }
+
+    /// Calls `then`, and returns what it returned.
+    public async fn then(this, app: borrow Application) -> Result<void, JobError> =>
+        await this.calling(app.app.state(), BatchPoint.Then, JobError.create(""));
+
+    /// Calls `catch` with `error`, which one more job of the batch has failed with if none had.
+    public async fn catch(this, app: borrow Application, error: JobError) -> Result<void, JobError> {
+        var test = this;
+        if (test.failed == 0) {
+            test.failed = 1;
+        }
+        return await test.calling(app.app.state(), BatchPoint.Catch, error);
+    }
+
+    /// Calls `finally`, and returns what it returned.
+    public async fn finally(this, app: borrow Application) -> Result<void, JobError> =>
+        await this.calling(app.app.state(), BatchPoint.Finally, JobError.create(""));
+
+    async fn calling(
+        borrow this,
+        app: borrow AppState,
+        point: BatchPoint,
+        error: JobError,
+    ) -> Result<void, JobError> {
+        let now = app.now();
+        let batch = Batch {
+            idText: newJobId(now)?,
+            nameText: null,
+            total: this.total,
+            pending: this.pending + this.failed,
+            failed: this.failed,
+            created: now,
+            cancelled: if (this.isCancelled) Some(now) else null,
+            finished: if (this.pending == 0) Some(now) else null,
+        };
+        let data = storedForm<C>("callback", C.name(), borrow this.callback)?;
+        let runner = BatchCallbackType<C> {};
+        return await runner.run(borrow data, point, borrow batch, borrow error, app);
+    }
+}

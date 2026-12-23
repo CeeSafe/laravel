@@ -107,6 +107,7 @@ impl Worker {
             this.connectionName.view(),
             job.queue.view(),
             job.attempts,
+            borrow payload.batch,
         ).mapErr(jobMemory)?;
         let span = jobSpan(
             app,
@@ -211,6 +212,11 @@ impl Worker {
             ));
         }
         let index = run.index ?? { return Outcome.FailedForGood(unregisteredJob(run.payload.job.view())); };
+        match (await isBatchCancelled(app, borrow run.payload)) {
+            Ok(true) => { return Outcome.Skipped; }
+            Ok(false) => {}
+            Err(e) => { return Outcome.Failed(e); }
+        }
         await releaseAtStart(app, borrow run.payload);
         let limit = run.options.allowedTime();
         let timedOut = JobError.timedOut(run.payload.job.view(), limit);
@@ -219,6 +225,7 @@ impl Worker {
             Err(e) => {
                 if (e.isTimeout()) {
                     let _ = run.attempt.take();
+                    let _ = run.attempt.takeChanges();
                     return Outcome.Failed(e);
                 }
                 return outcomeOf(run.attempt.take(), Err(e));
@@ -227,30 +234,21 @@ impl Worker {
         }
     }
 
-    /// Dispatches the next job of a job's chain once it has ended well, while the job is still on its queue, so that a
-    /// chain isn't lost: when the next can't be dispatched, the job counts as failed and may run again. Laravel for
-    /// Rust's `Payload::finish`.
+    /// Tells the job's batch how it ended, and dispatches the next step of its chain once it has ended well, while the
+    /// job is still on its queue, so that neither is lost: when that can't be done, the job counts as failed and may run
+    /// again. Laravel for Rust's `Payload::finish`.
     async fn advanced(borrow this, app: borrow AppState, run: borrow WorkerRun, outcome: Outcome) -> Outcome {
         let ended = match (borrow outcome) {
             Outcome.Succeeded | Outcome.Deleted => true,
             _ => false,
         };
-        if (!ended) {
+        let continues = ended && (run.payload.chain.jobs.length > 0 || run.attempt.hasAdded());
+        if (!continues && run.payload.batch.isNull()) {
             return outcome;
         }
-        let next = match (run.payload.chain.next(run.attempt.takeAdded(), app.now())) {
-            Ok(Some(payload)) => payload,
-            Ok(null) => { return outcome; },
-            Err(e) => { return Outcome.Failed(e); },
-        };
-        // The job stays unique while it may run again, unless the next job is another of the same unique kind.
-        let handsOver = needsLockOf(app, borrow next, borrow run.payload);
-        if (handsOver) {
-            await releaseUnique(app, borrow run.payload);
-        }
         let raced: Result<Raced<bool>, JobError> = await Async.race(
-            async move () => {
-                await sendNext(app, Some(next))?;
+            async () => {
+                await this.advancing(app, run, borrow outcome)?;
                 return Ok(true);
             },
             async () => await this.heartbeat(app, borrow run.job),
@@ -258,12 +256,36 @@ impl Worker {
         match (raced) {
             Ok(_) => { return outcome; }
             Err(e) => {
-                if (handsOver) {
-                    await reclaimUnique(app, borrow run.payload, run.options.uniqueWindow);
+                let failed = match (borrow outcome) {
+                    Outcome.Failed(_) | Outcome.FailedForGood(_) => true,
+                    _ => false,
+                };
+                if (failed) {
+                    await report("a job's batch couldn't be updated", e.message());
+                    return outcome;
                 }
                 return Outcome.Failed(e);
             }
         }
+    }
+
+    async fn advancing(
+        borrow this,
+        app: borrow AppState,
+        run: borrow WorkerRun,
+        outcome: borrow Outcome,
+    ) -> Result<void, JobError> {
+        let next = await settleRun(app, borrow run.payload, borrow run.attempt, outcome)? ?? { return Ok(); };
+        // The job stays unique while it may run again, unless the next job is another of the same unique kind.
+        let handsOver = needsLockOf(app, borrow next, borrow run.payload);
+        if (handsOver) {
+            await releaseUnique(app, borrow run.payload);
+        }
+        let sent = await sendNext(app, Some(next));
+        if (handsOver && sent.isErr()) {
+            await reclaimUnique(app, borrow run.payload, run.options.uniqueWindow);
+        }
+        return sent;
     }
 
     /// Runs the job while renewing the worker's hold on it.
@@ -319,7 +341,7 @@ impl Worker {
                 await this.finish(app, run)?;
                 return Ok(Settled { outcome: JobOutcome.Succeeded, error: null });
             }
-            Outcome.Deleted => {
+            Outcome.Deleted | Outcome.Skipped => {
                 await this.finish(app, run)?;
                 return Ok(Settled { outcome: JobOutcome.Deleted, error: null });
             }
@@ -421,6 +443,7 @@ impl Worker {
         }
         await this.record(app, borrow run.job, run.payload.id.view(), error);
         await releaseUnique(app, borrow run.payload);
+        await settleFailure(app, borrow run.payload, error);
         await this.catching(app, run, error);
         match (run.index) {
             Some(index) => {
@@ -685,6 +708,8 @@ fn queueCommands(commands: borrow mut Commands) {
     commands.add(QueueRetryCommand {});
     commands.add(QueueForgetCommand {});
     commands.add(QueueFlushCommand {});
+    commands.add(QueueRetryBatchCommand {});
+    commands.add(QueuePruneBatchesCommand {});
     commands.add(QueueRestartCommand {});
     commands.add(QueuePauseCommand {});
     commands.add(QueueContinueCommand {});

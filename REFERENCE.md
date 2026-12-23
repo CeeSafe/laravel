@@ -551,7 +551,8 @@ differences.
   (or until its `retryFor` passes), else fails it for good: into `failed_jobs`, with its `failed` hook run and
   `JobFailed` dispatched. `JobProcessed` is dispatched after each attempt. A job whose worker died is taken again
   once its hold lapses; one that no longer reads, or whose name isn't registered, fails for good. `queue:failed`,
-  `queue:retry {ids*|all}`, `queue:forget {id}`, `queue:flush [--hours=]`, `queue:clear [connection] [--queue=]`
+  `queue:retry {ids*|all}`, `queue:forget {id}`, `queue:flush [--hours=]`, `queue:retry-batch {ids*}`,
+  `queue:prune-batches [--hours=24] [--unfinished=] [--cancelled=]`, `queue:clear [connection] [--queue=]`
   (which asks first in production), and `queue:restart`, `queue:pause` and `queue:continue`, which signal running
   workers through the default cache store. `app.fakeQueue()` records jobs instead while it lives, with `only<J>()`,
   `except<J>()`, `pushed<J>()` (each with its ID, connection, queue and delay) and Laravel for Rust's assertions and
@@ -570,6 +571,24 @@ differences.
   again. In tests, a fake's `assertChained<Download>([Transcribe.name(), Publish.name()][..])` and
   `assertPushedWithoutChain<J>()`, a pushed job's `chain()` (`count()`, `nameAt(i)`, `get<J>(i)`) and `catches(names)`,
   and a test run's `chain()` and `assertChained(names)`.
+- Job batches: `await Queue.batch(first).add(second).name("Import CSV").then(done).catch(failed).finally(tidy).send(app)`
+  runs the jobs side by side on as many workers as take them, and returns the batch's ID; `Queue.batchEach` and
+  `addEach` take a list, and `Queue.batchChain` and `addChain` a chain, whose jobs each count. The batch is counted in
+  the tables `job_batches` and `job_batch_jobs` (`queue.batches` in the configuration), which the skeleton's migration
+  makes, so it needs a database on every connection. When a job fails for good, the batch is cancelled and its other
+  jobs are skipped, unless it has `allowFailures()`; `onConnection` and `onQueue` send every job to one place. A
+  callback is a struct with `impl BatchCallback` (`name()` and those of `then`, `catch` and `finally` it is used for,
+  each given the `Batch`) and JSON, registered with `jobs.batchCallback<ImportFinished>()`. `Queue.findBatch(app, id)`
+  gives the `Batch` (`totalJobs`, `pendingJobs`, `failedJobs`, `processedJobs`, `progress`, `isFinished`, `isCancelled`
+  and more, and its JSON), and `Queue.cancelBatch(app, id)` cancels it. A running job has `attempt.batchId()`,
+  `addToBatch(job)`, `addEachToBatch`, `addChainToBatch` and `cancelBatch()`; what it adds counts only if it ends well. A
+  job that releases itself on `sync`, which runs nothing again, stays pending, so its batch doesn't finish. A
+  batch can be a step of a chain, which goes on once the batch finishes: `Queue.chain(download).thenBatch(batch)`,
+  `Queue.chainBatch(batch).then(publish)`, and `attempt.prependBatchToChain(batch)` or `appendBatchToChain`.
+  `sendIn(tx, app)` waits for a commit. `queue:retry-batch` retries a batch's failed jobs, unless it was cancelled. In
+  tests, a fake records batches (`batches()`, `assertBatched(check)`, `assertBatchCount(n)`, `assertNothingBatched()`),
+  `TestJob.of(job).inBatch()` runs a job in one (`addedToBatch()`, `assertBatchCancelled()`), and
+  `TestCallback.of(callback).totalJobs(3).then(app)` calls a callback.
 - Jobs in a transaction: `await ctx.state().dispatchJobIn(tx, ProcessPodcast { id: id })` inside
   `db.transaction(async (tx) => ..)`, and `sendIn(tx, app)` in place of `send(app)` for a `Queue.dispatch(..)` or a
   `Queue.chain(..)`, make the job wait until the outermost transaction commits, on any queue connection, and a rollback
@@ -589,7 +608,7 @@ differences.
   the job that is there. The lock is in the default cache store, which the processes that dispatch and work the job
   must share (so not `memory`, but for `sync`), and lasts the given time at most, in case the job is lost or
   `queue:clear` removes it. A chain whose first job is held off isn't dispatched, and one whose next job is held off
-  ends there, with a warning in the log. `queue:retry` and `dispatchSync` take no lock, and a fake records a unique
+  ends there, with a warning in the log. A job in a batch isn't held off. `queue:retry` and `dispatchSync` take no lock, and a fake records a unique
   job once.
 - Mail: the `mail` section of the configuration (`MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME`,
   `MAIL_QUEUE_CONNECTION`, `MAIL_QUEUE`, `MAIL_LOGO_URL` and `RESEND_API_KEY`, as Laravel for Rust reads them), with
@@ -923,7 +942,7 @@ differences.
   join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
-  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no batches, debounced jobs, job middleware, `max_errors`,
+  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no debounced jobs, job middleware, `max_errors`,
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
   A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
   `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications,
@@ -933,9 +952,9 @@ differences.
   A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its
   hold lapses. The worker logs its failures at `error` on `laravel::errors`, as there are no error reporters, and
   failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
-  a copy read back from its JSON, except a chain's jobs, which are always read back. A chain can't hold a batch or take
-  its jobs as a tuple (`then` adds each); its jobs and callbacks
-  must be registered, which `send` checks; and `prependToChain` takes one job, so several of different types are added
+  a copy read back from its JSON, except a chain's or a batch's jobs, which are always read back. A chain and a batch
+  can't take their jobs as a tuple (`then` and `add` add each); their jobs and callbacks must be registered, which
+  `send` checks; a batch's callbacks aren't held to a timeout; and `prependToChain` takes one job, so several of different types are added
   last first. Unique jobs are an addition, after PHP Laravel's: Laravel for Rust has none. A Laravel for Rust worker on
   the same queue would run one without releasing its lock, which then lasts its whole time.
 - The `ses` mailer signs with the AWS keys alone, as the `sqs` driver does, and can't send an attachment given by
