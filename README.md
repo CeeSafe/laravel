@@ -263,7 +263,7 @@ tests empty them. Unset any `AWS_*` variables first.
 | `REDIS_SERVER` | The `redis-server` program, when it isn't installed in the usual place |
 | `LARAVEL_TEST_REDIS_CLUSTER_URL` | A node of a Redis cluster |
 | `LARAVEL_TEST_REDIS_SENTINEL_URL` | A Sentinel that watches `mymaster` |
-| `LARAVEL_TEST_AWS_*` | An AWS user, bucket, queue and sender, which `tests/aws-live.sh up you@example.com` makes and writes to a file to source; `down` removes them |
+| `LARAVEL_TEST_AWS_*` | An AWS user, bucket, queue and sender, which `tests/aws-live.sh up you@example.com` makes and writes to a file to source; `down` removes them. Add `--timeout 180`, as the SQS test takes over a minute |
 | `LARAVEL_TEST_AWS_S3_ENDPOINT` | Another server for the S3 test, such as [CosmoStore](https://github.com/CeeSafe/cosmostore), with its keys, region and bucket in the variables above |
 
 The schema dump tests also need `sqlite3`, `pg_dump` and `psql`, and `mysqldump` and `mysql`. Give each package a

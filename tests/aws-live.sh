@@ -37,6 +37,7 @@ up)
     } > "$file"
     echo "Settings written to $file"
     [ "${3:-}" = no ] || echo "Now open the email that AWS sent to $sender and follow its link."
+    echo "Run the tests with: . '$file' && ceesafec test --filter live --timeout 180"
     ;;
 down)
     user=$(output User)
