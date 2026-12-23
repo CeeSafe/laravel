@@ -57,6 +57,12 @@ differences.
   PostgreSQL through `PostgresClient` (`postgres://...`), and MySQL and MariaDB through `MySqlClient` (`mysql://...`
   and `mariadb://...`, set to UTC). A connection runs `statement`, `select`, `scalar` and `unprepared` with `?`
   parameters, and transactions.
+- Connections are pooled, a pool for each name: `DB_MAX_CONNECTIONS` at most (10), and `ConnectionConfig`'s
+  `acquireTimeout` (30 seconds), `idleTimeout` (10 minutes) and `maxLifetime` (30 minutes). `close()`, or going out of
+  scope, gives a connection back; one with a transaction left open is closed instead, which rolls it back. The
+  configuration's `initialize` SQL runs once on each new connection. One that sat idle for a minute is checked before it
+  is used again. A statement that PostgreSQL refuses because its table changed since the connection prepared it is sent
+  once more, but not in a transaction. `DatabaseManager.disconnect(name)` closes a pool, as before its database is dropped.
 - `Schema` (`create`, `alter`, `drop`, `dropIfExists`, `rename`, `hasTable`, `hasColumn`, `hasColumns`,
   `columnNames`) and `Blueprint`, with Laravel's column types, modifiers, indexes, foreign keys and checks,
   compiled to the SQL Laravel for Rust's SQLite, PostgreSQL and MySQL grammars write. On MySQL and MariaDB a column
@@ -838,7 +844,7 @@ differences.
   flashes it after validation, not in `Redirect.withInput`.
   `encrypter()` takes texts, not any value as JSON (`encrypt`, `decrypt`), and models have no encrypted columns.
 - A `set-cookie` header that a handler writes itself isn't encrypted; use the `CookieJar`. The `database` session
-  driver opens a connection for each operation, as database connections aren't pooled. The `redis` driver expires a
+  driver takes a connection from the pool for each operation. The `redis` driver expires a
   session by Redis's clock, so `travelTo` doesn't move it.
 - Handlers, structs or async functions and closures (`Route`), take httpserver's `(ctx, request, exchange)`, not
   extractors, so Laravel's `async || Json(…)` is `async (ctx, request, exchange) => …`, and a closure that captures is
@@ -1041,8 +1047,12 @@ differences.
   work gets the connection, not a `Transaction` value: there is no `begin()` handle that rolls back when dropped,
   no `scope`, no observers (`TransactionObserver`), and queries on another handle of the same connection don't join
   it, as a connection here is one handle. After-commit work is a value with `impl AfterCommit`, or an owning async
-  closure through `db.afterCommitOwning(Box.create(async move (db) => ..))`. Connections aren't pooled: `DB_MAX_CONNECTIONS`, read hosts and sticky writes are read but unused, but for
-  `sqlite::memory:`, one database that a configuration's connections share through a pool. SQLite changes that rebuild a table (changing a column, dropping a primary
+  closure through `db.afterCommitOwning(Box.create(async move (db) => ..))`. Read hosts and sticky writes are read but unused.
+  A `Connection` keeps its pooled connection until it is closed, where Laravel for Rust's takes one for each statement.
+  So work that holds one and needs a second, such as dispatching to the `database` queue or using the `database` cache,
+  waits while the pool is full; when every holder waits like that, each fails after `acquireTimeout`. Close the first
+  before such work, or raise `DB_MAX_CONNECTIONS`. A session setting made with SQL (`SET`, `PRAGMA`) stays with the
+  connection for whoever takes it next. SQLite changes that rebuild a table (changing a column, dropping a primary
   key or foreign key) aren't ported. `migrate` creates a missing PostgreSQL database, but not a missing MySQL or MariaDB one. On MySQL
   and MariaDB, a change to a table's definition commits as it runs, so a failed migration keeps the tables it made
   (not its record); there is no `algorithm=instant` or `lock=` option on a change (`instant`, `lock`), and the

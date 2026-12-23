@@ -195,7 +195,8 @@ The names are Laravel's where CeeSafe allows it. What differs most:
   configuration. After changing a model or a form request, run `laravel-gen`.
 - **Handlers take `(ctx, request, exchange)`**, with no injected arguments. Route model binding is a call,
   `RouteModel.find<Post>(ctx, "post")`.
-- **Connections are explicit.** A query takes the connection it runs on, and connections aren't pooled yet.
+- **Connections are explicit.** A query takes the connection it runs on. The connection comes from a pool and goes back
+  when you close it or it goes out of scope, not after each statement.
 - **Conditions are methods**, as CeeSafe has no operator overloading: `col("votes").gt(100).and(..)`.
 - **Your application names the packages it uses.** CeeSafe has no re-exports, so `httpserver`, `web_http` and `json` go
   in its `ceesafe.toml` too, as in the skeleton's.
@@ -204,7 +205,7 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 
 ## Status
 
-**Checked:** the package's 800 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.119.
+**Checked:** the package's 814 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.119.
 [`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
 their answers: 44 of 45 match, and one differs on purpose.
 
@@ -217,7 +218,7 @@ tests use fakes. AWS has only been sent requests with made-up keys, over HTTPS, 
 
 **Larger gaps:**
 
-- Database connections aren't pooled, and read replicas aren't used.
+- Read replicas aren't used.
 - Queues have no batches, chains or unique jobs, and a worker runs one job at a time.
 - There is no debug page, and no error reporters.
 - A job that panics stops its worker, as CeeSafe can't unwind.

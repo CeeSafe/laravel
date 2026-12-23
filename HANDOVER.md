@@ -47,7 +47,7 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 - ceesafec **0.95.113** (`ceesafec = ">=0.95.113"` in every manifest).
 - `ceesafec check`, `ceesafec fmt --check`, and
   `ceesafec test --jobs 4 --cc clang --cflag -O0` in the library, `skeleton/`, `gen/` and `gen/fixture/`.
-- Counts on `main`: library 770, skeleton 24, gen 20, gen/fixture 14, all passing.
+- Counts on 2026-12-23: library 814, of which 12 need a server, skeleton 24, gen 20, gen/fixture 15.
 - Builds are slow: with ceesafec 0.95.118 on a Mac a library check takes about 10 seconds, but a library test build 11 to
   13 minutes, with `--filter` too. A build reads the
   sources during its first minutes, so don't edit files while one starts.
@@ -82,6 +82,10 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   `tests/aws-live.yaml` haven't been run either. With made-up keys all three reach the real AWS over HTTPS and report its
   403 (`InvalidAccessKeyId`, `UnrecognizedClientException`), and the `s3` disk refuses a server whose certificate the
   system doesn't trust. The clients take the system's roots only, so a private certificate can't be tried without them.
+- Database connections are pooled since 2026-12-23 (`src/db_pool.cee`). That day the posts example served 61,137 requests
+  in 20 seconds to 40 clients over 3 PostgreSQL 17 connections, without an error; `compare.py` still gave 44 of 45.
+- A test program holds every test, whatever `--filter` says: `out/laravel-tests run <test>` runs one without building
+  again.
 - A skipped live test counts as passed, so a run without the servers says nothing about those drivers.
 - The named time zone test needs the system's tz database (Debian's and Ubuntu's `tzdata`).
 - The root `ceesafe.toml` has a `[patch]` so that one build has one ceetls, web_core, web_transport, json and

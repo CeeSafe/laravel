@@ -278,6 +278,74 @@ enum Link {
     MySql(mysql.MySqlConnection),
 }
 
+impl Link {
+    /// Whether nothing is left open on it: no transaction, and no statement that was cut off.
+    @effects()
+    fn isIdle(borrow this) -> bool => match (this) {
+        Link.Sqlite(c) => !c.inTransaction(),
+        Link.SqliteMemory(_) => true,
+        Link.Postgres(c) => c.isReady() && !c.inTransaction(),
+        Link.MySql(c) => c.isReady() && !c.inTransaction(),
+    };
+
+    /// Whether its server still answers.
+    async fn answers(borrow mut this) -> bool {
+        match (this) {
+            Link.Postgres(c) => { return (await c.batch("SELECT 1")).isOk(); }
+            Link.MySql(c) => { return (await c.ping()).isOk(); }
+            _ => { return true; }
+        }
+    }
+
+    /// Runs `sql`, which may hold several statements, for the connection `name`.
+    async fn script(borrow mut this, sql: StringView, driver: Driver, name: StringView) -> Result<void, DbError> {
+        match (this) {
+            Link.Sqlite(c) => { return await sqliteScript(c, sql, name); }
+            Link.SqliteMemory(p) => { return await sqliteScript(p.get(), sql, name); }
+            Link.Postgres(c) => {
+                return match (await c.batch(sql)) {
+                    Ok(_) => Ok(),
+                    Err(e) => Err(postgresFailure(c, e, name, sql)),
+                };
+            }
+            Link.MySql(c) => {
+                return match (await c.batch(sql)) {
+                    Ok(_) => Ok(),
+                    Err(e) => Err(mysqlFailure(borrow e, driver, name, sql)),
+                };
+            }
+        }
+    }
+
+    /// Closes it, or gives an in-memory database's back to its pool, rolling back a transaction left open.
+    async fn close(this, name: StringView) -> Result<void, DbError> {
+        match (this) {
+            Link.Sqlite(c) => {
+                return match (await c.close()) {
+                    Ok() => Ok(),
+                    Err(e) => Err(sqliteFailure(borrow e, name, "")),
+                };
+            }
+            Link.SqliteMemory(p) => {
+                return match (await p.release()) {
+                    Ok() => Ok(),
+                    Err(e) => Err(sqliteFailure(borrow e, name, "")),
+                };
+            }
+            Link.Postgres(c) => {
+                var pg = c;
+                let _ = await pg.close();
+                return Ok();
+            }
+            Link.MySql(c) => {
+                var my = c;
+                let _ = await my.close();
+                return Ok();
+            }
+        }
+    }
+}
+
 /// The in-memory SQLite databases of one configuration (`sqlite::memory:`), one for each connection name, which its
 /// managers' connections share as Laravel for Rust's pool shares one. Each is a shared in-memory database of the
 /// `sqlite` package (`file:NAME?mode=memory&cache=shared`), named for this configuration, and its pool keeps it
@@ -343,15 +411,17 @@ struct MemoryPool {
     pool: Arc<sqlite.ConnectionPool>;
 }
 
-/// One open connection to a database, by the name the configuration gives it. Laravel for Rust's `Connection`,
-/// without its pool: each `DatabaseManager.connection` opens a connection of its own, but for an in-memory SQLite
-/// database, whose connections come from one pool so that they share it. Statements take `?` for each
-/// parameter, on PostgreSQL too, where they become `$1`, `$2` and so on.
+/// One open connection to a database, by the name the configuration gives it, which its pool lends until it is closed
+/// or goes out of scope. Laravel for Rust's `Connection` is a handle to the pool, which takes a connection for each
+/// statement. Hold one no longer than the work needs, and don't ask for a second meanwhile where the first would do:
+/// the pool opens `maxConnections`. A setting that SQL gives the session (`SET`, `PRAGMA`) stays with the connection
+/// for whoever takes it next. Statements take `?` for each parameter, on PostgreSQL too, where they become `$1`, `$2`
+/// and so on.
 public struct Connection {
     connectionName: String;
     kind: Driver;
     precision: u8;
-    link: Link;
+    held: LinkHold;
     /// How many transactions are open, each but the first a savepoint in the one before it.
     transactions: u32;
     /// The time while it is frozen.
@@ -376,6 +446,27 @@ public struct Connection {
     commitFrames: Vector<CommitFrame>;
     /// Whether model writes dispatch no events (`withoutEvents`).
     eventsMuted: bool;
+
+    fn over(held: LinkHold, name: StringView, driver: Driver, precision: u8) -> Result<Connection, DbError> => Ok(
+        Connection {
+            connectionName: String.from(name).mapErr(allocFailed)?,
+            kind: driver,
+            precision: precision,
+            held: held,
+            transactions: 0,
+            frozenAt: null,
+            hasher: Hasher.create(12),
+            insertedId: null,
+            factories: FactoryState.create(),
+            seeding: null,
+            context: null,
+            pendingSyncs: Vector<PendingSync>.create(),
+            syncMarks: Vector<usize>.create(),
+            syncPaused: false,
+            commitFrames: Vector<CommitFrame>.create(),
+            eventsMuted: false,
+        },
+    );
 
     /// Stops model writes on this connection from syncing searchable models' indexes until `withSyncing`, such as in a
     /// seeder that imports afterward: Laravel for Rust's `search::without_syncing`. A write made meanwhile stays
@@ -450,13 +541,17 @@ public struct Connection {
         let name = this.connectionName.view();
         let driver = this.kind;
         let precision = this.precision;
-        match (borrow mut this.link) {
+        match (this.held.link()) {
             Link.Sqlite(c) => { return await sqliteChange(c, sql, params, precision, name); }
             Link.SqliteMemory(p) => { return await sqliteChange(p.get(), sql, params, precision, name); }
             Link.Postgres(c) => {
                 let text = (if (numbered) String.from(sql) else postgresPlaceholders(sql)).mapErr(allocFailed)?;
                 let bound = postgresParams(params, precision)?;
-                return match (await c.execute(text.view(), borrow bound)) {
+                var ran = await c.execute(text.view(), borrow bound);
+                if (lostItsStatement(c, borrow ran)) {
+                    ran = await c.execute(text.view(), borrow bound);
+                }
+                return match (ran) {
                     Ok(n) => Ok(n),
                     Err(e) => Err(postgresFailure(c, e, name, sql)),
                 };
@@ -502,13 +597,17 @@ public struct Connection {
         let name = this.connectionName.view();
         let driver = this.kind;
         let precision = this.precision;
-        match (borrow mut this.link) {
+        match (this.held.link()) {
             Link.Sqlite(c) => { return await sqliteFetch(c, sql, params, precision, name); }
             Link.SqliteMemory(p) => { return await sqliteFetch(p.get(), sql, params, precision, name); }
             Link.Postgres(c) => {
                 let text = (if (numbered) String.from(sql) else postgresPlaceholders(sql)).mapErr(allocFailed)?;
                 let bound = postgresParams(params, precision)?;
-                return match (await c.query(text.view(), borrow bound)) {
+                var ran = await c.query(text.view(), borrow bound);
+                if (lostItsStatement(c, borrow ran)) {
+                    ran = await c.query(text.view(), borrow bound);
+                }
+                return match (ran) {
                     Ok(result) => postgresRows(borrow result),
                     Err(e) => Err(postgresFailure(c, e, name, sql)),
                 };
@@ -542,26 +641,8 @@ public struct Connection {
         return result;
     }
 
-    async fn runScript(borrow mut this, sql: StringView) -> Result<void, DbError> {
-        let name = this.connectionName.view();
-        let driver = this.kind;
-        match (borrow mut this.link) {
-            Link.Sqlite(c) => { return await sqliteScript(c, sql, name); }
-            Link.SqliteMemory(p) => { return await sqliteScript(p.get(), sql, name); }
-            Link.Postgres(c) => {
-                return match (await c.batch(sql)) {
-                    Ok(_) => Ok(),
-                    Err(e) => Err(postgresFailure(c, e, name, sql)),
-                };
-            }
-            Link.MySql(c) => {
-                return match (await c.batch(sql)) {
-                    Ok(_) => Ok(),
-                    Err(e) => Err(mysqlFailure(borrow e, driver, name, sql)),
-                };
-            }
-        }
-    }
+    async fn runScript(borrow mut this, sql: StringView) -> Result<void, DbError> =>
+        await this.held.link().script(sql, this.kind, this.connectionName.view());
 
     /// Starts a transaction, or inside one, a savepoint. Laravel for Rust's `begin`. Commit or roll back with `commit`
     /// and `rollBack`, not with SQL, so that the connection knows how deep it is.
@@ -734,34 +815,16 @@ public struct Connection {
         return await this.afterCommit(OwnedAfterCommit { work: boxed });
     }
 
-    /// Closes the connection, rolling back a transaction it left open.
+    /// Gives the connection back to its pool; one with a transaction left open is closed instead, which rolls it back.
+    /// A connection that goes out of scope does the same.
     public async fn close(this) -> Result<void, DbError> {
         var me = this;
-        let name = me.connectionName.view();
-        match (me.link) {
-            Link.Sqlite(c) => {
-                return match (await c.close()) {
-                    Ok() => Ok(),
-                    Err(e) => Err(sqliteFailure(borrow e, name, "")),
-                };
-            }
-            Link.SqliteMemory(p) => {
-                return match (await p.release()) {
-                    Ok() => Ok(),
-                    Err(e) => Err(sqliteFailure(borrow e, name, "")),
-                };
-            }
-            Link.Postgres(c) => {
-                var pg = c;
-                let _ = await pg.close();
-                return Ok();
-            }
-            Link.MySql(c) => {
-                var my = c;
-                let _ = await my.close();
-                return Ok();
-            }
-        }
+        return await me.held.finish(me.connectionName.view());
+    }
+
+    /// Says whether the session is as its pool set it up; one that isn't is closed, not lent again.
+    fn settle(borrow mut this, settled: bool) {
+        this.held.settle(settled);
     }
 
     /// The id MySQL or MariaDB gave the row the last statement inserted; null on other drivers, and when it gave
@@ -991,6 +1054,18 @@ fn postgresRows(result: borrow postgres.PgRows) -> Result<Rows, DbError> {
     return Ok(Rows { names: columns, values: values });
 }
 
+/// Whether PostgreSQL refused a statement because the connection prepared it before its tables changed, or no longer
+/// has it. A pooled connection outlives such changes. The client has forgotten its statements by then, and nothing ran,
+/// so the statement can be sent again, except in a transaction, which the refusal ended.
+fn lostItsStatement<T>(c: borrow postgres.PgConnection, ran: borrow Result<T, postgres.PgError>) -> bool {
+    let refused = match (ran) {
+        Err(postgres.PgError.Server) => true,
+        _ => false,
+    };
+    let code = c.lastError().code();
+    return refused && !c.inTransaction() && (code == "0A000" || code == "26000");
+}
+
 fn postgresFailure(
     c: borrow postgres.PgConnection,
     e: postgres.PgError,
@@ -1133,21 +1208,15 @@ public struct DatabaseManager {
     context: AppState?;
     /// The configuration's in-memory SQLite databases.
     memory: Arc<MemoryDatabases>;
+    /// The pools of the configuration's other connections.
+    pools: Arc<Box<dyn LinkSource + Send + Share>>;
 
     /// A manager for the connections `config` defines; a SQLite path that is relative is under `basePath`.
     public fn create(config: borrow DatabaseConfig, basePath: StringView) -> Result<DatabaseManager, AllocError> {
         var connections = Vector<NamedConnection>.create();
         for (i in 0..config.connections.length) {
             let named = borrow config.connections[i];
-            let c = borrow named.config;
-            var copy = ConnectionConfig.create(c.url.view())?;
-            for (k in 0..c.initSql.length) {
-                copy.initialize(c.initSql[k].view())?;
-            }
-            copy.maxConnections = c.maxConnections;
-            copy.timePrecision = c.timePrecision;
-            copy.sticky = c.sticky;
-            connections.push(NamedConnection { name: String.from(named.name.view())?, config: copy })?;
+            connections.push(NamedConnection { name: String.from(named.name.view())?, config: named.config.copy()? })?;
         }
         return Ok(
             DatabaseManager {
@@ -1158,6 +1227,7 @@ public struct DatabaseManager {
                 hasher: Hasher.create(12),
                 context: null,
                 memory: config.memory.clone(),
+                pools: config.pools.clone(),
             },
         );
     }
@@ -1181,11 +1251,13 @@ public struct DatabaseManager {
         return false;
     }
 
-    /// Opens the default connection. Laravel for Rust's `default_connection`.
+    /// A connection of the default connection's pool. Laravel for Rust's `default_connection`.
     public async fn defaultConnection(borrow this) -> Result<Connection, DbError> =>
         await this.connection(this.defaultName.view());
 
-    /// Opens the connection `name`, and runs its initialization SQL. Laravel for Rust's `connection`.
+    /// A connection of the pool of the connection `name`: one that sits idle, or a new one, on which the initialization
+    /// SQL has run; while `maxConnections` are in use, it waits for one for `acquireTimeout`. Laravel for Rust's
+    /// `connection`.
     public async fn connection(borrow this, name: StringView) -> Result<Connection, DbError> {
         for (i in 0..this.connections.length) {
             if (this.connections[i].name.view() == name) {
@@ -1197,6 +1269,13 @@ public struct DatabaseManager {
         let _ = reason.append(name);
         let _ = reason.append("` isn't configured");
         return Err(DbError.create(reason.view()));
+    }
+
+    /// Closes the connections of the connection `name`'s pool, those in use once they are given back; the next
+    /// `connection` opens a new one. For a database that is about to be dropped or replaced. Laravel for Rust's
+    /// `disconnect` and `purge`. An in-memory SQLite database keeps its connections, which hold it.
+    public fn disconnect(borrow this, name: StringView) {
+        this.pools.get().forget(name);
     }
 
     /// The database that PostgreSQL connection `name`'s URL names.
@@ -1219,7 +1298,8 @@ public struct DatabaseManager {
         }
         let config = this.configOf(name)?;
         let url = urlNaming(config.url.view(), "postgres").mapErr(allocFailed)?;
-        var server = await openPostgres(name, url.view(), config.timePrecision)?;
+        let link = await openPostgres(name, url.view())?;
+        var server = Connection.over(LinkHold.Own(link), name, Driver.Postgres, config.timePrecision)?;
         var sql = String.create();
         sql.append("CREATE DATABASE \"").mapErr(allocFailed)?;
         var first = true;
@@ -1251,99 +1331,145 @@ public struct DatabaseManager {
     }
 
     async fn open(borrow this, name: StringView, config: borrow ConnectionConfig) -> Result<Connection, DbError> {
-        let url = config.url.view();
-        var connection = if (url.startsWith("sqlite:")) {
-            await this.openSqlite(name, config)?
-        } else if (url.startsWith("postgres://") || url.startsWith("postgresql://")) {
-            await openPostgres(name, config.url.view(), config.timePrecision)?
-        } else if (url.startsWith("mysql://")) {
-            await openMySql(name, config, Driver.MySql)?
-        } else if (url.startsWith("mariadb://")) {
-            await openMySql(name, config, Driver.MariaDb)?
-        } else {
-            var reason = String.create();
-            let _ = reason.append("database connection `");
-            let _ = reason.append(name);
-            let _ = reason.append(
-                "` has a URL whose scheme isn't `sqlite:`, `postgres:`, `postgresql:`, `mysql:` or `mariadb:`",
-            );
-            return Err(DbError.create(reason.view()));
-        };
+        let driver = driverOf(name, config.url.view())?;
+        let held = await this.take(name, config, driver)?;
+        var connection = Connection.over(held, name, driver, config.timePrecision)?;
         connection.frozenAt = this.frozenAt;
         connection.hasher = this.hasher;
         match (borrow this.context) {
             Some(c) => { connection.context = Some(c.copied().mapErr(allocFailed)?); }
             null => {}
         }
-        for (k in 0..config.initSql.length) {
-            await connection.unprepared(config.initSql[k].view())?;
-        }
         return Ok(connection);
     }
 
-    async fn openSqlite(borrow this, name: StringView, config: borrow ConnectionConfig) -> Result<Connection, DbError> {
-        let options = SqliteOptions.parse(config.url.view())?;
-        let link = if (options.inMemory) {
-            Link.SqliteMemory(await this.memory.get().checkout(name, borrow options, config.maxConnections)?)
-        } else {
-            Link.Sqlite(await this.openSqliteFile(name, borrow options)?)
-        };
-        var connection = Connection {
-            connectionName: String.from(name).mapErr(allocFailed)?,
-            kind: Driver.Sqlite,
-            precision: config.timePrecision,
-            link: link,
-            transactions: 0,
-            frozenAt: null,
-            hasher: Hasher.create(12),
-            insertedId: null,
-            factories: FactoryState.create(),
-            seeding: null,
-            context: null,
-            pendingSyncs: Vector<PendingSync>.create(),
-            syncMarks: Vector<usize>.create(),
-            syncPaused: false,
-            commitFrames: Vector<CommitFrame>.create(),
-            eventsMuted: false,
-        };
-        if (options.foreignKeys) {
-            await connection.unprepared("PRAGMA foreign_keys = ON")?;
-        }
-        return Ok(connection);
-    }
-
-    async fn openSqliteFile(
+    async fn take(
         borrow this,
         name: StringView,
-        options: borrow SqliteOptions,
-    ) -> Result<sqlite.AsyncConnection, DbError> {
-        var path = String.create();
-        if (!options.filename.view().startsWith("/")) {
-            path.append(this.basePath.view()).mapErr(allocFailed)?;
-            if (!path.view().endsWith("/")) {
-                path.append("/").mapErr(allocFailed)?;
+        config: borrow ConnectionConfig,
+        driver: Driver,
+    ) -> Result<LinkHold, DbError> {
+        if (driver == Driver.Sqlite) {
+            let options = SqliteOptions.parse(config.url.view())?;
+            if (options.inMemory) {
+                var link = Link.SqliteMemory(
+                    await this.memory.get().checkout(name, borrow options, config.maxConnections)?,
+                );
+                await setUpSqlite(mut link, name, borrow options, config)?;
+                return Ok(LinkHold.Own(link));
             }
         }
-        path.append(options.filename.view()).mapErr(allocFailed)?;
-        let file = OsStringView.fromText(path.view());
-        if (!options.createIfMissing) {
-            match (await AsyncFiles.pathKind(path.view())) {
-                Ok(Some(_)) => {}
-                _ => {
-                    return Err(failure("unable to open database file", name, Driver.Sqlite, ""));
-                }
-            }
-        }
-        let opened = if (options.readOnly) await sqlite.AsyncConnection.openReadOnly(file, options.busyTimeout)
-            else await sqlite.AsyncConnection.openWaiting(file, options.busyTimeout);
-        return match (opened) {
-            Ok(c) => Ok(c),
-            Err(e) => Err(sqliteFailure(borrow e, name, "")),
-        };
+        return await this.pools.get().take(name, config, this.basePath.view());
+    }
+
+    /// Gives `db`, a connection of the connection `name`, a new session, and closes the pool's others: for one whose
+    /// tables another program replaced.
+    async fn renew(borrow this, db: borrow mut Connection, name: StringView) -> Result<void, DbError> {
+        this.disconnect(name);
+        let link = await openLink(name, this.configOf(name)?, this.basePath.view())?;
+        let old = replace(mut db.held, LinkHold.Own(link));
+        return await old.finish(name);
     }
 }
 
-async fn openPostgres(name: StringView, url: StringView, precision: u8) -> Result<Connection, DbError> {
+/// The driver that the scheme of `url`, the connection `name`'s, names.
+fn driverOf(name: StringView, url: StringView) -> Result<Driver, DbError> {
+    if (url.startsWith("sqlite:")) {
+        return Ok(Driver.Sqlite);
+    }
+    if (url.startsWith("postgres://") || url.startsWith("postgresql://")) {
+        return Ok(Driver.Postgres);
+    }
+    if (url.startsWith("mysql://")) {
+        return Ok(Driver.MySql);
+    }
+    if (url.startsWith("mariadb://")) {
+        return Ok(Driver.MariaDb);
+    }
+    var reason = String.create();
+    let _ = reason.append("database connection `");
+    let _ = reason.append(name);
+    let _ = reason.append(
+        "` has a URL whose scheme isn't `sqlite:`, `postgres:`, `postgresql:`, `mysql:` or `mariadb:`",
+    );
+    return Err(DbError.create(reason.view()));
+}
+
+/// Opens a connection with `config`, the connection `name`'s, and runs its initialization SQL.
+async fn openLink(
+    name: StringView,
+    config: borrow ConnectionConfig,
+    basePath: StringView,
+) -> Result<Link, DbError> {
+    let driver = driverOf(name, config.url.view())?;
+    if (driver == Driver.Sqlite) {
+        let options = SqliteOptions.parse(config.url.view())?;
+        var file = Link.Sqlite(await openSqliteFile(name, borrow options, basePath)?);
+        await setUpSqlite(mut file, name, borrow options, config)?;
+        return Ok(file);
+    }
+    var link = if (driver == Driver.Postgres) await openPostgres(name, config.url.view())?
+        else await openMySql(name, config, driver)?;
+    await initialize(mut link, name, config, driver)?;
+    return Ok(link);
+}
+
+/// Turns on foreign keys unless the URL says not to, and runs the initialization SQL.
+async fn setUpSqlite(
+    link: borrow mut Link,
+    name: StringView,
+    options: borrow SqliteOptions,
+    config: borrow ConnectionConfig,
+) -> Result<void, DbError> {
+    if (options.foreignKeys) {
+        await link.script("PRAGMA foreign_keys = ON", Driver.Sqlite, name)?;
+    }
+    return await initialize(link, name, config, Driver.Sqlite);
+}
+
+async fn initialize(
+    link: borrow mut Link,
+    name: StringView,
+    config: borrow ConnectionConfig,
+    driver: Driver,
+) -> Result<void, DbError> {
+    for (k in 0..config.initSql.length) {
+        await link.script(config.initSql[k].view(), driver, name)?;
+    }
+    return Ok();
+}
+
+async fn openSqliteFile(
+    name: StringView,
+    options: borrow SqliteOptions,
+    basePath: StringView,
+) -> Result<sqlite.AsyncConnection, DbError> {
+    var path = String.create();
+    if (!options.filename.view().startsWith("/")) {
+        path.append(basePath).mapErr(allocFailed)?;
+        if (!path.view().endsWith("/")) {
+            path.append("/").mapErr(allocFailed)?;
+        }
+    }
+    path.append(options.filename.view()).mapErr(allocFailed)?;
+    let file = OsStringView.fromText(path.view());
+    if (!options.createIfMissing) {
+        match (await AsyncFiles.pathKind(path.view())) {
+            Ok(Some(_)) => {}
+            _ => {
+                return Err(failure("unable to open database file", name, Driver.Sqlite, ""));
+            }
+        }
+    }
+    let opened = if (options.readOnly) await sqlite.AsyncConnection.openReadOnly(file, options.busyTimeout)
+        else await sqlite.AsyncConnection.openWaiting(file, options.busyTimeout);
+    return match (opened) {
+        Ok(c) => Ok(c),
+        Err(e) => Err(sqliteFailure(borrow e, name, "")),
+    };
+}
+
+async fn openPostgres(name: StringView, url: StringView) -> Result<Link, DbError> {
     let settings = match (postgres.PgConfig.parse(url)) {
         Ok(s) => s,
         Err(e) => { return Err(failure(postgres.PgErrors.describe(e), name, Driver.Postgres, "")); },
@@ -1362,32 +1488,15 @@ async fn openPostgres(name: StringView, url: StringView, precision: u8) -> Resul
             return Err(error);
         },
     };
-    var connection = Connection {
-        connectionName: String.from(name).mapErr(allocFailed)?,
-        kind: Driver.Postgres,
-        precision: precision,
-        link: Link.Postgres(c),
-        transactions: 0,
-        frozenAt: null,
-        hasher: Hasher.create(12),
-        insertedId: null,
-        factories: FactoryState.create(),
-        seeding: null,
-        context: null,
-        pendingSyncs: Vector<PendingSync>.create(),
-        syncMarks: Vector<usize>.create(),
-        syncPaused: false,
-        commitFrames: Vector<CommitFrame>.create(),
-        eventsMuted: false,
-    };
+    var link = Link.Postgres(c);
     // As Laravel for Rust does: a column without a time zone holds UTC, whatever zone the server is in.
-    await connection.unprepared("SET TIME ZONE 'UTC'")?;
-    return Ok(connection);
+    await link.script("SET TIME ZONE 'UTC'", Driver.Postgres, name)?;
+    return Ok(link);
 }
 
 /// Opens a MySQL or MariaDB connection, which `driver` names by the URL's scheme. As Laravel for Rust does, the
 /// session's time zone is UTC, so a DATETIME holds UTC whatever zone the server is in.
-async fn openMySql(name: StringView, config: borrow ConnectionConfig, driver: Driver) -> Result<Connection, DbError> {
+async fn openMySql(name: StringView, config: borrow ConnectionConfig, driver: Driver) -> Result<Link, DbError> {
     let settings = match (mysql.MySqlConfig.parse(config.url.view())) {
         Ok(s) => s,
         Err(e) => { return Err(failure(mysql.MySqlErrors.describe(borrow e), name, driver, "")); },
@@ -1396,26 +1505,9 @@ async fn openMySql(name: StringView, config: borrow ConnectionConfig, driver: Dr
         Ok(c) => c,
         Err(e) => { return Err(failure(mysql.MySqlErrors.describe(borrow e), name, driver, "")); },
     };
-    var connection = Connection {
-        connectionName: String.from(name).mapErr(allocFailed)?,
-        kind: driver,
-        precision: config.timePrecision,
-        link: Link.MySql(c),
-        transactions: 0,
-        frozenAt: null,
-        hasher: Hasher.create(12),
-        insertedId: null,
-        factories: FactoryState.create(),
-        seeding: null,
-        context: null,
-        pendingSyncs: Vector<PendingSync>.create(),
-        syncMarks: Vector<usize>.create(),
-        syncPaused: false,
-        commitFrames: Vector<CommitFrame>.create(),
-        eventsMuted: false,
-    };
-    await connection.unprepared("SET time_zone = '+00:00'")?;
-    return Ok(connection);
+    var link = Link.MySql(c);
+    await link.script("SET time_zone = '+00:00'", driver, name)?;
+    return Ok(link);
 }
 
 /// `url`, a PostgreSQL URL, naming the database `database` in place of its own: the path between the host and the
