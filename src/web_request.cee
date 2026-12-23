@@ -515,6 +515,8 @@ struct WebRequest {
     /// The quota of the throttle with the fewest requests left, its limit in the high 32 bits and the requests left in
     /// the low; 0 when no throttle counted the request.
     rateQuota: AtomicU64;
+    /// The database connection whose writes `PreventStaleDatabaseReads` notes in the session; empty without it.
+    watchedDatabase: Mutex<String>;
     /// What `Repository.memo()` repositories read during the request, by store and key.
     cacheMemos: Mutex<HashMap<String, CacheMemo>>;
 
@@ -613,6 +615,21 @@ struct WebRequest {
         this.rateQuota.store(((quota.limit() as u64) << 32) | (quota.remaining() as u64));
     }
 
+    /// Notes in the session, when it is saved, whether the request wrote on the database connection `name`.
+    fn watchDatabase(borrow this, name: StringView) {
+        var guard = locked(borrow this.watchedDatabase);
+        let kept = guard.data();
+        kept.clear();
+        let _ = kept.append(name);
+    }
+
+    /// Whether the request wrote on the connection `watchDatabase` named.
+    fn wroteWatched(borrow this) -> bool {
+        var guard = locked(borrow this.watchedDatabase);
+        let name = guard.data().view();
+        return name.length > 0 && (DB_ROUTING.with((routing) => routing.isModified(name)) ?? false);
+    }
+
     /// Sets the `XSRF-TOKEN` cookie on the response.
     fn sendXsrf(borrow this) {
         this.sendsXsrf.store(1);
@@ -687,6 +704,7 @@ struct WebRequest {
                 (ACTING_AS.with((acting) => acting.kind.clone()) ?? Ok(String.create())).mapErr(sessionMemory)?,
             ).mapErr(sessionMemory)?,
             rateQuota: AtomicU64.create(0),
+            watchedDatabase: Mutex<String>.create(String.create()).mapErr(sessionMemory)?,
             cacheMemos: Mutex<HashMap<String, CacheMemo>>.create(
                 HashMap<String, CacheMemo>.create(),
             ).mapErr(sessionMemory)?,
@@ -724,6 +742,9 @@ struct WebRequest {
                 match (borrow this.url) {
                     Some(url) => { session.put("_previous.url", url.view()); }
                     null => {}
+                }
+                if (this.wroteWatched()) {
+                    session.put(LAST_WRITE_KEY, nanosOf(services.clock.get().now()) / 1000000);
                 }
                 let identity = SessionIdentity {
                     ip: copiedText(borrow this.identity.ip).mapErr(sessionMemory)?,
@@ -896,13 +917,27 @@ impl<H: Handler<AppState> + Send + Share> Handler<AppState> for WebRoute<H> {
                 Err(_) => { return Err(await requestFailed(noRoom())); }
             }
         }
-        let served = await WEB_REQUEST.scope(web, async () => await this.serve(ctx, request, exchange));
+        let served = await WEB_REQUEST.scope(web, async () => await this.routed(ctx, request, exchange));
         await removeDroppedUploads();
         return served;
     }
 }
 
 impl<H: Handler<AppState> + Send + Share> WebRoute<H> {
+    /// `serve`, with a database routing of the request's own: once it wrote, its reads use the write server.
+    async fn routed(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let routing = match (DatabaseRouting.create()) {
+            Ok(r) => r,
+            Err(_) => { return Err(await requestFailed(noRoom())); },
+        };
+        return await DB_ROUTING.scope(routing, async () => await this.serve(ctx, request, exchange));
+    }
+
     /// Runs the handler, then saves the session, unless the handler sent the response's head: `SaveWebRequest` did then.
     /// A handler that fails with a status, or `Internal`, before it sends the head gets the error page (`ErrorPage`).
     async fn serve(

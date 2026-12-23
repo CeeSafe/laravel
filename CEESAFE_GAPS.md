@@ -324,7 +324,7 @@ Each is a blocker for the Laravel feature named.
 | Missing | Laravel feature |
 |---|---|
 | **Done:** CeeSafe/MySqlClient (e1f5e8d). MySQL client | `db` with MySQL and MariaDB |
-| Database connection pool | **Done**, on CeeSafeLibs' `pool`: a pool for each connection name (`src/db_pool.cee`); an in-memory SQLite database keeps sqlite's own `ConnectionPool`. The pools are behind `dyn LinkSource`, as naming every driver's types in the application's configuration ran into N0266. Read hosts and sticky writes are still unused. PgClient's and MySqlClient's pools are unused, as they can't set up a new connection's session. |
+| Database connection pool | **Done**, on CeeSafeLibs' `pool`: a pool for each connection name (`src/db_pool.cee`); an in-memory SQLite database keeps sqlite's own `ConnectionPool`. The pools are behind `dyn LinkSource`, as naming every driver's types in the application's configuration ran into N0266. Read hosts have pools of their own (`src/db_routing.cee`). PgClient's and MySqlClient's pools are unused, as they can't set up a new connection's session. |
 | **Done:** CeeSafe/RedisClient (bd78e58). Redis client | cache, queues and sessions on Redis (each Redis connection here is a `RedisPool`); Laravel for Rust has no broadcasting on Redis to port. |
 | **Done:** CeeSafe/AwsClient (799ebad). S3 client | `storage` on S3 |
 | **Done:** CeeSafe/AwsClient (799ebad). SQS client | queues on SQS |
