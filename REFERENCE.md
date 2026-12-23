@@ -589,6 +589,7 @@ differences.
   tests, a fake records batches (`batches()`, `assertBatched(check)`, `assertBatchCount(n)`, `assertNothingBatched()`),
   `TestJob.of(job).inBatch()` runs a job in one (`addedToBatch()`, `assertBatchCancelled()`), and
   `TestCallback.of(callback).totalJobs(3).then(app)` calls a callback.
+  A console command sends a job, chain or batch with `app.state()`: `Async.run(Queue.batch(first).send(app.state()))`.
 - Jobs in a transaction: `await ctx.state().dispatchJobIn(tx, ProcessPodcast { id: id })` inside
   `db.transaction(async (tx) => ..)`, and `sendIn(tx, app)` in place of `send(app)` for a `Queue.dispatch(..)` or a
   `Queue.chain(..)`, make the job wait until the outermost transaction commits, on any queue connection, and a rollback

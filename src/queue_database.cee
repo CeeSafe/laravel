@@ -11,9 +11,6 @@ const HEARTBEAT_MS: u64 = 15000;
 /// How many jobs one statement inserts, within every database's limit on placeholders. Laravel for Rust's `CHUNK`.
 const PUSH_CHUNK: usize = 100;
 
-/// How many times a reserve tries the next job when other workers take each one first.
-const RESERVE_TRIES: u32 = 8;
-
 /// `now` plus `delay`.
 fn later(now: UnixTime, delay: Span) -> UnixTime => timeOf(nanosOf(now).saturatingAdd(delay.inNanoseconds()));
 
@@ -39,6 +36,12 @@ async fn jobClosing<T: Send>(db: Connection, result: Result<T, DbError>) -> Resu
     let value = result.mapErr(jobDatabase)?;
     closed.mapErr(jobDatabase)?;
     return Ok(value);
+}
+
+/// What trying to take a job came to: the job, or whether another worker took it first.
+struct TriedJob {
+    job: ReservedJob?;
+    lost: bool;
 }
 
 /// A connection's `jobs` table.
@@ -122,8 +125,8 @@ struct DatabaseJobs {
     }
 
     /// Takes the first free job of the first of `queues` that has one: its attempts go up by one, and it is held
-    /// until its hold lapses. Laravel for Rust takes it with one `update .. returning`; this takes it with an update
-    /// that matches only while no other worker has, and tries the next job when one did.
+    /// until its hold lapses. A server leaves out the jobs that other workers are taking. SQLite has no row locks: there
+    /// the update matches only while no other worker has taken the job, and the next one is tried when one did.
     async fn reserve(
         borrow this,
         app: borrow AppState,
@@ -143,38 +146,70 @@ struct DatabaseJobs {
     ) -> Result<ReservedJob?, DbError> {
         for (q in 0..queues.length) {
             let queue = queues[q].view();
-            var tries: u32 = 0;
-            while (tries < RESERVE_TRIES) {
-                tries += 1;
-                let rows = await this.rows()
-                    .select(["id", "payload", "attempts"][..])
-                    .filter(col("queue").eq(queue))
-                    .filter(availableAt(now))
-                    .oldest("id")
-                    .first(db)?;
-                if (rows.count() == 0) {
-                    break;
-                }
-                let id = rows.at(0, 0).integer() ?? 0;
-                let attempts = rows.at(0, 2).integer() ?? 0;
-                let taken = await this.rows()
-                    .filter(col("id").eq(id))
-                    .filter(col("attempts").eq(attempts))
-                    .update(db, Values.create().set("attempts", attempts + 1).set("reserved_at", now))?;
-                if (taken == 0) {
-                    continue;
-                }
-                return Ok(Some(ReservedJob {
-                    id: id,
-                    key: String.create(),
-                    queue: String.from(queue).mapErr(dbMemory)?,
-                    payload: String.from(rows.at(0, 1).textView() ?? "").mapErr(dbMemory)?,
-                    attempts: if (attempts + 1 < 0) 0 else saturatingTruncate<u32>(attempts + 1),
-                    received: null,
-                }));
+            let taken = match (db.driver()) {
+                Driver.Sqlite => await this.taking(db, queue, now)?,
+                _ => await db.transaction<ReservedJob?>(async (tx) => Ok((await this.trying(tx, queue, now)?).job))?,
+            };
+            if (taken.isSome()) {
+                return Ok(taken);
             }
         }
         return Ok(null);
+    }
+
+    /// Tries the free jobs of `queue`, until one is this worker's or none is left.
+    async fn taking(
+        borrow this,
+        db: borrow mut Connection,
+        queue: StringView,
+        now: UnixTime,
+    ) -> Result<ReservedJob?, DbError> {
+        while (true) {
+            let tried = await this.trying(db, queue, now)?;
+            if (!tried.lost) {
+                return Ok(tried.job);
+            }
+        }
+        return Ok(null);
+    }
+
+    /// Takes the first free job of `queue`, unless another worker takes it first.
+    async fn trying(
+        borrow this,
+        db: borrow mut Connection,
+        queue: StringView,
+        now: UnixTime,
+    ) -> Result<TriedJob, DbError> {
+        let rows = await this.rows()
+            .select(["id", "payload", "attempts"][..])
+            .filter(col("queue").eq(queue))
+            .filter(availableAt(now))
+            .oldest("id")
+            .skipLocked()
+            .first(db)?;
+        if (rows.count() == 0) {
+            return Ok(TriedJob { job: null, lost: false });
+        }
+        let id = rows.at(0, 0).integer() ?? 0;
+        let attempts = rows.at(0, 2).integer() ?? 0;
+        let taken = await this.rows()
+            .filter(col("id").eq(id))
+            .filter(col("attempts").eq(attempts))
+            .update(db, Values.create().set("attempts", attempts + 1).set("reserved_at", now))?;
+        if (taken == 0) {
+            return Ok(TriedJob { job: null, lost: true });
+        }
+        return Ok(TriedJob {
+            job: Some(ReservedJob {
+                id: id,
+                key: String.create(),
+                queue: String.from(queue).mapErr(dbMemory)?,
+                payload: String.from(rows.at(0, 1).textView() ?? "").mapErr(dbMemory)?,
+                attempts: if (attempts + 1 < 0) 0 else saturatingTruncate<u32>(attempts + 1),
+                received: null,
+            }),
+            lost: false,
+        });
     }
 
     /// The reservation of `job`: its row while its attempts are still the reserve's.

@@ -1,5 +1,5 @@
 // Job batches, against Laravel for Rust's tests/queue_batches.rs, on the `sync` connection and on the `database`
-// connection on SQLite. The jobs and callbacks note what they ran in the application's cache. The tests that need two
+// connection on SQLite, and on the servers that LARAVEL_TEST_POSTGRES_URL and LARAVEL_TEST_MYSQL_URL name. The jobs and callbacks note what they ran in the application's cache. The tests that need two
 // workers at once, `--concurrency` or context values aren't ported: a job that runs twice is queued twice here, and jobs
 // that end at once end through the batches' store.
 import json;
@@ -209,7 +209,9 @@ impl Migration for CreateBatchTables {
 fn batchAppOn(url: StringView, connection: StringView) -> Result<Application, TestFailure> {
     var env = Env.create();
     let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
-        env.set("QUEUE_CONNECTION", connection).isOk() && env.set("APP_ENV", "local").isOk();
+        env.set("QUEUE_CONNECTION", connection).isOk() && env.set("APP_ENV", "local").isOk() &&
+        // One for each task of `takingAtOnce`, so that none waits for another's.
+        env.set("DB_MAX_CONNECTIONS", "16").isOk();
     Check.isTrue(set, "the environment")?;
     var app = Application.configure()
         .withEnv(env)
@@ -228,7 +230,8 @@ fn batchAppOn(url: StringView, connection: StringView) -> Result<Application, Te
         .create()
         .mapErr((e) => TestFailure.create("the application could not be created"))?;
     Check.isTrue(app.invalidQueue().isNull(), app.invalidQueue() ?? "")?;
-    let _ = succeeded(app, "migrate --force")?;
+    // The servers' tests share one database.
+    let _ = succeeded(app, "migrate:fresh --force")?;
     app.travelTo(workerAt(WORKER_NOW));
     return Ok(app);
 }
@@ -612,39 +615,42 @@ async fn endingEach(
     return Ok();
 }
 
+/// Ends each of `members` twice, from four tasks at once, as workers do that run a job a second time.
 async fn endingAtOnce(app: borrow AppState, id: StringView, members: Slice<String>) -> Result<u64, JobError> {
     let reached = AtomicU64.create(0);
     let half = members.length / 2;
     let first = members[..half];
     let second = members[half..];
-    await Async.all(
-        async () => await endingEach(app, id, first, borrow reached),
-        async () => await endingEach(app, id, second, borrow reached),
-    )?;
+    await Async.scope(JobError.outOfMemory(), (s) => {
+        for (_ in 0..2) {
+            s.spawn(async () => await endingEach(app, id, first, borrow reached));
+            s.spawn(async () => await endingEach(app, id, second, borrow reached));
+        }
+    })?;
     return Ok(reached.load());
 }
 
 fn atOnceOn(url: StringView) -> Result<void, TestFailure> {
     let app = batchAppOn(url, "database")?;
+    // More jobs than one statement inserts.
     var many = Vector<BatchItem>.create();
     for (_ in 0..250) {
         many.push(item("job")).mapErr(queueMemory)?;
     }
-    let id = sendBatch(app, Queue.batchEach<BatchItem>(many.view()))?;
-    // More jobs than one statement inserts.
-    batchIs(app, borrow id, "250 250 0")?;
-    statement(app, "DELETE FROM job_batch_jobs WHERE job_id NOT IN (SELECT job_id FROM job_batch_jobs LIMIT 30)")?;
-    statement(app, "UPDATE job_batches SET total_jobs = 30, pending_jobs = 30")?;
-    let members = Async.run(membersOf(app)).mapErr(dbFailed)?;
-    Check.isTrue(members.length == 30, "30 jobs are left")?;
+    let large = sendBatch(app, Queue.batchEach<BatchItem>(many.view()))?;
+    batchIs(app, borrow large, "250 250 0")?;
+
+    let id = sendBatch(app, Queue.batchEach<BatchItem>(many.view()[..30]))?;
+    let members = Async.run(membersOf(app, id.view())).mapErr(dbFailed)?;
+    Check.isTrue(members.length == 30, "the batch has 30 jobs")?;
     let reached = Async.run(endingAtOnce(app.app.state(), id.view(), members.view())).mapErr(jobFailed)?;
     Check.isTrue(reached == 101, "`then` and `finally` are reached once each")?;
     return batchIs(app, borrow id, "30 0 0 finished");
 }
 
-async fn membersOf(app: borrow Application) -> Result<Vector<String>, DbError> {
+async fn membersOf(app: borrow Application, id: StringView) -> Result<Vector<String>, DbError> {
     var db = await transactionConnection(app)?;
-    let found = await DB.table("job_batch_jobs").pluck(mut db, "job_id");
+    let found = await DB.table("job_batch_jobs").filter(col("batch_id").eq(id)).pluck(mut db, "job_id");
     let _ = await db.close();
     let values = found?;
     return columnTexts(borrow values).mapErr(dbMemory);
@@ -681,7 +687,10 @@ fn heldOn(url: StringView) -> Result<void, TestFailure> {
     for (leading in [false, true]) {
         forgetRecords(app)?;
         Check.isTrue(Async.run(heldBatch(app, true, leading)).isErr(), "the first transaction rolls back")?;
-        Check.isTrue(Async.run(heldBatch(app, false, leading)).mapErr(dbFailed)? == (if (leading) 1 else 0), "it waits")?;
+        Check.isTrue(
+            Async.run(heldBatch(app, false, leading)).mapErr(dbFailed)? == (if (leading) 1 else 0),
+            "it waits",
+        )?;
         worksThrough(app, if (leading) "a | then | after" else "a | then")?;
     }
     Check.equalText("[1 0 0][1 0 0]", Async.run(batchTotalsOf(app)).mapErr(dbFailed)?.view())?;
@@ -753,7 +762,9 @@ fn theFakeRecordsBatchesWithoutRunningThem() -> Result<void, TestFailure> {
     let encoded = Json.encode(borrow batch).mapErr((e) => TestFailure.create("the batch doesn't encode"))?;
     let text = StringView.fromUtf8(encoded.view()) ?? "";
     Check.isTrue(
-        text.contains("\"name\":\"letters\",\"total_jobs\":3,\"pending_jobs\":3,\"failed_jobs\":0,\"processed_jobs\":0,\"progress\":0,\"created_at\":\"") &&
+        text.contains(
+            "\"name\":\"letters\",\"total_jobs\":3,\"pending_jobs\":3,\"failed_jobs\":0,\"processed_jobs\":0,\"progress\":0,\"created_at\":\"",
+        ) &&
             text.contains("\"cancelled_at\":null,\"finished_at\":null"),
         text,
     )?;
@@ -932,7 +943,11 @@ fn pruneOn(url: StringView) -> Result<void, TestFailure> {
     }
     statementAt(app, "UPDATE job_batches SET created_at = ?", old)?;
     statementAt(app, "UPDATE job_batches SET finished_at = ? WHERE name = 'old finished'", old)?;
-    statementAt(app, "UPDATE job_batches SET finished_at = ? WHERE name IN ('recent finished', 'old cancelled')", recent)?;
+    statementAt(
+        app,
+        "UPDATE job_batches SET finished_at = ? WHERE name IN ('recent finished', 'old cancelled')",
+        recent,
+    )?;
     statementAt(app, "UPDATE job_batches SET cancelled_at = ? WHERE name = 'old cancelled'", recent)?;
 
     errorShows(borrow succeeded(app, "queue:prune-batches")?, "1 finished batch deleted.")?;
@@ -979,4 +994,101 @@ fn aBatchInAPayloadIsStoredAsLaravelForRustStoresIt() -> Result<void, TestFailur
     ).mapErr(queueMemory)?;
     Check.isTrue(stored[0].view().contains(expected.view()), stored[0].view())?;
     return Check.isTrue(isJobId(id) && isJobId(member) && step.id.view() == id, "each step has its ID");
+}
+
+// ---- Several workers
+
+/// Takes jobs until none is free, adding each to `taken`, and fails if a job was still free then.
+async fn takingAll(app: borrow Application, taken: borrow AtomicU64) -> Result<void, JobError> {
+    let state = app.app.state();
+    let jobs = JobStore.of(
+        borrow QueueConnectionKind.Database(DatabaseQueueConfig.defaults().mapErr(jobMemory)?),
+    ).mapErr(
+        jobMemory,
+    )? ?? { return Err(JobError.create("no store")); };
+    var queues = Vector<String>.create();
+    queues.push(String.from("default").mapErr(jobMemory)?).mapErr(jobMemory)?;
+    while ((await jobs.reserve(state, queues.view(), app.now())?).isSome()) {
+        let _ = taken.fetchAdd(1);
+    }
+    var db = (await transactionConnection(app)).mapErr(jobDatabase)?;
+    let free = await DB.table("jobs").filter(col("reserved_at").isNull()).count(mut db);
+    let _ = await db.close();
+    if (free.mapErr(jobDatabase)? > 0) {
+        return Err(JobError.create("a worker was told that no job is free while one was"));
+    }
+    return Ok();
+}
+
+async fn takingAtOnce(app: borrow Application) -> Result<u64, JobError> {
+    let taken = AtomicU64.create(0);
+    await Async.scope(JobError.outOfMemory(), (s) => {
+        for (_ in 0..12) {
+            s.spawn(async () => await takingAll(app, borrow taken));
+        }
+    })?;
+    return Ok(taken.load());
+}
+
+fn takingOn(url: StringView) -> Result<void, TestFailure> {
+    let app = batchAppOn(url, "database")?;
+    var many = Vector<BatchItem>.create();
+    for (_ in 0..120) {
+        many.push(item("job")).mapErr(queueMemory)?;
+    }
+    let _ = sendBatch(app, Queue.batchEach<BatchItem>(many.view()))?;
+    let taken = Async.run(takingAtOnce(app)).mapErr(jobFailed)?;
+    return Check.isTrue(taken == 120, "each job is taken once");
+}
+
+@test
+fn workersThatTakeJobsAtOnceTakeEachOnceAndStopWhenNoneIsFree() -> Result<void, TestFailure> {
+    // How often the tasks meet at one job is chance.
+    for (_ in 0..10) {
+        withSqliteQueue(takingOn)?;
+    }
+    return Ok();
+}
+
+// ---- On the servers
+
+/// The tests above that use a database, on the one at `url`, which they empty.
+fn batchesOn(url: StringView) -> Result<void, TestFailure> {
+    syncBatchesOn(url)?;
+    nestedOn(url)?;
+    nestedInlineOn(url)?;
+    leadingOn(url)?;
+    emptyLeadingOn(url)?;
+    failingInChainOn(url)?;
+    undispatchableOn(url)?;
+    stuckOn(url)?;
+    runningOn(url)?;
+    growingChainOn(url)?;
+    reopeningOn(url)?;
+    twiceOn(url)?;
+    atOnceOn(url)?;
+    heldOn(url)?;
+    placedOn(url)?;
+    retryBatchOn(url)?;
+    pruneOn(url)?;
+    uniqueInBatchOn(url)?;
+    return takingOn(url);
+}
+
+/// On LARAVEL_TEST_POSTGRES_URL's database, which the test empties.
+@test
+fn batchesRunOnPostgres() -> Result<void, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let url = env.text("LARAVEL_TEST_POSTGRES_URL") ?? {
+        Console.writeLine("skipped: LARAVEL_TEST_POSTGRES_URL is not set");
+        return Ok();
+    };
+    return batchesOn(url);
+}
+
+/// On LARAVEL_TEST_MYSQL_URL's database, which the test empties.
+@test
+fn batchesRunOnMySql() -> Result<void, TestFailure> {
+    let url = mysqlTestUrl()? ?? { return Ok(); };
+    return batchesOn(url.view());
 }
