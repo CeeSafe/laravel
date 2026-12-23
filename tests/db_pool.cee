@@ -1,0 +1,370 @@
+// The pools of database connections: a connection given back is lent again with its session set up, one that can't be is
+// closed, and a full pool makes the next wait. The initialization SQL adds a row to `opened`, so its rows count the
+// connections that were opened. Laravel for Rust's `db::pools` tests. The live ones are at the end.
+
+/// An application on a SQLite file of its own, `most` connections at once and a wait of `wait` for one.
+fn poolApp(url: StringView, most: u64, wait: Span) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(env.set("DB_CONNECTION", "primary").isOk(), "the environment")?;
+    let link = String.from(url).mapErr(noMemory)?;
+    return Application.configure()
+        .withEnv(env)
+        .withConfig((config) => {
+            var primary = ConnectionConfig.create(link.view()).ok() ?? { return; };
+            primary.maxConnections = most;
+            primary.acquireTimeout = wait;
+            let _ = primary.initialize("CREATE TABLE IF NOT EXISTS opened (id INTEGER PRIMARY KEY, n INTEGER)");
+            let _ = primary.initialize("INSERT INTO opened (n) VALUES (1)");
+            let _ = config.database.addConnection("primary", primary);
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+async fn takeOne(app: borrow Application) -> Result<Connection, DbError> {
+    let manager = app.database().mapErr(allocFailed)?;
+    return await manager.defaultConnection();
+}
+
+/// How many connections were opened, asked on `db`.
+async fn openedBy(db: borrow mut Connection) -> Result<i64, DbError> {
+    let none = Vector<Value>.create();
+    let found = await db.scalar("SELECT count(*) FROM opened", none.view())?;
+    return Ok(match (borrow found) {
+        Some(v) => v.integer() ?? -1,
+        null => -1,
+    });
+}
+
+fn onPool(
+    most: u64,
+    wait: Span,
+    body: fn(borrow Application) -> Result<void, TestFailure>,
+) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = bodyOn(url.view(), most, wait, body);
+    removeTree(temp.dir.view());
+    return result;
+}
+
+/// Runs `body` on an application that is gone, and its connections closed, when this returns.
+fn bodyOn(
+    url: StringView,
+    most: u64,
+    wait: Span,
+    body: fn(borrow Application) -> Result<void, TestFailure>,
+) -> Result<void, TestFailure> {
+    let app = poolApp(url, most, wait)?;
+    return body(borrow app);
+}
+
+@test
+fn poolsLendAConnectionAgain() -> Result<void, TestFailure> => onPool(10, Span.seconds(5), (app) => {
+    for (i in 0..5) {
+        let opened = Async.run(openedAndGivenBack(app)).mapErr(dbFailed)?;
+        Check.equalI64(1, opened)?;
+    }
+    return Ok();
+});
+
+async fn openedAndGivenBack(app: borrow Application) -> Result<i64, DbError> {
+    var db = await takeOne(app)?;
+    let opened = await openedBy(mut db)?;
+    await db.close()?;
+    // Going out of scope gives it back too.
+    var again = await takeOne(app)?;
+    let same = await openedBy(mut again)?;
+    return Ok(opened.max(same));
+}
+
+@test
+fn poolsOpenAnotherConnectionWhileOneIsInUse() -> Result<void, TestFailure> => onPool(10, Span.seconds(5), (app) => {
+    return Check.equalI64(2, Async.run(openedForTwo(app)).mapErr(dbFailed)?);
+});
+
+async fn openedForTwo(app: borrow Application) -> Result<i64, DbError> {
+    var first = await takeOne(app)?;
+    var second = await takeOne(app)?;
+    await second.close()?;
+    return await openedBy(mut first);
+}
+
+@test
+fn poolsRollBackATransactionLeftOpen() -> Result<void, TestFailure> => onPool(10, Span.seconds(5), (app) => {
+    for (closed in [true, false]) {
+        Async.run(leaveATransactionOpen(app, closed)).mapErr(dbFailed)?;
+        let kept = Async.run(changedRows(app)).mapErr(dbFailed)?;
+        Check.equalI64(0, kept)?;
+    }
+    return Ok();
+});
+
+async fn leaveATransactionOpen(app: borrow Application, closed: bool) -> Result<void, DbError> {
+    var db = await takeOne(app)?;
+    await db.beginTransaction()?;
+    await db.unprepared("INSERT INTO opened (n) VALUES (7)")?;
+    if (closed) {
+        return await db.close();
+    }
+    return Ok();
+}
+
+async fn changedRows(app: borrow Application) -> Result<i64, DbError> {
+    var db = await takeOne(app)?;
+    Check.isFalse(db.inTransaction(), "a new transaction count").mapErr((e) => DbError.create("in a transaction"))?;
+    let none = Vector<Value>.create();
+    let found = await db.scalar("SELECT count(*) FROM opened WHERE n = 7", none.view())?;
+    // A write would fail, or be lost, if the transaction were still open.
+    await db.unprepared("BEGIN; COMMIT")?;
+    return Ok(match (borrow found) {
+        Some(v) => v.integer() ?? -1,
+        null => -1,
+    });
+}
+
+@test
+fn poolsDontLendASessionWithoutItsForeignKeys() -> Result<void, TestFailure> => onPool(10, Span.seconds(5), (app) => {
+    let enforced = Async.run(foreignKeysAfterAFailure(app)).mapErr(dbFailed)?;
+    Check.equalI64(1, enforced)?;
+    // `migrate:fresh` turns the checks off and on, and its connection is lent again.
+    let fresh = app.command("migrate:fresh --force");
+    Check.isTrue(fresh.exitCode == 0, fresh.errorOutput.view())?;
+    return Check.equalI64(1, Async.run(foreignKeys(app)).mapErr(dbFailed)?);
+});
+
+async fn foreignKeysAfterAFailure(app: borrow Application) -> Result<i64, DbError> {
+    var db = await takeOne(app)?;
+    db.settle(false);
+    await db.unprepared("PRAGMA foreign_keys = OFF")?;
+    await db.close()?;
+    return await foreignKeys(app);
+}
+
+async fn foreignKeys(app: borrow Application) -> Result<i64, DbError> {
+    var db = await takeOne(app)?;
+    let none = Vector<Value>.create();
+    let found = await db.scalar("PRAGMA foreign_keys", none.view())?;
+    return Ok(match (borrow found) {
+        Some(v) => v.integer() ?? -1,
+        null => -1,
+    });
+}
+
+@test
+fn aFullPoolMakesTheNextWaitAndThenFails() -> Result<void, TestFailure> => onPool(1, Span.milliseconds(200), (app) => {
+    let refused = Async.run(askTwice(app)).mapErr(dbFailed)?;
+    Check.equalText(
+        "timed out waiting for a database connection (Connection: primary, Driver: SQLite)",
+        refused.view(),
+    )?;
+    // The first was given back meanwhile.
+    return Check.equalI64(1, Async.run(openedAndGivenBack(app)).mapErr(dbFailed)?);
+});
+
+async fn askTwice(app: borrow Application) -> Result<String, DbError> {
+    var first = await takeOne(app)?;
+    let second = await takeOne(app);
+    await first.close()?;
+    return match (second) {
+        Ok(_) => String.from("a second connection").mapErr(allocFailed),
+        Err(e) => String.from(e.message()).mapErr(allocFailed),
+    };
+}
+
+@test
+fn aWaitingTaskGetsTheConnectionGivenBack() -> Result<void, TestFailure> => onPool(1, Span.seconds(10), (app) => {
+    return Async.run(eightInTurn(app)).mapErr(dbFailed);
+});
+
+async fn eightInTurn(app: borrow Application) -> Result<void, DbError> => await Async.scope(
+    DbError.create("cancelled"),
+    (s) => {
+        for (i in 0..8) {
+            s.spawn(async () => {
+                var db = await takeOne(app)?;
+                let opened = await openedBy(mut db)?;
+                let _ = await Timer.sleep(5);
+                await db.close()?;
+                return if (opened == 1) Ok() else Err(DbError.create("another connection was opened"));
+            });
+        }
+    },
+);
+
+@test
+fn disconnectingClosesThePool() -> Result<void, TestFailure> => onPool(10, Span.seconds(5), (app) => {
+    let opened = Async.run(openedAroundADisconnect(app)).mapErr(dbFailed)?;
+    return Check.equalI64(2, opened);
+});
+
+async fn openedAroundADisconnect(app: borrow Application) -> Result<i64, DbError> {
+    let manager = app.database().mapErr(allocFailed)?;
+    var held = await manager.defaultConnection()?;
+    manager.disconnect("primary");
+    // One in use still works, and isn't lent again.
+    let _ = await openedBy(mut held)?;
+    await held.close()?;
+    var next = await takeOne(app)?;
+    let opened = await openedBy(mut next)?;
+    await next.close()?;
+    var last = await takeOne(app)?;
+    let same = await openedBy(mut last)?;
+    return Ok(opened.max(same));
+}
+
+/// Managers of one configuration share its pools, but not when the directory makes its URL name another file.
+@test
+fn aRelativeSqliteFileHasAPoolForEachDirectory() -> Result<void, TestFailure> {
+    let first = TempDir.create()?;
+    let second = TempDir.create()?;
+    let result = Async.run(relativeFiles(first.dir.view(), second.dir.view()));
+    removeTree(first.dir.view());
+    removeTree(second.dir.view());
+    return result.mapErr(dbFailed);
+}
+
+async fn relativeFiles(first: StringView, second: StringView) -> Result<void, DbError> {
+    var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+    let primary = ConnectionConfig.create("sqlite://here.sqlite?mode=rwc").mapErr(allocFailed)?;
+    config.addConnection("primary", primary).mapErr(allocFailed)?;
+    let here = DatabaseManager.create(borrow config, first).mapErr(allocFailed)?;
+    let there = DatabaseManager.create(borrow config, second).mapErr(allocFailed)?;
+    let none = Vector<Value>.create();
+    var one = await here.connection("primary")?;
+    await one.unprepared("CREATE TABLE only_here (n INTEGER)")?;
+    await one.close()?;
+    var other = await there.connection("primary")?;
+    let found = await other.select("SELECT name FROM sqlite_master WHERE name = 'only_here'", none.view())?;
+    await other.close()?;
+    if (!found.isEmpty()) {
+        return Err(DbError.create("the second directory's manager opened the first's file"));
+    }
+    // Another manager of the first directory finds the table.
+    let again = DatabaseManager.create(borrow config, first).mapErr(allocFailed)?;
+    var same = await again.connection("primary")?;
+    let _ = await same.select("SELECT n FROM only_here", none.view())?;
+    return await same.close();
+}
+
+@test
+fn poolSettingsHaveLaravelForRustsDefaults() -> Result<void, TestFailure> {
+    let config = ConnectionConfig.create("sqlite::memory:").mapErr(noMemory)?;
+    Check.equalU64(10, config.maxConnections)?;
+    Check.isTrue(millisOf(config.acquireTimeout) == 30000, "a wait of 30 seconds")?;
+    Check.isTrue(limitOf(config.idleTimeout) == Some(600000u64), "10 minutes idle")?;
+    return Check.isTrue(limitOf(config.maxLifetime) == Some(1800000u64), "30 minutes in all");
+}
+
+// ---- On the servers that LARAVEL_TEST_POSTGRES_URL and LARAVEL_TEST_MYSQL_URL name
+
+@test
+fn postgresConnectionsAreLentAgain() -> Result<void, TestFailure> =>
+    liveSessions(
+        "LARAVEL_TEST_POSTGRES_URL",
+        "SELECT pg_backend_pid()::bigint",
+        "SELECT count(*) FROM pg_settings WHERE name = 'TimeZone' AND setting = 'UTC'",
+        "SELECT pg_terminate_backend(?::bigint::int)",
+    );
+
+/// A pooled connection has its statements prepared when another changes their table, as a migration does.
+@test
+fn postgresStatementsOutliveAChangedTable() -> Result<void, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let url = env.text("LARAVEL_TEST_POSTGRES_URL") ?? {
+        Console.writeLine("skipped: LARAVEL_TEST_POSTGRES_URL is not set");
+        return Ok();
+    };
+    let app = serverApp(url)?;
+    let other = serverApp(url)?;
+    let read = "SELECT * FROM pool_shapes";
+    let write = "INSERT INTO pool_shapes VALUES (2) RETURNING *";
+    Async.run(changeOn(borrow other, "DROP TABLE IF EXISTS pool_shapes; CREATE TABLE pool_shapes (n BIGINT)")).mapErr(
+        dbFailed,
+    )?;
+    Async.run(changeOn(borrow other, "INSERT INTO pool_shapes VALUES (1)")).mapErr(dbFailed)?;
+    Check.equalI64(1, Async.run(numberOf(borrow app, read)).mapErr(dbFailed)?)?;
+    Check.equalI64(2, Async.run(numberOf(borrow app, write)).mapErr(dbFailed)?)?;
+
+    let widened = "DELETE FROM pool_shapes; ALTER TABLE pool_shapes ADD note TEXT; INSERT INTO pool_shapes VALUES (3)";
+    Async.run(changeOn(borrow other, widened)).mapErr(dbFailed)?;
+    Check.equalI64(3, Async.run(numberOf(borrow app, read)).mapErr(dbFailed)?)?;
+
+    Async.run(changeOn(borrow other, "ALTER TABLE pool_shapes ADD more TEXT")).mapErr(dbFailed)?;
+    Check.equalI64(2, Async.run(numberOf(borrow app, write)).mapErr(dbFailed)?)?;
+    let rows = Async.run(numberOf(borrow app, "SELECT count(*) FROM pool_shapes")).mapErr(dbFailed)?;
+    Check.equalI64(2, rows)?;
+    return Async.run(changeOn(borrow other, "DROP TABLE pool_shapes")).mapErr(dbFailed);
+}
+
+async fn changeOn(app: borrow Application, sql: StringView) -> Result<void, DbError> {
+    var db = await takeOne(app)?;
+    await db.unprepared(sql)?;
+    return await db.close();
+}
+
+@test
+fn mysqlConnectionsAreLentAgain() -> Result<void, TestFailure> =>
+    liveSessions(
+        "LARAVEL_TEST_MYSQL_URL",
+        "SELECT CONNECTION_ID()",
+        "SELECT @@session.time_zone = '+00:00'",
+        "KILL ?",
+    );
+
+/// `session` gives a session's number, `utc` 1 when its time zone is UTC, and `kill` ends the session it is given.
+fn liveSessions(
+    variable: StringView,
+    session: StringView,
+    utc: StringView,
+    kill: StringView,
+) -> Result<void, TestFailure> {
+    var env = Env.fromProcessOnly();
+    let url = env.text(variable) ?? {
+        Console.writeLine($"skipped: {variable} is not set");
+        return Ok();
+    };
+    let app = serverApp(url)?;
+    let first = Async.run(numberOf(borrow app, session)).mapErr(dbFailed)?;
+    Check.isTrue(first > 0, "a session's number")?;
+    Check.equalI64(first, Async.run(numberOf(borrow app, session)).mapErr(dbFailed)?)?;
+    Check.equalI64(1, Async.run(numberOf(borrow app, utc)).mapErr(dbFailed)?)?;
+
+    // A session that the server ended fails the statement that finds out, and is not lent again.
+    let other = serverApp(url)?;
+    Async.run(killSession(borrow other, kill, first)).mapErr(dbFailed)?;
+    Async.run(Timer.sleep(200)).mapErr((e) => TestFailure.create("cancelled"))?;
+    Check.isTrue(Async.run(numberOf(borrow app, session)).isErr(), "the ended session's statement")?;
+    let second = Async.run(numberOf(borrow app, session)).mapErr(dbFailed)?;
+    return Check.isTrue(second > 0 && second != first, "a new session");
+}
+
+fn serverApp(url: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    Check.isTrue(
+        env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk(),
+        "the environment",
+    )?;
+    return Application.configure()
+        .withEnv(env)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+async fn numberOf(app: borrow Application, sql: StringView) -> Result<i64, DbError> {
+    var db = await takeOne(app)?;
+    let none = Vector<Value>.create();
+    let found = await db.scalar(sql, none.view())?;
+    return Ok(match (borrow found) {
+        Some(v) => v.integer() ?? -1,
+        null => -1,
+    });
+}
+
+async fn killSession(app: borrow Application, sql: StringView, session: i64) -> Result<void, DbError> {
+    var db = await takeOne(app)?;
+    var params = Vector<Value>.create();
+    params.push(Value.Integer(session)).mapErr(allocFailed)?;
+    let _ = await db.select(sql, params.view())?;
+    return await db.close();
+}

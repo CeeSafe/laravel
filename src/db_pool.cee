@@ -1,0 +1,198 @@
+// The pools of database connections, one for each connection name of a configuration, on CeeSafeLibs' `pool`: Laravel
+// for Rust's `db::pools`, without its separate pools for reads. An in-memory SQLite database's connections come from the
+// `sqlite` package's own pool instead (`MemoryDatabases`), which keeps the database.
+import pool.ConnectionPool;
+import pool.Lease;
+import pool.PoolError;
+import pool.PoolManager;
+import pool.PoolOptions;
+
+/// The most connections one pool may have, whatever `maxConnections` says: a pool makes room for each when it is made.
+const MOST_POOLED: u64 = 65536;
+
+/// How long a pooled connection may sit idle before it is checked when next taken: Laravel for Rust's minute.
+const CHECK_IDLE_AFTER_MS: u64 = 60000;
+
+/// An open connection of a pool, its session set up.
+struct PooledLink {
+    link: Link;
+    /// Whether the session's settings are as the pool set them. Work that changes one, such as turning foreign key
+    /// checks off, clears this first and sets it once the setting is back, so that a failure in between can't hand the
+    /// changed session on.
+    settled: bool;
+}
+
+/// What a pool needs to open a connection: the connection's name, its settings and where a relative SQLite path is.
+struct LinkOpener {
+    name: String;
+    config: ConnectionConfig;
+    basePath: String;
+}
+
+impl PoolManager<PooledLink, DbError> for LinkOpener {
+    async fn connect(borrow this) -> Result<PooledLink, DbError> => Ok(PooledLink {
+        link: await openLink(this.name.view(), borrow this.config, this.basePath.view())?,
+        settled: true,
+    });
+
+    async fn check(borrow this, connection: borrow mut PooledLink) -> bool => await connection.link.answers();
+
+    @effects()
+    fn reusable(borrow this, connection: borrow PooledLink) -> bool => connection.settled && connection.link.isIdle();
+}
+
+/// The connection a `Connection` runs its statements on: one of its own, or one lent by a pool.
+enum LinkHold {
+    Own(Link),
+    Lent(Lease<PooledLink, DbError, LinkOpener>),
+}
+
+impl LinkHold {
+    fn link(borrow mut this) -> borrow mut Link {
+        match (this) {
+            LinkHold.Own(l) => { return l; }
+            LinkHold.Lent(lease) => { return borrow mut lease.connection().link; }
+        }
+    }
+
+    /// Says whether the session is as its pool set it up (`PooledLink.settled`).
+    fn settle(borrow mut this, settled: bool) {
+        match (this) {
+            LinkHold.Own(_) => {}
+            LinkHold.Lent(lease) => { lease.connection().settled = settled; }
+        }
+    }
+
+    /// Closes a connection of its own; gives a lent one back, or closes it when it can't be lent again.
+    async fn finish(this, name: StringView) -> Result<void, DbError> {
+        match (this) {
+            LinkHold.Own(l) => { return await l.close(name); }
+            LinkHold.Lent(l) => {
+                var lease = l;
+                let connection = lease.connection();
+                if (connection.settled && connection.link.isIdle()) {
+                    return Ok();
+                }
+                let taken = lease.detach();
+                return await taken.link.close(name);
+            }
+        }
+    }
+}
+
+/// A connection's pool, and the settings it was made with.
+struct NamedPool {
+    name: String;
+    url: String;
+    /// The directory that a SQLite URL's file is relative to; empty for a server's.
+    basePath: String;
+    links: ConnectionPool<PooledLink, DbError, LinkOpener>;
+}
+
+/// Where a configuration's connections come from, which every `DatabaseManager` made from it shares. An interface, so
+/// that the application's type, which holds the configuration, doesn't contain every driver's: the compiler refuses a
+/// type that large (N0266, CEESAFE_GAPS.md).
+interface LinkSource {
+    /// A connection of the pool of the connection `name`.
+    async fn take(
+        borrow this,
+        name: StringView,
+        config: borrow ConnectionConfig,
+        basePath: StringView,
+    ) -> Result<LinkHold, DbError>;
+
+    /// Closes the pool of the connection `name`: its idle connections now, and one in use once it is given back.
+    @effects(alloc)
+    fn forget(borrow this, name: StringView);
+}
+
+/// The pools themselves.
+struct ConnectionPools {
+    pools: Mutex<Vector<NamedPool>>;
+
+    fn create() -> Result<Arc<Box<dyn LinkSource + Send + Share>>, AllocError> {
+        let pools = ConnectionPools { pools: Mutex<Vector<NamedPool>>.create(Vector<NamedPool>.create())? };
+        let source: Box<dyn LinkSource + Send + Share> = Box.create(pools)?;
+        return Arc.create(source);
+    }
+
+    /// The pool of the connection `name`, which is made, without opening anything, the first time, when the connection's
+    /// URL changed, or when a manager with another directory names another SQLite file with the same URL.
+    fn of(
+        borrow this,
+        name: StringView,
+        config: borrow ConnectionConfig,
+        basePath: StringView,
+    ) -> Result<ConnectionPool<PooledLink, DbError, LinkOpener>, AllocError> {
+        let place = if (config.url.view().startsWith("sqlite:")) basePath else "";
+        var guard = locked(borrow this.pools);
+        let pools = guard.data();
+        for (i in 0..pools.length) {
+            let p = borrow pools[i];
+            if (p.name.view() == name && p.url.view() == config.url.view() && p.basePath.view() == place) {
+                return Ok(pools[i].links.clone());
+            }
+        }
+        let opener = LinkOpener { name: String.from(name)?, config: config.copy()?, basePath: String.from(basePath)? };
+        let options = PoolOptions.defaults()
+            .withMaxSize(truncate<u32>(config.maxConnections.min(MOST_POOLED)))
+            .withAcquireTimeoutMs(millisOf(config.acquireTimeout))
+            .withIdleTimeoutMs(limitOf(config.idleTimeout))
+            .withMaxLifetimeMs(limitOf(config.maxLifetime))
+            .withCheckAfterMs(CHECK_IDLE_AFTER_MS);
+        let made = ConnectionPool<PooledLink, DbError, LinkOpener>.create(opener, options)?;
+        pools.push(
+            NamedPool {
+                name: String.from(name)?,
+                url: config.url.clone()?,
+                basePath: String.from(place)?,
+                links: made.clone(),
+            },
+        )?;
+        return Ok(made);
+    }
+}
+
+impl LinkSource for ConnectionPools {
+    async fn take(
+        borrow this,
+        name: StringView,
+        config: borrow ConnectionConfig,
+        basePath: StringView,
+    ) -> Result<LinkHold, DbError> {
+        let links = this.of(name, config, basePath).mapErr(allocFailed)?;
+        return match (await links.get()) {
+            Ok(lease) => Ok(LinkHold.Lent(lease)),
+            Err(e) => Err(poolFailure(e, name, driverOf(name, config.url.view())?)),
+        };
+    }
+
+    @effects(alloc)
+    fn forget(borrow this, name: StringView) {
+        var guard = locked(borrow this.pools);
+        let pools = guard.data();
+        var i: usize = 0;
+        while (i < pools.length) {
+            if (pools[i].name.view() == name) {
+                let removed = pools.remove(i);
+                removed.links.close();
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn limitOf(limit: Span?) -> u64? => match (limit) {
+    Some(l) => Some(millisOf(l)),
+    null => null,
+};
+
+/// The error of a pool that gave no connection; one that couldn't be opened gives the driver's own.
+fn poolFailure(e: PoolError<DbError>, name: StringView, driver: Driver) -> DbError => match (e) {
+    PoolError.Connect(cause) => cause,
+    PoolError.Timeout => failure("timed out waiting for a database connection", name, driver, ""),
+    PoolError.Closed => failure("the database pool is closed", name, driver, ""),
+    PoolError.Cancelled => DbError.create("cancelled"),
+    PoolError.OutOfMemory => DbError.outOfMemory(),
+};
