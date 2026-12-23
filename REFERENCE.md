@@ -446,13 +446,14 @@ differences.
   `events.listenAtDispatch<E, L>(..)` (`#[listener(at_dispatch)]`), and every listener of an event marked
   `events.atDispatch<E>()` (`#[event(at_dispatch)]`), run at once, inside it; the broadcast and the other listeners
   wait until the outermost transaction commits (a released savepoint hands them up), a rollback drops them, and an
-  event fake records the event at the commit. Models' events do the same. Queued listeners, Laravel for Rust's
+  event fake records the event at the commit. An `atDispatch` event is broadcast during the dispatch too, but the jobs
+  of its queued broadcast and queued listeners wait. Models' events do the same. Queued listeners, Laravel for Rust's
   `#[listener(queued)]`: a type with `impl QueuedListener<OrderPlaced>` (`name`, `options`, `connection`, `delay`,
   `shouldQueue`, `handle`, `failed`, functions of the type), registered with
   `events.listenQueued<OrderPlaced, SendReceipt>()`, which also registers its job, `Queued<OrderPlaced,
   SendReceipt>`, holding the event as JSON (the event needs `ToJson` and `FromJson`); on the `sync` connection it
   runs during the dispatch and its error fails the dispatch, inside a transaction (`dispatchIn`) the job waits for
-  the commit unless the event is marked `atDispatch`, and
+  the commit, even when the event is marked `atDispatch`, and
   a queue fake records it.
 - Background work: `await ctx.state().dispatchBackground(OrderPlaced { id: 7 })?`, Laravel for Rust's
   `dispatch_background`, answers without waiting for the event's broadcast and listeners, and `dispatchBackgroundIn(tx,
@@ -926,8 +927,7 @@ differences.
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
   A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
   `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications,
-  broadcasts, and workflow starts and resumes. An event marked `events.atDispatch<E>()` doesn't hold its queued
-  broadcast and queued listeners, which go at once and survive a rollback; Laravel for Rust's wait for the commit.
+  broadcasts, and workflow starts and resumes.
   A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
   A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its

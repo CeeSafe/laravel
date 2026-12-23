@@ -313,6 +313,55 @@ async fn queuedListenersWaitForTheCommit() -> Result<void, TestFailure> {
     return queue.assertPushedTimes<Queued<OrderPaid, SendReceipt>>(1);
 }
 
+/// Writes `paid` and the order's ID.
+struct PaidNotes {
+    log: EventLog;
+}
+
+impl EventListener<OrderPaid> for PaidNotes {
+    async fn handle(borrow this, event: borrow OrderPaid, app: borrow AppState) -> Result<void, EventError> =>
+        this.log.add("paid", truncate<u64>(event.id));
+}
+
+/// Dispatches an `atDispatch` order in a transaction, and fails if its queued listener's job is pushed before the
+/// commit.
+async fn payWithin(app: borrow Application, queue: borrow QueueFake, id: i64, commit: bool) -> Result<void, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    let before = queue.pushedCount<Queued<OrderPaid, SendReceipt>>();
+    let result = await db.transaction<void>(async (tx) => {
+        (await app.dispatchIn(tx, OrderPaid { id: id, total: 10 })).mapErr((e) => DbError.create(e.message()))?;
+        if (queue.pushedCount<Queued<OrderPaid, SendReceipt>>() != before) {
+            return Err(DbError.create("the job was pushed before the commit"));
+        }
+        return if (commit) Ok() else Err(DbError.create("rolled back"));
+    });
+    let _ = await db.close();
+    return result;
+}
+
+/// An `atDispatch` event's own listeners run inside the transaction, but the jobs of its queued listeners wait for the
+/// commit, as every job that Laravel for Rust dispatches in a transaction does.
+@test
+fn atDispatchEventsHoldTheirQueuedListenersJobs() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = shippingApp((events) => {
+        events.atDispatch<OrderPaid>();
+        events.listenQueued<OrderPaid, SendReceipt>();
+        events.listenQueued<OrderPaid, RewardGiftCard>();
+        events.listen<OrderPaid, PaidNotes>(PaidNotes { log: log.share() });
+    })?;
+    let queue = app.fakeQueue().mapErr(eventsOutOfMemory)?;
+    rolledBack(Async.run(payWithin(app, borrow queue, 3, false)))?;
+    Check.equalText("paid 3", log.text()?.view())?;
+    queue.assertNothingPushed()?;
+    Async.run(payWithin(app, borrow queue, 4, true)).mapErr(dbFailed)?;
+    Check.equalText("paid 3, paid 4", log.text()?.view())?;
+    // The gift card is only for larger orders.
+    queue.assertPushedTimes<Queued<OrderPaid, RewardGiftCard>>(0)?;
+    return queue.assertPushedTimes<Queued<OrderPaid, SendReceipt>>(1);
+}
+
 /// `event:list --json` says which listeners run at dispatch and which are queued.
 @test
 fn eventListShowsTheListenersTiming() -> Result<void, TestFailure> {
