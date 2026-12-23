@@ -205,7 +205,7 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 
 ## Status
 
-**Checked:** the package's 815 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.119.
+**Checked:** the package's 833 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.119.
 [`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
 their answers: 44 of 45 match, and one differs on purpose.
 
@@ -218,7 +218,6 @@ tests use fakes. AWS has only been sent requests with made-up keys, over HTTPS, 
 
 **Larger gaps:**
 
-- Read replicas aren't used.
 - Queues have no batches, chains or unique jobs, and a worker runs one job at a time.
 - There is no debug page, and no error reporters.
 - A job that panics stops its worker, as CeeSafe can't unwind.
@@ -259,6 +258,7 @@ tests empty them. Unset any `AWS_*` variables first.
 | Variable | What it names |
 |---|---|
 | `LARAVEL_TEST_POSTGRES_URL` | A PostgreSQL database, with pgvector for the vector tests |
+| `LARAVEL_TEST_POSTGRES_REPLICA_URL` | A streaming replica of that database's server |
 | `LARAVEL_TEST_MYSQL_URL` | A MySQL or MariaDB database called `laravel_test` |
 | `REDIS_SERVER` | The `redis-server` program, when it isn't installed in the usual place |
 | `LARAVEL_TEST_REDIS_CLUSTER_URL` | A node of a Redis cluster |

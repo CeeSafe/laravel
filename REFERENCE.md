@@ -63,6 +63,22 @@ differences.
   configuration's `initialize` SQL runs once on each new connection. One that sat idle for a minute is checked before it
   is used again. A statement that PostgreSQL refuses because its table changed since the connection prepared it is sent
   once more, but not in a transaction. `DatabaseManager.disconnect(name)` closes a pool, as before its database is dropped.
+- Reads can go to replicas. `DB_READ_HOSTS=replica-1,replica-2:5433` names them: an address takes the rest from
+  `DATABASE_URL`, and a whole URL is used as it is. `DB_WRITE_URL` names the write server when it isn't `DATABASE_URL`'s.
+  Each server has its own pool, and a connection opens to one only when a statement needs it.
+  - In a request, a command or a job, reads go to one replica, chosen at random. When it can't be reached the next is
+    tried, and never the write server. Elsewhere, reads use the write server.
+  - Writes, transactions and locking reads use the write server. So do reads after a write in the same request, command or
+    job, unless `DB_STICKY=false`. An update or delete by the query builder that changed no row isn't a write.
+  - `useWriteConnection()` on a query or a model query reads from the write server, for a read that must be current;
+    `db.useWriteConnection()` does it for a connection and `db.useWriteConnectionWhenReading(true)` for the rest of the
+    request. `db.hasModifiedRecords()` and `db.setRecordModificationState(..)` read and set whether there was a write.
+  - `db.select` with your own SQL looks at its words, and sends what doesn't plainly read to the write server. It can't see
+    that a function writes (`select nextval('orders')`): use `db.useWriteConnection()` first.
+  - The `PreventStaleDatabaseReads` route middleware does the same for a session's next requests, for 2 seconds after a
+    write, or `PreventStaleDatabaseReads.within(Span.seconds(5))`.
+  - Migrations, sessions, the queue, workflows and the `database` cache always use the write server. What they write on
+    the application's own connection counts as a write of the request too.
 - `Schema` (`create`, `alter`, `drop`, `dropIfExists`, `rename`, `hasTable`, `hasColumn`, `hasColumns`,
   `columnNames`) and `Blueprint`, with Laravel's column types, modifiers, indexes, foreign keys and checks,
   compiled to the SQL Laravel for Rust's SQLite, PostgreSQL and MySQL grammars write. On MySQL and MariaDB a column
@@ -1047,7 +1063,11 @@ differences.
   work gets the connection, not a `Transaction` value: there is no `begin()` handle that rolls back when dropped,
   no `scope`, no observers (`TransactionObserver`), and queries on another handle of the same connection don't join
   it, as a connection here is one handle. After-commit work is a value with `impl AfterCommit`, or an owning async
-  closure through `db.afterCommitOwning(Box.create(async move (db) => ..))`. Read hosts and sticky writes are read but unused.
+  closure through `db.afterCommitOwning(Box.create(async move (db) => ..))`.
+  With read hosts, the `database` cache reads from the write server, where Laravel for Rust's reads from a replica: a
+  rate limit or a one-time token read there could be out of date. `db.useWriteConnection()` is for the connection, not one statement; `PreventStaleDatabaseReads` is
+  route middleware, as there is no global kind, and doesn't note a write after the response's head was sent; and there
+  is one write server, without Laravel for Rust's separate settings for each side.
   A `Connection` keeps its pooled connection until it is closed, where Laravel for Rust's takes one for each statement.
   So work that holds one and needs a second, such as dispatching to the `database` queue or using the `database` cache,
   waits while the pool is full; when every holder waits like that, each fails after `acquireTimeout`. Close the first

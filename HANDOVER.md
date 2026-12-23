@@ -47,7 +47,7 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 - ceesafec **0.95.113** (`ceesafec = ">=0.95.113"` in every manifest).
 - `ceesafec check`, `ceesafec fmt --check`, and
   `ceesafec test --jobs 4 --cc clang --cflag -O0` in the library, `skeleton/`, `gen/` and `gen/fixture/`.
-- Counts on 2026-12-23: library 815, of which 12 need a server, skeleton 24, gen 20, gen/fixture 15.
+- Counts on 2026-12-23: library 833, of which 15 need a server, skeleton 24, gen 20, gen/fixture 15.
 - Builds are slow: with ceesafec 0.95.118 on a Mac a library check takes about 10 seconds, but a library test build 11 to
   13 minutes, with `--filter` too. A build reads the
   sources during its first minutes, so don't edit files while one starts.
@@ -84,6 +84,9 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   system doesn't trust. The clients take the system's roots only, so a private certificate can't be tried without them.
 - Database connections are pooled since 2026-12-23 (`src/db_pool.cee`). That day the posts example served 61,137 requests
   in 20 seconds to 40 clients over 3 PostgreSQL 17 connections, without an error; `compare.py` still gave 44 of 45.
+- Reads go to `DB_READ_HOSTS` since 2026-12-23 (`src/db_routing.cee`): what a request, command or job wrote is in the
+  task-local `DB_ROUTING`, so code that starts work of its own must bind a new one, as `runWaiting` does. Framework code
+  whose read decides a write opens its connection with `useWriteConnection()`.
 - A test program holds every test, whatever `--filter` says: `out/laravel-tests run <test>` runs one without building
   again.
 - A skipped live test counts as passed, so a run without the servers says nothing about those drivers.

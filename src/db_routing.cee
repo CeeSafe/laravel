@@ -1,0 +1,499 @@
+// Which server a connection's statements run on: reads on one of `readHosts`, and writes, transactions and what follows
+// them on `writeUrl`, else the connection's URL. Laravel for Rust's `db::routing`, and the part of `db::pools` that chooses
+// an endpoint.
+
+/// What a request, a command or a job has done on each connection, which decides where its reads go. Its
+/// connections share it through `DB_ROUTING`, whichever `DatabaseManager` opened them.
+struct DatabaseRouting {
+    routes: Mutex<Vector<ReadRoute>>;
+    /// Whether a route couldn't be kept for want of memory: reads then use the write server, which is never stale.
+    lost: AtomicBool;
+}
+
+/// What has been done on one connection.
+struct ReadRoute {
+    name: String;
+    /// Whether something was written.
+    modified: bool;
+    /// Whether `useWriteConnectionWhenReading` sends its reads to the write server.
+    forced: bool;
+    /// Which read host answered: later reads stay with it, so that they don't go back in time.
+    reader: usize?;
+}
+
+/// The running request's, command's or job's routing. Elsewhere, such as in a test that opens a connection itself, there
+/// is none, and reads use the write server.
+static DB_ROUTING: TaskLocal<DatabaseRouting> = TaskLocal<DatabaseRouting>.create();
+
+impl DatabaseRouting {
+    fn create() -> Result<DatabaseRouting, AllocError> => Ok(DatabaseRouting {
+        routes: Mutex<Vector<ReadRoute>>.create(Vector<ReadRoute>.create())?,
+        lost: AtomicBool.create(false),
+    });
+
+    /// `change` made to the route of the connection `name`.
+    fn change(borrow this, name: StringView, change: RouteChange) {
+        var guard = locked(borrow this.routes);
+        let routes = guard.data();
+        for (i in 0..routes.length) {
+            if (routes[i].name.view() == name) {
+                routes[i].apply(change);
+                return;
+            }
+        }
+        match (String.from(name)) {
+            Ok(n) => {
+                var route = ReadRoute { name: n, modified: false, forced: false, reader: null };
+                route.apply(change);
+                if (routes.push(route).isOk()) {
+                    return;
+                }
+            }
+            Err(_) => {}
+        }
+        this.lost.store(true);
+    }
+
+    fn readsFromWriter(borrow this, name: StringView, sticky: bool) -> bool {
+        if (this.lost.load()) {
+            return true;
+        }
+        var guard = locked(borrow this.routes);
+        for (r in guard.data().view()) {
+            if (r.name.view() == name) {
+                return r.forced || (sticky && r.modified);
+            }
+        }
+        return false;
+    }
+
+    fn isModified(borrow this, name: StringView) -> bool {
+        var guard = locked(borrow this.routes);
+        for (r in guard.data().view()) {
+            if (r.name.view() == name) {
+                return r.modified;
+            }
+        }
+        return false;
+    }
+
+    fn reader(borrow this, name: StringView) -> usize? {
+        var guard = locked(borrow this.routes);
+        for (r in guard.data().view()) {
+            if (r.name.view() == name) {
+                return r.reader;
+            }
+        }
+        return null;
+    }
+}
+
+enum RouteChange {
+    Modified(bool),
+    Forced(bool),
+    Reader(usize),
+}
+
+impl ReadRoute {
+    fn apply(borrow mut this, change: RouteChange) {
+        match (change) {
+            RouteChange.Modified(m) => { this.modified = m; }
+            RouteChange.Forced(f) => { this.forced = f; }
+            RouteChange.Reader(i) => { this.reader = Some(i); }
+        }
+    }
+}
+
+/// Keeps `change` for the connection `name`, in the running request, command or job; nothing elsewhere.
+fn changeRoute(name: StringView, change: RouteChange) {
+    let _ = DB_ROUTING.with((routing) => {
+        routing.change(name, change);
+        return true;
+    });
+}
+
+/// Where a connection with read hosts gets its connections, which it opens as its statements need them.
+struct LinkSources {
+    config: ConnectionConfig;
+    basePath: String;
+    driver: Driver;
+    memory: Arc<MemoryDatabases>;
+    pools: Arc<Box<dyn LinkSource + Send + Share>>;
+}
+
+impl LinkSources {
+    async fn writer(borrow this, name: StringView) -> Result<LinkHold, DbError> =>
+        await takeLink(
+            name,
+            writerUrlOf(borrow this.config),
+            borrow this.config,
+            this.basePath.view(),
+            this.driver,
+            borrow this.memory,
+            borrow this.pools,
+        );
+
+    /// A connection to a read host: the one that this request already reads from, else any; when one can't be reached,
+    /// the next. Null when that host is the write server itself, whose connection serves both. It never falls back to the
+    /// write server, as in Laravel for Rust: that would send it every read at once.
+    async fn reader(borrow this, name: StringView) -> Result<LinkHold?, DbError> {
+        let count = this.config.readHosts.length;
+        let known = DB_ROUTING.with((routing) => routing.reader(name)) ?? null;
+        let start = known ?? truncate<usize>(Random.below(count as u64).ok() ?? 0);
+        var last = DbError.create("the connection has no read hosts");
+        for (offset in 0..count) {
+            let at = (start + offset) % count;
+            match (await this.readerAt(name, this.config.readHosts[at].view())) {
+                Ok(hold) => {
+                    changeRoute(name, RouteChange.Reader(at));
+                    return Ok(hold);
+                }
+                Err(e) => { last = e; }
+            }
+        }
+        return Err(last);
+    }
+
+    async fn readerAt(borrow this, name: StringView, host: StringView) -> Result<LinkHold?, DbError> {
+        let url = if (host.contains("://") || host.startsWith("sqlite:")) String.from(host).mapErr(allocFailed)?
+            else urlAt(this.config.url.view(), host, this.driver)?;
+        if (url.view() == writerUrlOf(borrow this.config)) {
+            return Ok(null);
+        }
+        return Ok(
+            Some(
+                await takeLink(
+                    name,
+                    url.view(),
+                    borrow this.config,
+                    this.basePath.view(),
+                    this.driver,
+                    borrow this.memory,
+                    borrow this.pools,
+                )?,
+            ),
+        );
+    }
+}
+
+/// The physical connections a `Connection` runs its statements on: one for writes, and one for reads when the
+/// configuration has read hosts.
+struct LinkPair {
+    /// Nothing until a statement needs it, for a connection with read hosts.
+    writer: Vector<LinkHold>;
+    reader: Vector<LinkHold>;
+    /// Whether the read host this connection chose is the write server, whose connection then serves reads too: a second
+    /// one from the same pool might never come.
+    readsOnWriter: bool;
+    /// Null without read hosts: every statement then runs on `writer`, which is there from the start.
+    sources: LinkSources?;
+}
+
+impl LinkPair {
+    fn of(hold: LinkHold) -> Result<LinkPair, DbError> {
+        var writer = Vector<LinkHold>.create();
+        writer.push(hold).mapErr(allocFailed)?;
+        return Ok(LinkPair { writer: writer, reader: Vector<LinkHold>.create(), readsOnWriter: false, sources: null });
+    }
+
+    fn from(sources: LinkSources) -> LinkPair =>
+        LinkPair {
+            writer: Vector<LinkHold>.create(),
+            reader: Vector<LinkHold>.create(),
+            readsOnWriter: false,
+            sources: Some(sources),
+        };
+
+    /// Opens the connection a statement runs on, unless it is open, and says whether that is `reader`, for `link`.
+    async fn ready(borrow mut this, name: StringView, reading: bool) -> Result<bool, DbError> {
+        let sources = match (borrow this.sources) {
+            Some(s) => s,
+            null => { return Ok(false); },
+        };
+        if (reading && !this.readsOnWriter) {
+            if (this.reader.length > 0) {
+                return Ok(true);
+            }
+            match (await sources.reader(name)?) {
+                Some(hold) => {
+                    this.reader.push(hold).mapErr(allocFailed)?;
+                    return Ok(true);
+                }
+                null => { this.readsOnWriter = true; }
+            }
+        }
+        if (this.writer.length == 0) {
+            // The read host's goes back first. Were it kept, connections that wait for the write server's full pool could
+            // hold those that others wait for, and all of them would wait until they fail.
+            match (this.reader.pop()) {
+                Some(hold) => { let _ = await hold.finish(name); }
+                null => {}
+            }
+            let hold = await sources.writer(name)?;
+            this.writer.push(hold).mapErr(allocFailed)?;
+        }
+        return Ok(false);
+    }
+
+    /// The connection to run on, which `ready` said.
+    fn link(borrow mut this, reading: bool) -> borrow mut Link {
+        if (reading) {
+            return this.reader[0].link();
+        }
+        return this.writer[0].link();
+    }
+
+    fn settle(borrow mut this, settled: bool) {
+        if (this.writer.length > 0) {
+            this.writer[0].settle(settled);
+        }
+    }
+
+    /// Takes `hold` in place of its connections, and closes those.
+    async fn replaceWith(borrow mut this, hold: LinkHold, name: StringView) -> Result<void, DbError> {
+        let reader = this.reader.pop();
+        let writer = this.writer.pop();
+        this.writer.push(hold).mapErr(allocFailed)?;
+        return await finishBoth(writer, reader, name);
+    }
+
+    async fn finish(this, name: StringView) -> Result<void, DbError> {
+        var me = this;
+        let reader = me.reader.pop();
+        let writer = me.writer.pop();
+        return await finishBoth(writer, reader, name);
+    }
+}
+
+async fn finishBoth(writer: LinkHold?, reader: LinkHold?, name: StringView) -> Result<void, DbError> {
+    let read = match (reader) {
+        Some(r) => await r.finish(name),
+        null => Ok(),
+    };
+    match (writer) {
+        Some(w) => { await w.finish(name)?; }
+        null => {}
+    }
+    return read;
+}
+
+/// A connection to `url`, one of the connection `name`'s endpoints: of its pool, or of the in-memory database.
+async fn takeLink(
+    name: StringView,
+    url: StringView,
+    config: borrow ConnectionConfig,
+    basePath: StringView,
+    driver: Driver,
+    memory: borrow Arc<MemoryDatabases>,
+    pools: borrow Arc<Box<dyn LinkSource + Send + Share>>,
+) -> Result<LinkHold, DbError> {
+    if (!isSameBackend(driverOf(name, url)?, driver)) {
+        let wanted = driver.name();
+        return Err(DbError.create(
+            String.format($"a database endpoint of the connection `{name}` doesn't use {wanted}").mapErr(allocFailed)?
+                .view(),
+        ));
+    }
+    if (driver == Driver.Sqlite) {
+        let options = SqliteOptions.parse(url)?;
+        if (options.inMemory) {
+            var link = Link.SqliteMemory(await memory.get().checkout(name, borrow options, config.maxConnections)?);
+            await setUpSqlite(mut link, name, borrow options, config)?;
+            return Ok(LinkHold.Own(link));
+        }
+    }
+    return await pools.get().take(name, url, config, basePath);
+}
+
+fn isSameBackend(a: Driver, b: Driver) -> bool =>
+    a == b || (a == Driver.MySql && b == Driver.MariaDb) || (a == Driver.MariaDb && b == Driver.MySql);
+
+/// The URL that writes go to: `DB_WRITE_URL`, else the connection's.
+fn writerUrlOf(config: borrow ConnectionConfig) -> StringView {
+    match (borrow config.writeUrl) {
+        Some(w) => { return w.view(); }
+        null => { return config.url.view(); }
+    }
+}
+
+/// `url` with `address` (`replica-1`, `replica-1:5432`, `[::1]:5432` or `::1`) for its host. The port stays the URL's when
+/// the address has none.
+fn urlAt(url: StringView, address: StringView, driver: Driver) -> Result<String, DbError> {
+    if (driver == Driver.Sqlite) {
+        return Err(DbError.create("a SQLite database has no host: give its read database as a URL"));
+    }
+    let start = (url.indexOf("://") ?? 0) + 3;
+    var end = url.length;
+    for (i in start..url.length) {
+        if (url.bytes()[i] == '/' || url.bytes()[i] == '?') {
+            end = i;
+            break;
+        }
+    }
+    let authority = url[start..end];
+    let userEnd = match (authority.lastIndexOf("@")) {
+        Some(at) => at + 1,
+        null => 0,
+    };
+    let own = hostAndPort(address);
+    let port = own.port ?? hostAndPort(authority[userEnd..]).port;
+    var text = String.create();
+    text.append(url[..start]).mapErr(allocFailed)?;
+    text.append(authority[..userEnd]).mapErr(allocFailed)?;
+    let isIpv6 = own.host.contains(":");
+    if (isIpv6) {
+        text.append("[").mapErr(allocFailed)?;
+    }
+    text.append(own.host).mapErr(allocFailed)?;
+    if (isIpv6) {
+        text.append("]").mapErr(allocFailed)?;
+    }
+    match (port) {
+        Some(p) => {
+            text.append(":").mapErr(allocFailed)?;
+            text.append(p).mapErr(allocFailed)?;
+        }
+        null => {}
+    }
+    match (url[end..].splitOnce("?")) {
+        Some(halves) => {
+            text.append(halves.left).mapErr(allocFailed)?;
+            var mark = "?";
+            for (option in halves.right.split("&")) {
+                let key = match (option.splitOnce("=")) {
+                    Some(kv) => kv.left,
+                    null => option,
+                };
+                // A PostgreSQL URL's options may name a server too, in place of the one before the path.
+                if (isWord(key, "host") || isWord(key, "server") || (own.port.isSome() && isWord(key, "port"))) {
+                    continue;
+                }
+                text.append(mark).mapErr(allocFailed)?;
+                text.append(option).mapErr(allocFailed)?;
+                mark = "&";
+            }
+        }
+        null => { text.append(url[end..]).mapErr(allocFailed)?; }
+    }
+    return Ok(text);
+}
+
+struct HostAndPort<region a> {
+    host: StringView<a>;
+    port: StringView<a>?;
+}
+
+/// The parts of `address`. An IPv6 address with a port is in brackets; without them, all of it is the host.
+fn hostAndPort<region a>(address: StringView<a>) -> HostAndPort<a> {
+    if (address.startsWith("[")) {
+        match (address.indexOf("]")) {
+            Some(close) => {
+                let rest = address[close + 1..];
+                return HostAndPort {
+                    host: address[1..close],
+                    port: if (rest.startsWith(":")) Some(rest[1..]) else null,
+                };
+            }
+            null => { return HostAndPort { host: address, port: null }; }
+        }
+    }
+    match (address.indexOf(":")) {
+        Some(colon) => {
+            if (address[colon + 1..].contains(":")) {
+                return HostAndPort { host: address, port: null };
+            }
+            return HostAndPort { host: address[..colon], port: Some(address[colon + 1..]) };
+        }
+        null => { return HostAndPort { host: address, port: null }; }
+    }
+}
+
+/// What a statement does, as far as choosing its server goes.
+enum StatementKind {
+    /// It only reads, so a read host can run it.
+    Reads,
+    /// It reads, but locks rows, which only the write server's locks protect.
+    Locks,
+    /// It inserts, and counts as a write once it starts.
+    Inserts,
+    /// It writes, or might: anything not known to read.
+    Writes,
+}
+
+/// What `sql` does, by its words. `select` is how a statement with `returning` runs here too, so only what surely reads
+/// goes to a read host: a write there would be lost, or make the servers differ.
+fn kindOf(sql: StringView) -> StatementKind {
+    var rest = sql.trim();
+    while (rest.startsWith("(")) {
+        rest = rest[1..].trim();
+    }
+    let first = firstWord(rest);
+    if (isWord(first, "insert") || isWord(first, "replace")) {
+        return StatementKind.Inserts;
+    }
+    if (isWord(first, "show") || isWord(first, "values")) {
+        return StatementKind.Reads;
+    }
+    // Quoted names and text are skipped where their ends are sure: not with escapes, comments or dollar quotes about.
+    let skipsQuoted = !sql.contains("\\") && !sql.contains("--") && !sql.contains("/*") && !sql.contains("#") &&
+        !sql.contains("$$") && !hasDollarTag(sql);
+    let isWith = isWord(first, "with");
+    if (!isWith && !isWord(first, "select") && !isWord(first, "table")) {
+        return StatementKind.Writes;
+    }
+    var kind = StatementKind.Reads;
+    while (rest.length > 0) {
+        let word = firstWord(rest);
+        if (isWord(word, "into") ||
+            (isWith && (isWord(word, "insert") || isWord(word, "delete") || isWord(word, "merge")))) {
+            return StatementKind.Writes;
+        }
+        if (isWord(word, "update")) {
+            if (isWith) {
+                return StatementKind.Writes;
+            }
+            kind = StatementKind.Locks;
+        } else if (isWord(word, "share")) {
+            kind = StatementKind.Locks;
+        }
+        rest = rest[word.length..];
+        // On to the next word; a byte inside a character is never a word's.
+        var skip: usize = 0;
+        while (skip < rest.length && !isWordByte(rest.bytes()[skip])) {
+            let b = rest.bytes()[skip];
+            skip += 1;
+            if (skipsQuoted && (b == '\'' || b == '"' || b == '`')) {
+                skip += match (rest[skip..].indexOfByte(b)) {
+                    Some(close) => close + 1,
+                    null => 0,
+                };
+            }
+        }
+        rest = rest[skip..];
+    }
+    return kind;
+}
+
+/// Whether `sql` may have text between two `$tag$`: a `$` before a letter, where a parameter has a digit.
+fn hasDollarTag(sql: StringView) -> bool {
+    let bytes = sql.bytes();
+    for (i in 1..bytes.length) {
+        if (bytes[i - 1] == '$' && isWordByte(bytes[i]) && !(bytes[i] >= '0' && bytes[i] <= '9')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isWord(word: StringView, name: StringView) -> bool => word.equalsIgnoreAsciiCase(name);
+
+fn isWordByte(b: u8) -> bool =>
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+
+fn firstWord<region a>(text: StringView<a>) -> StringView<a> {
+    var end: usize = 0;
+    while (end < text.length && isWordByte(text.bytes()[end])) {
+        end += 1;
+    }
+    return text[..end];
+}

@@ -1,0 +1,730 @@
+// Read hosts and the write server: which of them each statement runs on. The write server's row holds 41 and the read
+// host's 7, so a value tells where it came from. Laravel for Rust's `tests/database.rs` and `database_options.rs`; the
+// live ones are at the end.
+
+import web_http;
+import httpserver.Handler;
+import httpserver.Context;
+import httpserver.Flow;
+import httpserver.Reply;
+import httpserver.RouteError;
+
+/// An application whose connections `primary` and `reporting` write to `writer.sqlite` and read from `reader.sqlite`.
+fn splitApp(dir: StringView, sticky: bool, reader: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("APP_KEY", SEVENS).isOk() &&
+        env.set("SESSION_DRIVER", "memory").isOk() && env.set("CACHE_STORE", "database").isOk();
+    Check.isTrue(set, "the environment")?;
+    let base = String.from(dir).mapErr(noMemory)?;
+    let host = String.from(reader).mapErr(noMemory)?;
+    return Application.configure()
+        .withEnv(env)
+        .withBasePath(base.view())
+        .withConfig((config) => {
+            for (name in ["primary", "reporting"]) {
+                var split = ConnectionConfig.create("sqlite://unused/never.sqlite").ok() ?? { return; };
+                split.writeUrl = String.from("sqlite://writer.sqlite?mode=rwc").ok();
+                let _ = split.readHosts.push(String.from(host.view()).ok() ?? { return; });
+                split.sticky = sticky;
+                let _ = config.database.addConnection(name, split);
+            }
+        })
+        .withMigrations((migrations) => { migrations.add(CreateCacheTables {}); })
+        .withRouting((routing) => { routing.web(splitRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+}
+
+const READER: StringView = "sqlite://reader.sqlite?mode=rwc";
+const READ_ONE: StringView = "SELECT value FROM records WHERE id = 1";
+
+fn onSplit(sticky: bool, body: fn(borrow mut Application) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let result = splitBody(temp.dir.view(), sticky, body);
+    removeTree(temp.dir.view());
+    return result;
+}
+
+fn splitBody(
+    dir: StringView,
+    sticky: bool,
+    body: fn(borrow mut Application) -> Result<void, TestFailure>,
+) -> Result<void, TestFailure> {
+    Async.run(fillServers(dir)).mapErr(dbFailed)?;
+    var app = splitApp(dir, sticky, READER)?;
+    return body(mut app);
+}
+
+async fn fillServers(dir: StringView) -> Result<void, DbError> {
+    var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+    config.addConnection("w", ConnectionConfig.create("sqlite://writer.sqlite?mode=rwc").mapErr(allocFailed)?).mapErr(
+        allocFailed,
+    )?;
+    config.addConnection("r", ConnectionConfig.create(READER).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    let manager = DatabaseManager.create(borrow config, dir).mapErr(allocFailed)?;
+    let table = "CREATE TABLE records (id INTEGER PRIMARY KEY, value INTEGER);";
+    var writer = await manager.connection("w")?;
+    await writer.unprepared(table)?;
+    await writer.unprepared("INSERT INTO records VALUES (1, 41)")?;
+    await writer.close()?;
+    var reader = await manager.connection("r")?;
+    await reader.unprepared(table)?;
+    await reader.unprepared("INSERT INTO records VALUES (1, 7)")?;
+    return await reader.close();
+}
+
+/// Runs `body` as a request, a command or a job does: with a routing of its own.
+@effectsOf(body)
+async fn routedWork<T: Send>(body: borrow mut fn() -> Result<T, DbError>) -> Result<T, DbError> {
+    let routing = DatabaseRouting.create().mapErr(allocFailed)?;
+    return DB_ROUTING.scope(routing, body);
+}
+
+async fn valueOn(db: borrow mut Connection) -> Result<i64, DbError> {
+    let none = Vector<Value>.create();
+    let found = await db.scalar(READ_ONE, none.view())?;
+    return Ok(numberIn(borrow found));
+}
+
+fn numberIn(value: borrow Value?) -> i64 => match (value) {
+    Some(v) => v.integer() ?? -1,
+    null => -1,
+};
+
+/// An error that names `what` unless `got` is `wanted`.
+fn sameValue(wanted: i64, got: i64, what: StringView) -> Result<void, DbError> {
+    if (wanted == got) {
+        return Ok();
+    }
+    return Err(DbError.create(String.format($"{what}: {got}, not {wanted}").mapErr(allocFailed)?.view()));
+}
+
+fn isSo(condition: bool, what: StringView) -> Result<void, DbError> {
+    if (condition) {
+        return Ok();
+    }
+    return Err(DbError.create(what));
+}
+
+async fn changing(db: borrow mut Connection, sql: StringView) -> Result<u64, DbError> {
+    let none = Vector<Value>.create();
+    return await db.statement(sql, none.view());
+}
+
+/// Laravel for Rust's `read_write_routing_sticky_and_writer_overrides_match_operation_semantics`.
+@test
+fn readsFollowWritesToTheWriteServer() -> Result<void, TestFailure> =>
+    onSplit(true, (app) => Async.run(readsFollowWrites(app)).mapErr(dbFailed));
+
+async fn readsFollowWrites(app: borrow Application) -> Result<void, DbError> {
+    let manager = app.database().mapErr(allocFailed)?;
+    var db = await manager.defaultConnection()?;
+    sameValue(41, await valueOn(mut db)?, "outside a request, a read")?;
+    await routedWork<void>(async () => {
+        sameValue(7, await valueOn(mut db)?, "a read")?;
+        let record = DB.table("records").filter(col("id").eq(1));
+        let forced = await record.useWriteConnection().value(mut db, "value")?;
+        sameValue(41, numberIn(borrow forced), "a read of the write server")?;
+        isSo(!db.hasModifiedRecords(), "nothing written yet")?;
+        db.useWriteConnectionWhenReading(true);
+        sameValue(41, await valueOn(mut db)?, "a read, all sent to the write server")?;
+        db.useWriteConnectionWhenReading(false);
+        sameValue(7, await valueOn(mut db)?, "a read, no longer")?;
+
+        let nobody = DB.table("records").filter(col("id").eq(99));
+        let _ = await nobody.update(mut db, Values.create().set("value", 60))?;
+        isSo(!db.hasModifiedRecords(), "an update of no row is no write")?;
+        let missing = DB.table("missing");
+        isSo((await missing.update(mut db, Values.create().set("value", 60))).isErr(), "a missing table")?;
+        isSo(!db.hasModifiedRecords(), "a failed update is no write")?;
+        let one = DB.table("records").filter(col("id").eq(1));
+        let _ = await one.update(mut db, Values.create().set("value", 60))?;
+        isSo(db.hasModifiedRecords(), "an update is a write")?;
+        var other = await manager.defaultConnection()?;
+        sameValue(60, await valueOn(mut other)?, "another connection's read after the write")?;
+        var reporting = await manager.connection("reporting")?;
+        sameValue(7, await valueOn(mut reporting)?, "the other name's read")?;
+
+        db.setRecordModificationState(false);
+        let _ = await changing(mut db, "UPDATE records SET value = 60 WHERE id = 99")?;
+        isSo(db.hasModifiedRecords(), "a statement is a write")?;
+        db.setRecordModificationState(false);
+        let again = await DB.table("records").insert(mut db, Values.create().set("id", 1).set("value", 0));
+        isSo(again.isErr() && db.hasModifiedRecords(), "a failed insert is a write")?;
+        db.setRecordModificationState(false);
+        await db.unprepared("UPDATE records SET value = 60 WHERE id = 99")?;
+        isSo(db.hasModifiedRecords(), "a script is a write")?;
+        db.setRecordModificationState(false);
+        isSo((await db.unprepared("UPDATE missing SET value = 60")).isErr(), "a script on a missing table")?;
+        isSo(!db.hasModifiedRecords(), "a failed script is no write")?;
+        sameValue(7, await valueOn(mut db)?, "a read when all is forgotten")?;
+        return Ok();
+    })?;
+    return await routedWork<void>(async () => {
+        isSo(!db.hasModifiedRecords(), "another request starts afresh")?;
+        return sameValue(7, await valueOn(mut db)?, "another request's read");
+    });
+}
+
+@test
+fn readsStayOnTheReadHostWithoutSticky() -> Result<void, TestFailure> =>
+    onSplit(false, (app) => Async.run(notSticky(app)).mapErr(dbFailed));
+
+async fn notSticky(app: borrow Application) -> Result<void, DbError> {
+    var db = await takeOne(app)?;
+    return await routedWork<void>(async () => {
+        let one = DB.table("records").filter(col("id").eq(1));
+        let _ = await one.update(mut db, Values.create().set("value", 80))?;
+        isSo(db.hasModifiedRecords(), "an update is a write")?;
+        return sameValue(7, await valueOn(mut db)?, "a read after a write");
+    });
+}
+
+/// The read host still has the old title, and nothing is sticky.
+@test
+fn anUpdatedModelIsReadFromTheWriteServer() -> Result<void, TestFailure> =>
+    onSplit(false, (app) => Async.run(updatedModel(app)).mapErr(dbFailed));
+
+async fn updatedModel(app: borrow Application) -> Result<void, DbError> {
+    var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+    for (name in ["writer", "reader"]) {
+        let url = String.format($"sqlite://{name}.sqlite?mode=rwc").mapErr(allocFailed)?;
+        config.addConnection(name, ConnectionConfig.create(url.view()).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    }
+    let servers = DatabaseManager.create(borrow config, app.basePath()).mapErr(allocFailed)?;
+    for (name in ["writer", "reader"]) {
+        var server = await servers.connection(name)?;
+        await server.unprepared("CREATE TABLE articles (id INTEGER PRIMARY KEY, slug TEXT, title TEXT)")?;
+        await server.unprepared("INSERT INTO articles VALUES (1, 'hello', 'Old')")?;
+        await server.close()?;
+    }
+    var db = await takeOne(app)?;
+    return await routedWork<void>(async () => {
+        var page = await ModelQuery<Page>.create().findOrFail(mut db, 1u64)?;
+        await ModelWriter.updateValues<Page>(mut page, mut db, Values.create().set("title", "New"))?;
+        isSo(page.title.view() == "New", "the model has what it wrote")?;
+        await ModelWriter.refresh<Page>(mut page, mut db)?;
+        return isSo(page.title.view() == "Old", "a refresh is a read like any other");
+    });
+}
+
+/// Laravel for Rust's `query_builder_locking_reads_use_the_writer`, and what else must not run on a read host.
+@test
+fn locksAndWritesInSelectsUseTheWriteServer() -> Result<void, TestFailure> =>
+    onSplit(true, (app) => Async.run(locksAndReturning(app)).mapErr(dbFailed));
+
+async fn locksAndReturning(app: borrow Application) -> Result<void, DbError> {
+    var db = await takeOne(app)?;
+    let none = Vector<Value>.create();
+    return await routedWork<void>(async () => {
+        let plain = await DB.table("records").filter(col("id").eq(1)).value(mut db, "value")?;
+        sameValue(7, numberIn(borrow plain), "a query's read")?;
+        let locked = await DB.table("records").filter(col("id").eq(1)).lockForUpdate().value(mut db, "value")?;
+        sameValue(41, numberIn(borrow locked), "a locking read")?;
+        let shared = await DB.table("records").filter(col("id").eq(1)).sharedLock().skipLocked().value(mut db, "value")?;
+        sameValue(41, numberIn(borrow shared), "a sharing read")?;
+        isSo(!db.hasModifiedRecords(), "a lock is no write")?;
+        let written = await db.scalar("UPDATE records SET value = 42 WHERE id = 1 RETURNING value", none.view())?;
+        sameValue(42, numberIn(borrow written), "a write that returns rows")?;
+        isSo(db.hasModifiedRecords(), "it is a write")?;
+        return sameValue(42, await valueOn(mut db)?, "the read after it");
+    });
+}
+
+/// Laravel for Rust's `transactions_pin_the_writer_and_savepoints_do_not_commit_the_outer_transaction`.
+@test
+fn transactionsReadFromTheWriteServer() -> Result<void, TestFailure> =>
+    onSplit(true, (app) => Async.run(readsInTransactions(app)).mapErr(dbFailed));
+
+async fn readsInTransactions(app: borrow Application) -> Result<void, DbError> {
+    var db = await takeOne(app)?;
+    return await routedWork<void>(async () => {
+        sameValue(7, await valueOn(mut db)?, "a read before the transaction")?;
+        await db.beginTransaction()?;
+        sameValue(41, await valueOn(mut db)?, "a read in the transaction")?;
+        await db.beginTransaction()?;
+        sameValue(41, await valueOn(mut db)?, "a read in a savepoint")?;
+        await db.commit()?;
+        sameValue(41, await valueOn(mut db)?, "a read after the savepoint")?;
+        await db.commit()?;
+        isSo(!db.hasModifiedRecords(), "a transaction alone is no write")?;
+        sameValue(7, await valueOn(mut db)?, "a read after the transaction")?;
+        await db.beginTransaction()?;
+        let one = DB.table("records").filter(col("id").eq(1));
+        let _ = await one.update(mut db, Values.create().set("value", 55))?;
+        await db.rollBack()?;
+        return sameValue(41, await valueOn(mut db)?, "a read after the write that was rolled back");
+    });
+}
+
+/// Laravel for Rust's `configured_reader_failures_do_not_fall_back_to_the_writer_and_unused_sides_remain_lazy`.
+@test
+fn aReadHostThatFailsIsNotReplacedByTheWriteServer() -> Result<void, TestFailure> {
+    for (reader in ["sqlite://missing/reader.sqlite", "postgres://unused:hunter2@localhost/app", "replica-1"]) {
+        let temp = TempDir.create()?;
+        let result = failingReader(temp.dir.view(), reader);
+        removeTree(temp.dir.view());
+        result?;
+    }
+    return Ok();
+}
+
+fn failingReader(dir: StringView, reader: StringView) -> Result<void, TestFailure> {
+    Async.run(fillServers(dir)).mapErr(dbFailed)?;
+    let app = splitApp(dir, true, reader)?;
+    let shown = Async.run(failedRead(borrow app)).mapErr(dbFailed)?;
+    return Check.isFalse(shown.view().contains("hunter2"), "an error without the password");
+}
+
+async fn failedRead(app: borrow Application) -> Result<String, DbError> {
+    var db = await takeOne(app)?;
+    return await routedWork<String>(async () => {
+        let shown = match (await valueOn(mut db)) {
+            Ok(_) => { return Err(DbError.create("the read didn't fail")); },
+            Err(e) => String.from(e.message()).mapErr(allocFailed)?,
+        };
+        let written = await DB.table("records").useWriteConnection().value(mut db, "value")?;
+        sameValue(41, numberIn(borrow written), "a read of the write server")?;
+        return Ok(shown);
+    });
+}
+
+/// The next read host answers for one that can't be reached, and the request stays with it.
+@test
+fn anotherReadHostAnswersForOneThatFails() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let result = Async.run(threeReadHosts(temp.dir.view())).mapErr(dbFailed);
+    removeTree(temp.dir.view());
+    return result;
+}
+
+async fn threeReadHosts(dir: StringView) -> Result<void, DbError> {
+    await fillServers(dir)?;
+    var split = ConnectionConfig.create("sqlite://writer.sqlite?mode=rwc").mapErr(allocFailed)?;
+    for (host in ["sqlite://missing/a.sqlite", READER, "sqlite://missing/b.sqlite"]) {
+        split.readHosts.push(String.from(host).mapErr(allocFailed)?).mapErr(allocFailed)?;
+    }
+    var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+    config.addConnection("primary", split).mapErr(allocFailed)?;
+    let manager = DatabaseManager.create(borrow config, dir).mapErr(allocFailed)?;
+    for (i in 0..12) {
+        await readsTwice(borrow manager)?;
+    }
+    return Ok();
+}
+
+async fn readsTwice(manager: borrow DatabaseManager) -> Result<void, DbError> => await routedWork<void>(async () => {
+    var db = await manager.connection("primary")?;
+    sameValue(7, await valueOn(mut db)?, "a read")?;
+    let kept = DB_ROUTING.with((routing) => routing.reader("primary")) ?? null;
+    return isSo(kept == Some(1usize), "the request stays with the host that answered");
+});
+
+@test
+fn migrationsReadAndWriteTheWriteServer() -> Result<void, TestFailure> => onSplit(true, (app) => {
+    let status = app.command("migrate --force");
+    Check.isTrue(status.exitCode == 0, status.errorOutput.view())?;
+    return Async.run(hasMigrations(app)).mapErr(dbFailed);
+});
+
+async fn hasMigrations(app: borrow Application) -> Result<void, DbError> {
+    var db = await takeOne(app)?;
+    return await routedWork<void>(async () => {
+        isSo(await Schema.hasTable(mut db, "migrations")?, "the table on the write server")?;
+        let onReader = await DB.table("sqlite_master").filter(col("name").eq("migrations")).exists(mut db)?;
+        return isSo(!onReader, "no table on the read host");
+    });
+}
+
+/// A read host that is the write server shares its connection, and a read host's connection goes back before the write
+/// server's is taken: with one connection for each server, neither may wait for the other.
+@test
+fn readsAndWritesNeedOneConnectionAtATime() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let result = Async.run(oneEach(temp.dir.view())).mapErr(dbFailed);
+    removeTree(temp.dir.view());
+    return result;
+}
+
+async fn oneEach(dir: StringView) -> Result<void, DbError> {
+    await fillServers(dir)?;
+    let writer = "sqlite://writer.sqlite?mode=rwc";
+    for (host in [writer, READER]) {
+        var split = ConnectionConfig.create(writer).mapErr(allocFailed)?;
+        split.readHosts.push(String.from(host).mapErr(allocFailed)?).mapErr(allocFailed)?;
+        split.maxConnections = 1;
+        split.acquireTimeout = Span.milliseconds(300);
+        var config = DatabaseConfig.defaults().mapErr(allocFailed)?;
+        config.addConnection("primary", split).mapErr(allocFailed)?;
+        let manager = DatabaseManager.create(borrow config, dir).mapErr(allocFailed)?;
+        let read: i64 = if (host == writer) 41 else 7;
+        await routedWork<void>(async () => {
+            var db = await manager.connection("primary")?;
+            sameValue(read, await valueOn(mut db)?, "a read")?;
+            await db.beginTransaction()?;
+            sameValue(41, await valueOn(mut db)?, "a read in a transaction")?;
+            // The read host's connection is free for another while this one writes.
+            var other = await manager.connection("primary")?;
+            if (host != writer) {
+                sameValue(7, await valueOn(mut other)?, "another's read")?;
+            }
+            await other.close()?;
+            await db.commit()?;
+            sameValue(read, await valueOn(mut db)?, "a read afterwards")?;
+            return await db.close();
+        })?;
+        await routedWork<void>(async () => {
+            var db = await manager.connection("primary")?;
+            await db.unprepared("UPDATE records SET value = 41 WHERE id = 1")?;
+            db.setRecordModificationState(false);
+            sameValue(read, await valueOn(mut db)?, "a read after a write")?;
+            return await db.close();
+        })?;
+    }
+    return Ok();
+}
+
+/// Only the write server has the cache's tables here, so a cache read of the read host would fail.
+@test
+fn theDatabaseCacheUsesTheWriteServer() -> Result<void, TestFailure> => onSplit(true, (app) => {
+    let migrated = app.command("migrate --force");
+    Check.isTrue(migrated.exitCode == 0, migrated.errorOutput.view())?;
+    for (allowed in [true, true, false]) {
+        let attempt = Async.run(attemptAfresh(app)).mapErr((e) => TestFailure.create("the rate limiter failed"))?;
+        Check.isTrue(attempt == allowed, "two attempts a minute")?;
+    }
+    return Ok();
+});
+
+/// Whether a request that hasn't written anything may attempt what is allowed twice a minute.
+async fn attemptAfresh(app: borrow Application) -> Result<bool, CacheError> {
+    let routing = DatabaseRouting.create().mapErr(cacheMemory)?;
+    return await DB_ROUTING.scope(routing, async () => {
+        let attempt = await app.rateLimiter().attempt("exports", Limit.perMinute(2))?;
+        return Ok(attempt.isOk());
+    });
+}
+
+@test
+fn statementsAreKnownByTheirWords() -> Result<void, TestFailure> {
+    for (sql in [
+        "select 1",
+        " (SELECT 1) union (select 2)",
+        "with a as (select 1) select * from a",
+        "select \"update\", \"share\" from \"into\" where a = 'for update'",
+        "select `into` from t",
+        "select updated_at, shared from t",
+        "show tables",
+        "table records",
+        "values (1)",
+    ]) {
+        Check.isTrue(kindOf(sql) == StatementKind.Reads, sql)?;
+    }
+    for (sql in [
+        "select * from t for update",
+        "TABLE records FOR UPDATE",
+        "select * from t FOR NO KEY UPDATE skip locked",
+        "select * from t for key share",
+        "select * from t lock in share mode",
+        "select '\\' from t for update -- '",
+        "select 1 -- don't\n from t for update -- isn't",
+        "select $a$ it's $a$ from t for update of t -- '",
+    ]) {
+        Check.isTrue(kindOf(sql) == StatementKind.Locks, sql)?;
+    }
+    for (sql in ["insert into t values (1) returning id", "REPLACE INTO t VALUES (1)"]) {
+        Check.isTrue(kindOf(sql) == StatementKind.Inserts, sql)?;
+    }
+    for (sql in [
+        "update t set a = 1 returning a",
+        "delete from t",
+        "with gone as (delete from t returning *) select * from gone",
+        "with a as (select 1) insert into t select * from a",
+        "with a as (select 1) update t set b = 1",
+        "select * into copy from t",
+        "/* a hint */ select 1",
+        "call work()",
+        "",
+    ]) {
+        Check.isTrue(kindOf(sql) == StatementKind.Writes, sql)?;
+    }
+    return Ok();
+}
+
+@test
+fn addressesReplaceTheHostOfAUrl() -> Result<void, TestFailure> {
+    let url = "postgres://app:p%40ss@primary:6432/shop?sslmode=require&connect_timeout=3";
+    for (i in 0..4) {
+        let address = match (i) {
+            0 => "replica-1",
+            1 => "replica-1:5433",
+            2 => "[::1]:5433",
+            _ => "fe80::1",
+        };
+        let authority = match (i) {
+            0 => "replica-1:6432",
+            1 => "replica-1:5433",
+            2 => "[::1]:5433",
+            _ => "[fe80::1]:6432",
+        };
+        let wanted = String.format(
+            $"postgres://app:p%40ss@{authority}/shop?sslmode=require&connect_timeout=3",
+        ).mapErr(noMemory)?;
+        Check.equalText(wanted.view(), urlAt(url, address, Driver.Postgres).mapErr(dbFailed)?.view())?;
+    }
+    let bare = urlAt("mysql://app@primary/shop", "replica-1", Driver.MySql).mapErr(dbFailed)?;
+    Check.equalText("mysql://app@replica-1/shop", bare.view())?;
+    let named = "postgres://app@/shop?host=primary&port=6432&sslmode=disable";
+    Check.equalText(
+        "postgres://app@replica-1:5433/shop?sslmode=disable",
+        urlAt(named, "replica-1:5433", Driver.Postgres).mapErr(dbFailed)?.view(),
+    )?;
+    return Check.equalText(
+        "postgres://app@replica-1/shop?port=6432&sslmode=disable",
+        urlAt(named, "replica-1", Driver.Postgres).mapErr(dbFailed)?.view(),
+    );
+}
+
+/// Laravel for Rust's `endpoints_of_another_driver_or_with_invalid_urls_fail_without_showing_passwords`.
+@test
+fn endpointErrorsDontShowPasswords() -> Result<void, TestFailure> {
+    for (i in 0..4) {
+        let key = if (i < 2) "DB_WRITE_URL" else "DB_READ_HOSTS";
+        let value = match (i) {
+            0 => "mysql://app:hunter2@primary/app",
+            1 => "postgres://app:hunter2@primary:port/app",
+            2 => "mysql://app:hunter2@replica/app",
+            _ => "replica:port",
+        };
+        var env = Env.create();
+        let set = env.set("DB_CONNECTION", "primary").isOk() && env.set(key, value).isOk() &&
+            env.set("DATABASE_URL", "postgres://app:hunter2@primary/app").isOk();
+        Check.isTrue(set, "the environment")?;
+        let app = Application.configure().withEnv(env).create().mapErr(
+            (e) => TestFailure.create("the application could not be created"),
+        )?;
+        let shown = Async.run(endpointError(borrow app)).mapErr(dbFailed)?;
+        Check.isFalse(shown.view().contains("hunter2"), shown.view())?;
+    }
+    return Ok();
+}
+
+async fn endpointError(app: borrow Application) -> Result<String, DbError> => await routedWork<String>(async () => {
+    let none = Vector<Value>.create();
+    match (await takeOne(app)) {
+        Ok(taken) => {
+            var db = taken;
+            match (await db.select("SELECT 1", none.view())) {
+                Ok(_) => { return Err(DbError.create("the read didn't fail")); }
+                Err(e) => { return Ok(String.from(e.message()).mapErr(allocFailed)?); }
+            }
+        }
+        Err(e) => { return Ok(String.from(e.message()).mapErr(allocFailed)?); }
+    }
+});
+
+// ---- Requests
+
+struct RecordPage {
+    writes: bool;
+}
+
+impl Handler<AppState> for RecordPage {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let manager = ctx.state().database().mapErr((e) => HandlerError.Internal)?;
+        var db = (await manager.defaultConnection()).mapErr((e) => HandlerError.Internal)?;
+        if (this.writes) {
+            let one = DB.table("records").filter(col("id").eq(1));
+            let _ = (await one.update(mut db, Values.create().set("value", 60))).mapErr((e) => HandlerError.Internal)?;
+        }
+        let value = (await valueOn(mut db)).mapErr((e) => HandlerError.Internal)?;
+        let text = String.format($"value {value}").mapErr((e) => HandlerError.Internal)?;
+        return await Reply.text(exchange, Status.ok(), text.view());
+    }
+}
+
+fn splitRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/plain", RecordPage { writes: false })?;
+    route.get("/plain-write", RecordPage { writes: true })?;
+    route.middleware(PreventStaleDatabaseReads.create()).get("/fresh", RecordPage { writes: false })?;
+    route.middleware(PreventStaleDatabaseReads.create()).get("/fresh-write", RecordPage { writes: true })?;
+    route.middleware(PreventStaleDatabaseReads.within(Span.seconds(0))).get("/off", RecordPage { writes: false })?;
+    return Ok();
+}
+
+@test
+fn aRequestReadsWhatItWrote() -> Result<void, TestFailure> => onSplit(true, (app) => Async.run(requestsRead(app)));
+
+async fn requestsRead(app: borrow mut Application) -> Result<void, TestFailure> {
+    (await app.get("/plain"))?.assertSee("value 7")?;
+    (await app.get("/plain-write"))?.assertSee("value 60")?;
+    // The next request reads from the read host again.
+    return (await app.get("/plain"))?.assertSee("value 7");
+}
+
+/// Laravel for Rust's `recent_writes_send_only_the_same_sessions_reads_to_the_writer`.
+@test
+fn aSessionReadsWhatItJustWrote() -> Result<void, TestFailure> => onSplit(true, (app) => Async.run(sessionReads(app)));
+
+async fn sessionReads(app: borrow mut Application) -> Result<void, TestFailure> {
+    app.travelTo(throttleAt(0));
+    (await app.get("/fresh"))?.assertSee("value 7")?;
+    let written = await app.get("/fresh-write")?;
+    written.assertSee("value 60")?;
+    let cookies = written.cookieHeader()?;
+    app.travelTo(throttleAt(1));
+    (await app.getWith("/fresh", cookies.view()))?.assertSee("value 60")?;
+    (await app.getWith("/off", cookies.view()))?.assertSee("value 7")?;
+    // Another visitor didn't write.
+    (await app.get("/fresh"))?.assertSee("value 7")?;
+    // Reading didn't extend the two seconds.
+    app.travelTo(throttleAt(2));
+    return (await app.getWith("/fresh", cookies.view()))?.assertSee("value 7");
+}
+
+// ---- On the servers that LARAVEL_TEST_POSTGRES_URL and LARAVEL_TEST_MYSQL_URL name, whose database is the write
+// server's; another of their databases stands for the read host's.
+
+@test
+fn postgresReadsAndWritesFollowTheEnvironment() -> Result<void, TestFailure> =>
+    liveEndpoints("LARAVEL_TEST_POSTGRES_URL", "postgres", "SELECT current_database()::text", Driver.Postgres);
+
+@test
+fn mysqlReadsAndWritesFollowTheEnvironment() -> Result<void, TestFailure> =>
+    liveEndpoints("LARAVEL_TEST_MYSQL_URL", "information_schema", "SELECT DATABASE()", Driver.MySql);
+
+fn liveEndpoints(
+    variable: StringView,
+    other: StringView,
+    current: StringView,
+    driver: Driver,
+) -> Result<void, TestFailure> {
+    var process = Env.fromProcessOnly();
+    let url = process.text(variable) ?? {
+        Console.writeLine($"skipped: {variable} is not set");
+        return Ok();
+    };
+    let elsewhere = urlNaming(url, other).mapErr(noMemory)?;
+    let start = (url.indexOf("://") ?? 0) + 3;
+    let rest = url[start..];
+    let authority = rest[..rest.indexOf("/") ?? rest.length];
+    let address = match (authority.lastIndexOf("@")) {
+        Some(at) => authority[at + 1..],
+        null => authority,
+    };
+    // The read host takes the rest of `DATABASE_URL`, whose own port nothing answers on.
+    let unreachable = urlAt(elsewhere.view(), "127.0.0.1:1", driver).mapErr(dbFailed)?;
+    endpointsOf(unreachable.view(), address, Some(url), other, current)?;
+    // A URL is used as it is, and without `DB_WRITE_URL`, `DATABASE_URL` is the write server.
+    return endpointsOf(url, elsewhere.view(), null, other, current);
+}
+
+fn endpointsOf(
+    url: StringView,
+    reader: StringView,
+    writer: StringView?,
+    other: StringView,
+    current: StringView,
+) -> Result<void, TestFailure> {
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
+        env.set("DB_READ_HOSTS", reader).isOk() && env.set("DB_WRITE_URL", writer ?? url).isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure().withEnv(env).create().mapErr(
+        (e) => TestFailure.create("the application could not be created"),
+    )?;
+    return Async.run(endpoints(borrow app, other, current)).mapErr(dbFailed);
+}
+
+async fn shownOn(db: borrow mut Connection, sql: StringView) -> Result<String, DbError> {
+    let none = Vector<Value>.create();
+    let found = await db.scalar(sql, none.view())?;
+    return match (borrow found) {
+        Some(v) => String.from(v.textView() ?? "").mapErr(allocFailed),
+        null => Ok(String.create()),
+    };
+}
+
+async fn endpoints(app: borrow Application, other: StringView, current: StringView) -> Result<void, DbError> =>
+    await routedWork<void>(async () => {
+        var db = await takeOne(app)?;
+        isSo((await shownOn(mut db, current)?).view() == other, "a read on the read host")?;
+        await db.beginTransaction()?;
+        let within = await shownOn(mut db, current)?;
+        await db.commit()?;
+        isSo(within.view() != other, "a read in a transaction on the write server")?;
+        isSo((await shownOn(mut db, current)?).view() == other, "a transaction alone isn't a write")?;
+        let _ = await changing(mut db, "CREATE TEMPORARY TABLE laravel_sticky_probe (id INT)")?;
+        isSo((await shownOn(mut db, current)?).view() == within.view(), "a read after a write on the write server")?;
+        await db.unprepared("DROP TABLE laravel_sticky_probe")?;
+        return await db.close();
+    });
+
+// ---- On a real pair: LARAVEL_TEST_POSTGRES_REPLICA_URL names a streaming replica of LARAVEL_TEST_POSTGRES_URL's server
+
+/// A replica answers `pg_is_in_recovery()` with true and refuses writes, so everything that isn't a read has to reach the
+/// primary for this to pass.
+@test
+fn aPostgresReplicaServesOnlyReads() -> Result<void, TestFailure> {
+    var process = Env.fromProcessOnly();
+    let url = process.text("LARAVEL_TEST_POSTGRES_URL") ?? {
+        Console.writeLine("skipped: LARAVEL_TEST_POSTGRES_URL is not set");
+        return Ok();
+    };
+    let replica = process.text("LARAVEL_TEST_POSTGRES_REPLICA_URL") ?? {
+        Console.writeLine("skipped: LARAVEL_TEST_POSTGRES_REPLICA_URL is not set");
+        return Ok();
+    };
+    var env = Env.create();
+    let set = env.set("DB_CONNECTION", "primary").isOk() && env.set("DATABASE_URL", url).isOk() &&
+        env.set("DB_READ_HOSTS", replica).isOk();
+    Check.isTrue(set, "the environment")?;
+    let app = Application.configure().withEnv(env).create().mapErr(
+        (e) => TestFailure.create("the application could not be created"),
+    )?;
+    return Async.run(onReplica(borrow app)).mapErr(dbFailed);
+}
+
+const IN_RECOVERY: StringView = "SELECT pg_is_in_recovery()::text";
+
+async fn onReplica(app: borrow Application) -> Result<void, DbError> {
+    await routedWork<void>(async () => {
+        var db = await takeOne(app)?;
+        isSo((await shownOn(mut db, IN_RECOVERY)?).view() == "true", "a read on the replica")?;
+        await db.unprepared("DROP TABLE IF EXISTS replica_rows; CREATE TABLE replica_rows (id BIGSERIAL PRIMARY KEY, n INT)")?;
+        isSo((await shownOn(mut db, IN_RECOVERY)?).view() == "false", "a read after a write")?;
+        let rows = DB.table("replica_rows");
+        let id = await rows.insertGetId(mut db, Values.create().set("n", 5), "id")?;
+        sameValue(1, id, "the new row's ID")?;
+        return await db.close();
+    })?;
+    // Another request reads from the replica, which gets the row soon after.
+    await routedWork<void>(async () => {
+        var db = await takeOne(app)?;
+        var seen: i64 = 0;
+        for (i in 0..100) {
+            let found = await DB.table("replica_rows").filter(col("n").eq(5)).value(mut db, "id");
+            seen = match (borrow found) {
+                Ok(v) => numberIn(v),
+                Err(_) => 0,
+            };
+            if (seen == 1) {
+                break;
+            }
+            let _ = await Timer.sleep(100);
+        }
+        sameValue(1, seen, "the row on the replica")?;
+        let locked = await DB.table("replica_rows").lockForUpdate().value(mut db, "n")?;
+        sameValue(5, numberIn(borrow locked), "a locking read, which a replica refuses")?;
+        isSo((await shownOn(mut db, IN_RECOVERY)?).view() == "true", "still the replica after a lock")?;
+        return await db.close();
+    })?;
+    var db = await takeOne(app)?;
+    await db.unprepared("DROP TABLE replica_rows")?;
+    return await db.close();
+}
