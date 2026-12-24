@@ -1,0 +1,240 @@
+// Values computed once in a context, against the `once` parts of Laravel for Rust's tests/context.rs, its
+// tests/once_attribute.rs, and the unit tests of its once.rs. What is computed is noted in the application's cache,
+// under `records`.
+import web_http;
+import httpserver.Context;
+import httpserver.RouteError;
+import json;
+
+async fn currentTeam(app: borrow AppState) -> Result<Arc<String>, ContextError> =>
+    await AppContext.once<String>(app, async (state) => {
+        let _ = await note(state, "records", "current");
+        // Long enough for a call beside it to find it computing.
+        let _ = await Timer.sleep(20);
+        return String.from("Team 1")!;
+    });
+
+async fn teamOf(app: borrow AppState, id: i64) -> Result<Arc<String>, ContextError> =>
+    await AppContext.onceFor<i64, String>(app, id, async (asked, state) => {
+        let name = String.format($"Team {asked}")!;
+        let _ = await note(state, "records", name.view());
+        return name;
+    });
+
+/// Fails for 0, and gives any other number.
+async fn triedNumber(app: borrow AppState, number: i64) -> Result<Arc<Result<i64, CacheError>>, ContextError> =>
+    await AppContext.onceFor<i64, Result<i64, CacheError>>(app, number, async (asked, state) => {
+        let given = *asked;
+        await note(state, "records", String.format($"tried {given}")!.view())?;
+        return if (given == 0) Err(CacheError.create("no")) else Ok(given);
+    });
+
+fn onceMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+/// The text of what `once` gave.
+fn onceText(given: Result<Arc<String>, ContextError>) -> Result<String, TestFailure> {
+    let shared = given.mapErr(contextFailed)?;
+    return String.from(shared.get().view()).mapErr(onceMemory);
+}
+
+fn onceApp() -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withConfig(keyed)
+        .withRouting((routing) => { routing.api(teamRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+
+fn teamRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/teams", Route.of(showsTeams))?;
+    return Ok();
+}
+
+/// Two calls at once, one after them, and keyed ones.
+async fn showsTeams(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let app = ctx.state();
+    var first = String.create();
+    var second = String.create();
+    await Async.scope(HandlerError.Internal, (s) => {
+        s.spawn(async () => {
+            first = onceText(await currentTeam(app)).mapErr((e) => HandlerError.Internal)?;
+            return Ok();
+        });
+        s.spawn(async () => {
+            second = onceText(await currentTeam(app)).mapErr((e) => HandlerError.Internal)?;
+            return Ok();
+        });
+    })?;
+    let third = onceText(await currentTeam(app)).mapErr((e) => HandlerError.Internal)?;
+    let two = onceText(await teamOf(app, 2)).mapErr((e) => HandlerError.Internal)?;
+    let three = onceText(await teamOf(app, 3)).mapErr((e) => HandlerError.Internal)?;
+    let again = onceText(await teamOf(app, 2)).mapErr((e) => HandlerError.Internal)?;
+    let shown = String.format($"{first}, {second}, {third}; {two}, {three}, {again}").mapErr(
+        (e) => HandlerError.Internal,
+    )?;
+    return await exchange.send(Status.ok(), shown.view().bytes());
+}
+
+@test
+async fn onceComputesAValueOncePerRequestAndKey() -> Result<void, TestFailure> {
+    let app = onceApp()?;
+    let shown = await app.get("/api/teams")?;
+    shown.assertOk()?;
+    shown.assertSee("Team 1, Team 1, Team 1; Team 2, Team 3, Team 2")?;
+    Check.equalText("current | Team 2 | Team 3", (await onceRecords(app)?).view())?;
+    // The next request computes them again.
+    (await app.get("/api/teams")?).assertOk()?;
+    return Check.equalText(
+        "current | Team 2 | Team 3 | current | Team 2 | Team 3",
+        (await onceRecords(app)?).view(),
+    );
+}
+
+/// `records`, in an async test.
+async fn onceRecords(app: borrow Application) -> Result<String, TestFailure> {
+    let names = (await app.cache().get<Names>("records")).mapErr(cacheFailed)? ?? { return Ok(String.create()); };
+    var text = String.create();
+    for (i in 0..names.list.length) {
+        if (i > 0) {
+            text.append(" | ").mapErr(onceMemory)?;
+        }
+        text.append(names.list[i].view()).mapErr(onceMemory)?;
+    }
+    return Ok(text);
+}
+
+@test
+async fn onceRemembersErrorsToo() -> Result<void, TestFailure> {
+    let app = onceApp()?;
+    let state = app.app.state();
+    let checked: Result<void, TestFailure> = (await AppContext.scope(async () => {
+        for (i in 0..2) {
+            let failed = (await triedNumber(state, 0)).mapErr(contextFailed)?;
+            match (failed.get()) {
+                Ok(_) => { return Check.fail("0 fails"); }
+                Err(e) => { Check.equalText("no", e.message())?; }
+            }
+        }
+        let given = (await triedNumber(state, 3)).mapErr(contextFailed)?;
+        return Check.isTrue(given.get().isOk(), "3 doesn't");
+    }))!;
+    checked?;
+    return Check.equalText("tried 0 | tried 3", (await onceRecords(app)?).view());
+}
+
+/// A result of a generic function: its place in the source is one, and its types differ.
+async fn keyText<K: ToJson + Any>(app: borrow AppState, key: K) -> Result<Arc<String>, ContextError> =>
+    await AppContext.onceFor<K, String>(app, key, async (asked, state) => {
+        let _ = await note(state, "records", "key");
+        return String.fromUtf8(Json.encode<K>(asked)!)!;
+    });
+
+@test
+async fn onceTellsPlacesAndTypesApart() -> Result<void, TestFailure> {
+    let app = onceApp()?;
+    let state = app.app.state();
+    let checked: Result<void, TestFailure> = (await AppContext.scope(async () => {
+        let one = (await AppContext.once<i64>(state, async (given) => 1)).mapErr(contextFailed)?;
+        let two = (await AppContext.once<i64>(state, async (given) => 2)).mapErr(contextFailed)?;
+        Check.equalI64(1, *one.get())?;
+        Check.equalI64(2, *two.get())?;
+        let small: u8 = 7;
+        let big: i64 = 7;
+        Check.equalText("7", onceText(await keyText<u8>(state, small))?.view())?;
+        Check.equalText("7", onceText(await keyText<i64>(state, big))?.view())?;
+        return Check.equalText("7", onceText(await keyText<i64>(state, big))?.view());
+    }))!;
+    checked?;
+    Check.equalText("key | key", (await onceRecords(app)?).view())?;
+    // Outside a context there is nothing to keep it in.
+    return match (await currentTeam(state)) {
+        Err(ContextError.NoContext) => Ok(),
+        _ => Check.fail("no context"),
+    };
+}
+
+/// Takes 300 ms, unless it is cancelled.
+async fn slowReport(app: borrow AppState) -> Result<Arc<String>, ContextError> =>
+    await AppContext.once<String>(app, async (state) => {
+        let _ = await note(state, "records", "report");
+        return if ((await Timer.sleep(300)).isOk()) String.from("whole")! else String.from("cut short")!;
+    });
+
+@test
+async fn onceForgetsACancelledComputation() -> Result<void, TestFailure> {
+    let app = onceApp()?;
+    let state = app.app.state();
+    var waited = String.create();
+    let checked: Result<void, TestFailure> = (await AppContext.scope(async () => {
+        await Async.scope(TestFailure.create("the tasks failed"), (s) => {
+            s.spawn(async () => {
+                let stopped: Result<String, TestFailure> = await Async.timeout(
+                    100,
+                    TestFailure.create("timed out"),
+                    async () => onceText(await slowReport(state)),
+                );
+                // What the cancelled computation gave is its caller's alone.
+                return Check.equalText("cut short", stopped?.view());
+            });
+            s.spawn(async () => {
+                let _ = await Timer.sleep(30);
+                waited = onceText(await slowReport(state))?;
+                return Ok();
+            });
+        })?;
+        // The one that waited computed it again, and its result is kept.
+        Check.equalText("whole", waited.view())?;
+        return Check.equalText("whole", onceText(await slowReport(state))?.view());
+    }))!;
+    checked?;
+    return Check.equalText("report | report", (await onceRecords(app)?).view());
+}
+
+/// Asks for the team twice.
+struct AsksTwice {}
+
+impl ToJson for AsksTwice {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for AsksTwice {
+    fn fromJson(value: borrow JsonValue) -> Result<AsksTwice, DecodeError> => Ok(AsksTwice {});
+}
+
+impl Job for AsksTwice {
+    @effects() fn name() -> StringView => "once.asks";
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let _ = (await currentTeam(app)).mapErr(contextJob)?;
+        let _ = (await currentTeam(app)).mapErr(contextJob)?;
+        return Ok();
+    }
+}
+
+@test
+fn onceComputesAgainForEachJob() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    for (connection in ["database", "sync"]) {
+        let app = Application.configure()
+            .withEnv(at.env(connection)?)
+            .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+            .withJobs((jobs) => { jobs.register<AsksTwice>(); })
+            .create()
+            .mapErr((e) => TestFailure.create("the application could not be created"))?;
+        let _ = succeeded(app, "migrate:fresh --force")?;
+        for (i in 0..2) {
+            let _ = Async.run(Queue.dispatch(AsksTwice {}).send(app.app.state())).mapErr(jobFailed)?;
+        }
+        // A `sync` connection ran them already.
+        if (connection != "sync") {
+            let _ = worked(app, "")?;
+        }
+        recordedWere(app, "current | current")?;
+    }
+    return Ok();
+});

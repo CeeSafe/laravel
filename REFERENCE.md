@@ -926,6 +926,14 @@ differences.
   tasks share the values. Elsewhere, as in a test, `await AppContext.scope(async () => ..)` gives work a context of its
   own; adding a value outside any is a `ContextError`, where Laravel for Rust panics, and so is a value that doesn't write
   as JSON, which Laravel for Rust logs.
+- **Once**: `await AppContext.once<T>(app, async (state) => ..)` computes a value once in a request, command, job, scheduled
+  task or workflow advance (Laravel for Rust's `laravel::once`); later calls from the same place in the source get the
+  same result, an error too, so put the call in a function to use it in several places. `onceFor<K, T>(app, key, async
+  (key, state) => ..)` keeps a result for each key (`laravel::once_for`). Tasks that ask at the same time share one
+  computation; if the one computing is cancelled, another starts it again, where Laravel for Rust's goes on for the
+  others. The result is an `Arc<T>`, as CeeSafe has no `Clone` interface. The function can't capture variables, and gets
+  the application's state; keys are compared by their type and JSON. There is no `#[laravel::once]` attribute. Outside a
+  context it is `ContextError.NoContext`. A value that asks for itself waits forever, as in Laravel for Rust.
 
 ## Not yet, or different
 
