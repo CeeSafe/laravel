@@ -271,7 +271,7 @@ async fn syncWrittenRow(
     var keys = Vector<JsonValue>.create();
     keys.push(key).mapErr(searchMemory)?;
     if (manager.settings.queue) {
-        return await dispatchSync(app, manager.models[at].indexName(), keys);
+        return await dispatchSync(app, manager.models[at].indexName(), keys, false);
     }
     let _ = await syncRow(app, db, at, keys.view(), true)?;
     return Ok();
@@ -471,7 +471,7 @@ async fn importAll<M: SearchIndexed + Send>(
             for (m in models.view()) {
                 keys.push(m.searchKey().mapErr(searchMemory)?).mapErr(searchMemory)?;
             }
-            await dispatchSync(app, index.name.view()[manager.settings.prefix.length..], keys)?;
+            await dispatchSync(app, index.name.view()[manager.settings.prefix.length..], keys, true)?;
         } else {
             await indexModels<M>(manager, db, borrow index, models.view())?;
         }
@@ -482,11 +482,45 @@ async fn importAll<M: SearchIndexed + Send>(
     return Ok(if (manager.engine.isSome()) Imported.Rows(rows, queued) else Imported.Embedded(rows, queued));
 }
 
-/// Queues the sync of up to 500 rows of the model whose index is `index`, without `SEARCH_PREFIX`.
-async fn dispatchSync(app: borrow AppState, index: StringView, keys: Vector<JsonValue>) -> Result<void, SearchError> {
+/// Queues the sync of rows of the model whose index is `index`, without `SEARCH_PREFIX`: of one written row, which
+/// waits for more writes of the row, or, when `atOnce`, of up to 500 rows from `Search.sync` or `search:import`, which
+/// runs without waiting.
+async fn dispatchSync(
+    app: borrow AppState,
+    index: StringView,
+    keys: Vector<JsonValue>,
+    atOnce: bool,
+) -> Result<void, SearchError> {
+    let settings = borrow searchOf(app).settings;
+    let debounce = Debounce {
+        id: syncDebounceId(settings.prefix.view(), index, keys.view())?,
+        waits: settings.debounceFor,
+        most: Some(settings.maxWait),
+    };
     let job = SyncSearchRows { index: String.from(index).mapErr(searchMemory)?, keys: keys };
-    let _ = (await Queue.dispatch(job).send(app)).mapErr((e) => SearchError.create(e.message()))?;
+    let debounced = Queue.dispatch(job).debouncedBy(debounce);
+    let pending = if (atOnce) debounced.delay(Span.zero()) else debounced;
+    let _ = (await pending.send(app)).mapErr((e) => SearchError.create(e.message()))?;
     return Ok();
+}
+
+/// What tells the syncs of rows apart: the prefixed index and the row's key. Several rows have a hash of their keys,
+/// so that only a sync of the same rows replaces theirs.
+fn syncDebounceId(prefix: StringView, index: StringView, keys: Slice<JsonValue>) -> Result<String, SearchError> {
+    if (keys.length == 1) {
+        let key = encodedJson(borrow keys[0])?;
+        return String.format($"{prefix}{index}:{key}").mapErr(searchMemory);
+    }
+    var digest = Sha256.create();
+    for (i in 0..keys.length) {
+        if (i > 0) {
+            digest.update(",".bytes());
+        }
+        digest.update(encodedJson(borrow keys[i])?.view().bytes());
+    }
+    let sum = digest.finish();
+    let hashed = hex(sum[..]).mapErr(searchMemory)?;
+    return String.format($"{prefix}{index}:{hashed}").mapErr(searchMemory);
 }
 
 /// Makes the index match the database for rows of searchable models: Laravel for Rust's `search::sync`. Writes
@@ -543,7 +577,7 @@ async fn syncKeys<M: SearchIndexed + Send>(
             for (k in keys.view()[start..end]) {
                 chunk.push(k.clone().mapErr(searchMemory)?).mapErr(searchMemory)?;
             }
-            await dispatchSync(borrow app, index.name.view(), chunk)?;
+            await dispatchSync(borrow app, index.name.view(), chunk, true)?;
         } else {
             await writeRows<M>(borrow app, db, keys.view()[start..end])?;
         }
@@ -552,8 +586,9 @@ async fn syncKeys<M: SearchIndexed + Send>(
     return Ok();
 }
 
-/// The queued sync of rows: one written row, or up to 500 rows from `Search.sync` or `search:import`. Laravel for
-/// Rust's `SyncRows`, which the worker runs as `laravel.search.sync`.
+/// The queued sync of rows: one written row, debounced by its index and key, or up to 500 rows from `Search.sync` or
+/// `search:import`, which run without waiting. Laravel for Rust's `SyncRows`, which the worker runs as
+/// `laravel.search.sync`.
 struct SyncSearchRows {
     /// The model's index, without `SEARCH_PREFIX`.
     index: String;

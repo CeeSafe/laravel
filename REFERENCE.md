@@ -825,7 +825,10 @@ differences.
   aggregations). A write of a model (`create`, `update`, `increment`, `delete`, `destroy`; not an update of
   many rows by a query) on a connection from `app.database()` or `ctx.state().database()` syncs the rows it touched once the
   outermost transaction commits, and not after a rollback; with `SEARCH_QUEUE=true` it queues the job
-  `laravel.search.sync`, which takes a cache lock per row and tries ten times. A failed sync is logged at `error`
+  `laravel.search.sync`, which takes a cache lock per row and tries ten times. The job of a written row is debounced:
+  it waits 5 seconds for more writes of the row (`config.search.debounceFor`), up to a minute after the first
+  (`config.search.maxWait`), and only the last one syncs, so the processes must share a cache store. `Search.sync`,
+  `Search.syncQuery` and `search:import` queue up to 500 rows a job, which doesn't wait. A failed sync is logged at `error`
   and doesn't undo the write. `db.withoutSyncing()` pauses this, and `Search.sync(db, models)` and
   `Search.syncQuery(db, query)` sync by hand. `search:import {model} [--fresh]`, `search:flush {model}`,
   `search:index [model]` and `search:delete-index {name}` manage the indexes.
@@ -1048,8 +1051,7 @@ differences.
   with `or`, not Laravel for Rust's union of the two, which finds the same rows faster. Results load
   relations with `with` and `withCount` only, and `indexed` can't load relations for the indexed values (it takes
   the table's untyped `Builder`; CEESAFE_GAPS.md), and pages are a `SearchPage` (items, total, page, more) with no links.
-  A queued sync isn't debounced (`debounce_for` and `max_wait` in its configuration), and an update of many rows by a query doesn't
-  sync. A custom engine is one registered instance, not a factory with settings of its own. The embedder is the
+  A custom engine is one registered instance, not a factory with settings of its own. The embedder is the
   application's `impl SearchEmbedder`, as there is no AI service to call. A connection syncs only when it was opened
   through the application (it carries a copy of the `AppState`), where Laravel for Rust finds the application from
   the task's context, which the application doesn't set yet.
