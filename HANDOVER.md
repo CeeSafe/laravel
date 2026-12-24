@@ -65,6 +65,9 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   are skipped, and count as passed. Job batches, and everything that waits for a commit, run on Redis too since
   2026-12-24 (`batchesRunOnRedis`, tests/queue_transactions.cee, and tests/worked_transactions.cee for email,
   notifications, queued listeners, broadcasts and workflows); on SQS they haven't been run.
+- With `LARAVEL_TEST_POSTGRES_URL` or `LARAVEL_TEST_MYSQL_URL` set, the same work runs with that database, and with the
+  jobs in it or in Redis: the tests whose names end in `OnPostgres` and `OnMySql`. Run on 2026-12-24 with PostgreSQL 18.7
+  and 17, and MySQL 8.4.13. They empty the database, so tests that run at once each need their own.
   `LARAVEL_TEST_REDIS_CLUSTER_URL` names a node of a disposable cluster, and `LARAVEL_TEST_REDIS_SENTINEL_URL` a
   Sentinel that watches `mymaster`. All of them ran, none skipped, on 2026-12-22 with Redis 7.2.5. RedisClient's own
   tests start a real cluster and a Sentinel, with failovers.
