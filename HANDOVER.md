@@ -83,6 +83,10 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   task set, and only the loop writes the output. That day a built program's workers were tried as processes: Ctrl+C with
   four jobs running waited for the four and took no more, two processes shared 40 jobs, and a job that panicked beside
   another stopped the worker once the other was done.
+- Debounced jobs came on 2026-12-24 (`src/queue_debounce.cee`, tests/queue_debounce.cee). `storeJob` claims the debounce
+  ID, after a transaction's commit and before a fake records the job, and `Worker.attempt` checks it. They haven't been
+  run on SQS. Search syncs don't use them yet: Laravel for Rust debounces the sync of a written row for 5 seconds, and
+  takes a lock for each row so that an older sync can't overwrite a newer one.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).

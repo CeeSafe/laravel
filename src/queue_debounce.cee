@@ -1,0 +1,140 @@
+// Debounced jobs: Laravel for Rust's `queue::debounce`. A dispatch writes its job's ID in the default cache store as
+// the latest with its debounce ID, and waits; before a worker runs a debounced job, it reads the ID there, and deletes
+// the job when a later dispatch replaced it. A cache that can't be read runs the job: it may run more often than it
+// should, but isn't lost.
+
+/// How long the latest dispatch is remembered at least.
+const DEBOUNCE_MIN_SECONDS: i64 = 300;
+
+/// How a job wants its dispatches debounced.
+struct Debounce {
+    id: String;
+    waits: Span;
+    most: Span?;
+}
+
+/// What a dispatch claimed: how long it waits, and the key that says it is the latest, when its job is debounced.
+struct DebounceClaim {
+    wait: Span;
+    latest: String?;
+}
+
+/// How `job` is debounced, when its options say so.
+fn debounceOf<J: Job>(job: borrow J) -> Result<Debounce?, JobError> {
+    let options = JobOptions.of<J>();
+    let waits = options.debounceWindow ?? { return Ok(null); };
+    return Ok(Some(Debounce { id: job.debounceId().mapErr(jobMemory)?, waits: waits, most: options.longestWait }));
+}
+
+fn debounceLatestKey(job: StringView, id: StringView) -> Result<String, AllocError> =>
+    String.format($"laravel:debounce:{job}:{id}");
+
+fn debounceWaitKey(job: StringView, id: StringView) -> Result<String, AllocError> =>
+    String.format($"laravel:debounce-wait:{job}:{id}");
+
+/// Makes the job in `payload` the latest dispatch with its debounce ID, and says how long it waits: `delay` when the
+/// dispatch has one, else the job's `debounceFor`, or not at all once the first of the waiting dispatches has waited
+/// `maxWait`. That job runs whatever is dispatched after it.
+async fn claimDebounce(
+    app: borrow AppState,
+    payload: borrow mut JobPayload,
+    debounce: Debounce?,
+    delay: Span?,
+) -> Result<DebounceClaim, JobError> {
+    let wanted = debounce ?? { return Ok(DebounceClaim { wait: delay ?? Span.zero(), latest: null }); };
+    let cache = app.cache();
+    let job = payload.job.view();
+    let latest = debounceLatestKey(job, wanted.id.view()).mapErr(jobMemory)?;
+    let waiting = debounceWaitKey(job, wanted.id.view()).mapErr(jobMemory)?;
+    let least = DEBOUNCE_MIN_SECONDS * 1000000000;
+    let tenfold = wanted.waits.inNanoseconds().saturatingMul(10);
+    let lasts = if (tenfold > least) tenfold else least;
+    (await cache.put(latest.view(), borrow payload.id, Span.nanoseconds(lasts))).mapErr(jobCache)?;
+    var waited = false;
+    match (wanted.most) {
+        Some(most) => {
+            let longest = most.inNanoseconds().saturatingAdd(wanted.waits.inNanoseconds());
+            let kept = Span.nanoseconds(if (longest > lasts) longest else lasts);
+            waited = (await hasWaited(app, waiting.view(), most, kept)).mapErr(jobCache)?;
+        }
+        null => {}
+    }
+    if (waited) {
+        return Ok(DebounceClaim { wait: delay ?? Span.zero(), latest: Some(latest) });
+    }
+    payload.debounceId = Some(wanted.id);
+    return Ok(DebounceClaim { wait: delay ?? wanted.waits, latest: Some(latest) });
+}
+
+/// Whether the wait that `key` keeps the start of began `most` ago, which ends it. Without one, it begins now, and is
+/// kept for `lasts`.
+async fn hasWaited(app: borrow AppState, key: StringView, most: Span, lasts: Span) -> Result<bool, CacheError> {
+    let cache = app.cache();
+    let now = app.now().seconds;
+    if (await cache.add<i64>(key, borrow now, lasts)?) {
+        return Ok(false);
+    }
+    let since = await cache.get<i64>(key)? ?? { return Ok(false); };
+    if (now.saturatingSub(since) < most.inNanoseconds() / 1000000000) {
+        return Ok(false);
+    }
+    let _ = await cache.forget(key)?;
+    return Ok(true);
+}
+
+/// Lets the dispatches before the one in `payload` run, as it wasn't queued after all; `latest` is what it claimed.
+async fn releaseDebounce(app: borrow AppState, payload: borrow JobPayload, latest: borrow String?) {
+    match (latest) {
+        Some(key) => {
+            match (await releasingDebounce(app, key.view(), payload.id.view())) {
+                Ok() => {}
+                Err(e) => { await debounceUnchecked(payload, borrow e); }
+            }
+        }
+        null => {}
+    }
+}
+
+async fn releasingDebounce(app: borrow AppState, key: StringView, id: StringView) -> Result<void, CacheError> {
+    let cache = app.cache();
+    match (await cache.get<String>(key)?) {
+        Some(latest) => {
+            if (latest.view() == id) {
+                let _ = await cache.forget(key)?;
+            }
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+/// Whether a later dispatch replaced the job in `payload`.
+async fn isSuperseded(app: borrow AppState, payload: borrow JobPayload) -> bool {
+    let id = labelOf(borrow payload.debounceId) ?? { return false; };
+    let key = debounceLatestKey(payload.job.view(), id).ok() ?? { return false; };
+    let cache = app.cache();
+    match (await cache.get<String>(key.view())) {
+        Ok(Some(latest)) => { return latest.view() != payload.id.view(); }
+        Ok(null) => { return false; }
+        Err(e) => {
+            await debounceUnchecked(payload, borrow e);
+            return false;
+        }
+    }
+}
+
+/// Ends the wait that the job in `payload` was part of, as it runs now.
+async fn endDebounceWait(app: borrow AppState, payload: borrow JobPayload) {
+    let id = labelOf(borrow payload.debounceId) ?? { return; };
+    let key = debounceWaitKey(payload.job.view(), id).ok() ?? { return; };
+    let cache = app.cache();
+    match (await cache.forget(key.view())) {
+        Ok(_) => {}
+        Err(e) => { await debounceUnchecked(payload, borrow e); }
+    }
+}
+
+async fn debounceUnchecked(payload: borrow JobPayload, error: borrow CacheError) {
+    await Log.warn("A debounced job couldn't be checked in the cache").target("laravel::queue")
+        .text("job", payload.job.view()).text("error", error.message()).write();
+}
