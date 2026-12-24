@@ -1,0 +1,178 @@
+// `queue:monitor`, which PHP's Laravel has and Laravel for Rust doesn't: shows how many jobs queues hold, and dispatches
+// `QueueBusy` for each that holds too many, for a listener to send an alert. Schedule it to watch the queues:
+// `schedule.command("queue:monitor database:emails --max=100").everyMinute()`.
+import json;
+
+/// The event `queue:monitor` dispatches for a queue that holds its `--max` jobs or more. PHP Laravel's `QueueBusy`.
+public struct QueueBusy {
+    connectionName: String;
+    queueName: String;
+    counts: QueueSizes;
+
+    /// The queue connection's name.
+    public fn connection(borrow this) -> StringView => this.connectionName.view();
+
+    /// The queue's name.
+    public fn queue(borrow this) -> StringView => this.queueName.view();
+
+    /// How many jobs it holds.
+    public fn size(borrow this) -> u64 => this.counts.total();
+
+    /// How many it holds in each state.
+    public fn sizes(borrow this) -> QueueSizes => this.counts;
+}
+
+/// A queue that `queue:monitor` counted.
+struct MonitoredQueue {
+    route: QueueRoute;
+    sizes: QueueSizes;
+    busy: bool;
+}
+
+impl MonitoredQueue {
+    fn write(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("connection")?;
+        w.string(this.route.connection.view())?;
+        w.key("queue")?;
+        w.string(this.route.queue.view())?;
+        w.key("size")?;
+        w.u64(this.sizes.total())?;
+        w.key("pending")?;
+        w.u64(this.sizes.pending)?;
+        w.key("delayed")?;
+        w.u64(this.sizes.delayed)?;
+        w.key("reserved")?;
+        w.u64(this.sizes.reserved)?;
+        w.key("oldest_pending")?;
+        match (this.sizes.oldestPending) {
+            Some(at) => { w.i64(at.seconds)?; }
+            null => { w.nullValue()?; }
+        }
+        w.key("status")?;
+        w.string(statusOf(this.busy))?;
+        return w.endObject();
+    }
+}
+
+fn statusOf(busy: bool) -> StringView => if (busy) "ALERT" else "OK";
+
+/// `queue:monitor`: the sizes of queues, and a `QueueBusy` for each busy one. PHP Laravel's `queue:monitor`.
+struct QueueMonitorCommand {}
+
+impl Command for QueueMonitorCommand {
+    fn signature(borrow this) -> StringView =>
+        "queue:monitor {queues : The queues to monitor, separated by commas, each as `connection:queue`, or a queue on the default connection.} {--max=1000 : Dispatch `QueueBusy` for a queue that holds this many jobs or more.} {--json : Print the sizes as JSON.}";
+
+    fn description(borrow this) -> StringView => "Monitor the size of queues";
+
+    fn handle(borrow this, app: borrow Application, input: borrow Input, out: borrow mut Output) -> i32 {
+        if (refusedQueue(app, out)) {
+            return 1;
+        }
+        let max = match (numberOption(input, "max", out)) {
+            Ok(n) => n ?? 1000,
+            Err(_) => { return 2; },
+        };
+        let state = app.app.state();
+        var queues = match (Async.run(monitoredQueues(state, input.argument("queues") ?? "", max))) {
+            Ok(q) => q,
+            Err(e) => {
+                out.error(e.message());
+                return 1;
+            },
+        };
+        if (queues.length == 0) {
+            out.error("the argument `queues` names no queue");
+            return 2;
+        }
+        var shown = false;
+        if (input.flag("json")) {
+            match (queuesJson(borrow queues)) {
+                Ok(bytes) => {
+                    out.line(StringView.fromUtf8(bytes.view()) ?? "");
+                    shown = true;
+                }
+                Err(_) => {}
+            }
+        } else {
+            match (queueRowsShown(borrow queues)) {
+                Ok(rows) => {
+                    out.table(["Queue", "Pending", "Delayed", "Reserved", "Total", "Status"][..], borrow rows);
+                    shown = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if (!shown) {
+            out.error("out of memory");
+            return 1;
+        }
+        // Each busy queue has its event, even when a listener of an earlier one failed.
+        var code: i32 = 0;
+        for (queue in queues.drain()) {
+            if (!queue.busy) {
+                continue;
+            }
+            let event = QueueBusy {
+                connectionName: queue.route.connection,
+                queueName: queue.route.queue,
+                counts: queue.sizes,
+            };
+            match (Async.run(state.dispatch(event))) {
+                Ok() => {}
+                Err(e) => {
+                    let why = e.message();
+                    written(out, "■", String.format($"a `QueueBusy` listener failed: {why}"));
+                    code = 1;
+                }
+            }
+        }
+        return code;
+    }
+}
+
+/// The queues that `names` lists, counted; those of `max` jobs or more are busy.
+async fn monitoredQueues(
+    app: borrow AppState,
+    names: StringView,
+    max: u64,
+) -> Result<Vector<MonitoredQueue>, JobError> {
+    var queues = Vector<MonitoredQueue>.create();
+    for (part in names.split(",")) {
+        let name = part.trim();
+        if (name.length == 0) {
+            continue;
+        }
+        let route = namedQueue(borrow app.settings.get().queue, name)?;
+        let sizes = await Queue.sizes(app, route.connection.view(), route.queue.view())?;
+        queues.push(MonitoredQueue { route: route, sizes: sizes, busy: sizes.total() >= max }).mapErr(jobMemory)?;
+    }
+    return Ok(queues);
+}
+
+fn queuesJson(queues: borrow Vector<MonitoredQueue>) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.compact();
+    w.beginArray()?;
+    for (queue in queues.view()) {
+        queue.write(mut w)?;
+    }
+    w.endArray()?;
+    return w.finish();
+}
+
+fn queueRowsShown(queues: borrow Vector<MonitoredQueue>) -> Result<Vector<Vector<String>>, AllocError> {
+    var rows = Vector<Vector<String>>.create();
+    for (queue in queues.view()) {
+        let connection = queue.route.connection.view();
+        let name = queue.route.queue.view();
+        var row = Vector<String>.create();
+        row.push(String.format($"{connection}:{name}")?)?;
+        for (count in [queue.sizes.pending, queue.sizes.delayed, queue.sizes.reserved, queue.sizes.total()]) {
+            row.push(String.format($"{count}")?)?;
+        }
+        row.push(String.from(statusOf(queue.busy))?)?;
+        rows.push(row)?;
+    }
+    return Ok(rows);
+}

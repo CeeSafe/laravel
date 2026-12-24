@@ -1,0 +1,97 @@
+// Counting a queue's jobs, against `sizes_contract` of Laravel for Rust's tests/queue_worker.rs and
+// `sizes_count_due_jobs_and_lapsed_reservations_as_pending` of its tests/queue_redis.rs.
+
+fn sizesOf(app: borrow Application, connection: StringView, queue: StringView) -> Result<QueueSizes, TestFailure> =>
+    Async.run(Queue.sizes(app.app.state(), connection, queue)).mapErr(jobFailed);
+
+fn sizesWere(
+    app: borrow Application,
+    at: borrow QueuePlace,
+    pending: u64,
+    delayed: u64,
+    reserved: u64,
+) -> Result<QueueSizes, TestFailure> {
+    let sizes = sizesOf(app, at.queue(), "default")?;
+    Check.equalU64(pending, sizes.pending)?;
+    Check.equalU64(delayed, sizes.delayed)?;
+    Check.equalU64(reserved, sizes.reserved)?;
+    Check.equalU64(pending + delayed + reserved, sizes.total())?;
+    Check.isFalse(sizes.approximate, "the store counts its jobs")?;
+    return Ok(sizes);
+}
+
+/// Takes the next job of the default queue, as a worker does, and leaves it held.
+async fn heldJob(app: borrow AppState, connection: StringView) -> Result<bool, JobError> {
+    let worker = workerFor(app, connection)?;
+    var queues = Vector<String>.create();
+    queues.push(String.from("default").mapErr(jobMemory)?).mapErr(jobMemory)?;
+    return Ok((await worker.jobs.reserve(app, queues.view(), app.now())?).isSome());
+}
+
+fn sizesOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    var app = bulkApp(at, at.queue())?;
+    let empty = sizesWere(app, at, 0, 0, 0)?;
+    Check.isTrue(empty.oldestPending.isNull(), "an empty queue has no oldest job")?;
+
+    let _ = pushedNow(app, noteOf("running")?)?;
+    later(mut app, 5);
+    let _ = pushedNow(app, noteOf("now")?)?;
+    let _ = Async.run(Queue.dispatch(noteOf("later")?).delay(Span.seconds(30)).send(app.app.state())).mapErr(jobFailed)?;
+    let _ = Async.run(Queue.dispatch(noteOf("elsewhere")?).onQueue("other").send(app.app.state())).mapErr(jobFailed)?;
+    let waiting = sizesWere(app, at, 2, 1, 0)?;
+    Check.isTrue(waiting.oldestPending == Some(workerAt(WORKER_NOW)), "the oldest job's dispatch")?;
+
+    Check.isTrue(Async.run(heldJob(app.app.state(), at.queue())).mapErr(jobFailed)?, "a job to take")?;
+    let running = sizesWere(app, at, 1, 1, 1)?;
+    Check.isTrue(running.oldestPending == Some(workerAt(WORKER_NOW + 5)), "the next job's dispatch")?;
+
+    // The delay passes, then the hold lapses.
+    later(mut app, 30);
+    let _ = sizesWere(app, at, 2, 0, 1)?;
+    later(mut app, 30);
+    let _ = sizesWere(app, at, 3, 0, 0)?;
+    Check.equalU64(1, sizesOf(app, at.queue(), "other")?.total())?;
+
+    let _ = succeeded(app, "queue:clear --force")?;
+    let _ = sizesWere(app, at, 0, 0, 0)?;
+    return Ok();
+}
+
+@test
+fn queueSizesCountDueJobsAndLapsedHoldsAsPending() -> Result<void, TestFailure> => onEachQueue(sizesOn);
+
+@test
+fn queueSizesCountOnPostgres() -> Result<void, TestFailure> => withPostgresPlace(sizesOn);
+
+@test
+fn queueSizesCountOnMySql() -> Result<void, TestFailure> => withMySqlPlace(sizesOn);
+
+@test
+fn connectionsThatKeepNoJobsHaveNoSizes() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = bulkApp(at, at.queue())?;
+    for (connection in ["sync", "discard"]) {
+        Check.isTrue(sizesOf(app, connection, "default")? == QueueSizes.none(), connection)?;
+    }
+    match (Async.run(Queue.sizes(app.app.state(), "nowhere", "default"))) {
+        Ok(_) => { return Check.fail("an undefined connection has no queues"); }
+        Err(e) => { return Check.equalText("queue connection `nowhere` isn't defined", e.message()); }
+    }
+});
+
+@test
+fn sqsEstimatesItsQueuesSizes() -> Result<void, TestFailure> {
+    let counts =
+        "{\"Attributes\":{\"ApproximateNumberOfMessages\":\"23\",\"ApproximateNumberOfMessagesNotVisible\":\"1\",\"ApproximateNumberOfMessagesDelayed\":\"4\"}}";
+    let server = FakeAws.start(sqsAnswers([counts][..]), "sqs", false);
+    let outcome = sqsSizesOn(borrow server);
+    let seen = server.finish();
+    outcome?;
+    return Check.equalText("GetQueueAttributes", sqsOperations(borrow seen).view());
+}
+
+fn sqsSizesOn(server: borrow FakeAws) -> Result<void, TestFailure> {
+    let app = sqsApp(server, false)?;
+    let expected =
+        QueueSizes { pending: 23, delayed: 4, reserved: 1, oldestPending: null, approximate: true };
+    return Check.isTrue(sizesOf(borrow app, "sqs", "jobs")? == expected, "SQS's estimates");
+}

@@ -111,6 +111,19 @@ const CLEAR_SCRIPT: StringView = """
     return count
     """;
 
+/// Counts the due and lapsed jobs as pending, though no worker has moved them yet.
+const SIZES_SCRIPT: StringView = """
+    local due = redis.call('zcount', delayed, '-inf', ARGV[1])
+    local lapsed = redis.call('zcount', reserved, '-inf', ARGV[1])
+    local first = redis.call('lindex', available, 0)
+    return {
+        redis.call('llen', available) + due + lapsed,
+        redis.call('zcard', delayed) - due,
+        redis.call('zcard', reserved) - lapsed,
+        first and redis.call('hget', payloads, first) or false,
+    }
+    """;
+
 /// A script of `body` after the keys' names, and after the ownership check when `owned`.
 fn queueScript(body: StringView, owned: bool) -> Result<redis.RedisScript, JobError> {
     var source = String.from(QUEUE_KEYS).mapErr(jobMemory)?;
@@ -406,6 +419,29 @@ struct RedisJobs {
         let count = reply.integer() ?? 0;
         return Ok(if (count < 0) 0 else truncate<u64>(count));
     }
+
+    /// How many jobs `queue` holds at `now`.
+    async fn sizes(
+        borrow this,
+        app: borrow AppState,
+        queue: StringView,
+        now: UnixTime,
+    ) -> Result<QueueSizes, JobError> {
+        let script = queueScript(SIZES_SCRIPT, false)?;
+        let nowMs = millisText(unixMillis(now, Span.zero()))?;
+        let reply = await this.run(app, borrow script, queue, [nowMs.view()][..])?;
+        let items = reply.items() ?? { return Err(JobError.create("Redis didn't count the queue's jobs")); };
+        if (items.length < 4) {
+            return Err(JobError.create("Redis didn't count the queue's jobs"));
+        }
+        return Ok(QueueSizes {
+            pending: countIn(items[0]),
+            delayed: countIn(items[1]),
+            reserved: countIn(items[2]),
+            oldestPending: dispatchedIn(items[3].text() ?? ""),
+            approximate: false,
+        });
+    }
 }
 
 fn jobRedis(e: RedisFailure) -> JobError => JobError.create(e.message());
@@ -549,5 +585,17 @@ impl JobStore {
         JobStore.Database(d) => await d.clear(app, queue),
         JobStore.Redis(r) => await r.clear(app, queue),
         JobStore.Sqs(q) => await q.clear(app, queue),
+    };
+
+    /// How many jobs `queue` holds at `now`, in each state.
+    async fn sizes(
+        borrow this,
+        app: borrow AppState,
+        queue: StringView,
+        now: UnixTime,
+    ) -> Result<QueueSizes, JobError> => match (this) {
+        JobStore.Database(d) => await d.sizes(app, queue, now),
+        JobStore.Redis(r) => await r.sizes(app, queue, now),
+        JobStore.Sqs(q) => await q.sizes(queue),
     };
 }
