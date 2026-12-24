@@ -2,7 +2,8 @@
 // `sync_jobs_in_a_transaction_run_once_it_commits_and_dispatch_sync_runs_at_once` in tests/queue.rs, and
 // `a_chain_dispatched_in_a_transaction_waits_for_the_commit` in tests/queue_chains.rs. The dispatch is given the
 // transaction (`sendIn`), where Laravel for Rust's finds the one around it. The jobs are those of tests/queue_chains.cee
-// and tests/queue_unique.cee. The last tests keep the jobs in Redis, where redis-server is installed.
+// and tests/queue_unique.cee. The last tests keep the jobs in Redis, where redis-server is installed, and in the
+// databases that LARAVEL_TEST_POSTGRES_URL and LARAVEL_TEST_MYSQL_URL name.
 
 fn inTransaction(e: JobError) -> DbError => DbError.create(e.message());
 
@@ -18,7 +19,9 @@ fn transactionApp(at: borrow QueuePlace, connection: StringView) -> Result<Appli
         })
         .create()
         .mapErr((e) => TestFailure.create("the application could not be created"))?;
-    let _ = succeeded(app, "migrate --force")?;
+    // The servers' tests share one database.
+    let _ = succeeded(app, "migrate:fresh --force")?;
+    Async.run(writtenTable(app)).mapErr(dbFailed)?;
     app.travelTo(workerAt(WORKER_NOW));
     return Ok(app);
 }
@@ -26,6 +29,15 @@ fn transactionApp(at: borrow QueuePlace, connection: StringView) -> Result<Appli
 async fn transactionConnection(app: borrow Application) -> Result<Connection, DbError> {
     let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
     return await manager.defaultConnection();
+}
+
+/// Makes the table whose rows say which transactions committed. MySQL commits a transaction that creates a table.
+async fn writtenTable(app: borrow Application) -> Result<void, DbError> {
+    var db = await transactionConnection(app)?;
+    let made = await db.statement("CREATE TABLE written (id INTEGER)", Vector<Value>.create().view());
+    let _ = await db.close();
+    let _ = made?;
+    return Ok();
 }
 
 /// The number of jobs in Redis that a worker of the queues `default` and `podcasts` can take.
@@ -39,13 +51,22 @@ async fn redisJobs(app: borrow Application) -> Result<u64, JobError> {
     return Ok(count);
 }
 
-/// The number of queued jobs: in Redis, or as `db` sees them.
+/// The number of queued jobs: in Redis, or as `db` or another connection sees them, whichever sees more. A transaction
+/// doesn't show others its jobs, and MySQL doesn't show it those that others commit after its first read.
 async fn jobsSeen(app: borrow Application, at: borrow QueuePlace, db: borrow mut Connection) -> Result<i64, DbError> {
     if (at.redis.isSome()) {
         return Ok(truncate<i64>((await redisJobs(app)).mapErr(inTransaction)?));
     }
-    let none = Vector<Value>.create();
-    match (await db.scalar("SELECT COUNT(*) FROM jobs", none.view())?) {
+    let own = await jobRows(db)?;
+    var other = await transactionConnection(app)?;
+    let seen = await jobRows(mut other);
+    let _ = await other.close();
+    let others = seen?;
+    return Ok(if (others > own) others else own);
+}
+
+async fn jobRows(db: borrow mut Connection) -> Result<i64, DbError> {
+    match (await db.scalar("SELECT COUNT(*) FROM jobs", Vector<Value>.create().view())?) {
         Some(Value.Integer(n)) => { return Ok(n); }
         _ => { return Err(DbError.create("no count")); }
     }
@@ -191,7 +212,6 @@ async fn dispatchedTo(app: borrow Application, connection: StringView, chained: 
     let state = app.app.state();
     var db = await transactionConnection(app)?;
     let result = await db.transaction<void>(async (tx) => {
-        let _ = await tx.statement("CREATE TABLE IF NOT EXISTS written (id INTEGER)", Vector<Value>.create().view())?;
         let _ = await tx.statement("INSERT INTO written (id) VALUES (1)", Vector<Value>.create().view())?;
         let sent = if (chained) await Queue.chain(step("a")).then(step("b")).onConnection(connection).sendIn(
             tx,
@@ -317,3 +337,18 @@ fn unreachableOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
 @test
 fn aJobThatRedisCantTakeAtTheCommitIsAnAfterCommitError() -> Result<void, TestFailure> =>
     withSqlitePlace(unreachableOn);
+
+/// The tests above that use a database, on that of `at`, which they empty.
+fn heldJobsOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    for (body in [jobsWaitOn, chainsWaitOn, syncWaitsOn, savepointsOn, failuresOn, outsideOn, fakesOn, unreachableOn]) {
+        body(at)?;
+    }
+    return Ok();
+}
+
+@test
+fn jobsAndChainsInATransactionWaitForTheCommitOnPostgres() -> Result<void, TestFailure> =>
+    withPostgresPlace(heldJobsOn);
+
+@test
+fn jobsAndChainsInATransactionWaitForTheCommitOnMySql() -> Result<void, TestFailure> => withMySqlPlace(heldJobsOn);
