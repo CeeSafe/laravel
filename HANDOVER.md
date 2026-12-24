@@ -94,6 +94,11 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 - Bulk dispatches and `maxErrors` came on 2026-12-24 (`src/queue_bulk.cee`, `src/queue_errors.cee`,
   tests/queue_bulk.cee). `JobStore.pushAll` is behind both bulk dispatches and batches, so a batch's jobs go to Redis and
   SQS in few requests too. SQS has only answered through the fake server of the tests.
+- The debug page and error reporters came on 2026-12-24 (`src/app_error.cee`, `src/debug_page.cee`, `src/debug_page/`,
+  tests/error_reports.cee). `RAISED` keeps the error a request failed with beside its `HandlerError`; `answerError` takes
+  it, and is the one place that reports and renders a request's failure. A new error type with an `httpError()` should call
+  `raised` there and be `@tracksCaller`; code that knows why a request fails returns `await failing(what, why)`, not
+  `report` and then an error, which would report it twice.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).

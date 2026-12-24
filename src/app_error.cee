@@ -1,0 +1,358 @@
+// What went wrong in a request, and reporting it: Laravel for Rust's `laravel::Error`, `laravel::report` and the
+// reporters of its `with_errors`.
+//
+// A handler fails with an httpserver `HandlerError`, which has a status and nothing else. So the error it stands for is
+// kept beside it, with the request: `httpError()` of the package's errors and `AppError.raise()` remember it there, and
+// the error page takes it, to log it, report it and, in debug mode, show it.
+import web_http;
+import json;
+
+/// What went wrong: a message, the type of the error, what caused it and where it was made. Laravel for Rust's
+/// `laravel::Error`, as its reporters see it.
+///
+/// ```
+/// let paid = await gateway.charge(order).mapErr((e) =>
+///     AppError.create("the payment provider failed").named("PaymentError").causedBy(e.message()).raise())?;
+/// ```
+public struct AppError {
+    text: String;
+    /// The name of the error's type; empty when it has none.
+    typeName: String;
+    causeList: Vector<String>;
+    code: u16;
+    place: Location?;
+    /// Why, for a line of the package's own whose message says what failed and why.
+    why: String?;
+
+    /// The failure `message`, a 500, made where this is called.
+    @tracksCaller
+    public fn create(message: StringView) -> AppError => AppError.at("", message, 500, Some(Location.caller()));
+
+    fn at(kind: StringView, message: StringView, code: u16, place: Location?) -> AppError => AppError {
+        text: String.from(message).ok() ?? String.create(),
+        typeName: String.from(kind).ok() ?? String.create(),
+        causeList: Vector<String>.create(),
+        code: code,
+        place: place,
+        why: null,
+    };
+
+    /// Names the error's type, such as `PaymentError`, for `Errors.report` and `Errors.dontReport`.
+    public fn named(this, kind: StringView) -> AppError {
+        var error = this;
+        error.typeName = String.from(kind).ok() ?? String.create();
+        return error;
+    }
+
+    /// Adds the message of what caused it; the cause of that one comes next.
+    public fn causedBy(this, message: StringView) -> AppError {
+        var error = this;
+        match (String.from(message)) {
+            Ok(m) => { let _ = error.causeList.push(m); }
+            Err(_) => {}
+        }
+        return error;
+    }
+
+    /// The status the request answers with, instead of `500`. One under 500 is an expected outcome, which isn't
+    /// reported.
+    public fn withStatus(this, code: u16) -> AppError {
+        var error = this;
+        error.code = code;
+        return error;
+    }
+
+    /// What a handler returns for it: `return Err(AppError.create("the disk is full").raise());`. The error page
+    /// then logs it, reports it and, with `APP_DEBUG`, shows it.
+    public fn raise(this) -> HandlerError {
+        let code = this.code;
+        rememberError(this);
+        return statusError(code);
+    }
+
+    /// Logs it and passes it to the reporters, and lets the code go on: Laravel for Rust's `laravel::report`. An expected
+    /// outcome, with a status under 500, isn't reported.
+    public async fn report(this) {
+        if (this.code >= 500) {
+            await deliverError(borrow this);
+        }
+    }
+
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// The name of the error's type, such as `DbError`; `Error` when it wasn't named.
+    public fn kind(borrow this) -> StringView => if (this.typeName.length == 0) "Error" else this.typeName.view();
+
+    /// The status the request answers with.
+    public fn status(borrow this) -> u16 => this.code;
+
+    /// What caused it, each the cause of the one before.
+    public fn causes(borrow this) -> Slice<String> => this.causeList.view();
+
+    /// Where it was made, or turned into a handler's error; null when that isn't known.
+    public fn location(borrow this) -> Location? => this.place;
+
+    fn clone(borrow this) -> Result<AppError, AllocError> {
+        var causes = Vector<String>.create();
+        for (cause in this.causeList.view()) {
+            causes.push(cause.clone()?)?;
+        }
+        return Ok(AppError {
+            text: this.text.clone()?,
+            typeName: this.typeName.clone()?,
+            causeList: causes,
+            code: this.code,
+            place: this.place,
+            why: copiedText(borrow this.why)?,
+        });
+    }
+}
+
+/// Sends the application's failures somewhere, such as an error tracker: `.withErrors((errors) => {
+/// errors.reportAll(Tracker { key: key }); })`. The closures Laravel for Rust's `report` and `report_all` take.
+public interface ErrorReporter {
+    /// Called for each failure, once it is logged; the request waits for it. What it reports itself is only logged.
+    async fn report(borrow this, error: borrow AppError);
+}
+
+/// A reporter and the type of error it is for; every type when null.
+struct NamedReporter {
+    kind: String?;
+    reporter: Box<dyn ErrorReporter + Send + Share>;
+}
+
+/// How the application reports its errors: Laravel for Rust's `Errors`.
+public struct Errors {
+    reporters: Vector<NamedReporter>;
+    ignored: Vector<String>;
+    failed: bool;
+
+    fn create() -> Errors =>
+        Errors { reporters: Vector<NamedReporter>.create(), ignored: Vector<String>.create(), failed: false };
+
+    fn adding<R: ErrorReporter + Send + Share>(borrow mut this, kind: String?, reporter: R) {
+        match (Box.create(reporter)) {
+            Ok(b) => {
+                let boxed: Box<dyn ErrorReporter + Send + Share> = b;
+                if (this.reporters.push(NamedReporter { kind: kind, reporter: boxed }).isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    /// Gives `reporter` every failure, whatever its type, besides logging it. Laravel for Rust's `report_all`.
+    public fn reportAll<R: ErrorReporter + Send + Share>(borrow mut this, reporter: R) =>
+        this.adding<R>(null, reporter);
+
+    /// Gives `reporter` the failures of the type named `kind`, such as `"DbError"`. Laravel for Rust's `report`.
+    public fn report<R: ErrorReporter + Send + Share>(borrow mut this, kind: StringView, reporter: R) {
+        match (String.from(kind)) {
+            Ok(k) => { this.adding<R>(Some(k), reporter); }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    /// Neither logs nor reports the failures of the type named `kind`; they answer their requests as before. Laravel
+    /// for Rust's `dont_report`.
+    public fn dontReport(borrow mut this, kind: StringView) {
+        match (String.from(kind)) {
+            Ok(k) => {
+                if (this.ignored.push(k).isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+}
+
+/// The error the running request failed with, and its application's reporters.
+struct RaisedSlot {
+    errors: Arc<Errors>;
+    raised: Mutex<RaisedError>;
+}
+
+struct RaisedError {
+    error: AppError?;
+}
+
+static RAISED: TaskLocal<RaisedSlot> = TaskLocal<RaisedSlot>.create();
+
+/// Set while a reporter runs, so that what it reports isn't given to the reporters again.
+static REPORTING: TaskLocal<bool> = TaskLocal<bool>.create();
+
+/// The errors reported while a test's request runs.
+static TEST_REPORTS: TaskLocal<Arc<Mutex<Vector<AppError>>>> = TaskLocal<Arc<Mutex<Vector<AppError>>>>.create();
+
+struct InstalledErrors {
+    errors: Arc<Errors>?;
+}
+
+/// The reporters of the application made last, for work outside a request, such as a worker's. A program has one.
+static INSTALLED_ERRORS: Mutex<InstalledErrors> = Mutex<InstalledErrors>.constant(InstalledErrors { errors: null });
+
+fn installErrors(errors: Arc<Errors>) {
+    var guard = locked(borrow INSTALLED_ERRORS);
+    guard.data().errors = Some(errors);
+}
+
+fn currentErrors() -> Arc<Errors>? {
+    match (RAISED.with((slot) => slot.errors.clone())) {
+        Some(errors) => { return Some(errors); }
+        null => {}
+    }
+    var guard = locked(borrow INSTALLED_ERRORS);
+    match (borrow guard.data().errors) {
+        Some(errors) => { return Some(errors.clone()); }
+        null => { return null; }
+    }
+}
+
+/// Keeps `error` as what the running request failed with, in place of an earlier one.
+fn rememberError(error: AppError) {
+    var given: AppError? = Some(error);
+    let _ = RAISED.with((slot) => {
+        var guard = locked(borrow slot.raised);
+        guard.data().error = given.take();
+        return true;
+    });
+}
+
+/// `error`, which a package's error of the type `kind` with `message` becomes in a handler; a failure is remembered.
+@tracksCaller
+fn raised(kind: StringView, message: StringView, error: HandlerError) -> HandlerError {
+    let code = codeOf(borrow error);
+    if (code >= 500) {
+        rememberError(AppError.at(kind, message, code, Some(Location.caller())));
+    }
+    return error;
+}
+
+/// The status that `error` answers with; 0 for a broken connection.
+fn codeOf(error: borrow HandlerError) -> u16 => match (error) {
+    HandlerError.Status(s) => s.code(),
+    HandlerError.Internal => 500,
+    HandlerError.Io(_) => 0,
+};
+
+/// The remembered error, when it is the one that answers with `code`: a handler may have recovered from an earlier one.
+fn takeRaised(code: u16) -> AppError? {
+    let found = RAISED.with((slot) => {
+        var guard = locked(borrow slot.raised);
+        return guard.data().error.take();
+    }) ?? { return null; };
+    let error = found ?? { return null; };
+    return if (error.code == code) Some(error) else null;
+}
+
+/// What a request fails with when `what` went wrong because of `why`. Outside a request, that is reported at once.
+async fn failing(what: StringView, why: StringView) -> HandlerError {
+    if (RAISED.isSet()) {
+        rememberError(explained(what, why));
+    } else {
+        await report(what, why);
+    }
+    return HandlerError.Internal;
+}
+
+/// Logs what went wrong at `error` on the `laravel::errors` target and gives it to the reporters: the line is `what`
+/// and why, with `why` as its `error` field.
+async fn report(what: StringView, why: StringView) => await deliverError(borrow explained(what, why));
+
+fn explained(what: StringView, why: StringView) -> AppError {
+    let line = String.format($"{what}: {why}").ok();
+    var error = AppError.at("", labelOf(borrow line) ?? what, 500, null);
+    error.why = String.from(why).ok();
+    return error;
+}
+
+/// Logs `error` and gives it to the reporters, unless its type isn't reported: Laravel for Rust's `Reporter`.
+async fn deliverError(error: borrow AppError) {
+    let errors = currentErrors();
+    match (borrow errors) {
+        Some(e) => {
+            for (kind in e.get().ignored.view()) {
+                if (kind.view() == error.kind()) {
+                    return;
+                }
+            }
+        }
+        null => {}
+    }
+    // First, as a reporter that panics ends the request.
+    await logError(error);
+    let _ = TEST_REPORTS.with((seen) => {
+        match (error.clone()) {
+            Ok(copy) => {
+                var guard = locked(seen.get());
+                let _ = guard.data().push(copy);
+            }
+            Err(_) => {}
+        }
+        return true;
+    });
+    if (REPORTING.isSet()) {
+        return;
+    }
+    match (borrow errors) {
+        Some(e) => {
+            let reporters = borrow e.get().reporters;
+            for (i in 0..reporters.length) {
+                let wanted = match (borrow reporters[i].kind) {
+                    Some(kind) => kind.view() == error.kind(),
+                    null => true,
+                };
+                if (wanted) {
+                    let _ = await REPORTING.scope<bool>(true, async () => {
+                        await reporters[i].reporter.report(error);
+                        return true;
+                    });
+                }
+            }
+        }
+        null => {}
+    }
+}
+
+/// The line of a reported error: its message, with its type, location and causes as fields.
+async fn logError(error: borrow AppError) {
+    var line = Log.error(error.message()).target("laravel::errors");
+    if (error.typeName.length > 0) {
+        line = line.text("type", error.typeName.view());
+    }
+    match (error.place) {
+        Some(place) => {
+            match (String.format($"{place}")) {
+                Ok(shown) => { line = line.text("location", shown.view()); }
+                Err(_) => {}
+            }
+        }
+        null => {}
+    }
+    if (error.causeList.length > 0) {
+        match (causesText(error)) {
+            Ok(causes) => { line = line.text("causes", causes.view()); }
+            Err(_) => {}
+        }
+    }
+    match (borrow error.why) {
+        Some(why) => { line = line.text("error", why.view()); }
+        null => {}
+    }
+    await line.write();
+}
+
+/// The causes as a JSON list.
+fn causesText(error: borrow AppError) -> Result<String, JsonWriteError> {
+    var w = JsonWriter.compact();
+    w.beginArray()?;
+    for (cause in error.causes()) {
+        w.string(cause.view())?;
+    }
+    w.endArray()?;
+    let bytes = w.finish()?;
+    return Ok(String.from(StringView.fromUtf8(bytes.view()) ?? "").ok() ?? String.create());
+}

@@ -1,0 +1,294 @@
+// The page that shows a failure in debug mode (`APP_DEBUG=true`): Laravel for Rust's `errors::page::debug`. It has the
+// error with its type, location and causes, the source it comes from, and the request, but not its cookies or
+// credentials. src/debug_page/README.md says where its files come from.
+import web_http;
+import httpserver.Context;
+
+const DEBUG_PAGE: StringView = embedText("debug_page/page.html");
+const DEBUG_STYLE: StringView = embedText("debug_page/styles.css");
+const DEBUG_SCRIPT: StringView = embedText("debug_page/scripts.js");
+
+/// How many lines of a file the page shows: from five before the one at fault.
+const SOURCE_LINES: usize = 17;
+
+/// A file the page shows, and the line at fault.
+struct SourcePanel {
+    title: String;
+    path: String;
+    line: u32;
+    /// Whether it is CeeSafe, which is highlighted.
+    code: bool;
+    source: Vector<u8>?;
+}
+
+/// The debug page for `error`, which answers `request` with `status`.
+async fn debugPage(
+    ctx: borrow Context<AppState>,
+    request: borrow Request,
+    error: borrow AppError,
+    status: StatusCode,
+) -> Result<Vector<u8>, AllocError> {
+    var panels = sourcesOf(error)?;
+    let state = ctx.state();
+    // The files may be on a slow disk: read them on a worker thread.
+    await Async.blocking(() => {
+        for (i in 0..panels.length) {
+            match (state.path(panels[i].path.view())) {
+                Ok(path) => { panels[i].source = readFile(path.view()).ok(); }
+                Err(_) => {}
+            }
+        }
+    });
+    var diagnostics = Vector<u8>.create();
+    for (i in 0..panels.length) {
+        sourcePanel(mut diagnostics, borrow panels[i])?;
+    }
+    causesList(mut diagnostics, error)?;
+    var context = Vector<u8>.create();
+    requestRows(mut context, ctx, request)?;
+
+    var page = Vector<u8>.create();
+    var rest = DEBUG_PAGE;
+    loop {
+        let open = rest.indexOf("{") ?? { break; };
+        page.extend(rest[..open].bytes())?;
+        rest = rest[open + 1..];
+        let close = rest.indexOf("}") ?? { break; };
+        let name = rest[..close];
+        rest = rest[close + 1..];
+        match (name) {
+            "title" | "message" => { escapeInto(mut page, error.message().bytes())?; }
+            "upstream_style" => { page.extend(DEBUG_STYLE.bytes())?; }
+            "style" => { page.extend(PAGE_STYLE.bytes())?; }
+            "script" => { page.extend(DEBUG_SCRIPT.bytes())?; }
+            "status_title" => { escapeInto(mut page, reasonOf(status).bytes())?; }
+            "error_type" => { escapeInto(mut page, error.kind().bytes())?; }
+            "location" => {
+                match (error.location()) {
+                    Some(place) => { escapeInto(mut page, String.format($"{place}")?.view().bytes())?; }
+                    null => {}
+                }
+            }
+            "version" => { page.extend(VERSION.bytes())?; }
+            "status" => {
+                let code = status.code();
+                page.extend(String.format($"{code}")?.view().bytes())?;
+            }
+            "method" => { escapeInto(mut page, Methods.text(request.method()).bytes())?; }
+            "url" => {
+                var url = Vector<u8>.create();
+                fullUrl(request, mut url)?;
+                escapeInto(mut page, url.view())?;
+            }
+            "diagnostics" => { page.extend(diagnostics.view())?; }
+            "context" => { page.extend(context.view())?; }
+            // `nonce`: this package has no Content Security Policy nonces.
+            _ => {}
+        }
+    }
+    page.extend(rest.bytes())?;
+    return Ok(page);
+}
+
+/// The files to show: the one the error was made in, and the template at fault.
+fn sourcesOf(error: borrow AppError) -> Result<Vector<SourcePanel>, AllocError> {
+    var panels = Vector<SourcePanel>.create();
+    match (error.location()) {
+        Some(place) => {
+            panels.push(SourcePanel {
+                title: String.from("Caller location")?,
+                path: String.from(place.file())?,
+                line: place.line(),
+                code: true,
+                source: null,
+            })?;
+        }
+        null => {}
+    }
+    match (templateIn(error.message())?) {
+        Some(panel) => { panels.push(panel)?; }
+        null => {}
+    }
+    return Ok(panels);
+}
+
+/// The template that a view's error names at its end: `… (in posts/show.html line 3)`.
+fn templateIn(message: StringView) -> Result<SourcePanel?, AllocError> {
+    if (!message.endsWith(")")) {
+        return Ok(null);
+    }
+    var rest = message[..message.length - 1];
+    loop {
+        let at = rest.indexOf("(in ") ?? { break; };
+        rest = rest[at + 4..];
+    }
+    let split = rest.indexOf(".html line ") ?? { return Ok(null); };
+    let line = parseU32(rest[split + 11..]) ?? { return Ok(null); };
+    let name = rest[..split + 5];
+    if (name.startsWith("/") || name.contains("..")) {
+        return Ok(null);
+    }
+    let path = if (name.startsWith("resources/")) String.from(name)? else String.format($"resources/views/{name}")?;
+    return Ok(Some(SourcePanel { title: String.from("Template")?, path: path, line: line, code: false, source: null }));
+}
+
+fn parseU32(text: StringView) -> u32? {
+    var n: u32 = 0;
+    if (text.length == 0 || text.length > 9) {
+        return null;
+    }
+    for (b in text.bytes()) {
+        if (b < 48 || b > 57) {
+            return null;
+        }
+        n = n * 10 + (b - 48) as u32;
+    }
+    return n;
+}
+
+fn sourcePanel(out: borrow mut Vector<u8>, panel: borrow SourcePanel) -> Result<void, AllocError> {
+    out.extend("<div class=\"flex flex-col gap-3\"><h2 class=\"text-lg font-semibold\">".bytes())?;
+    out.extend(panel.title.view().bytes())?;
+    out.extend(
+        "</h2><details open class=\"source-panel rounded-lg border border-neutral-200 dark:border-white/10 overflow-hidden shadow-xs\"><summary class=\"flex items-center gap-3 bg-white dark:bg-white/3 font-mono text-xs\"><span class=\"source-dot bg-rose-500\" aria-hidden=\"true\"></span><span>".bytes(),
+    )?;
+    escapeInto(mut out, panel.path.view().bytes())?;
+    let line = panel.line;
+    out.extend(String.format($":{line}</span></summary>")?.view().bytes())?;
+    var shown = false;
+    match (borrow panel.source) {
+        Some(source) => { shown = sourceLines(mut out, source.view(), line as usize, panel.code)?; }
+        null => {}
+    }
+    if (!shown) {
+        out.extend(
+            "<p class=\"source-unavailable text-sm text-neutral-500 dark:text-neutral-400\">Source unavailable.</p>".bytes(),
+        )?;
+    }
+    return out.extend("</details></div>".bytes());
+}
+
+/// Writes the lines of `source` around `line`; false, and nothing written, when it has no such line.
+fn sourceLines(
+    out: borrow mut Vector<u8>,
+    source: Slice<u8>,
+    line: usize,
+    code: bool,
+) -> Result<bool, AllocError> {
+    let first = if (line > 6) line - 5 else 1;
+    var lines = Vector<u8>.create();
+    var number: usize = 1;
+    var found = false;
+    var rest = source;
+    while (rest.length > 0 && number < first + SOURCE_LINES) {
+        let end = find(rest, "\n".bytes()) ?? rest.length;
+        if (number >= first) {
+            let current = if (number == line) " aria-current=\"true\"" else "";
+            found = found || number == line;
+            lines.extend(
+                String.format(
+                    $"<span class=\"source-line\"{current}><span class=\"line-number\">{number}</span>",
+                )?.view().bytes(),
+            )?;
+            let text = rest[..end];
+            let ends = text.length > 0 && text[text.length - 1] == 13;
+            escapeInto(mut lines, if (ends) text[..text.length - 1] else text)?;
+            lines.extend("</span>".bytes())?;
+        }
+        rest = if (end < rest.length) rest[end + 1..] else rest[rest.length..];
+        number += 1;
+    }
+    if (!found) {
+        return Ok(false);
+    }
+    out.extend("<div data-language=\"".bytes())?;
+    // Shiki's Rust grammar reads CeeSafe well enough.
+    out.extend((if (code) "rust" else "text").bytes())?;
+    out.extend(
+        "\" class=\"source-code text-sm bg-neutral-50 border-t border-neutral-100 dark:bg-neutral-900 dark:border-white/10\"><pre><code>".bytes(),
+    )?;
+    out.extend(lines.view())?;
+    out.extend("</code></pre></div>".bytes())?;
+    return Ok(true);
+}
+
+fn causesList(out: borrow mut Vector<u8>, error: borrow AppError) -> Result<void, AllocError> {
+    if (error.causes().length == 0) {
+        return Ok();
+    }
+    out.extend(
+        "<div class=\"flex flex-col gap-3\"><h2 class=\"text-lg font-semibold\">Caused by</h2><ol class=\"causes font-mono text-sm\">".bytes(),
+    )?;
+    for (cause in error.causes()) {
+        out.extend("<li>".bytes())?;
+        escapeInto(mut out, cause.view().bytes())?;
+        out.extend("</li>".bytes())?;
+    }
+    return out.extend("</ol></div>".bytes());
+}
+
+/// The request's headers, without its cookies and credentials, its route and the route's parameters.
+fn requestRows(
+    out: borrow mut Vector<u8>,
+    ctx: borrow Context<AppState>,
+    request: borrow Request,
+) -> Result<void, AllocError> {
+    let headers = request.headers();
+    startRows(mut out, "Headers")?;
+    for (i in 0..headers.count()) {
+        let name = headers.nameBytes(i);
+        let hidden = sameIgnoringCase(name, "cookie".bytes()) || sameIgnoringCase(name, "authorization".bytes()) ||
+            sameIgnoringCase(name, "proxy-authorization".bytes());
+        if (!hidden) {
+            row(mut out, name, headers.value(i))?;
+        }
+    }
+    endRows(mut out)?;
+    let span = currentSpan() ?? { return Ok(); };
+    let route = span.get().textField("route")? ?? { return Ok(); };
+    startRows(mut out, "Routing")?;
+    row(mut out, "URI".bytes(), route.view().bytes())?;
+    endRows(mut out)?;
+    var parameters = Vector<u8>.create();
+    var rest = route.view();
+    loop {
+        let open = rest.indexOf("{") ?? { break; };
+        rest = rest[open + 1..];
+        let close = rest.indexOf("}") ?? { break; };
+        let declared = rest[..close];
+        let name = declared[..declared.indexOf(":") ?? declared.length];
+        rest = rest[close + 1..];
+        var value = Vector<u8>.create();
+        if (ctx.paramDecoded(name, mut value)) {
+            row(mut parameters, name.bytes(), value.view())?;
+        }
+    }
+    if (parameters.length > 0) {
+        startRows(mut out, "Routing parameters")?;
+        out.extend(parameters.view())?;
+        endRows(mut out)?;
+    }
+    return Ok();
+}
+
+fn startRows(out: borrow mut Vector<u8>, title: StringView) -> Result<void, AllocError> {
+    out.extend(
+        "<div class=\"flex flex-col gap-3\"><h2 class=\"text-lg font-semibold text-neutral-900 dark:text-white\">".bytes(),
+    )?;
+    out.extend(title.bytes())?;
+    return out.extend("</h2><dl>".bytes());
+}
+
+fn endRows(out: borrow mut Vector<u8>) -> Result<void, AllocError> => out.extend("</dl></div>".bytes());
+
+fn row(out: borrow mut Vector<u8>, key: Slice<u8>, value: Slice<u8>) -> Result<void, AllocError> {
+    out.extend(
+        "<div class=\"context-row flex items-baseline gap-2 text-sm font-mono\"><dt class=\"uppercase text-neutral-500 dark:text-neutral-400\">".bytes(),
+    )?;
+    escapeInto(mut out, key)?;
+    out.extend(
+        "</dt><div class=\"context-rule grow border-b-2 border-dotted border-neutral-300 dark:border-white/20\" aria-hidden=\"true\"></div><dd class=\"text-neutral-900 dark:text-white\">".bytes(),
+    )?;
+    escapeInto(mut out, value)?;
+    return out.extend("</dd></div>".bytes());
+}

@@ -2,7 +2,9 @@
 // that expects JSON, and every route of the `api` group, gets `{"message": …}`. Any other request gets a page: the
 // Inertia middleware's `errorPage` component, else the view `resources/views/errors/{code}.html`, else
 // `errors/4xx.html` or `errors/5xx.html`, else the built-in page. A page shows the status's reason, such as "Not
-// Found", except that a `403` shows its message. A failure (`5xx`) shows "Server Error", never its own message.
+// Found", except that a `403` shows its message. A failure (`5xx`) is logged and reported, and shows "Server Error",
+// never its own message, unless `APP_DEBUG` is on: then its JSON says what and where it was, and its page is
+// `debugPage`.
 import web_http;
 import httpserver.Context;
 import httpserver.ErrorCause;
@@ -14,7 +16,8 @@ import json;
 /// Answering a request with an error: Laravel for Rust's error handler.
 public struct ErrorPage {
     /// Answers with `status` and `message`: JSON when `json` is set (an `api` route) or the client expects it, else an
-    /// error page. A `5xx` status's message is "Server Error" whatever `message` is.
+    /// error page. A `5xx` status is a failure, which is logged and reported, and its message is "Server Error"
+    /// whatever `message` is, unless `APP_DEBUG` is on.
     public async fn send(
         ctx: borrow mut Context<AppState>,
         request: borrow Request,
@@ -53,16 +56,30 @@ async fn answerError(
     inertia: bool,
 ) -> Result<void, HandlerError> {
     let code = status.code();
+    let failure: AppError? = if (code >= 500) Some(failureOf(status, message)) else null;
+    var shownFailure = false;
+    match (borrow failure) {
+        Some(error) => {
+            await deliverError(error);
+            shownFailure = ctx.state().config().app.debug;
+        }
+        null => {}
+    }
     let said = if (code >= 500) "Server Error" else message;
     if (json || expectsJson(request)) {
-        var writer = JsonWriter.compact();
-        let written = writer.beginObject().isOk() && writer.key("message").isOk() && writer.string(said).isOk() &&
-            writer.endObject().isOk();
-        if (!written) {
-            return Err(HandlerError.Internal);
-        }
-        let bytes = writer.finish().mapErr((e) => HandlerError.Internal)?;
+        let bytes = errorJson(said, borrow failure, shownFailure).mapErr(
+            (e) => HandlerError.Internal,
+        )?;
         return await Reply.json(exchange, status, bytes.view());
+    }
+    match (borrow failure) {
+        Some(error) => {
+            if (shownFailure) {
+                let page = (await debugPage(ctx, request, error, status)).mapErr((e) => HandlerError.Internal)?;
+                return await Reply.html(exchange, status, page.view());
+            }
+        }
+        null => {}
     }
     let shown = if (code == 403) said else reasonOf(status);
     // Only a `web` route has a session, and so the Inertia middleware.
@@ -82,13 +99,65 @@ async fn answerError(
         Ok(Some(p)) => p,
         Ok(null) => builtInPage(code, reasonOf(status), shown).mapErr((e) => HandlerError.Internal)?,
         Err(e) => {
-            let _ = await AsyncConsole.writeLine("An error page did not render:");
-            let _ = await AsyncConsole.writeLine(e.message());
+            await report("an error page didn't render", e.message());
             builtInPage(code, reasonOf(status), shown).mapErr((oom) => HandlerError.Internal)?
         },
     };
     return await Reply.html(exchange, status, page.view());
 }
+
+/// The failure that answers with `status`: what the request failed with, or, when it didn't say, `message`.
+fn failureOf(status: StatusCode, message: StringView) -> AppError {
+    match (takeRaised(status.code())) {
+        Some(error) => { return error; }
+        null => {}
+    }
+    let error = AppError.at("HandlerError", message, status.code(), null);
+    if (status.code() != 500 || message != reasonOf(status)) {
+        return error;
+    }
+    return error.causedBy(
+        "the handler or a middleware gave no reason: fail with an error's `httpError()`, or `AppError.create(\"…\").raise()`",
+    );
+}
+
+/// An error's JSON: its message, or what `failure` says when it is `shown`, in debug mode.
+fn errorJson(said: StringView, failure: borrow (AppError?), shown: bool) -> Result<Vector<u8>, JsonWriteError> {
+    var w = JsonWriter.compact();
+    w.beginObject()?;
+    w.key("message")?;
+    if (!shown) {
+        w.string(said)?;
+        w.endObject()?;
+        return w.finish();
+    }
+    match (failure) {
+        Some(error) => {
+            w.string(error.message())?;
+            w.key("error")?;
+            w.string(error.kind())?;
+            match (error.location()) {
+                Some(place) => {
+                    w.key("file")?;
+                    w.string(place.file())?;
+                    w.key("line")?;
+                    w.u64(place.line() as u64)?;
+                }
+                null => {}
+            }
+            w.key("causes")?;
+            w.beginArray()?;
+            for (cause in error.causes()) {
+                w.string(cause.view())?;
+            }
+            w.endArray()?;
+        }
+        null => { w.string(said)?; }
+    }
+    w.endObject()?;
+    return w.finish();
+}
+
 /// The reason an error page shows for `status`: Laravel for Rust's `reason`, whose `500` is "Server Error".
 fn reasonOf(status: StatusCode) -> StringView => match (status.code()) {
     402 => "Payment Required",

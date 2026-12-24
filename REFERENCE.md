@@ -898,12 +898,29 @@ differences.
   only its exported fields) and JSON lines carry `trace_id` and `span_id`. `logging.exportSpansTo(exporter)` sends
   spans to an `impl SpanExporter` instead, such as `MemorySpanExporter` in a test.
 
+- **Errors**: a failure, an answer with a `5xx` status, is logged at `error` on `laravel::errors` with its type, location
+  and causes, then given to the application's reporters. `return Err(AppError.create("the disk is full").raise())` fails a
+  request with a reason; `.named("PaymentError")`, `.causedBy(message)` and `.withStatus(503)` say more. `e.httpError()`
+  does it for the package's own errors (`DbError`, `ViewError`, `StorageError`, `MailError`, `JobError`, `WorkflowError`,
+  `CacheError` and the others), under the name of their type. `await AppError.create(..).report()` reports one and lets
+  the code go on (`laravel::report`). `.withErrors((errors) => { errors.reportAll(Tracker {}); errors.report("DbError",
+  Pager {}); errors.dontReport("ViewError"); })` says who hears of them, each an `impl ErrorReporter`; jobs that fail for
+  good, panicked jobs and background work are reported too. With `APP_DEBUG=true` a failure's page shows its message,
+  type, causes, the source it was made in (read under the application's directory), the template at fault and the
+  request, without its cookies and credentials, and its JSON has `error`, `file`, `line` and `causes`; otherwise both say
+  "Server Error". Leave it off in production. In tests, `response.assertReported("DbError")`, `assertNotReported(..)`
+  and `assertNothingReported()` check what a request reported.
+
 ## Not yet, or different
 
 - Phase 4, the web stack, has encryption, cookies, sessions, CSRF protection, logging in, validation, redirects,
-  route model binding and error pages, and the posts example behaves as on Laravel for Rust (`differential/posts/`). Error pages have no debug page (`APP_DEBUG`), reporters, renderers or
-  responders (`with_errors`), `abort!`/`abort_with` (a handler fails with `HandlerError.Status`, or calls
-  `ErrorPage.send` for a message), and a failure's message is always "Server Error". Route model binding is a call, not a handler argument, and a scoped binding is a
+  route model binding and error pages, and the posts example behaves as on Laravel for Rust (`differential/posts/`). An error's type
+  is the name it was given, as a `HandlerError` carries a status alone and the reason is kept beside it with the request.
+  So a reporter is for a name, not a type, a plain `Err(HandlerError.Internal)` is reported as `HandlerError` with no
+  reason, and an error's location is where `httpError()` or `AppError.create` was called. A panic ends its request
+  without the debug page and isn't reported. There are no renderers or responders (`render`, `respond`), no `status` for
+  another package's error, no nonces on the debug page, and no `abort!`/`abort_with` (a handler fails with
+  `HandlerError.Status`, or calls `ErrorPage.send` for a message). Route model binding is a call, not a handler argument, and a scoped binding is a
   call too (`findIn`, `findOwned`), not read from the route: `RouteModel.find` on `/users/{user}/blog/{post:slug}` finds
   the post by its slug alone. A key column other than `id` is compared as text. A
   redirect route answers GET and HEAD, not every method, and a parameter in its destination that isn't UTF-8 is a
@@ -985,7 +1002,7 @@ differences.
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
   A job that panics ends alone, but the worker then takes no more jobs, waits for its other running ones and exits
   with code 1, as CeeSafe has no unwinding and what the job held isn't given back (CEESAFE_GAPS.md): the job is taken
-  again once its hold lapses. The worker logs its failures at `error` on `laravel::errors`, as there are no error reporters, and
+  again once its hold lapses. The worker reports a job once, when it fails for good, and warns of a retry, and
   failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
   a copy read back from its JSON, except a chain's or a batch's jobs, which are always read back. A chain and a batch
   can't take their jobs as a tuple (`then` and `add` add each); their jobs and callbacks must be registered, which
