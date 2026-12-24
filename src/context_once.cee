@@ -1,0 +1,129 @@
+// Values computed once in a request, command, job, scheduled task or workflow advance: Laravel for Rust's
+// `laravel::once` and `laravel::once_for`.
+import json;
+
+/// Which result a call of `AppContext.once` or `onceFor` is for, as a text: where it is in the source, the types, and
+/// the `key` as JSON, empty for `once`. Laravel for Rust's `MemoKey`, where a closure's type stands for the place.
+fn onceKey<K: Any, T: Any>(place: Location, key: StringView) -> Result<String, ContextError> {
+    let file = place.file();
+    let line = place.line();
+    let column = place.column();
+    let valueType = typeId<T>().bits();
+    let keyType = typeId<K>().bits();
+    return String.format($"{file}:{line}:{column} {valueType} {keyType} {key}").mapErr(contextMemory);
+}
+
+/// A result, once it is computed. The task that computes it holds the lock, for which the others that want it wait.
+struct OnceMemo {
+    /// An `Arc<T>`.
+    value: EventPayload?;
+}
+
+/// What a context has computed, or is computing.
+struct OnceMemos {
+    known: HashMap<String, Arc<AsyncMutex<OnceMemo>>>;
+
+    fn create() -> OnceMemos => OnceMemos { known: HashMap<String, Arc<AsyncMutex<OnceMemo>>>.create() };
+
+    /// The memo of `key`, a new one if there is none.
+    fn of(borrow mut this, key: String) -> Result<Arc<AsyncMutex<OnceMemo>>, AllocError> {
+        match (this.known.get(borrow key)) {
+            Some(found) => { return Ok(found.clone()); }
+            null => {}
+        }
+        let made = Arc<AsyncMutex<OnceMemo>>.create(AsyncMutex<OnceMemo>.create(OnceMemo { value: null })?)?;
+        let _ = this.known.put(key, made.clone())?;
+        return Ok(made);
+    }
+}
+
+/// The running context's memo of `key`.
+fn memoOf(key: String) -> Result<Arc<AsyncMutex<OnceMemo>>, ContextError> {
+    let context = currentContext() ?? { return Err(ContextError.NoContext); };
+    var guard = locked(borrow context.get().memos);
+    return guard.data().of(key).mapErr(contextMemory);
+}
+
+fn memoized<T: Any + Send + Share>(memo: borrow OnceMemo) -> Arc<T>? {
+    let payload = match (borrow memo.value) {
+        Some(p) => p,
+        null => { return null; },
+    };
+    let shared = payload.read<Arc<T>>() ?? { return null; };
+    return shared.clone();
+}
+
+/// Keeps `value` in `memo`, unless the task was cancelled, whose value may be the error of having been: the next task
+/// that wants it computes it again.
+fn memoize<T: Any + Send + Share>(memo: borrow mut OnceMemo, value: T) -> Result<Arc<T>, ContextError> {
+    let shared = Arc<T>.create(value).mapErr(contextMemory)?;
+    if (!Async.isCancelled()) {
+        memo.value = Some(EventPayload.of<Arc<T>>(shared.clone()).mapErr(contextMemory)?);
+    }
+    return Ok(shared);
+}
+
+impl AppContext {
+    /// What `compute` gives, computed once in the running request, command, job, scheduled task or workflow advance:
+    /// later calls from the same place in the source share the first one's result, an error too. Call it in a function
+    /// of its own to use the result in several places. Laravel for Rust's `laravel::once`, which clones the result.
+    ///
+    /// ```
+    /// async fn userCount(app: borrow AppState) -> Result<Arc<Result<u64, DbError>>, ContextError> =>
+    ///     await AppContext.once<Result<u64, DbError>>(app, async (state) => await countUsers(state));
+    /// ```
+    ///
+    /// Tasks that ask at the same time share one computation; when the one that computes is cancelled, another starts it
+    /// again. `compute` can't capture variables, as they wouldn't be part of what identifies the result: `onceFor` takes
+    /// them as its key. A `compute` that asks for its own result waits forever.
+    @tracksCaller
+    public async fn once<T: Any + Send + Share>(
+        app: borrow AppState,
+        compute: async fn(borrow AppState) -> T,
+    ) -> Result<Arc<T>, ContextError> {
+        let memo = memoOf(onceKey<bool, T>(Location.caller(), "")?)?;
+        // A panic in an isolated task that computed leaves nothing behind, so its mark on the lock is no matter.
+        let lock = memo.get();
+        var guard = match (await lock.recover()) {
+            Ok(g) => g,
+            Err(_) => { return Err(ContextError.Cancelled); },
+        };
+        guard.heal();
+        match (memoized<T>(guard.data())) {
+            Some(shared) => { return Ok(shared); }
+            null => {}
+        }
+        let value = await compute(app);
+        return memoize<T>(guard.data(), value);
+    }
+
+    /// `once` for each `key`, which `compute` is given, and which holds everything the result depends on. Keys are equal
+    /// when they are of one type and write the same JSON. Laravel for Rust's `laravel::once_for`.
+    ///
+    /// ```
+    /// async fn findUser(app: borrow AppState, id: i64) -> Result<Arc<Result<User?, DbError>>, ContextError> =>
+    ///     await AppContext.onceFor<i64, Result<User?, DbError>>(app, id, async (key, state) => await userById(state, *key));
+    /// ```
+    @tracksCaller
+    public async fn onceFor<K: ToJson + Any, T: Any + Send + Share>(
+        app: borrow AppState,
+        key: K,
+        compute: async fn(borrow K, borrow AppState) -> T,
+    ) -> Result<Arc<T>, ContextError> {
+        let bytes = Json.encode<K>(borrow key).mapErr((e) => ContextError.Unwritable)?;
+        let text = String.fromUtf8(bytes).mapErr((e) => ContextError.Unwritable)?;
+        let memo = memoOf(onceKey<K, T>(Location.caller(), text.view())?)?;
+        let lock = memo.get();
+        var guard = match (await lock.recover()) {
+            Ok(g) => g,
+            Err(_) => { return Err(ContextError.Cancelled); },
+        };
+        guard.heal();
+        match (memoized<T>(guard.data())) {
+            Some(shared) => { return Ok(shared); }
+            null => {}
+        }
+        let value = await compute(borrow key, app);
+        return memoize<T>(guard.data(), value);
+    }
+}

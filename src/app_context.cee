@@ -19,7 +19,7 @@ struct ContextValues {
     /// A copy of the running task's values; none outside a context.
     fn current() -> Result<ContextValues, AllocError> =>
         CONTEXT.with((slot) => {
-            var guard = locked(slot.get());
+            var guard = locked(borrow slot.get().values);
             return guard.data().copy();
         }) ?? Ok(ContextValues.create());
 
@@ -64,37 +64,48 @@ fn writeMembers(w: borrow mut JsonWriter, object: borrow JsonObject) -> Result<v
     return w.endObject();
 }
 
-/// The values of the running task's context, which the tasks it starts share.
-static CONTEXT: TaskLocal<Arc<Mutex<ContextValues>>> = TaskLocal<Arc<Mutex<ContextValues>>>.create();
+/// A context: its values, and what `AppContext.once` computed in it. Laravel for Rust's `Context`.
+struct RunningContext {
+    values: Mutex<ContextValues>;
+    memos: Mutex<OnceMemos>;
+}
+
+/// The running task's context, which the tasks it starts share.
+static CONTEXT: TaskLocal<Arc<RunningContext>> = TaskLocal<Arc<RunningContext>>.create();
 
 /// A context of its own that holds `values`: bind it with `CONTEXT.scope`.
-fn contextOf(values: ContextValues) -> Result<Arc<Mutex<ContextValues>>, AllocError> =>
-    Arc<Mutex<ContextValues>>.create(Mutex<ContextValues>.create(values)?);
+fn contextOf(values: ContextValues) -> Result<Arc<RunningContext>, AllocError> =>
+    Arc<RunningContext>.create(RunningContext {
+        values: Mutex<ContextValues>.create(values)?,
+        memos: Mutex<OnceMemos>.create(OnceMemos.create())?,
+    });
 
 /// A context of its own that starts with the running task's values, so that what its work adds isn't seen elsewhere.
-fn contextCopy() -> Result<Arc<Mutex<ContextValues>>, AllocError> => contextOf(ContextValues.current()?);
+fn contextCopy() -> Result<Arc<RunningContext>, AllocError> => contextOf(ContextValues.current()?);
 
 /// The running task's context, to share with work it hands to another task.
-fn currentContext() -> Arc<Mutex<ContextValues>>? => CONTEXT.with((slot) => slot.clone());
+fn currentContext() -> Arc<RunningContext>? => CONTEXT.with((slot) => slot.clone());
 
 /// Puts `values` in place of the running task's.
 fn restoreContext(values: ContextValues) {
     var given: ContextValues? = Some(values);
     let _ = CONTEXT.with((slot) => {
         let restored = given.take() ?? { return false; };
-        var guard = locked(slot.get());
+        var guard = locked(borrow slot.get().values);
         guard.data().logged = restored.logged;
         guard.data().hidden = restored.hidden;
         return true;
     });
 }
 
-/// Why a value wasn't added to the context.
+/// Why a value wasn't added to the context, or `AppContext.once` gave none.
 public enum ContextError {
     /// The code runs outside a request, command, job, scheduled task or `AppContext.scope`.
     NoContext,
-    /// The value doesn't write as JSON.
+    /// The value, or `onceFor`'s key, doesn't write as JSON.
     Unwritable,
+    /// The task was cancelled while it waited for another's `once`.
+    Cancelled,
     OutOfMemory,
 }
 
@@ -104,6 +115,7 @@ impl ContextError {
         ContextError.NoContext =>
             "the context can only be used in a request, a command, a job, a scheduled task or `AppContext.scope`",
         ContextError.Unwritable => "the context value can't be written as JSON",
+        ContextError.Cancelled => "the task was cancelled while it waited for a value that another computes",
         ContextError.OutOfMemory => "out of memory",
     };
 
@@ -141,7 +153,7 @@ public struct AppContext {
         var given: JsonValue? = Some(value);
         let added = CONTEXT.with((slot) => {
             let v = given.take() ?? { return true; };
-            var guard = locked(slot.get());
+            var guard = locked(borrow slot.get().values);
             if (hidden) {
                 return guard.data().hidden.insert(key, v).isOk();
             }
@@ -159,14 +171,14 @@ public struct AppContext {
     /// Whether `add` gave `key` a value. Hidden values don't count.
     public fn has(key: StringView) -> bool =>
         CONTEXT.with((slot) => {
-            var guard = locked(slot.get());
+            var guard = locked(borrow slot.get().values);
             return guard.data().logged.contains(key);
         }) ?? false;
 
     /// Removes the value `add` gave `key`.
     public fn forget(key: StringView) {
         let _ = CONTEXT.with((slot) => {
-            var guard = locked(slot.get());
+            var guard = locked(borrow slot.get().values);
             return guard.data().logged.remove(key).isSome();
         });
     }
@@ -174,7 +186,7 @@ public struct AppContext {
     /// Removes the value `addHidden` gave `key`.
     public fn forgetHidden(key: StringView) {
         let _ = CONTEXT.with((slot) => {
-            var guard = locked(slot.get());
+            var guard = locked(borrow slot.get().values);
             return guard.data().hidden.remove(key).isSome();
         });
     }
@@ -201,7 +213,7 @@ fn contextValue<T: ToJson>(value: borrow T) -> Result<JsonValue, ContextError> {
 
 fn contextRead<T: FromJson>(key: StringView, hidden: bool) -> T? {
     let found = CONTEXT.with((slot) => {
-        var guard = locked(slot.get());
+        var guard = locked(borrow slot.get().values);
         if (hidden) {
             return memberCopy(borrow guard.data().hidden, key);
         }
