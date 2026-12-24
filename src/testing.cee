@@ -17,9 +17,46 @@ public struct TestResponse {
     code: u16;
     fields: Vector<TestHeader>;
     content: Vector<u8>;
+    /// The failures reported while the request ran.
+    reported: Vector<AppError>;
 
     /// The status code.
     public fn status(borrow this) -> u16 => this.code;
+
+    /// The failures reported while the request ran, by `httpError()`, `AppError.raise()` or `AppError.report()`, or by
+    /// the package.
+    public fn reports(borrow this) -> Slice<AppError> => this.reported.view();
+
+    /// Checks that a failure of the type named `kind`, such as `"DbError"`, was reported. Laravel for Rust's
+    /// `assert_reported`.
+    public fn assertReported(borrow this, kind: StringView) -> Result<void, TestFailure> {
+        for (error in this.reported.view()) {
+            if (error.kind() == kind) {
+                return Ok();
+            }
+        }
+        return Err(
+            unexpectedReports("no such failure was reported", kind, this.reported.view()),
+        );
+    }
+
+    /// Checks that no failure of the type named `kind` was reported. Laravel for Rust's `assert_not_reported`.
+    public fn assertNotReported(borrow this, kind: StringView) -> Result<void, TestFailure> {
+        for (error in this.reported.view()) {
+            if (error.kind() == kind) {
+                return Err(
+                    unexpectedReports("such a failure was reported", kind, this.reported.view()),
+                );
+            }
+        }
+        return Ok();
+    }
+
+    /// Checks that no failure was reported. Laravel for Rust's `assert_nothing_reported`.
+    public fn assertNothingReported(borrow this) -> Result<void, TestFailure> =>
+        if (this.reported.length == 0) Ok() else Err(
+            unexpectedReports("a failure was reported", "none", this.reported.view()),
+        );
 
     /// The body, as received.
     public fn body(borrow this) -> Slice<u8> => this.content.view();
@@ -421,7 +458,15 @@ impl Application {
             null => {}
         }
         let ctx = ConnectionContext.acceptedNow(1, drain).withAddresses(peer, null);
-        match (await web_http1.serve(mut conn, ctx, this.app, this.app.limits())) {
+        let noted = Mutex<Vector<AppError>>.create(Vector<AppError>.create()).mapErr(
+            (e) => TestFailure.create("out of memory"),
+        )?;
+        let reports = Arc<Mutex<Vector<AppError>>>.create(noted).mapErr((e) => TestFailure.create("out of memory"))?;
+        let served = await TEST_REPORTS.scope(
+            reports.clone(),
+            async () => await web_http1.serve(mut conn, ctx, this.app, this.app.limits()),
+        );
+        match (served) {
             Ok() => {}
             Err(e) => { return Err(TestFailure.create(NetErrors.describe(e))); }
         }
@@ -429,8 +474,27 @@ impl Application {
         for (b in conn.written()) {
             pushAll(mut out, [b][..]);
         }
-        return parseResponse(out.view());
+        var response = parseResponse(out.view())?;
+        var guard = locked(reports.get());
+        for (error in guard.data().drain()) {
+            response.reported.push(error).mapErr((e) => TestFailure.create("out of memory"))?;
+        }
+        return Ok(response);
     }
+}
+
+/// `what`, the type that was `wanted`, and the failures that were reported.
+fn unexpectedReports(what: StringView, wanted: StringView, reported: Slice<AppError>) -> TestFailure {
+    var text = String.format($"{what} (asked for: {wanted}); reported:").ok() ?? String.create();
+    for (error in reported) {
+        let kind = error.kind();
+        let message = error.message();
+        match (String.format($"\n  {kind}: {message}")) {
+            Ok(line) => { let _ = text.append(line.view()); }
+            Err(_) => {}
+        }
+    }
+    return TestFailure.create(text.view());
 }
 
 /// The IP address a test request comes from, from `Application.fromIp`.
@@ -530,7 +594,9 @@ fn parseResponse(bytes: Slice<u8>) -> Result<TestResponse, TestFailure> {
         Some(n) => if (n < rest.length) { n } else { rest.length },
         null => rest.length,
     };
-    return Ok(TestResponse { code: code, fields: fields, content: copyOf(rest[..take]) });
+    return Ok(
+        TestResponse { code: code, fields: fields, content: copyOf(rest[..take]), reported: Vector<AppError>.create() },
+    );
 }
 
 fn textOf(bytes: Slice<u8>) -> Result<String, TestFailure> {

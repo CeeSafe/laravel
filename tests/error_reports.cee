@@ -1,0 +1,304 @@
+// The debug page and reporting errors, against Laravel for Rust's tests/errors.rs: `failures_are_reported`,
+// `failures_can_be_reported_without_failing_the_request`, `errors_of_ignored_types_arent_reported`,
+// `expected_outcomes_are_not_reported`, `only_failures_get_the_debug_page`,
+// `failures_say_where_they_happened_in_debug_mode` and `debug_pages_highlight_the_callers_source_from_the_app_base_path`.
+import web_http;
+import httpserver.Context;
+import httpserver.RouteError;
+import json;
+
+async fn payFails(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> => Err(
+    AppError.create("the payment provider <failed>").named("PaymentError").causedBy("no route to host").raise(),
+);
+
+async fn queryFails(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let failed: Result<void, DbError> = Err(DbError.create("no such table: users"));
+    failed.mapErr((e) => e.httpError())?;
+    return Ok();
+}
+
+async fn viewFails(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let failed: Result<void, ViewError> = Err(
+        ViewError.Failed(String.from("undefined value (in errors/404.html line 1)")!),
+    );
+    failed.mapErr((e) => e.httpError())?;
+    return Ok();
+}
+
+async fn saysNothing(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> => Err(HandlerError.Internal);
+
+async fn unavailable(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> => Err(AppError.create("the disk is full").withStatus(503).raise());
+
+async fn declined(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> =>
+    Err(AppError.create("the card was declined").named("PaymentError").withStatus(402).raise());
+
+/// Recovers from one failure, reports it, and answers.
+async fn carriesOn(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    await AppError.create("no recommendations").named("ClientError").report();
+    await AppError.create("not here").withStatus(404).report();
+    return await exchange.send(Status.ok(), "shown".bytes());
+}
+
+/// Recovers from a failure, then answers with another status.
+async fn recovers(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let _ = DbError.create("a stale replica").httpError();
+    return Err(statusError(503));
+}
+
+fn reportedRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/pay/{order}", Route.of(payFails))?;
+    route.get("/query", Route.of(queryFails))?;
+    route.get("/view", Route.of(viewFails))?;
+    route.get("/nothing", Route.of(saysNothing))?;
+    route.get("/unavailable", Route.of(unavailable))?;
+    route.get("/declined", Route.of(declined))?;
+    route.get("/carries-on", Route.of(carriesOn))?;
+    route.get("/recovers", Route.of(recovers))?;
+    return Ok();
+}
+
+/// Keeps `label` and the type and message of each failure it is given; it reports one of its own first when `echoes`.
+struct Tracker {
+    label: String;
+    seen: Arc<Mutex<Vector<String>>>;
+    echoes: bool;
+}
+
+impl ErrorReporter for Tracker {
+    async fn report(borrow this, error: borrow AppError) {
+        if (this.echoes) {
+            await AppError.create("the tracker is down").named("TrackerError").report();
+        }
+        let label = this.label.view();
+        let kind = error.kind();
+        let message = error.message();
+        let code = error.status();
+        var guard = locked(this.seen.get());
+        guard.data().push(String.format($"{label} {kind} {code} {message}")!)!;
+    }
+}
+
+fn trackerOf(label: StringView, seen: borrow Arc<Mutex<Vector<String>>>, echoes: bool) -> Tracker =>
+    Tracker { label: String.from(label)!, seen: seen.clone(), echoes: echoes };
+
+fn trackerNotes() -> Arc<Mutex<Vector<String>>> =>
+    Arc<Mutex<Vector<String>>>.create(Mutex<Vector<String>>.create(Vector<String>.create())!)!;
+
+fn trackedWere(seen: borrow Arc<Mutex<Vector<String>>>, expected: StringView) -> Result<void, TestFailure> {
+    var text = String.create();
+    var guard = locked(seen.get());
+    for (line in guard.data().drain()) {
+        text.append(line.view())!;
+        text.append("\n")!;
+    }
+    return Check.equalText(expected, text.view());
+}
+
+fn reportingApp(
+    base: StringView,
+    debug: bool,
+    declare: borrow @effects(alloc) fn(borrow mut Errors),
+) -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withBasePath(base)
+        .withConfig(keyed)
+        .withConfig((config) => { config.app.debug = debug; })
+        .withErrors(declare)
+        .withRouting((routing) => {
+            routing.web(reportedRoutes);
+            routing.api(reportedRoutes);
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the routes were refused"));
+
+@test
+async fn failuresAreLoggedAndGivenToTheReporters() -> Result<void, TestFailure> {
+    let seen = trackerNotes();
+    let app = reportingApp("tests/fixtures/site", false, (errors) => {
+        errors.reportAll(trackerOf("all", borrow seen, true));
+        errors.report("DbError", trackerOf("db", borrow seen, false));
+        errors.dontReport("ViewError");
+    })?;
+    let lines = Log.capture()!;
+    let paid = await app.getWith("/pay/7", WANTS_JSON)?;
+    paid.assertStatus(500)?;
+    paid.assertExactJson(borrow messageJson("Server Error")?)?;
+    paid.assertReported("PaymentError")?;
+    paid.assertNotReported("DbError")?;
+    // What a reporter reports isn't given to the reporters.
+    paid.assertReported("TrackerError")?;
+    trackedWere(borrow seen, "all PaymentError 500 the payment provider <failed>\n")?;
+    let line = lines.find("the payment provider")! ?? { return Check.fail("the failure is logged"); };
+    let text = String.fromUtf8(Json.encode(borrow line)!)!;
+    Check.isTrue(
+        text.view().contains("PaymentError") && text.view().contains("no route to host") &&
+            text.view().contains("tests/error_reports.cee:"),
+        text.view(),
+    )?;
+
+    (await app.get("/query")?).assertReported("DbError")?;
+    trackedWere(borrow seen, "all DbError 500 no such table: users\ndb DbError 500 no such table: users\n")?;
+
+    // An ignored type still answers its request.
+    let ignored = await app.get("/view")?;
+    ignored.assertStatus(500)?;
+    ignored.assertNothingReported()?;
+    trackedWere(borrow seen, "")?;
+
+    // A status under 500 is an expected outcome, and a handler that says nothing is still reported.
+    let refused = await app.get("/declined")?;
+    refused.assertStatus(402)?;
+    refused.assertNothingReported()?;
+    (await app.get("/no-such-page")?).assertNothingReported()?;
+    trackedWere(borrow seen, "")?;
+    (await app.get("/nothing")?).assertReported("HandlerError")?;
+    trackedWere(borrow seen, "all HandlerError 500 Server Error\n")?;
+    (await app.get("/unavailable")?).assertStatus(503)?;
+    return trackedWere(borrow seen, "all Error 503 the disk is full\n");
+}
+
+@test
+async fn aFailureCanBeReportedWithoutFailingTheRequest() -> Result<void, TestFailure> {
+    let seen = trackerNotes();
+    let app = reportingApp("tests/fixtures/site", true, (errors) => {
+        errors.reportAll(trackerOf("all", borrow seen, false));
+    })?;
+    let shown = await app.get("/carries-on")?;
+    shown.assertOk()?;
+    shown.assertSee("shown")?;
+    Check.equalU64(1, shown.reports().length as u64)?;
+    trackedWere(borrow seen, "all ClientError 500 no recommendations\n")?;
+    // A failure that the handler recovered from isn't taken for a later one with another status.
+    let later = await app.getWith("/recovers", WANTS_JSON)?;
+    later.assertStatus(503)?;
+    later.assertNotReported("DbError")?;
+    trackedWere(borrow seen, "all HandlerError 503 Service Unavailable\n")?;
+    // Outside a request, as in a worker.
+    await AppError.create("the worker broke").named("JobError").report();
+    return trackedWere(borrow seen, "all JobError 500 the worker broke\n");
+}
+
+@test
+async fn debugModeShowsAFailureItsSourceAndTheRequest() -> Result<void, TestFailure> {
+    let app = reportingApp(".", true, (errors) => {})?;
+    let page = await app.getWith(
+        "/pay/a%3Cb?token=1",
+        "x-shown: <yes>\ncookie: secret=biscuit\nauthorization: Bearer hush\nproxy-authorization: Basic hush",
+    )?;
+    page.assertStatus(500)?;
+    page.assertHeader("content-type", "text/html; charset=utf-8")?;
+    page.assertSee("<title>the payment provider &lt;failed&gt;</title>")?;
+    page.assertSee(">PaymentError</h1>")?;
+    page.assertSee(">tests/error_reports.cee:")?;
+    page.assertSee("Caller location")?;
+    page.assertSee("aria-current=\"true\"")?;
+    page.assertSee("AppError.create(&quot;the payment provider &lt;failed&gt;&quot;)")?;
+    page.assertSee("<li>no route to host</li>")?;
+    page.assertSee("http://localhost/pay/a%3Cb?token=1")?;
+    page.assertSee("&lt;yes&gt;")?;
+    page.assertSee(">/pay/{order}</dd>")?;
+    page.assertSee(">a&lt;b</dd>")?;
+    page.assertDontSee("biscuit")?;
+    page.assertDontSee("hush")?;
+    page.assertDontSee("{diagnostics}")?;
+    // The session's cookie is still sent.
+    Check.isTrue(page.cookie("laravel_session").isSome(), "the failed request's session cookie")?;
+
+    // Expected outcomes render as usual.
+    let missing = await app.get("/no-such-page")?;
+    missing.assertNotFound()?;
+    missing.assertSee("<strong>404</strong><span>Not Found</span>")?;
+    let refused = await app.get("/declined")?;
+    refused.assertSee("<strong>402</strong>")?;
+    return refused.assertDontSee("declined");
+}
+
+@test
+async fn debugPagesShowTheTemplateAtFault() -> Result<void, TestFailure> {
+    let app = reportingApp("tests/fixtures/errors", true, (errors) => {})?;
+    let page = await app.get("/view")?;
+    page.assertSee(">Template</h2>")?;
+    page.assertSee("resources/views/errors/404.html:1")?;
+    page.assertSee("Lost?")?;
+    // The handler's own source isn't under this application's directory.
+    return page.assertSee("Source unavailable.");
+}
+
+@test
+async fn debugJsonSaysWhereAFailureHappened() -> Result<void, TestFailure> {
+    let app = reportingApp("tests/fixtures/site", true, (errors) => {})?;
+    for (path in ["/pay/7", "/api/pay/7"]) {
+        let answer = await app.getWith(path, if (path.startsWith("/api")) "" else WANTS_JSON)?;
+        answer.assertStatus(500)?;
+        let body = answer.json()?;
+        let line = match (body.get("line")) {
+            Some(n) => n.asU64() ?? 0,
+            null => 0,
+        };
+        Check.isTrue(line > 0, "the line")?;
+        answer.assertJson(borrow Json.parse(
+            "{\"message\":\"the payment provider <failed>\",\"error\":\"PaymentError\",\"file\":\"tests/error_reports.cee\",\"causes\":[\"no route to host\"]}".bytes(),
+        )!)?;
+    }
+    let refused = await app.getWith("/declined", WANTS_JSON)?;
+    return refused.assertExactJson(borrow messageJson("Payment Required")?);
+}
+
+/// The worker's reports in Laravel for Rust's tests/queue_worker.rs: a job that will be retried is a warning, and one
+/// that fails for good is reported, once.
+@test
+fn aJobIsReportedOnceItFailsForGood() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let seen = trackerNotes();
+    var app = Application.configure()
+        .withEnv(at.env(at.queue())?)
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withJobs((jobs) => { jobs.register<Unsteady>(); })
+        .withErrors((errors) => { errors.reportAll(trackerOf("all", borrow seen, false)); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let _ = succeeded(app, "migrate:fresh --force")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    let _ = pushedNow(app, Unsteady { id: 1 })?;
+    // Its first attempt releases it, its second fails and is retried, and its third fails for good.
+    let _ = worked(app, "")?;
+    trackedWere(borrow seen, "")?;
+    later(mut app, 30);
+    let lines = Log.capture()!;
+    let _ = worked(app, "")?;
+    recordedWere(app, "unsteady 1 ran as attempt 1 | unsteady 1 ran as attempt 2 | unsteady 1 ran as attempt 3")?;
+    trackedWere(borrow seen, "all JobError 500 unsteady 1 broke\n")?;
+    let retried = lines.find("The job failed and will be retried: unsteady 1 broke")!;
+    return Check.isTrue(retried.isSome(), "the retry's warning");
+});

@@ -171,7 +171,7 @@ The [skeleton](skeleton) also has a job, an event with a listener, a scheduled t
 |---|---|
 | **Routing** | Named routes, groups, middleware, fallbacks, model binding, signed URLs, throttling |
 | **Requests** | Forms, JSON, uploads, body limits, validation with Laravel's messages, typed form requests |
-| **Responses** | Inertia (partial, deferred, merged and live props, server-side rendering), Vite, views in Jinja's syntax, redirects, error pages |
+| **Responses** | Inertia (partial, deferred, merged and live props, server-side rendering), Vite, views in Jinja's syntax, redirects, error pages, a debug page and error reporters |
 | **Security** | Encrypted cookies, sessions, CSRF protection, login, request guards, policies, email verification, password resets |
 | **Database** | SQLite, PostgreSQL, MySQL and MariaDB; query builder, schema builder, migrations, schema dumps, transactions, pagination |
 | **Models** | Relationships with eager loading, casts, hooks, events, factories, seeders |
@@ -205,7 +205,7 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 
 ## Status
 
-**Checked:** the package's 970 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.121.
+**Checked:** the package's 976 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.121.
 [`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
 their answers: 44 of 45 match, and one differs on purpose.
 
@@ -220,7 +220,8 @@ tests use fakes. AWS has only been sent requests with made-up keys, over HTTPS, 
 
 - A job, email, notification, broadcast, or workflow start or resume in a database transaction waits for the commit
   only when it is given the transaction (`sendIn(tx, app)`); a plain `send` goes at once.
-- There is no debug page, and no error reporters.
+- A panic ends its request without the debug page and isn't given to the error reporters, and errors can't have
+  renderers of their own (`render`, `respond`).
 - A job that panics stops its worker, as CeeSafe can't unwind.
 
 ## Working on the package
@@ -275,4 +276,5 @@ database of its own if you run their tests at the same time.
 Laravel for CeeSafe is licensed under the GNU General Public License, version 2 only ([COPYING](COPYING)).
 
 It is a port of Laravel for Rust, which is copyright Laravel Holdings Inc. and under the MIT License, and so is the
-skeleton's frontend: [the MIT notice](skeleton/LICENSE.laravel-rust.md).
+skeleton's frontend: [the MIT notice](skeleton/LICENSE.laravel-rust.md). The debug page's files come from it too, with
+the notices of what they contain, in [src/debug_page](src/debug_page/README.md).
