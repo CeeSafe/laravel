@@ -557,7 +557,9 @@ differences.
   (which asks first in production), and `queue:restart`, `queue:pause` and `queue:continue`, which signal running
   workers through the default cache store. `await Queue.sizes(app, "database", "emails")` counts a queue's jobs:
   `pending`, `delayed`, `reserved`, their `total()`, and when the oldest pending one was dispatched; SQS's counts are
-  estimates. `app.fakeQueue()` records jobs instead while it lives, with `only<J>()`,
+  estimates. `queue:monitor {queues} [--max=1000] [--json]`, which PHP's Laravel has and Laravel for Rust doesn't, shows
+  them for `database:emails,default` and dispatches `QueueBusy` for each queue of `--max` jobs or more, for a listener
+  to send an alert; schedule it to watch the queues. `app.fakeQueue()` records jobs instead while it lives, with `only<J>()`,
   `except<J>()`, `pushed<J>()` (each with its ID, connection, queue and delay) and Laravel for Rust's assertions and
   messages (`assertPushed`, `assertPushedWhere`, `assertPushedTimes`, `assertNotPushed`, `assertNotPushedWhere`,
   `assertNothingPushed`). `app.runJob(job)` and `TestJob<J>.of(job).attempt(2).run(app)` run one attempt in a test,

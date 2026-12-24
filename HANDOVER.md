@@ -100,7 +100,8 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   `raised` there and be `@tracksCaller`; code that knows why a request fails returns `await failing(what, why)`, not
   `report` and then an error, which would report it twice.
 - Queue sizes came on 2026-12-24 (`src/queue_sizes.cee`, tests/queue_sizes.cee), with Laravel for Rust's counts and
-  Lua script. SQS's have only answered through the fake server of the tests.
+  Lua script. SQS's have only answered through the fake server of the tests. `queue:monitor` (`src/queue_monitor.cee`)
+  is PHP Laravel's: Laravel for Rust 0.3.0 has no such command.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).

@@ -1,0 +1,105 @@
+// `queue:monitor`, against tests/Integration/Queue/MonitorCommandTest of PHP's Laravel, as Laravel for Rust has none.
+import json;
+
+/// Notes each `QueueBusy` under `busy`, and fails for the queue `broken`.
+struct SeesBusy {}
+
+impl EventListener<QueueBusy> for SeesBusy {
+    async fn handle(borrow this, event: borrow QueueBusy, app: borrow AppState) -> Result<void, EventError> {
+        let connection = event.connection();
+        let queue = event.queue();
+        let size = event.size();
+        let delayed = event.sizes().delayed;
+        if (queue == "broken") {
+            return Err(EventError.create("the pager is down"));
+        }
+        let text = String.format($"{connection}:{queue} {size} {delayed}").mapErr(
+            (e) => EventError.create("out of memory"),
+        )?;
+        return (await note(app, "busy", text.view())).mapErr((e) => EventError.create(e.message()));
+    }
+}
+
+fn monitoredApp(at: borrow QueuePlace) -> Result<Application, TestFailure> {
+    var app = Application.configure()
+        .withEnv(at.env(at.queue())?)
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withJobs((jobs) => { jobs.register<Note>(); })
+        .withEvents((events) => { events.listen<QueueBusy, SeesBusy>(SeesBusy {}); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let _ = succeeded(app, "migrate:fresh --force")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+fn queuedOn(app: borrow Application, queue: StringView, delay: i64) -> Result<void, TestFailure> {
+    let job = Queue.dispatch(noteOf("busy")?).onQueue(queue).delay(Span.seconds(delay));
+    let _ = Async.run(job.send(app.app.state())).mapErr(jobFailed)?;
+    return Ok();
+}
+
+/// The fields of a queue in the command's JSON, but for its connection.
+fn monitorLine(queue: borrow JsonValue) -> Result<String, TestFailure> {
+    var line = String.create();
+    for (name in ["queue", "size", "pending", "delayed", "reserved", "oldest_pending", "status"]) {
+        let value = queue.get(name) ?? { return Err(TestFailure.create(name)); };
+        let number = value.asI64() ?? 0;
+        let text = value.asStr();
+        let space = if (line.length == 0) "" else " ";
+        match (text) {
+            Some(t) => { line.append(String.format($"{space}{name} {t}").mapErr(queueMemory)?.view()).mapErr(queueMemory)?; }
+            null => { line.append(String.format($"{space}{name} {number}").mapErr(queueMemory)?.view()).mapErr(queueMemory)?; }
+        }
+    }
+    return Ok(line);
+}
+
+fn monitorOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = monitoredApp(at)?;
+    queuedOn(app, "emails", 0)?;
+    queuedOn(app, "emails", 60)?;
+    queuedOn(app, "default", 0)?;
+
+    // Nothing is busy under the 1000 jobs of the default.
+    let calm = succeeded(app, "queue:monitor default,emails")?;
+    Check.isTrue(calm.output.view().contains("Status"), calm.output.view())?;
+    Check.isFalse(calm.output.view().contains("ALERT"), calm.output.view())?;
+    Check.equalText("", noted(app, "busy")?.view())?;
+
+    // `--max` jobs are too many already, whatever their state.
+    let connection = at.queue();
+    let line = String.format($"queue:monitor default,{connection}:emails --max=2 --json").mapErr(queueMemory)?;
+    let shown = succeeded(app, line.view())?;
+    let lines = Json.parse(shown.output.view().bytes())!;
+    let quiet = lines.at(0) ?? { return Check.fail("the first queue"); };
+    let full = lines.at(1) ?? { return Check.fail("the second queue"); };
+    Check.equalText(
+        "queue default size 1 pending 1 delayed 0 reserved 0 oldest_pending 1800000000 status OK",
+        monitorLine(quiet)?.view(),
+    )?;
+    Check.equalText(
+        "queue emails size 2 pending 1 delayed 1 reserved 0 oldest_pending 1800000000 status ALERT",
+        monitorLine(full)?.view(),
+    )?;
+    let busy = String.format($"{connection}:emails 2 1").mapErr(queueMemory)?;
+    return Check.equalText(busy.view(), noted(app, "busy")?.view());
+}
+
+@test
+fn queueMonitorShowsSizesAndAnnouncesBusyQueues() -> Result<void, TestFailure> => onEachQueue(monitorOn);
+
+@test
+fn queueMonitorSaysWhatItCantDo() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = monitoredApp(at)?;
+    errorShows(borrow exitsWith(app, "queue:monitor nowhere:emails", 1)?, "queue connection `nowhere` isn't defined")?;
+    errorShows(borrow exitsWith(app, "queue:monitor emails --max=lots", 2)?, "the option `--max` needs a whole number")?;
+    errorShows(borrow exitsWith(app, "queue:monitor ,", 2)?, "names no queue")?;
+    // A listener that fails fails the command, once the other busy queues have been announced.
+    queuedOn(app, "broken", 0)?;
+    queuedOn(app, "emails", 0)?;
+    let failed = exitsWith(app, "queue:monitor broken,emails --max=1", 1)?;
+    errorShows(borrow failed, "a `QueueBusy` listener failed: ")?;
+    errorShows(borrow failed, "the pager is down")?;
+    return Check.equalText("database:emails 1 0", noted(app, "busy")?.view());
+});
