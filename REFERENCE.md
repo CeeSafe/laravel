@@ -546,7 +546,8 @@ differences.
   goes to the default connection. An
   attempt can `release(delay)`, `delete()` or `fail(error)`, and a job refused by the rate limiter
   (`JobError.tooManyAttempts`) is released until the limit allows it. `queue:work [connection] [--queue=high,low]
-  [--sleep=3] [--max-jobs=] [--max-time=] [--stop-when-empty]` takes jobs in queue order, runs each under its
+  [--concurrency=1] [--sleep=3] [--max-jobs=] [--max-time=] [--stop-when-empty]` takes jobs in queue order, up to
+  `--concurrency` at once, which suits jobs that mostly wait, as they share one thread. It runs each under its
   timeout while renewing its 60-second hold every 15 seconds, then retries it after its backoff while it has tries
   (or until its `retryFor` passes), else fails it for good: into `failed_jobs`, with its `failed` hook run and
   `JobFailed` dispatched. `JobProcessed` is dispatched after each attempt. A job whose worker died is taken again
@@ -948,10 +949,11 @@ differences.
   A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
   `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications,
   broadcasts, and workflow starts and resumes.
-  A worker runs one job at a time (no `--concurrency`) and has no `-q`. A job names itself (`name()`), where Laravel
+  A worker has no `-q`. A job names itself (`name()`), where Laravel
   for Rust uses its type's path, and its data is written and read by hand (`ToJson`, `FromJson`; there is no derive).
-  A job that panics stops the worker, as CeeSafe has no unwinding (CEESAFE_GAPS.md): its row is taken again once its
-  hold lapses. The worker logs its failures at `error` on `laravel::errors`, as there are no error reporters, and
+  A job that panics ends alone, but the worker then takes no more jobs, waits for its other running ones and exits
+  with code 1, as CeeSafe has no unwinding and what the job held isn't given back (CEESAFE_GAPS.md): the job is taken
+  again once its hold lapses. The worker logs its failures at `error` on `laravel::errors`, as there are no error reporters, and
   failed jobs keep their error's message, not a report. The `sync` connection runs the job's own value, not
   a copy read back from its JSON, except a chain's or a batch's jobs, which are always read back. A chain and a batch
   can't take their jobs as a tuple (`then` and `add` add each); their jobs and callbacks must be registered, which

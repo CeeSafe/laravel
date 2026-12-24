@@ -1,7 +1,7 @@
 // The worker and the `queue:*` commands: Laravel for Rust's `queue::worker` and `queue::commands`. A worker takes
-// one job at a time (Laravel for Rust's `--concurrency` isn't ported), runs it under its timeout while it renews its
-// hold on the job, and settles it: deletes it, releases it for another attempt, or fails it for good into the failed
-// jobs table.
+// a job, runs it under its timeout while it renews its hold on the job, and settles it: deletes it, releases it for
+// another attempt, or fails it for good into the failed jobs table. It runs one job at a time, or as many at once as
+// `--concurrency` says, each in a task of its own.
 
 /// The worker's lines for one attempt, which `queue:work` writes.
 struct Processed {
@@ -756,12 +756,12 @@ fn numberOption(input: borrow Input, name: StringView, out: borrow mut Output) -
     return Ok(Some(n));
 }
 
-/// `queue:work`: takes jobs from a connection's queues and runs them, one at a time. Laravel for Rust's `queue:work`.
+/// `queue:work`: takes jobs from a connection's queues and runs them. Laravel for Rust's `queue:work`.
 struct QueueWorkCommand {}
 
 impl Command for QueueWorkCommand {
     fn signature(borrow this) -> StringView =>
-        "queue:work {connection? : The queue connection to work.} {--queue= : The queues to work, in priority order, as `high,default`, instead of the connection's.} {--sleep=3 : How many seconds to wait before checking again when no job is available.} {--max-jobs= : Stop after taking this many jobs, once they finish.} {--max-time= : Stop after this many seconds, once running jobs finish.} {--stop-when-empty : Stop once no job is available.}";
+        "queue:work {connection? : The queue connection to work.} {--queue= : The queues to work, in priority order, as `high,default`, instead of the connection's.} {--concurrency=1 : How many jobs to run at the same time.} {--sleep=3 : How many seconds to wait before checking again when no job is available.} {--max-jobs= : Stop after taking this many jobs, once they finish.} {--max-time= : Stop after this many seconds, once running jobs finish.} {--stop-when-empty : Stop once no job is available.}";
 
     fn description(borrow this) -> StringView => "Process jobs on the queue";
 
@@ -782,21 +782,41 @@ impl Command for QueueWorkCommand {
 /// The longest wait after a reserve fails, as it doubles. Laravel for Rust's `MAX_ERROR_WAIT`.
 const MAX_ERROR_WAIT_MS: u64 = 60000;
 
+/// The most jobs a worker runs at once.
+const MAX_CONCURRENCY: u64 = 65535;
+
+/// How `queue:work` was asked to work.
+struct WorkOptions {
+    concurrency: u64;
+    sleepMs: u64;
+    maxJobs: u64?;
+    maxTime: u64?;
+    stopWhenEmpty: bool;
+}
+
+/// The options `input` gives, or a refusal it has written.
+fn workOptions(input: borrow Input, out: borrow mut Output) -> Result<WorkOptions, Refusal> {
+    let concurrency = numberOption(input, "concurrency", out)? ?? 1;
+    if (concurrency == 0 || concurrency > MAX_CONCURRENCY) {
+        written(out, "■", String.format($"the option `--concurrency` needs a number from 1 to {MAX_CONCURRENCY}"));
+        return Err(Refusal {});
+    }
+    let sleepSeconds = numberOption(input, "sleep", out)? ?? 3;
+    return Ok(WorkOptions {
+        concurrency: concurrency,
+        sleepMs: sleepSeconds.saturatingMul(1000),
+        maxJobs: numberOption(input, "max-jobs", out)?,
+        maxTime: numberOption(input, "max-time", out)?,
+        stopWhenEmpty: input.flag("stop-when-empty"),
+    });
+}
+
 fn queueWork(app: borrow Application, input: borrow Input, out: borrow mut Output) -> Result<i32, AllocError> {
     let state = app.app.state();
-    let sleepSeconds = match (numberOption(input, "sleep", out)) {
-        Ok(n) => n ?? 3,
+    let options = match (workOptions(input, out)) {
+        Ok(o) => o,
         Err(_) => { return Ok(2); },
     };
-    let maxJobs = match (numberOption(input, "max-jobs", out)) {
-        Ok(n) => n,
-        Err(_) => { return Ok(2); },
-    };
-    let maxTime = match (numberOption(input, "max-time", out)) {
-        Ok(n) => n,
-        Err(_) => { return Ok(2); },
-    };
-    let stopWhenEmpty = input.flag("stop-when-empty");
     let route = match (routeOf(borrow state.settings.get().queue, input.argument("connection"), null)) {
         Ok(r) => r,
         Err(e) => {
@@ -838,90 +858,322 @@ fn queueWork(app: borrow Application, input: borrow Input, out: borrow mut Outpu
     announced.append(". Press Ctrl+C to stop.")?;
     out.info(announced.view());
     out.flush();
-    // Ctrl+C stops the worker between jobs, as Laravel for Rust's does; a test's captured run has no signals.
+    // Ctrl+C stops the worker once the running jobs finish, as Laravel for Rust's does; a test's captured run has no
+    // signals.
     let signals = if (out.isCaptured()) null else ProcessSignals.subscribe().ok();
-    let began = Clock.monotonicNanos();
-    let sleepMs = sleepSeconds.saturatingMul(1000);
-    var taken: u64 = 0;
-    var errorWait: u64? = null;
-    var control = Async.run(WorkerSignals.start(state, route.connection.view(), borrow queues))?;
-    while (true) {
-        if (stopRequested(borrow signals)) {
-            break;
+    var crew = WorkCrew.create(worker, state)?;
+    let ran = Async.run(
+        workQueues(mut crew, route.connection.view(), borrow queues, borrow options, borrow signals, out),
+    );
+    out.flush();
+    match (ran) {
+        Err(WorkStop.OutOfMemory) => {
+            out.error("out of memory");
+            return Ok(1);
         }
-        match (maxJobs) {
+        // A panic's own error is the task set's, once `crew` has reported it.
+        _ => { return Ok(if (crew.failed) 1 else 0); }
+    }
+}
+
+/// Why the tasks of a worker's jobs ended early.
+enum WorkStop {
+    OutOfMemory,
+    Panicked,
+}
+
+fn workMemory(e: AllocError) -> WorkStop => WorkStop.OutOfMemory;
+
+/// The jobs whose tasks ended and whose lines aren't written yet.
+struct EndedJobs {
+    list: Mutex<Vector<Result<Processed, JobError>>>;
+    /// Raised as a job ends.
+    arrived: AsyncSignal;
+
+    fn create() -> Result<EndedJobs, AllocError> => Ok(EndedJobs {
+        list: Mutex<Vector<Result<Processed, JobError>>>.create(Vector<Result<Processed, JobError>>.create())?,
+        arrived: AsyncSignal.create(),
+    });
+
+    /// Makes room for `more` jobs, so that adding one can't fail once it has run: the worker would wait for it for good.
+    fn makeRoom(borrow this, more: usize) -> Result<void, WorkStop> {
+        var guard = locked(borrow this.list);
+        return guard.data().reserve(more).mapErr(workMemory);
+    }
+
+    fn add(borrow this, job: Result<Processed, JobError>) -> Result<void, WorkStop> {
+        {
+            var guard = locked(borrow this.list);
+            guard.data().push(job).mapErr(workMemory)?;
+        }
+        this.arrived.raise();
+        return Ok();
+    }
+
+    fn next(borrow this) -> Result<Processed, JobError>? {
+        var guard = locked(borrow this.list);
+        let list = guard.data();
+        if (list.length == 0) {
+            return null;
+        }
+        return Some(list.remove(0));
+    }
+
+    fn isEmpty(borrow this) -> bool {
+        var guard = locked(borrow this.list);
+        return guard.data().length == 0;
+    }
+}
+
+/// A worker's running jobs, each in an isolated task: a job that panics ends alone, and the others go on. What it held
+/// isn't given back, a connection or an open transaction say, so the worker then takes no more jobs and stops once the
+/// others finish; its process's end gives it back. Laravel for Rust's worker goes on, as its panics unwind.
+struct WorkCrew {
+    worker: Arc<Worker>;
+    app: Arc<AppState>;
+    ended: Arc<EndedJobs>;
+    began: u64;
+    /// The jobs taken, those of them whose end is written, and those that panicked.
+    taken: u64;
+    reported: u64;
+    panicked: u64;
+    /// Whether Ctrl+C or `SIGTERM` arrived.
+    stopping: bool;
+    /// Whether the command fails.
+    failed: bool;
+}
+
+impl WorkCrew {
+    fn create(worker: Worker, app: borrow AppState) -> Result<WorkCrew, AllocError> => Ok(WorkCrew {
+        worker: Arc<Worker>.create(worker)?,
+        app: Arc<AppState>.create(app.copied()?)?,
+        ended: Arc<EndedJobs>.create(EndedJobs.create()?)?,
+        began: Clock.monotonicNanos(),
+        taken: 0,
+        reported: 0,
+        panicked: 0,
+        stopping: false,
+        failed: false,
+    });
+
+    fn running(borrow this) -> u64 => this.taken - this.reported - this.panicked;
+
+    /// Whether no more jobs are to be taken.
+    fn isDone(borrow mut this, options: borrow WorkOptions, signals: borrow ProcessSignals?) -> bool {
+        this.stopping = this.stopping || stopRequested(signals);
+        if (this.stopping || this.panicked > 0) {
+            return true;
+        }
+        match (options.maxJobs) {
             Some(max) => {
-                if (taken >= max) {
-                    break;
+                if (this.taken >= max) {
+                    return true;
                 }
             }
             null => {}
         }
-        match (maxTime) {
-            Some(seconds) => {
-                if (Clock.monotonicNanos() - began >= seconds.saturatingMul(1000000000)) {
-                    break;
-                }
-            }
-            null => {}
-        }
-        let checked = Async.run(control.check(state))?;
-        for (i in 0..checked.changes.length) {
-            out.info(checked.changes[i].view());
-        }
-        if (checked.restart) {
-            out.info("Restart signal received.");
-            break;
-        }
-        let reserved: Result<ReservedJob?, JobError> = if (checked.unpaused.length == 0) Ok(null)
-            else Async.run(worker.reserve(state, checked.unpaused.view()));
-        var wait: u64? = null;
-        match (reserved) {
-            Ok(Some(job)) => {
-                taken += 1;
-                errorWait = null;
-                match (Async.run(worker.process(state, job))) {
-                    Ok(processed) => { writeProcessed(borrow processed, out)?; }
-                    Err(e) => {
-                        let reason = e.message();
-                        written(out, "■", String.format($"a job couldn't be settled: {reason}"));
-                    }
-                }
-                out.flush();
-                continue;
-            }
-            Ok(null) => {
-                if (stopWhenEmpty) {
-                    break;
-                }
-                errorWait = null;
-                wait = Some(sleepMs);
-            }
-            Err(e) => {
-                if (stopWhenEmpty) {
-                    out.error(e.message());
-                    return Ok(1);
-                }
-                let next = match (errorWait) {
-                    Some(w) => if (w.saturatingMul(2) > MAX_ERROR_WAIT_MS) MAX_ERROR_WAIT_MS else w.saturatingMul(2),
-                    null => if (sleepMs < 1000) 1000 else sleepMs,
-                };
-                errorWait = Some(next);
-                var line = String.from("couldn't reserve a job, trying again in ")?;
-                elapsedText(mut line, next.saturatingMul(1000000))?;
-                line.append(": ")?;
-                line.append(e.message())?;
-                out.error(line.view());
-                wait = Some(next);
-            }
-        }
-        out.flush();
-        if (!waitUnlessStopped(borrow signals, wait ?? 0)) {
-            break;
+        match (options.maxTime) {
+            Some(seconds) => { return Clock.monotonicNanos() - this.began >= seconds.saturatingMul(1000000000); }
+            null => { return false; }
         }
     }
-    out.flush();
-    return Ok(0);
+
+    /// Runs `job` in a task of `set`.
+    async fn begin(borrow mut this, set: borrow TaskSet<WorkStop>, job: ReservedJob) -> Result<void, WorkStop> {
+        this.ended.get().makeRoom(saturatingTruncate<usize>(this.running() + 1))?;
+        let worker = this.worker.clone();
+        let app = this.app.clone();
+        let ended = this.ended.clone();
+        let _ = await set.spawnIsolated(WorkStop.Panicked, async move () => {
+            let processed = await worker.get().process(app.get(), job);
+            return ended.get().add(processed);
+        })?;
+        this.taken += 1;
+        return Ok();
+    }
+
+    /// Writes the lines of the jobs that ended, and counts those that panicked.
+    async fn reportEnded(
+        borrow mut this,
+        set: borrow TaskSet<WorkStop>,
+        out: borrow mut Output,
+    ) -> Result<void, WorkStop> {
+        loop {
+            let job = this.ended.get().next() ?? { break; };
+            this.reported += 1;
+            match (job) {
+                Ok(processed) => { (await tellProcessed(borrow processed, out)).mapErr(workMemory)?; }
+                Err(e) => {
+                    let reason = e.message();
+                    let line = String.format($"a job couldn't be settled: {reason}").mapErr(workMemory)?;
+                    await out.tell("■", line.view());
+                }
+            }
+        }
+        while (this.panicked < set.crashes()) {
+            this.panicked += 1;
+            this.failed = true;
+            let line = "a job panicked, so the worker stops: the job runs again once the worker's hold on it lapses";
+            await out.tell("■", line);
+            await Log.error("A job panicked").target("laravel::errors").write();
+        }
+        return Ok();
+    }
+
+    /// Waits until a job ends, Ctrl+C is pressed, or `ms` pass, if given.
+    async fn wait(
+        borrow mut this,
+        set: borrow TaskSet<WorkStop>,
+        signals: borrow ProcessSignals?,
+        ms: u64?,
+    ) {
+        let since = Clock.monotonicNanos();
+        // In short steps: nothing wakes this task for a panic, or for a signal and a job's end at once.
+        while (this.ended.get().isEmpty() && set.crashes() == this.panicked) {
+            if (stopRequested(signals)) {
+                this.stopping = true;
+                return;
+            }
+            var step: u64 = 100;
+            match (ms) {
+                Some(limit) => {
+                    let passed = (Clock.monotonicNanos() - since) / 1000000;
+                    if (passed >= limit) {
+                        return;
+                    }
+                    if (limit - passed < step) {
+                        step = limit - passed;
+                    }
+                }
+                null => {}
+            }
+            let ended = borrow this.ended.get().arrived;
+            let woken: Result<void, AsyncError> = await Async.timeout(
+                step,
+                AsyncError.Cancelled,
+                async () => await ended.wait(),
+            );
+            let _ = woken;
+        }
+    }
+
+    /// Takes jobs and runs them until the worker is to stop. Those still running then are left to `finish`.
+    async fn takeJobs(
+        borrow mut this,
+        set: borrow TaskSet<WorkStop>,
+        control: borrow mut WorkerSignals,
+        options: borrow WorkOptions,
+        signals: borrow ProcessSignals?,
+        out: borrow mut Output,
+    ) -> Result<void, WorkStop> {
+        var errorWait: u64? = null;
+        loop {
+            await this.reportEnded(set, out)?;
+            if (this.isDone(options, signals)) {
+                return Ok();
+            }
+            if (this.running() >= options.concurrency) {
+                await this.wait(set, signals, null);
+                continue;
+            }
+            let checked = (await control.check(this.app.get())).mapErr(workMemory)?;
+            for (i in 0..checked.changes.length) {
+                await out.tell("●", checked.changes[i].view());
+            }
+            if (checked.restart) {
+                await out.tell("●", "Restart signal received.");
+                return Ok();
+            }
+            let reserved: Result<ReservedJob?, JobError> = if (checked.unpaused.length == 0) Ok(null)
+                else await this.worker.get().reserve(this.app.get(), checked.unpaused.view());
+            var pause: u64? = Some(options.sleepMs);
+            match (reserved) {
+                Ok(Some(job)) => {
+                    errorWait = null;
+                    await this.begin(set, job)?;
+                    continue;
+                }
+                Ok(null) => {
+                    errorWait = null;
+                    if (options.stopWhenEmpty) {
+                        if (this.running() == 0) {
+                            return Ok();
+                        }
+                        // A running job may queue another.
+                        pause = null;
+                    }
+                }
+                Err(e) => {
+                    if (options.stopWhenEmpty) {
+                        await this.finish(set, out)?;
+                        await out.tell("■", e.message());
+                        this.failed = true;
+                        return Ok();
+                    }
+                    var next = match (errorWait) {
+                        Some(w) => w.saturatingMul(2),
+                        null => if (options.sleepMs < 1000) 1000 else options.sleepMs,
+                    };
+                    if (errorWait.isSome() && next > MAX_ERROR_WAIT_MS) {
+                        next = MAX_ERROR_WAIT_MS;
+                    }
+                    errorWait = Some(next);
+                    pause = Some(next);
+                    let line = retryLine(next, e.message()).mapErr(workMemory)?;
+                    await out.tell("■", line.view());
+                }
+            }
+            await this.wait(set, signals, pause);
+        }
+    }
+
+    /// Waits for the running jobs, and writes their lines.
+    async fn finish(borrow mut this, set: borrow TaskSet<WorkStop>, out: borrow mut Output) -> Result<void, WorkStop> {
+        let none: ProcessSignals? = null;
+        while (this.running() > 0) {
+            await this.wait(set, borrow none, null);
+            await this.reportEnded(set, out)?;
+        }
+        return Ok();
+    }
+}
+
+/// Works `queues` of `connection` until the worker is to stop, and then until its running jobs finish.
+async fn workQueues(
+    crew: borrow mut WorkCrew,
+    connection: StringView,
+    queues: borrow Vector<String>,
+    options: borrow WorkOptions,
+    signals: borrow ProcessSignals?,
+    out: borrow mut Output,
+) -> Result<void, WorkStop> {
+    var control = (await WorkerSignals.start(crew.app.get(), connection, queues)).mapErr(workMemory)?;
+    let limit = saturatingTruncate<u32>(options.concurrency);
+    return await Async.tasks(limit, WorkStop.OutOfMemory, async (set) => {
+        let took = await crew.takeJobs(set, mut control, options, signals, out);
+        let running = crew.running();
+        if (running == 1) {
+            await out.tell("●", "Waiting for 1 running job to finish.");
+        } else if (running > 1) {
+            match (String.format($"Waiting for {running} running jobs to finish.")) {
+                Ok(line) => { await out.tell("●", line.view()); }
+                Err(_) => {}
+            }
+        }
+        // Even after an error, whose return would cancel them.
+        let finished = await crew.finish(set, out);
+        took?;
+        return finished;
+    });
+}
+
+/// `couldn't reserve a job, trying again in 2s: why`.
+fn retryLine(ms: u64, why: StringView) -> Result<String, AllocError> {
+    var line = String.from("couldn't reserve a job, trying again in ")?;
+    elapsedText(mut line, ms.saturatingMul(1000000))?;
+    line.append(": ")?;
+    line.append(why)?;
+    return Ok(line);
 }
 
 fn stopRequested(signals: borrow ProcessSignals?) -> bool {
@@ -931,23 +1183,9 @@ fn stopRequested(signals: borrow ProcessSignals?) -> bool {
     }
 }
 
-/// Sleeps `ms`, in short steps so that Ctrl+C is seen: false when it was.
-fn waitUnlessStopped(signals: borrow ProcessSignals?, ms: u64) -> bool {
-    var left = ms;
-    while (left > 0) {
-        let step = if (left > 100) 100u64 else left;
-        Thread.sleep(step);
-        left -= step;
-        if (stopRequested(signals)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 /// One line per attempt: the job's name, how it ended, and how long it ran, with the error below. Laravel for Rust's
 /// `report`.
-fn writeProcessed(processed: borrow Processed, out: borrow mut Output) -> Result<void, AllocError> {
+async fn tellProcessed(processed: borrow Processed, out: borrow mut Output) -> Result<void, AllocError> {
     var line = String.from(processed.name.view())?;
     if (processed.outcome != JobOutcome.Succeeded) {
         line.append(" ")?;
@@ -962,13 +1200,13 @@ fn writeProcessed(processed: borrow Processed, out: borrow mut Output) -> Result
         }
         null => {}
     }
-    match (processed.outcome) {
-        JobOutcome.Succeeded => { out.success(line.view()); }
-        JobOutcome.Released => { out.info(line.view()); }
-        JobOutcome.Deleted => { out.info(line.view()); }
-        JobOutcome.Retrying => { out.warn(line.view()); }
-        JobOutcome.Failed => { out.error(line.view()); }
-    }
+    let marker = match (processed.outcome) {
+        JobOutcome.Succeeded => "◆",
+        JobOutcome.Released | JobOutcome.Deleted => "●",
+        JobOutcome.Retrying => "▲",
+        JobOutcome.Failed => "■",
+    };
+    await out.tell(marker, line.view());
     return Ok();
 }
 
