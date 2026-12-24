@@ -119,6 +119,9 @@ public struct JobOptions {
     /// How long the lock that makes the job unique lasts, when it is unique.
     uniqueWindow: Span?;
     untilProcessing: bool;
+    /// How long a debounced job's dispatches wait, and how long later ones may keep replacing the first.
+    debounceWindow: Span?;
+    longestWait: Span?;
     outOfMemory: bool;
 
     fn create() -> JobOptions => JobOptions {
@@ -129,6 +132,8 @@ public struct JobOptions {
         retryWindow: null,
         uniqueWindow: null,
         untilProcessing: false,
+        debounceWindow: null,
+        longestWait: null,
         outOfMemory: false,
     };
 
@@ -198,6 +203,26 @@ public struct JobOptions {
         return this;
     }
 
+    /// Makes each dispatch wait `window`, and runs only the latest of those with the same `debounceId`: a worker deletes
+    /// the ones it replaced, with the outcome `JobOutcome.Debounced`, and what is chained after them doesn't run. A
+    /// dispatch's own `delay` takes the place of `window`. The latest dispatch is kept in the default cache store, which
+    /// every process that dispatches or works the job must share: a dispatch fails when it can't be written there, and
+    /// a job whose entry is gone or can't be read runs. A dispatch in a transaction replaces the others at the commit,
+    /// and one that can't be queued replaces none. The `sync` connection and `Queue.dispatchSync` run every job.
+    /// Laravel for Rust's `debounce_for`.
+    public fn debounceFor(borrow mut this, window: Span) -> borrow mut(this) JobOptions {
+        this.debounceWindow = Some(window);
+        return this;
+    }
+
+    /// Runs a dispatch without waiting, whatever is dispatched after it, once the first of the waiting ones has waited
+    /// `limit`, so that a steady stream of dispatches can't put a debounced job off for good. It needs `debounceFor`.
+    /// Laravel for Rust's `max_wait`.
+    public fn maxWait(borrow mut this, limit: Span) -> borrow mut(this) JobOptions {
+        this.longestWait = Some(limit);
+        return this;
+    }
+
     fn copy(borrow this) -> Result<JobOptions, AllocError> {
         var options = JobOptions.create();
         match (borrow this.queueName) {
@@ -212,6 +237,8 @@ public struct JobOptions {
         options.retryWindow = this.retryWindow;
         options.uniqueWindow = this.uniqueWindow;
         options.untilProcessing = this.untilProcessing;
+        options.debounceWindow = this.debounceWindow;
+        options.longestWait = this.longestWait;
         return Ok(options);
     }
 
@@ -270,6 +297,11 @@ public interface Job {
     /// What tells the jobs of a unique type apart, such as the ID of the podcast one processes: `options.uniqueFor`
     /// allows one job at a time for each. Empty by default, so there is one of the type. PHP Laravel's `uniqueId`.
     @effects(alloc) fn uniqueId(borrow this) -> Result<String, AllocError> => Ok(String.create());
+
+    /// What tells the dispatches of a debounced type apart, such as the ID of the post one indexes: of those with the
+    /// same, `options.debounceFor` runs only the latest. Empty by default, so a dispatch replaces every earlier one of
+    /// the type. Laravel for Rust's `debounce_id`.
+    @effects(alloc) fn debounceId(borrow this) -> Result<String, AllocError> => Ok(String.create());
 
     /// Runs the job. An error fails the attempt: the worker retries the job after its backoff, or fails it for good
     /// once it has no tries left. `attempt` can release the job, delete it or fail it instead.
@@ -549,6 +581,9 @@ interface ErasedJobType {
 
     /// The lock the job stored as `data` needs, when its type is unique.
     @effects(alloc) fn uniqueLock(borrow this, data: borrow JsonValue) -> Result<UniqueClaim?, JobError>;
+
+    /// How the job stored as `data` is debounced, when its type is.
+    @effects(alloc) fn debounce(borrow this, data: borrow JsonValue) -> Result<Debounce?, JobError>;
 }
 
 struct JobType<J> {}
@@ -581,6 +616,14 @@ impl<J: Job + FromJson> ErasedJobType for JobType<J> {
         }
         let job = restored<J>(data)?;
         return uniqueClaimOf<J>(borrow job);
+    }
+
+    @effects(alloc) fn debounce(borrow this, data: borrow JsonValue) -> Result<Debounce?, JobError> {
+        if (JobOptions.of<J>().debounceWindow.isNull()) {
+            return Ok(null);
+        }
+        let job = restored<J>(data)?;
+        return debounceOf<J>(borrow job);
     }
 }
 
@@ -731,9 +774,16 @@ public struct Jobs {
         return null;
     }
 
-    /// Two jobs, or two callbacks, registered under one name, which keeps the application from starting: Laravel for Rust's
-    /// `duplicate_names`.
+    /// What keeps the application from starting: two jobs, or two callbacks, registered under one name, Laravel for Rust's
+    /// `duplicate_names`, or a job with `maxWait` alone, which doesn't compile there.
     fn problem(borrow this) -> Result<String?, AllocError> {
+        for (i in 0..this.list.length) {
+            let options = borrow this.list[i].options;
+            if (options.longestWait.isSome() && options.debounceWindow.isNull()) {
+                let name = this.list[i].name.view();
+                return Ok(Some(String.format($"the job `{name}` sets `maxWait`, which needs `debounceFor`")?));
+            }
+        }
         for (i in 0..this.list.length) {
             for (j in i + 1..this.list.length) {
                 if (this.list[i].name.view() == this.list[j].name.view()) {
@@ -817,7 +867,7 @@ fn isJobId(text: StringView) -> bool {
 const PAYLOAD_VERSION: u64 = 1;
 
 /// A stored job: its ID, its registered name, its data, and when it was dispatched. Laravel for Rust's `Payload`,
-/// which this writes and reads in the same JSON, without its context and debounce fields, and with
+/// which this writes and reads in the same JSON, without its context fields, and with
 /// one of its own, `unique`.
 struct JobPayload {
     version: u64;
@@ -838,6 +888,8 @@ struct JobPayload {
     batch: String?;
     /// The lock the job holds while it is unique.
     unique: UniqueHold?;
+    /// What tells the job's debounced dispatches apart, when a later one may replace it.
+    debounceId: String?;
     /// The W3C trace context of the span that dispatched the job, which each of its attempts continues: Laravel for
     /// Rust's `trace`, written as `{"traceparent": .., "tracestate": ..}`.
     trace: TraceContext?;
@@ -858,6 +910,7 @@ struct JobPayload {
             chain: JobChain.create(),
             batch: null,
             unique: null,
+            debounceId: null,
             trace: currentTraceContext().mapErr(jobMemory)?,
         });
     }
@@ -875,6 +928,7 @@ struct JobPayload {
         chain: chain,
         batch: null,
         unique: null,
+        debounceId: null,
         trace: currentTraceContext()?,
     });
 
@@ -914,6 +968,13 @@ struct JobPayload {
         match (borrow this.deduplicationId) {
             Some(d) => {
                 w.key("deduplication_id")?;
+                w.string(d.view())?;
+            }
+            null => {}
+        }
+        match (borrow this.debounceId) {
+            Some(d) => {
+                w.key("debounce_id")?;
                 w.string(d.view())?;
             }
             null => {}
@@ -988,6 +1049,7 @@ struct JobPayload {
             chain: JobChain.read(borrow value)?,
             batch: memberText(borrow value, "batch").mapErr(jobMemory)?,
             unique: payloadUnique(borrow value).mapErr(jobMemory)?,
+            debounceId: memberText(borrow value, "debounce_id").mapErr(jobMemory)?,
             trace: payloadTrace(borrow value),
         });
     }
@@ -1101,17 +1163,21 @@ public enum JobOutcome {
     Released,
     /// It asked to be deleted.
     Deleted,
+    /// A later dispatch of the debounced job replaced it, so the queue deleted it and it didn't run.
+    Debounced,
     /// It failed, and waits on its queue for its backoff before another attempt.
     Retrying,
     /// It failed for good: it is in the failed jobs, and its `failed` hook ran.
     Failed,
 }
 
-/// The outcome as `queue:work` writes it: `succeeded`, `released`, `deleted`, `retrying` or `failed`.
+/// The outcome as `queue:work` writes it: `succeeded`, `released`, `deleted`, `debounced`, `retrying` or
+/// `failed`.
 public fn outcomeLabel(outcome: JobOutcome) -> StringView => match (outcome) {
     JobOutcome.Succeeded => "succeeded",
     JobOutcome.Released => "released",
     JobOutcome.Deleted => "deleted",
+    JobOutcome.Debounced => "debounced",
     JobOutcome.Retrying => "retrying",
     JobOutcome.Failed => "failed",
 };
@@ -1193,6 +1259,8 @@ enum Outcome {
     Settled(JobError),
     /// It didn't run, as its batch was cancelled: the queue deletes it.
     Skipped,
+    /// It didn't run, as a later dispatch replaced it: the queue deletes it.
+    Debounced,
 }
 
 /// What a run's request and result come to. Laravel for Rust's `Payload::run`.
@@ -1550,7 +1618,7 @@ public struct PendingDispatch<J: Job + ToJson + Send + Share> {
             job: this.job,
             payload: payload,
             route: route,
-            delay: this.delayBy ?? Span.zero(),
+            delay: this.delayBy,
         });
     }
 }
@@ -1560,7 +1628,8 @@ struct ReadyDispatch<J> {
     job: J;
     payload: JobPayload;
     route: QueueRoute;
-    delay: Span;
+    /// The dispatch's own delay, if it has one.
+    delay: Span?;
 }
 
 async fn sendReady<J: Job + ToJson + Send + Share>(
@@ -1569,12 +1638,13 @@ async fn sendReady<J: Job + ToJson + Send + Share>(
 ) -> Result<String, JobError> {
     var payload = ready.payload;
     let route = ready.route;
+    let debounce = debounceOf<J>(borrow ready.job)?;
     match (await claimUnique(app, mut payload, uniqueClaimOf<J>(borrow ready.job)?)?) {
         Some(holder) => { return Ok(holder); }
         null => {}
     }
     let id = String.from(payload.id.view()).mapErr(jobMemory)?;
-    match (await storeJob(app, borrow payload, borrow route, ready.delay)?) {
+    match (await storeJob(app, mut payload, borrow route, ready.delay, debounce)?) {
         Some(connection) => {
             let run = TypedRun<J> { job: ready.job };
             let next = await runInline<TypedRun<J>>(
@@ -1607,17 +1677,26 @@ impl<J: Job + ToJson + Send + Share> AfterCommit for HeldDispatch<J> {
 }
 
 /// Hands the job in `payload` to the connection and queue `route` names, or to the fake that records it; the name of
-/// the connection when that is a `sync` one, and the caller must run the job. A unique job that isn't kept gives up its
-/// lock.
+/// the connection when that is a `sync` one, and the caller must run the job. The job waits `delay`, or as long as its
+/// `debounce` says. A job that isn't kept gives up its unique lock, and replaces no debounced one.
 async fn storeJob(
     app: borrow AppState,
-    payload: borrow JobPayload,
+    payload: borrow mut JobPayload,
     route: borrow QueueRoute,
-    delay: Span,
+    delay: Span?,
+    debounce: Debounce?,
 ) -> Result<String?, JobError> {
-    let stored = await storingJob(app, payload, route, delay);
+    let claim = match (await claimDebounce(app, payload, debounce, delay)) {
+        Ok(c) => c,
+        Err(e) => {
+            await releaseUnique(app, payload);
+            return Err(e);
+        },
+    };
+    let stored = await storingJob(app, payload, route, claim.wait);
     if (stored.isErr()) {
         await releaseUnique(app, payload);
+        await releaseDebounce(app, payload, borrow claim.latest);
     }
     return stored;
 }
@@ -2367,6 +2446,7 @@ public struct JobRun {
             }
             Outcome.Deleted => { text.append("was deleted")?; }
             Outcome.Skipped => { text.append("was skipped")?; }
+            Outcome.Debounced => { text.append("was debounced")?; }
             Outcome.Failed(e) => {
                 text.append("failed: ")?;
                 text.append(e.message())?;

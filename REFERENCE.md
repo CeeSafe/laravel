@@ -604,6 +604,15 @@ differences.
   what `Broadcasting` builds; `sendNow` publishes at once all the same) wait in the same way. Mail and notifications
   are rendered and checked at the call, and their fakes record at the commit; a workflow's unique key and claimed
   tokens are checked at the commit.
+- Debounced jobs: `options.debounceFor(Span.seconds(30))` makes each dispatch wait that long, and runs only the latest of
+  those with the same `debounceId()` (by default, one ID for the type); a worker deletes the others, with the outcome
+  `Debounced`, and their chains don't run. A dispatch's own `delay` takes the place of the wait, and
+  `options.maxWait(Span.minutes(2))` lets a dispatch run at once when the first one waiting has waited that long. The
+  latest dispatch is kept in the default cache store, under Laravel for Rust's keys, so every process must share it. A
+  dispatch in a transaction replaces the others at the commit; one that can't be queued replaces none, and
+  `queue:retry` doesn't make a job the latest. `sync` and `dispatchSync` run every dispatch. A queued listener is
+  debounced by its `options` and `debounceId(event)`. When a job is unique too, a dispatch that its lock refuses
+  replaces none.
 - Unique jobs, after PHP Laravel's `ShouldBeUnique`: `options.uniqueFor(Span.hours(1))` allows one job with each
   `uniqueId()` (by default, one of the type) from its dispatch until it succeeds, deletes itself or fails for good, and
   `options.uniqueUntilProcessing(..)` until a worker starts it. A dispatch meanwhile does nothing and returns the ID of
@@ -933,8 +942,8 @@ differences.
   the server's grace is cancelled at its next wait. Events' listeners aren't
   discovered: each is registered with `withEvents`, and a type listens for one event. A dispatch within a
   transaction names its connection (`dispatchIn(tx, event)`), where Laravel for Rust finds the task's transaction,
-  so a plain `dispatch` inside a transaction runs every listener at once. Queued listeners have no middleware,
-  debouncing or `Inject<T>` services (`app` reaches them), and their event is copied through its JSON when it is
+  so a plain `dispatch` inside a transaction runs every listener at once. Queued listeners have no middleware
+  or `Inject<T>` services (`app` reaches them), and their event is copied through its JSON when it is
   queued, so it has no model fields stored as keys (`Queueable`). `event:list` has no `-v` columns.
 - The cache's `flexible` refreshes a stale value in the call that finds it stale, holding a lock, before it returns
   the stale value, as its closure is borrowed; `flexibleOwning`, whose closure is owned, refreshes in the
@@ -944,7 +953,7 @@ differences.
   join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
-  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no debounced jobs, job middleware, `max_errors`,
+  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no job middleware, `max_errors`,
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
   A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
   `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications,
@@ -1039,7 +1048,7 @@ differences.
   with `or`, not Laravel for Rust's union of the two, which finds the same rows faster. Results load
   relations with `with` and `withCount` only, and `indexed` can't load relations for the indexed values (it takes
   the table's untyped `Builder`; CEESAFE_GAPS.md), and pages are a `SearchPage` (items, total, page, more) with no links.
-  A queued sync isn't debounced, as the queue has no debounced jobs, and an update of many rows by a query doesn't
+  A queued sync isn't debounced (`debounce_for` and `max_wait` in its configuration), and an update of many rows by a query doesn't
   sync. A custom engine is one registered instance, not a factory with settings of its own. The embedder is the
   application's `impl SearchEmbedder`, as there is no AI service to call. A connection syncs only when it was opened
   through the application (it carries a copy of the `AppState`), where Laravel for Rust finds the application from
