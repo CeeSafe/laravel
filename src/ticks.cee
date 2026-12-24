@@ -1,0 +1,556 @@
+// Ticks, which repeat at an interval in each server and queue worker, such as one that saves counts kept in memory:
+// Laravel for Rust's `laravel::task::Ticks`.
+import web_core;
+import web_transport;
+import httpserver.App;
+
+/// The kind of process that runs the application: the server, a queue worker, or a command that runs ticks. Laravel for
+/// Rust's `Host`.
+public enum Host {
+    /// The `serve` command.
+    Server,
+    /// The `queue:work` command.
+    Worker(WorkerHost),
+    /// A command whose `withTicks` is true, by its name.
+    Command(String),
+}
+
+/// The queues a worker works.
+public struct WorkerHost {
+    connection: String;
+    queues: Vector<String>;
+
+    /// The connection, such as `redis`.
+    public fn connectionName(borrow this) -> StringView => this.connection.view();
+
+    /// Whether the worker takes jobs from `queue`.
+    public fn works(borrow this, queue: StringView) -> bool {
+        for (name in this.queues.view()) {
+            if (name.view() == queue) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+impl Host {
+    /// Whether this is the server.
+    public fn isServer(borrow this) -> bool => match (this) {
+        Host.Server => true,
+        _ => false,
+    };
+
+    /// Whether this is a queue worker, for any connection and queues.
+    public fn isWorker(borrow this) -> bool => match (this) {
+        Host.Worker(_) => true,
+        _ => false,
+    };
+
+    /// Whether this is a command that runs ticks, whatever its name.
+    public fn isCommand(borrow this) -> bool => match (this) {
+        Host.Command(_) => true,
+        _ => false,
+    };
+
+    fn worker(connection: StringView, queues: Slice<String>) -> Result<Host, AllocError> {
+        var names = Vector<String>.create();
+        for (queue in queues) {
+            names.push(String.from(queue.view())?)?;
+        }
+        return Ok(Host.Worker(WorkerHost { connection: String.from(connection)?, queues: names }));
+    }
+}
+
+/// What a tick runs.
+enum TickCall {
+    /// Nothing: that of a tick that couldn't be added.
+    None,
+    /// A named async fn, or an async literal that captures nothing.
+    Plain(async fn(borrow AppState) -> Result<void, AppError>),
+    /// An async closure that owns what it captures.
+    Owning(Box<dyn async fn(borrow AppState) -> Result<void, AppError> + Send + Share>),
+}
+
+/// A function that repeats, which `Ticks.every` added. Laravel for Rust's `Tick`.
+public struct Tick {
+    label: String;
+    named: bool;
+    interval: Span;
+    varies: Span;
+    atStart: bool;
+    atStop: bool;
+    condition: (@effects(alloc) fn(borrow Host, borrow AppState) -> bool)?;
+    call: TickCall;
+    /// Whether giving it a name ran out of memory.
+    failed: bool;
+
+    fn create(label: String, interval: Span, call: TickCall) -> Tick => Tick {
+        label: label,
+        named: false,
+        interval: interval,
+        varies: Span.zero(),
+        atStart: false,
+        atStop: false,
+        condition: null,
+        call: call,
+        failed: false,
+    };
+
+    /// Names the tick, for its log lines and for `app.tick(name)`. Without a name it is named by where it was added. Two
+    /// ticks can't share a name.
+    public fn name(borrow mut this, name: StringView) -> borrow mut(this) Tick {
+        match (String.from(name)) {
+            Ok(text) => { this.label = text; }
+            Err(_) => { this.failed = true; }
+        }
+        this.named = true;
+        return this;
+    }
+
+    /// Runs it as soon as the process starts too, rather than one interval later. Nothing waits for that run.
+    public fn immediately(borrow mut this) -> borrow mut(this) Tick {
+        this.atStart = true;
+        return this;
+    }
+
+    /// Makes each wait longer or shorter by a random time up to `most`, so that processes started together don't all run
+    /// it at once. It must be shorter than the interval.
+    public fn jitter(borrow mut this, most: Span) -> borrow mut(this) Tick {
+        this.varies = most;
+        return this;
+    }
+
+    /// Runs it once more as the process stops, after its requests or jobs and their background work, so that what they
+    /// left in memory isn't lost. The server's `shutdown_timeout` limits how long it may take.
+    public fn runOnShutdown(borrow mut this) -> borrow mut(this) Tick {
+        this.atStop = true;
+        return this;
+    }
+
+    /// Runs it only while `condition` holds: `tick.when((host, app) => host.isServer())`. It is asked before each run,
+    /// the last included; when it doesn't hold, the tick waits one more interval. A later `when` replaces it.
+    public fn when(
+        borrow mut this,
+        condition: @effects(alloc) fn(borrow Host, borrow AppState) -> bool,
+    ) -> borrow mut(this) Tick {
+        this.condition = Some(condition);
+        return this;
+    }
+
+    /// What is wrong with it, if anything.
+    fn problem(borrow this) -> Result<String?, AllocError> {
+        if (this.failed) {
+            return Err(AllocError.OutOfMemory);
+        }
+        if (this.label.length == 0) {
+            return Ok(Some(String.from("its name must not be empty")?));
+        }
+        if (this.interval.inNanoseconds() <= 0) {
+            return Ok(Some(String.from("its interval must be longer than zero")?));
+        }
+        if (this.varies.inNanoseconds() < 0 || this.varies.inNanoseconds() >= this.interval.inNanoseconds()) {
+            return Ok(Some(String.from("its jitter must be shorter than its interval")?));
+        }
+        return Ok(null);
+    }
+
+    /// The wait before its next run, in milliseconds.
+    fn wait(borrow this) -> u64 {
+        let every = millisOf(this.interval);
+        if (this.varies.inNanoseconds() <= 0) {
+            return every;
+        }
+        let most = millisOf(this.varies);
+        let extra = Random.below(most.saturatingMul(2).saturatingAdd(1)).ok() ?? most;
+        return every.saturatingAdd(extra).saturatingSub(most);
+    }
+
+    /// Runs it once, in a `tick` span and a context of its own. `timed` is given for a run that the process starts, whose
+    /// failure is reported; a run by name has none.
+    async fn run(borrow this, app: borrow AppState, timed: borrow TimedRun?) -> Result<void, AppError> {
+        let label = this.label.view();
+        let span = Log.span("tick").target("laravel::tick").text("tick", label).otelName(label).start().mapErr(
+            tickMemory,
+        )?;
+        let ran = await LOG_SPAN.scope(span.clone(), async () => await this.inContext(app, timed));
+        match (borrow ran) {
+            Err(e) => { span.get().fail("_OTHER", e.message()); }
+            Ok() => {}
+        }
+        span.get().end();
+        return ran;
+    }
+
+    async fn inContext(borrow this, app: borrow AppState, timed: borrow TimedRun?) -> Result<void, AppError> {
+        let context = contextOf(ContextValues.create()).mapErr(tickMemory)?;
+        return await CONTEXT.scope(context, async () => {
+            match (timed) {
+                Some(t) => {
+                    let done = await t.isolated(this.label.view());
+                    match (borrow done) {
+                        // One that was cut off didn't fail.
+                        Err(e) => {
+                            if (!Async.isCancelled()) {
+                                await deliverError(e);
+                            }
+                        }
+                        Ok() => {}
+                    }
+                    return done;
+                }
+                null => {
+                    let host: Host? = null;
+                    return await this.routed(app, borrow host);
+                }
+            }
+        });
+    }
+
+    /// Calls it with a database routing of its own. `host` is that of the process, for its condition; a run by name has
+    /// none, and doesn't ask.
+    async fn routed(borrow this, app: borrow AppState, host: borrow Host?) -> Result<void, AppError> {
+        let routing = DatabaseRouting.create().mapErr(tickMemory)?;
+        return await DB_ROUTING.scope(routing, async () => {
+            match (host) {
+                Some(h) => {
+                    let condition = this.condition ?? { return await this.called(app); };
+                    if (!condition(h, app)) {
+                        return Ok();
+                    }
+                }
+                null => {}
+            }
+            return await this.called(app);
+        });
+    }
+
+    async fn called(borrow this, app: borrow AppState) -> Result<void, AppError> {
+        match (borrow this.call) {
+            TickCall.None => { return Ok(); }
+            TickCall.Plain(f) => {
+                let work = *f;
+                return await work(app);
+            }
+            TickCall.Owning(work) => { return await work(app); }
+        }
+    }
+}
+
+fn tickMemory(e: AllocError) -> AppError => AppError.create("out of memory");
+
+/// The ticks an application runs in its server and queue workers, which `withTicks` adds. Laravel for Rust's `Ticks`.
+public struct Ticks {
+    list: Vector<Tick>;
+    /// What `every` gives when a tick can't be added.
+    spare: Tick;
+    failed: bool;
+
+    fn create() -> Ticks => Ticks {
+        list: Vector<Tick>.create(),
+        spare: Tick.create(String.create(), Span.zero(), TickCall.None),
+        failed: false,
+    };
+
+    /// Runs `work`, a named async fn or an async literal that captures nothing, each `interval`:
+    /// `ticks.every(Span.seconds(10), flushViewCounts).name("flush-view-counts").runOnShutdown()`. The interval counts
+    /// from the end of the last run, so the runs never overlap. An error or a panic is reported, and the next run goes
+    /// on as usual. Returns the tick, to name and set up.
+    @tracksCaller
+    public fn every(
+        borrow mut this,
+        interval: Span,
+        work: async fn(borrow AppState) -> Result<void, AppError>,
+    ) -> borrow mut(this) Tick {
+        match (this.adding(interval, TickCall.Plain(work), Location.caller())) {
+            Ok(i) => { return borrow mut this.list[i]; }
+            Err(_) => {
+                this.failed = true;
+                return borrow mut this.spare;
+            }
+        }
+    }
+
+    /// `every` for an async closure that owns what it captures: `ticks.everyOwning(Span.seconds(10), Box.create(async move
+    /// (app) => await counts.get().flush(app)))`. It takes what `Box.create` returns.
+    @tracksCaller
+    public fn everyOwning(
+        borrow mut this,
+        interval: Span,
+        work: Result<Box<dyn async fn(borrow AppState) -> Result<void, AppError> + Send + Share>, AllocError>,
+    ) -> borrow mut(this) Tick {
+        let boxed = work.ok() ?? {
+            this.failed = true;
+            return borrow mut this.spare;
+        };
+        match (this.adding(interval, TickCall.Owning(boxed), Location.caller())) {
+            Ok(i) => { return borrow mut this.list[i]; }
+            Err(_) => {
+                this.failed = true;
+                return borrow mut this.spare;
+            }
+        }
+    }
+
+    fn adding(borrow mut this, interval: Span, call: TickCall, at: Location) -> Result<usize, AllocError> {
+        let file = at.file();
+        let line = at.line();
+        this.list.push(Tick.create(String.format($"Closure at: {file}:{line}")?, interval, call))?;
+        return Ok(this.list.length - 1);
+    }
+
+    /// The first problem with a tick, as `the application's ticks are invalid: tick `x`: ...`, or null.
+    fn problem(borrow this) -> Result<String?, AllocError> {
+        if (this.failed) {
+            return Err(AllocError.OutOfMemory);
+        }
+        for (i in 0..this.list.length) {
+            let tick = borrow this.list[i];
+            let label = tick.label.view();
+            match (tick.problem()?) {
+                Some(p) => {
+                    let why = p.view();
+                    return Ok(Some(String.format($"the application's ticks are invalid: tick `{label}`: {why}")?));
+                }
+                null => {}
+            }
+            for (k in 0..i) {
+                if (tick.named && this.list[k].named && this.list[k].label.view() == label) {
+                    return Ok(Some(String.format(
+                        $"the application's ticks are invalid: two ticks are named `{label}`: give each a name of its own",
+                    )?));
+                }
+            }
+        }
+        return Ok(null);
+    }
+}
+
+struct HostSlot {
+    host: Host?;
+}
+
+/// An application's ticks, and the process that runs them.
+struct TickManager {
+    list: Vector<Tick>;
+    problem: String?;
+    /// The kind of process, once it runs ticks.
+    process: Mutex<HostSlot>;
+    /// Raised when the process starts its ticks, when a run ends, and when the process stops.
+    changed: AsyncSignal;
+
+    fn create(ticks: Ticks) -> Result<TickManager, AllocError> {
+        let problem = ticks.problem()?;
+        return Ok(TickManager {
+            list: ticks.list,
+            problem: problem,
+            process: Mutex<HostSlot>.create(HostSlot { host: null })?,
+            changed: AsyncSignal.create(),
+        });
+    }
+
+    /// Records `host` as the kind of process, and starts its ticks. Only the first counts: a worker that another process
+    /// runs inside itself leaves that one's ticks alone. Laravel for Rust's `ticks::start`.
+    fn start(borrow this, host: Host) {
+        {
+            var guard = locked(borrow this.process);
+            match (borrow guard.data().host) {
+                Some(_) => { return; }
+                null => {}
+            }
+            guard.data().host = Some(host);
+        }
+        this.changed.raise();
+    }
+
+    fn running(borrow this) -> Host? {
+        var guard = locked(borrow this.process);
+        let host = match (borrow guard.data().host) {
+            Some(h) => h,
+            null => { return null; },
+        };
+        return match (host) {
+            Host.Server => Host.Server,
+            Host.Worker(w) => Host.worker(w.connection.view(), w.queues.view()).ok(),
+            Host.Command(name) => {
+                let copy = String.from(name.view()).ok() ?? { return null; };
+                Host.Command(copy)
+            },
+        };
+    }
+}
+
+/// When a tick runs next.
+struct TickTurn {
+    /// In nanoseconds of the monotonic clock.
+    due: AtomicU64;
+    running: AtomicBool;
+}
+
+/// Runs the ticks of `app` until its background work is closed, and those then in progress to their end. Laravel for
+/// Rust's `repeat`, for all of them.
+async fn repeatTicks(app: borrow Arc<AppState>) -> Result<void, NetError> {
+    let manager = app.get().ticks.get();
+    let closed = borrow app.get().background.get().closed;
+    if (manager.list.length == 0) {
+        return Ok();
+    }
+    while (manager.running().isNull()) {
+        if (closed.load()) {
+            return Ok();
+        }
+        (await manager.changed.wait()).mapErr((e) => NetErrors.fromAsync(e))?;
+    }
+    let began = Clock.monotonicNanos();
+    var turns = Vector<Arc<TickTurn>>.create();
+    for (tick in manager.list.view()) {
+        let first = if (tick.atStart) began else laterNanos(began, tick.wait());
+        let turn = TickTurn { due: AtomicU64.create(first), running: AtomicBool.create(false) };
+        turns.push(Arc<TickTurn>.create(turn).mapErr(tickNetMemory)?).mapErr(tickNetMemory)?;
+    }
+    let most = saturatingTruncate<u32>(manager.list.length);
+    return await Async.tasks(most, NetError.OutOfMemory, async (set) => {
+        while (!closed.load()) {
+            let now = Clock.monotonicNanos();
+            // Nothing is due before a run ends, unless a tick waits.
+            var wait: u64 = 60000;
+            for (i in 0..turns.length) {
+                let turn = turns[i].get();
+                if (turn.running.load()) {
+                    continue;
+                }
+                let due = turn.due.load();
+                if (due > now) {
+                    let left = (due - now) / 1000000 + 1;
+                    wait = if (left < wait) left else wait;
+                    continue;
+                }
+                turn.running.store(true);
+                let state = app.clone();
+                let mine = turns[i].clone();
+                await set.spawn(async move () => {
+                    let ticks = state.get().ticks.get();
+                    await runTimed(borrow state, i);
+                    mine.get().due.store(laterNanos(Clock.monotonicNanos(), ticks.list[i].wait()));
+                    mine.get().running.store(false);
+                    ticks.changed.raise();
+                    return Ok();
+                })?;
+            }
+            let changed = borrow manager.changed;
+            let woken: Result<void, AsyncError> = await Async.timeout(
+                wait,
+                AsyncError.TimedOut,
+                async () => await changed.wait(),
+            );
+            if (woken.isErr() && Async.isCancelled()) {
+                return Err(NetErrors.fromAsync(AsyncError.Cancelled));
+            }
+        }
+        return Ok();
+    });
+}
+
+/// A run that the process starts, of the tick `index`.
+struct TimedRun {
+    app: Arc<AppState>;
+    index: usize;
+}
+
+/// How a tick's call ended, when it didn't panic.
+struct TickEnd {
+    error: AppError?;
+}
+
+impl TimedRun {
+    /// Calls the tick in a task of its own, so that a panic ends it alone and is an error here.
+    async fn isolated(borrow this, label: StringView) -> Result<void, AppError> {
+        let end = Arc<Mutex<TickEnd>>.create(Mutex<TickEnd>.create(TickEnd { error: null }).mapErr(tickMemory)?).mapErr(
+            tickMemory,
+        )?;
+        let ran: Result<void, NetError> = await Async.tasks(1, NetError.OutOfMemory, async (set) => {
+            let state = this.app.clone();
+            let index = this.index;
+            let theirs = end.clone();
+            await set.spawnIsolated(NetError.Reset, async move () => {
+                let ticks = state.get().ticks.get();
+                let host = ticks.running();
+                match (await ticks.list[index].routed(state.get(), borrow host)) {
+                    Err(e) => {
+                        var guard = locked(theirs.get());
+                        guard.data().error = Some(e);
+                    }
+                    Ok() => {}
+                }
+                return Ok();
+            })?;
+            return Ok();
+        });
+        if (ran.isErr()) {
+            let what = String.format($"The tick `{label}` panicked").mapErr(tickMemory)?;
+            return Err(AppError.at("Panic", what.view(), 500, null));
+        }
+        var guard = locked(end.get());
+        return match (guard.data().error.take()) {
+            Some(e) => Err(e),
+            null => Ok(),
+        };
+    }
+}
+
+/// Runs the tick `index`, and reports how it failed.
+async fn runTimed(app: borrow Arc<AppState>, index: usize) {
+    let manager = app.get().ticks.get();
+    let timed: TimedRun? = Some(TimedRun { app: app.clone(), index: index });
+    let _ = await manager.list[index].run(app.get(), borrow timed);
+}
+
+/// Runs the ticks that `runOnShutdown` marks once more, all at once, if the process ran any. Laravel for Rust's
+/// `Ticking::finish`.
+async fn finishTicks(app: borrow Arc<AppState>) -> Result<void, NetError> {
+    let manager = app.get().ticks.get();
+    if (manager.running().isNull()) {
+        return Ok();
+    }
+    return await Async.scope(NetError.OutOfMemory, (s) => {
+        for (i in 0..manager.list.length) {
+            if (manager.list[i].atStop) {
+                s.spawn(async () => {
+                    await runTimed(app, i);
+                    return Ok();
+                });
+            }
+        }
+    });
+}
+
+fn tickNetMemory(e: AllocError) -> NetError => NetError.OutOfMemory;
+
+fn laterNanos(now: u64, ms: u64) -> u64 => now.saturatingAdd(ms.saturatingMul(1000000));
+
+impl AppState {
+    /// The kind of process that runs the application's ticks; null in a one-off command and in a test. Laravel for Rust's
+    /// `foundation::host()`.
+    public fn host(borrow this) -> Host? => this.ticks.get().running();
+}
+
+impl Application {
+    /// What is wrong with the application's ticks, if anything: `the application's ticks are invalid: tick `x`: ...`.
+    /// Laravel for Rust doesn't start such an application; here `run` reports it and stops.
+    public fn invalidTicks(borrow this) -> StringView? => labelOf(borrow this.app.state().ticks.get().problem);
+
+    /// Runs the tick `name` once, without asking its `when`, and returns its error, for a test: ticks don't run by
+    /// themselves there. An error too when no tick has that name, where Laravel for Rust panics.
+    public async fn tick(borrow this, name: StringView) -> Result<void, AppError> {
+        let state = this.app.state();
+        let manager = state.ticks.get();
+        for (i in 0..manager.list.length) {
+            if (manager.list[i].named && manager.list[i].label.view() == name) {
+                let timed: TimedRun? = null;
+                return await manager.list[i].run(state, borrow timed);
+            }
+        }
+        let why = String.format($"no tick is named `{name}`").mapErr(tickMemory)?;
+        return Err(AppError.create(why.view()));
+    }
+}

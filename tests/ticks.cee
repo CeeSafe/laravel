@@ -1,0 +1,266 @@
+// Ticks, against Laravel for Rust's tests/tasks.rs and the serving tests of its src/foundation/console.rs, with a server
+// on a real socket.
+import web_core;
+import web_transport;
+
+/// Logs `what` and a 1.
+fn logging(
+    log: borrow EventLog,
+    what: StringView,
+) -> Result<Box<dyn async fn(borrow AppState) -> Result<void, AppError> + Send + Share>, AllocError> {
+    let mine = log.share();
+    let said = String.from(what)?;
+    return Box.create(async move (app) => mine.add(said.view(), 1).mapErr((e) => AppError.create(e.message())));
+}
+
+fn tickingApp(declare: borrow @effects(alloc) fn(borrow mut Ticks)) -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withEnv(Env.create())
+        .withTicks(declare)
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"));
+
+/// Serves `app` for `ms`, and then stops the server, which gives the ticks and the background `graceMs`.
+async fn servedFor(app: Application, ms: u64, graceMs: u64) -> Result<void, TestFailure> {
+    let listener = Listener.bind("127.0.0.1", 0).mapErr((e) => TestFailure.create("no free port"))?;
+    let acceptor: Box<dyn Acceptor + Send + Share> = Box.create(PlainAcceptor {}).mapErr(eventsOutOfMemory)?;
+    let drain = Drain.create().mapErr((e) => TestFailure.create("no drain"))?;
+    let state = app.app.state().copied().mapErr(eventsOutOfMemory)?;
+    var limits = ConnectionLimits.defaults();
+    limits.graceMs = graceMs;
+    let signals: ProcessSignals? = null;
+    let server = app.app;
+    let stop = borrow drain;
+    let incoming = borrow listener;
+    let within = borrow limits;
+    let none = borrow signals;
+    return await Async.scope(TestFailure.create("out of memory"), (s) => {
+        s.spawn(async move () => {
+            let served = await serveWithBackground(server, incoming, acceptor, within, state, none, stop);
+            return served.mapErr((e) => TestFailure.create(NetErrors.describe(e)));
+        });
+        s.spawn(async () => {
+            let _ = await Timer.sleep(ms);
+            stop.start();
+            return Ok();
+        });
+    });
+}
+
+/// Keeps each error's type and message, and the `job` of the context it is reported in.
+struct TickTracker {
+    log: EventLog;
+}
+
+impl ErrorReporter for TickTracker {
+    async fn report(borrow this, error: borrow AppError) {
+        let message = error.message();
+        let job = seenText("job");
+        let _ = this.log.add(String.format($"{message} in {job}")!.view(), 1);
+    }
+}
+
+@test
+fn ticksRepeatThroughFailuresAndTheLastRunsOnce() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let reported = EventLog.create()?;
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withErrors((errors) => { errors.reportAll(TickTracker { log: reported.share() }); })
+        .withTicks((ticks) => {
+            ticks.every(Span.milliseconds(20), async (app) => {
+                let _ = AppContext.addText("job", "count");
+                return Err(AppError.create("tick error"));
+            }).immediately();
+            ticks.everyOwning(Span.hours(1), logging(borrow log, "flushed")).runOnShutdown();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Async.run(servedFor(app, 600, 10000))?;
+    Check.equalText("flushed 1", log.text()?.view())?;
+    let reports = reported.text()?;
+    Check.isTrue(reports.view().startsWith("tick error in count 1, tick error in count 1, tick error in count 1"), reports.view())?;
+    // They stopped with the server.
+    let _ = Async.run(Timer.sleep(100));
+    return Check.equalText(reports.view(), reported.text()?.view());
+}
+
+@test
+fn ticksThatPanicAreReportedAndRunAgain() -> Result<void, TestFailure> {
+    let reported = EventLog.create()?;
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withErrors((errors) => { errors.reportAll(TickTracker { log: reported.share() }); })
+        .withTicks((ticks) => {
+            ticks.every(Span.milliseconds(20), async (app) => {
+                let _ = AppContext.addText("job", "count");
+                let none: u64? = null;
+                let _ = none!;
+                return Ok();
+            }).name("breaks").immediately();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Async.run(servedFor(app, 600, 10000))?;
+    let reports = reported.text()?;
+    return Check.isTrue(
+        reports.view().startsWith("The tick `breaks` panicked in count 1, The tick `breaks` panicked in count 1"),
+        reports.view(),
+    );
+}
+
+/// Runs the ticks of `app` for `ms` beside a command, as `host`, or as none.
+fn tickedBeside(app: borrow Application, host: Host?, ms: u64) -> Result<void, TestFailure> {
+    let state = app.app.state().copied().mapErr(eventsOutOfMemory)?;
+    let thread = BackgroundThread.start(state, 10000) ?? { return Err(TestFailure.create("no thread")); };
+    match (host) {
+        Some(h) => { app.app.state().ticks.get().start(h); }
+        null => {}
+    }
+    let _ = Async.run(Timer.sleep(ms));
+    thread.finish();
+    return Ok();
+}
+
+@test
+fn ticksRunInTheProcessesTheirConditionAllows() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = tickingApp((ticks) => {
+        ticks.everyOwning(Span.hours(1), logging(borrow log, "server")).immediately().runOnShutdown().when(
+            (host, app) => host.isServer(),
+        );
+        ticks.everyOwning(Span.hours(1), logging(borrow log, "worker")).immediately().when(
+            (host, app) => host.isWorker(),
+        );
+        ticks.everyOwning(Span.hours(1), logging(borrow log, "high stopping")).runOnShutdown().when(
+            (host, app) => match (host) {
+                Host.Worker(w) => w.works("high") && w.connectionName() == "redis",
+                _ => false,
+            },
+        );
+    })?;
+    var queues = Vector<String>.create();
+    queues.push(String.from("high")!)!;
+    tickedBeside(app, Some(Host.worker("redis", queues.view())!), 300)?;
+    Check.equalText("worker 1, high stopping 1", log.text()?.view())?;
+    let host = app.app.state().host() ?? { return Check.fail("the host is known"); };
+    Check.isTrue(host.isWorker(), "a worker")?;
+
+    // A one-off command runs none, not even the last ones.
+    let quiet = EventLog.create()?;
+    let other = tickingApp((ticks) => {
+        ticks.everyOwning(Span.milliseconds(10), logging(borrow quiet, "ran")).immediately().runOnShutdown();
+    })?;
+    tickedBeside(other, null, 100)?;
+    Check.isTrue(other.app.state().host().isNull(), "no host")?;
+    return Check.equalText("", quiet.text()?.view());
+}
+
+@test
+fn ticksAtShutdownRunAfterTheBackgroundWork() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = Application.configure()
+        .withEnv(Env.create())
+        .withEvents((events) => { events.listen<SlowOrder, Slowly>(Slowly { log: log.share() }); })
+        .withTicks((ticks) => { ticks.everyOwning(Span.hours(1), logging(borrow log, "flushed")).runOnShutdown(); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let state = app.app.state().copied().mapErr(eventsOutOfMemory)?;
+    let thread = BackgroundThread.start(state, 10000) ?? { return Err(TestFailure.create("no thread")); };
+    app.app.state().ticks.get().start(Host.Server);
+    Async.run(app.dispatchBackground(SlowOrder { id: 300 })).mapErr(eventFailed)?;
+    thread.finish();
+    return Check.equalText("handled 300, flushed 1", log.text()?.view());
+}
+
+/// What the log says of a server that stops, and gives `graceMs`, while a tick of 600 ms runs.
+fn stoppedInATick(graceMs: u64) -> Result<String, TestFailure> {
+    let log = EventLog.create()?;
+    let app = tickingApp((ticks) => {
+        let held = log.share();
+        ticks.everyOwning(Span.hours(1), Box.create(async move (app) => {
+            (await Timer.sleep(600)).mapErr((e) => AppError.create("cut off"))?;
+            return held.add("held", 1).mapErr((e) => AppError.create(e.message()));
+        })).immediately();
+        ticks.everyOwning(Span.hours(1), logging(borrow log, "final")).runOnShutdown();
+    })?;
+    Async.run(servedFor(app, 200, graceMs))?;
+    return log.text();
+}
+
+@test
+fn ticksInProgressHoldTheServerForItsGrace() -> Result<void, TestFailure> {
+    Check.equalText("held 1, final 1", stoppedInATick(10000)?.view())?;
+    return Check.equalText("", stoppedInATick(50)?.view());
+}
+
+@test
+async fn ticksRunByNameInTests() -> Result<void, TestFailure> {
+    let log = EventLog.create()?;
+    let app = tickingApp((ticks) => {
+        ticks.everyOwning(Span.minutes(1), logging(borrow log, "counted")).name("count").when((host, app) => false);
+        ticks.every(Span.minutes(1), async (app) => Err(AppError.create("tick error"))).name("fail");
+    })?;
+    for (i in 0..2) {
+        (await app.tick("count")).mapErr((e) => TestFailure.create(e.message()))?;
+    }
+    Check.equalText("counted 1, counted 1", log.text()?.view())?;
+    match (await app.tick("fail")) {
+        Ok() => { return Check.fail("the tick fails"); }
+        Err(e) => { Check.equalText("tick error", e.message())?; }
+    }
+    return match (await app.tick("missing")) {
+        Ok() => Check.fail("there is no such tick"),
+        Err(e) => Check.equalText("no tick is named `missing`", e.message()),
+    };
+}
+
+async fn doesNothing(app: borrow AppState) -> Result<void, AppError> => Ok();
+
+@test
+fn ticksThatAreInvalidAreReported() -> Result<void, TestFailure> {
+    let zero = tickingApp((ticks) => { ticks.every(Span.zero(), doesNothing).name("z"); })?;
+    Check.equalText(
+        "the application's ticks are invalid: tick `z`: its interval must be longer than zero",
+        zero.invalidTicks() ?? "",
+    )?;
+    let jitter = tickingApp((ticks) => { ticks.every(Span.seconds(90), doesNothing).jitter(Span.seconds(90)); })?;
+    let why = jitter.invalidTicks() ?? "";
+    Check.isTrue(why.contains("tests/ticks.cee:") && why.endsWith("its jitter must be shorter than its interval"), why)?;
+    let unnamed = tickingApp((ticks) => { ticks.every(Span.seconds(10), doesNothing).name(""); })?;
+    Check.isTrue((unnamed.invalidTicks() ?? "").endsWith("its name must not be empty"), "an empty name")?;
+    let twice = tickingApp((ticks) => {
+        ticks.every(Span.seconds(10), doesNothing).name("flush");
+        ticks.every(Span.seconds(20), doesNothing).name("flush");
+    })?;
+    Check.equalText(
+        "the application's ticks are invalid: two ticks are named `flush`: give each a name of its own",
+        twice.invalidTicks() ?? "",
+    )?;
+    let fine = tickingApp((ticks) => {
+        ticks.every(Span.seconds(10), doesNothing).jitter(Span.seconds(2)).name("a");
+        ticks.every(Span.seconds(10), doesNothing);
+    })?;
+    Check.isTrue(fine.invalidTicks().isNull(), "valid ticks")?;
+    let manager = fine.app.state().ticks.get();
+    let tick = borrow manager.list[0];
+    for (i in 0..200) {
+        let wait = tick.wait();
+        Check.isTrue(wait >= 8000 && wait <= 12000, "a wait within the jitter")?;
+    }
+    return Ok();
+}
+
+@test
+async fn ticksNameTheirLogLines() -> Result<void, TestFailure> {
+    let lines = Log.capture()!;
+    let app = tickingApp((ticks) => {
+        ticks.every(Span.minutes(1), async (app) => {
+            await Log.info("view counts flushed").write();
+            return Ok();
+        }).name("flush-view-counts");
+    })?;
+    (await app.tick("flush-view-counts")).mapErr((e) => TestFailure.create(e.message()))?;
+    let line = lines.find("view counts flushed")! ?? { return Check.fail("the tick logs"); };
+    return Check.equalText("flush-view-counts", pointerText(borrow line, "/tick/name"));
+}

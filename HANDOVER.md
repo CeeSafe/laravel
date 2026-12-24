@@ -109,6 +109,10 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 - `AppContext.once` and `onceFor` came on 2026-12-24 (`src/context_once.cee`, tests/context_once.cee). `RunningContext`
   holds their results beside the values, each in an `AsyncMutex` that the task computing it holds. The key is a text, as
   the package's own `Hasher` hides the one that `@derive(HashKey)` needs.
+- Ticks came on 2026-12-24 (`src/ticks.cee`, tests/ticks.cee). `runBackground` runs them beside the background work, so
+  `serve` has them on its own thread, and a worker or a command on its `BackgroundThread`. They wait until
+  `TickManager.start` gives the process's `Host`; a captured run, as in tests, never does. Each run is an isolated task, so
+  a panic ends it alone.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).
