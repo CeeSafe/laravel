@@ -1,0 +1,410 @@
+// Email, notifications, queued listeners, broadcasts, and workflow starts and resumes within a database transaction,
+// with the jobs they queue kept in a database, and in Redis where redis-server is installed. Nothing is faked: a
+// worker runs the jobs, and the broadcasts reach a server. tests/send_transactions.cee,
+// tests/broadcast_transactions.cee and tests/event_transactions.cee have the rules in detail, on the `sync` queue and
+// with fakes.
+import json;
+
+/// What a test does within a transaction.
+@derive(Equal)
+enum HeldWork {
+    Email,
+    Notifications,
+    /// An event with a queued listener, whose job waits ten minutes.
+    Listener,
+    /// A message with no event, and a broadcast event.
+    Broadcasts,
+    Start,
+    Resume,
+}
+
+/// The queues that the work above uses.
+const HELD_QUEUES: StringView = "mail,default,emails,workflows";
+
+/// An application for the work above that keeps its jobs at `at` and broadcasts to the Reverb at `reverb`. Its events
+/// are dispatched at once within a transaction when `atDispatch`, so that only their jobs wait for the commit.
+fn heldWorkApp(at: borrow QueuePlace, reverb: StringView, atDispatch: bool) -> Result<Application, TestFailure> {
+    var env = at.env(at.queue())?;
+    let set = env.set("APP_NAME", "Acme").isOk() && env.set("MAIL_FROM_ADDRESS", "orders@acme.test").isOk() &&
+        env.set("APP_KEY", SEVENS).isOk() && env.set("WORKFLOW_STORE", "database").isOk() &&
+        env.set("CACHE_STORE", "memory").isOk();
+    Check.isTrue(set, "the environment")?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withBasePath("tests/fixtures/mail")
+        .withConfig((config) => {
+            hookMailer(mut config);
+            publishingAt(mut config, reverb, reverb);
+            // The queue's default connection, as the other features use.
+            config.broadcasting.queueConnection = null;
+        })
+        .withMigrations((migrations) => {
+            migrations.add(CreateQueueTables {});
+            migrations.add(WorkflowTables {});
+        })
+        .withMailDriver("notes", HookMailTransport {})
+        .withNotificationChannel("webhook", WebhookChannel {})
+        .withEvents(registered)
+        .withEvents((events) => {
+            events.listenQueued<OrderPaid, SendReceipt>();
+            if (atDispatch) {
+                events.atDispatch<OrderPaid>();
+                events.atDispatch<ManualBroadcast>();
+            }
+        })
+        .withWorkflows((workflows) => registerTestWorkflows(workflows))
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    for (problem in [app.invalidMail(), app.invalidQueue(), app.invalidWorkflows()]) {
+        Check.isTrue(problem.isNull(), problem ?? "")?;
+    }
+    let _ = succeeded(app, "migrate --force")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+/// The number of jobs in the queues above, waiting or delayed: in Redis, or as `db` sees them.
+async fn heldJobs(
+    app: borrow Application,
+    at: borrow QueuePlace,
+    db: borrow mut Connection,
+) -> Result<i64, DbError> {
+    if (at.redis.isNull()) {
+        return await jobsSeen(app, at, db);
+    }
+    var lease = (await app.redis().acquire("default")).mapErr((e) => DbError.create(e.message()))?;
+    let c = lease.connection();
+    var count: i64 = 0;
+    for (queue in HELD_QUEUES.split(",")) {
+        let key = queueKeyOf(queue, ":payloads").mapErr((e) => DbError.outOfMemory())?;
+        let jobs = (await c.hlen(key.view())).mapErr((e) => DbError.create(redis.RedisErrors.describe(e)))?;
+        count += truncate<i64>(jobs);
+    }
+    return Ok(count);
+}
+
+async fn heldJobsNow(app: borrow Application, at: borrow QueuePlace) -> Result<i64, DbError> {
+    var db = await transactionConnection(app)?;
+    let count = await heldJobs(app, at, mut db);
+    let _ = await db.close();
+    return count;
+}
+
+fn jobsKept(app: borrow Application, at: borrow QueuePlace, count: i64) -> Result<void, TestFailure> =>
+    Check.equalI64(count, Async.run(heldJobsNow(app, at)).mapErr(dbFailed)?);
+
+/// Does `work` on `tx`.
+async fn doIn(app: borrow Application, work: HeldWork, tx: borrow mut Connection) -> Result<void, DbError> {
+    let state = app.app.state();
+    match (work) {
+        HeldWork.Email => {
+            let message = Message.create().subject("Hi").text("Hi");
+            let sent = await Mail.to("taylor@laravel.com").queue(message).sendIn(tx, state);
+            return sent.mapErr(mailInTransaction);
+        }
+        HeldWork.Notifications => {
+            let mate = teammate("Taylor", Some("taylor@laravel.com"), Some("https://hooks.example.com/taylor")).mapErr(
+                (e) => DbError.outOfMemory(),
+            )?;
+            let sent = await Notify.queueIn(tx, borrow mate, Deployed {}, NotificationQueue.create(), state);
+            return sent.mapErr(mailInTransaction);
+        }
+        HeldWork.Listener => {
+            return (await app.dispatchIn(tx, OrderPaid { id: 3, total: 10 })).mapErr(
+                (e) => DbError.create(e.message()),
+            );
+        }
+        HeldWork.Broadcasts => {
+            let message = Broadcasting.privateChannel("orders.42").send("progress", castNumber(1)?);
+            (await message.dispatchIn(tx, state)).mapErr(castInTransaction)?;
+            let event = Broadcasting.event(ManualBroadcast { id: 6 }).exceptSocket("1.2");
+            return (await event.dispatchIn(tx, state)).mapErr((e) => DbError.create(e.message()));
+        }
+        HeldWork.Start => {
+            let workflows = app.workflows();
+            let start = workflows.start(Onboard { userId: 1 }).unique("onboard.1").claim("users.1.subscribed");
+            let _ = (await start.sendIn(tx)).mapErr(startInTransaction)?;
+            return Ok();
+        }
+        HeldWork.Resume => {
+            let plan = planOf("pro").mapErr((e) => DbError.outOfMemory())?;
+            let resumed = await app.workflows().resumeIn(tx, "users.1.subscribed", borrow plan);
+            let _ = resumed.mapErr(startInTransaction)?;
+            return Ok();
+        }
+    }
+}
+
+/// Writes a row and does `work` within a transaction, and fails if that queues a job before the commit.
+async fn workWithin(
+    app: borrow Application,
+    at: borrow QueuePlace,
+    work: HeldWork,
+    commit: bool,
+) -> Result<void, DbError> {
+    var db = await transactionConnection(app)?;
+    let none = Vector<Value>.create();
+    let _ = await db.statement("CREATE TABLE IF NOT EXISTS written (id INTEGER)", none.view())?;
+    let before = await heldJobs(app, at, mut db)?;
+    let result = await db.transaction<void>(async (tx) => {
+        let _ = await tx.statement("INSERT INTO written (id) VALUES (1)", none.view())?;
+        await doIn(app, work, tx)?;
+        if (await heldJobs(app, at, tx)? != before) {
+            return Err(DbError.create("a job was queued before the commit"));
+        }
+        return if (commit) Ok() else Err(DbError.create("rolled back"));
+    });
+    let _ = await db.close();
+    return result;
+}
+
+/// Rolls `work` back, which leaves no job, then commits it, which queues `jobs`.
+fn waitsForTheCommit(
+    app: borrow Application,
+    at: borrow QueuePlace,
+    work: HeldWork,
+    jobs: i64,
+) -> Result<void, TestFailure> {
+    let before = Async.run(heldJobsNow(app, at)).mapErr(dbFailed)?;
+    rolledBack(Async.run(workWithin(app, at, work, false)))?;
+    jobsKept(app, at, before)?;
+    Async.run(workWithin(app, at, work, true)).mapErr(dbFailed)?;
+    return jobsKept(app, at, before + jobs);
+}
+
+/// Works the queues above until no job is due, none of which may fail.
+fn queuesWorked(app: borrow Application, at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let queue = at.queue();
+    let line = String.format($"{queue} --queue={HELD_QUEUES}").mapErr(queueMemory)?;
+    let result = worked(app, line.view())?;
+    let shown = result.errorOutput.view();
+    return Check.isTrue(!shown.contains(" failed ") && !shown.contains(" retrying "), shown);
+}
+
+/// `body` with the jobs in a database, then in Redis.
+fn onEachQueue(body: borrow fn(borrow QueuePlace) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    withSqlitePlace(body)?;
+    return withRedisPlace(body);
+}
+
+const NO_REVERB: StringView = "http://127.0.0.1:9";
+
+fn workedEmailOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = heldWorkApp(at, NO_REVERB, false)?;
+    waitsForTheCommit(app, at, HeldWork.Email, 1)?;
+    Check.equalText("", noted(app, "hooks")?.view())?;
+    queuesWorked(app, at)?;
+    jobsKept(app, at, 0)?;
+    return Check.equalText("mail taylor@laravel.com Hi", noted(app, "hooks")?.view());
+}
+
+@test
+fn aWorkerSendsEmailQueuedInATransactionOnceItCommits() -> Result<void, TestFailure> => onEachQueue(workedEmailOn);
+
+fn workedNotificationsOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = heldWorkApp(at, NO_REVERB, false)?;
+    // One job for each channel.
+    waitsForTheCommit(app, at, HeldWork.Notifications, 2)?;
+    Check.equalText("", noted(app, "hooks")?.view())?;
+    queuesWorked(app, at)?;
+    jobsKept(app, at, 0)?;
+    return Check.equalText(
+        "mail taylor@laravel.com Deployed | https://hooks.example.com/taylor Deployed.",
+        noted(app, "hooks")?.view(),
+    );
+}
+
+@test
+fn aWorkerSendsNotificationsQueuedInATransactionOnceItCommits() -> Result<void, TestFailure> =>
+    onEachQueue(workedNotificationsOn);
+
+async fn receiptOf(app: borrow Application) -> Result<String, TestFailure> =>
+    Ok(cached(await app.cache().get<String>("receipt"))? ?? String.create());
+
+fn workedListenersOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    for (atDispatch in [false, true]) {
+        var app = heldWorkApp(at, NO_REVERB, atDispatch)?;
+        waitsForTheCommit(app, at, HeldWork.Listener, 1)?;
+        queuesWorked(app, at)?;
+        Check.equalText("", Async.run(receiptOf(app))?.view())?;
+        // The listener's job waits out its delay.
+        jobsKept(app, at, 1)?;
+        travel(mut app, Span.minutes(10));
+        queuesWorked(app, at)?;
+        jobsKept(app, at, 0)?;
+        let queue = at.queue();
+        let receipt = String.format($"receipt for 3 on {queue}/emails as attempt 1").mapErr(queueMemory)?;
+        Check.equalText(receipt.view(), Async.run(receiptOf(app))?.view())?;
+    }
+    return Ok();
+}
+
+@test
+fn aWorkerRunsListenersQueuedInATransactionOnceItCommits() -> Result<void, TestFailure> =>
+    onEachQueue(workedListenersOn);
+
+/// What Reverb was sent: each event's name, channels, data and left-out socket.
+fn castsSeen(requests: borrow Vector<CollectedRequest>) -> Result<String, TestFailure> {
+    var text = String.create();
+    for (i in 0..requests.length) {
+        let body = castJson(StringView.fromUtf8(requests[i].body.view()) ?? "")?;
+        let name = castText(borrow body, "name")?;
+        let data = castText(borrow body, "data")?;
+        let socket = castText(borrow body, "socket_id")?;
+        let channels = body.get("channels") ?? { return Err(castFailure("channels")); };
+        let list = channels.asArray() ?? { return Err(castFailure("a list of channels")); };
+        let first = list[0].asStr() ?? "";
+        let count = list.length;
+        let line = String.format($"{name} {count} {first} {data} [{socket}]\n").mapErr(castMemory)?;
+        text.append(line.view()).mapErr(castMemory)?;
+    }
+    return Ok(text);
+}
+
+const CASTS: StringView =
+    "progress 1 private-orders.42 {\"id\":1} []\nManualBroadcast 1 private-manual.6 {\"id\":6} [1.2]\n";
+
+fn workedBroadcastsOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    for (atDispatch in [false, true]) {
+        let reverb = FakeCollector.start("{}");
+        let result = broadcastsWorked(at, reverb.url().view(), atDispatch);
+        let requests = reverb.finish();
+        result?;
+        Check.equalText(CASTS, castsSeen(borrow requests)?.view())?;
+    }
+    return Ok();
+}
+
+fn broadcastsWorked(at: borrow QueuePlace, reverb: StringView, atDispatch: bool) -> Result<void, TestFailure> {
+    let app = heldWorkApp(at, reverb, atDispatch)?;
+    waitsForTheCommit(app, at, HeldWork.Broadcasts, 2)?;
+    queuesWorked(app, at)?;
+    return jobsKept(app, at, 0);
+}
+
+@test
+fn aWorkerPublishesBroadcastsQueuedInATransactionOnceItCommits() -> Result<void, TestFailure> =>
+    onEachQueue(workedBroadcastsOn);
+
+/// The only run.
+fn onlyRun(app: borrow Application) -> Result<RunInfo, TestFailure> {
+    let runs = Async.run(app.workflows().runs().get()).mapErr(wfFailed)?;
+    Check.equalU64(1, runs.length as u64)?;
+    return foundRun(app, runs[0].id.view());
+}
+
+/// Works the started run up to its wait for the subscription, three days later.
+fn workedToTheWait(app: borrow mut Application, at: borrow QueuePlace) -> Result<void, TestFailure> {
+    queuesWorked(app, at)?;
+    Check.equalText("welcome 1", wfRecords(app)?.view())?;
+    // The run sleeps, with a job that wakes it.
+    jobsKept(app, at, 1)?;
+    travel(app, Span.days(3));
+    queuesWorked(app, at)?;
+    // Now it waits, with a job for when it has waited too long.
+    Check.isTrue(onlyRun(app)?.status() == RunStatus.Waiting, "the run waits")?;
+    return jobsKept(app, at, 1);
+}
+
+fn completedWith(app: borrow Application, plan: StringView) -> Result<void, TestFailure> {
+    let run = onlyRun(app)?;
+    Check.isTrue(run.status() == RunStatus.Completed, "the run is complete")?;
+    let output = String.format($"\"{plan}\"").mapErr(wfMemory)?;
+    return Check.equalText(output.view(), run.outputText() ?? "");
+}
+
+fn workedWorkflowsOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    var app = heldWorkApp(at, NO_REVERB, false)?;
+    waitsForTheCommit(app, at, HeldWork.Start, 1)?;
+    Check.equalU64(1, runsSaved(app)?)?;
+    // The rolled-back start holds neither its key nor its token, and one with a key that is held queues nothing.
+    waitsForTheCommit(app, at, HeldWork.Start, 0)?;
+    workedToTheWait(mut app, at)?;
+    waitsForTheCommit(app, at, HeldWork.Resume, 1)?;
+    queuesWorked(app, at)?;
+    completedWith(app, "pro")?;
+
+    // The job that would have ended the wait finds the run complete.
+    travel(mut app, Span.days(11));
+    queuesWorked(app, at)?;
+    jobsKept(app, at, 0)?;
+    return completedWith(app, "pro");
+}
+
+@test
+fn aWorkerAdvancesRunsStartedAndResumedInATransactionOnceItCommits() -> Result<void, TestFailure> =>
+    onEachQueue(workedWorkflowsOn);
+
+/// Does `work` where Redis can't be reached: the data is committed, and the error says why the job isn't queued.
+fn failsAfterTheCommit(app: borrow Application, at: borrow QueuePlace, work: HeldWork) -> Result<void, TestFailure> {
+    let before = Async.run(rowsKept(app)).mapErr(dbFailed)?;
+    match (Async.run(workOutOfReach(app, work))) {
+        Ok() => { return Err(TestFailure.create("Redis can't be reached")); }
+        Err(e) => {
+            Check.isTrue(e.isAfterCommitError(), e.message())?;
+            Check.isTrue(e.message().contains("Redis"), e.message())?;
+        }
+    }
+    return Check.equalI64(before + 1, Async.run(rowsKept(app)).mapErr(dbFailed)?);
+}
+
+/// `workWithin` without counting the jobs.
+async fn workOutOfReach(app: borrow Application, work: HeldWork) -> Result<void, DbError> {
+    var db = await transactionConnection(app)?;
+    let none = Vector<Value>.create();
+    let result = await db.transaction<void>(async (tx) => {
+        let _ = await tx.statement("INSERT INTO written (id) VALUES (1)", none.view())?;
+        return await doIn(app, work, tx);
+    });
+    let _ = await db.close();
+    return result;
+}
+
+/// `rowsWritten`, with the table made first.
+async fn rowsKept(app: borrow Application) -> Result<i64, DbError> {
+    var db = await transactionConnection(app)?;
+    let made = await db.statement("CREATE TABLE IF NOT EXISTS written (id INTEGER)", Vector<Value>.create().view());
+    let _ = await db.close();
+    let _ = made?;
+    return await rowsWritten(app);
+}
+
+/// `at` with a Redis that nothing listens at.
+fn withoutRedis(at: borrow QueuePlace) -> Result<QueuePlace, TestFailure> => Ok(QueuePlace {
+    url: String.from(at.url.view()).mapErr(queueMemory)?,
+    redis: Some(String.from("redis://127.0.0.1:1").mapErr(queueMemory)?),
+});
+
+fn outOfReachOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let nowhere = withoutRedis(at)?;
+    let app = heldWorkApp(borrow nowhere, NO_REVERB, false)?;
+    for (work in [HeldWork.Email, HeldWork.Notifications, HeldWork.Listener, HeldWork.Broadcasts, HeldWork.Start]) {
+        failsAfterTheCommit(app, borrow nowhere, work)?;
+    }
+    return Check.equalText("", noted(app, "hooks")?.view());
+}
+
+@test
+fn workThatRedisCantTakeAtTheCommitIsAnAfterCommitError() -> Result<void, TestFailure> => withSqlitePlace(outOfReachOn);
+
+/// A start and a resume whose jobs Redis couldn't take are saved, and `workflow:recover` queues them once it can.
+fn recoveredOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let nowhere = withoutRedis(at)?;
+    var cut = heldWorkApp(borrow nowhere, NO_REVERB, false)?;
+    var app = heldWorkApp(at, NO_REVERB, false)?;
+    failsAfterTheCommit(cut, borrow nowhere, HeldWork.Start)?;
+    Check.equalU64(1, runsSaved(app)?)?;
+    jobsKept(app, at, 0)?;
+    errorShows(borrow succeeded(app, "workflow:recover")?, "1 workflow run woken.")?;
+    workedToTheWait(mut app, at)?;
+
+    travel(mut cut, Span.days(3));
+    failsAfterTheCommit(cut, borrow nowhere, HeldWork.Resume)?;
+    jobsKept(app, at, 1)?;
+    errorShows(borrow succeeded(app, "workflow:recover")?, "1 workflow run woken.")?;
+    queuesWorked(app, at)?;
+    return completedWith(app, "pro");
+}
+
+@test
+fn runsThatRedisCouldntTakeAtTheCommitAreRecovered() -> Result<void, TestFailure> => withRedisPlace(recoveredOn);
