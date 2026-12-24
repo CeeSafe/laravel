@@ -1,0 +1,321 @@
+// Bulk dispatches and `maxErrors`, against the bulk parts of Laravel for Rust's tests/queue.rs and
+// `max_errors_fails_a_job_after_its_errors_not_its_releases` of its tests/queue_worker.rs, with the jobs in SQLite, on
+// the servers that LARAVEL_TEST_POSTGRES_URL and LARAVEL_TEST_MYSQL_URL name, and in Redis where redis-server is
+// installed. tests/queue_sqs.cee has the requests to SQS.
+import json;
+
+/// Dispatches a bulk of its own as it runs.
+struct FansOut {}
+
+impl ToJson for FansOut {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => writeRevision(1, w);
+}
+
+impl FromJson for FansOut {
+    fn fromJson(value: borrow JsonValue) -> Result<FansOut, DecodeError> => Ok(FansOut {});
+}
+
+impl Job for FansOut {
+    @effects() fn name() -> StringView => "fans.out";
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let ids = await Queue.bulkEach<Ping>([Ping {}, Ping {}][..]).send(app)?;
+        let count = ids.length;
+        return await recordLine(app, String.format($"fanned out {count}"));
+    }
+}
+
+/// Releases itself on its first attempt, and fails each one after it.
+struct Unsteady {
+    id: u32;
+}
+
+impl ToJson for Unsteady {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => writeRevision(this.id, w);
+}
+
+impl FromJson for Unsteady {
+    fn fromJson(value: borrow JsonValue) -> Result<Unsteady, DecodeError> =>
+        Ok(Unsteady { id: Decode.field<u32>(value, "revision")? });
+}
+
+impl Job for Unsteady {
+    @effects() fn name() -> StringView => "unsteady";
+
+    fn options(options: borrow mut JobOptions) {
+        options.tries(10).maxErrors(2);
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let id = this.id;
+        let number = attempt.number();
+        await recordLine(app, String.format($"unsteady {id} ran as attempt {number}"))?;
+        if (number == 1) {
+            attempt.release(Span.seconds(30));
+            return Ok();
+        }
+        return Err(brokeText("unsteady", id));
+    }
+}
+
+fn bulkApp(at: borrow QueuePlace, connection: StringView) -> Result<Application, TestFailure> {
+    var app = Application.configure()
+        .withEnv(at.env(connection)?)
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withJobs((jobs) => {
+            jobs.register<ProcessPodcast>();
+            jobs.register<Ping>();
+            jobs.register<Note>();
+            jobs.register<Reindex>();
+            jobs.register<ImportFeed>();
+            jobs.register<FansOut>();
+            jobs.register<Unsteady>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    // The servers' tests share one database.
+    let _ = succeeded(app, "migrate:fresh --force")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+fn sentBulk(app: borrow Application, bulk: PendingBulk) -> Result<Vector<String>, TestFailure> =>
+    Async.run(bulk.send(app.app.state())).mapErr(jobFailed);
+
+// ---- Where the jobs go
+
+@test
+fn bulkDispatchesPushEachJobWhereItGoesInOrder() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = bulkApp(at, "sync")?;
+    let fake = app.fakeQueue().mapErr(queueMemory)?;
+    let ids = sentBulk(
+        app,
+        Queue.bulk(ProcessPodcast.create(1)).add(Ping {}).add(ProcessPodcast.create(2)).onConnection("database"),
+    )?;
+    let _ = sentBulk(app, Queue.bulk(Ping {}).onQueue("urgent"))?;
+    let none = Vector<Ping>.create();
+    Check.equalU64(0, sentBulk(app, Queue.bulkEach<Ping>(none.view()))?.length as u64)?;
+    let imports = [ProcessPodcast.create(3), ProcessPodcast.create(5)];
+    let more = sentBulk(app, Queue.bulkEach<ProcessPodcast>(imports[..]).onQueue("imports"))?;
+
+    let podcasts = fake.pushed<ProcessPodcast>()?;
+    Check.equalU64(4, podcasts.length as u64)?;
+    var shown = String.create();
+    for (p in podcasts.view()) {
+        let id = p.job().podcastId;
+        let connection = p.connection();
+        let queue = p.queue();
+        shown.append(String.format($"{id} {connection}/{queue} ").mapErr(queueMemory)?.view()).mapErr(queueMemory)?;
+    }
+    Check.equalText("1 database/podcasts 2 database/podcasts 3 sync/imports 5 sync/imports ", shown.view())?;
+    Check.equalText(ids[0].view(), podcasts[0].id())?;
+    Check.equalText(ids[2].view(), podcasts[1].id())?;
+    Check.equalText(more[0].view(), podcasts[2].id())?;
+    Check.equalText(more[1].view(), podcasts[3].id())?;
+    let pings = fake.pushed<Ping>()?;
+    Check.equalU64(2, pings.length as u64)?;
+    Check.equalText(ids[1].view(), pings[0].id())?;
+    Check.equalText("default", pings[0].queue())?;
+    Check.equalText("urgent", pings[1].queue())?;
+    // Faked jobs don't run.
+    return Check.equalText("", records(app)?.view());
+});
+
+@test
+fn bulkDispatchesOnSyncRunInOrderAndStopAtTheFirstError() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = bulkApp(at, "sync")?;
+    let jobs = [ProcessPodcast.create(1), ProcessPodcast.then(2, "error"), ProcessPodcast.create(3)];
+    match (Async.run(Queue.bulkEach<ProcessPodcast>(jobs[..]).send(app.app.state()))) {
+        Ok(_) => { return Check.fail("the second job fails"); }
+        Err(e) => { Check.equalText("the podcast is corrupt", e.message())?; }
+    }
+    return Check.equalText(
+        "processed 1 on sync/podcasts as attempt 1 | processed 2 on sync/podcasts as attempt 1 | failed 2: the podcast is corrupt",
+        records(app)?.view(),
+    );
+});
+
+@test
+fn aBulkDispatchThatCantGoOutSaysWhy() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = bulkApp(at, "database")?;
+    match (Async.run(Queue.bulk(Ping {}).add(Renamed {}).send(app.app.state()))) {
+        Ok(_) => { return Check.fail("an unregistered job"); }
+        Err(e) => {
+            Check.equalText(
+                "the bulk dispatch's job `podcasts.renamed` isn't registered: register it in `withJobs`",
+                e.message(),
+            )?;
+        }
+    }
+    match (Async.run(Queue.bulk(Ping {}).onConnection("beanstalkd").send(app.app.state()))) {
+        Ok(_) => { return Check.fail("an undefined connection"); }
+        Err(e) => { Check.equalText("queue connection `beanstalkd` isn't defined", e.message())?; }
+    }
+    return jobsStored(app, 0);
+});
+
+/// How many jobs the `jobs` table has.
+fn jobsStored(app: borrow Application, count: i64) -> Result<void, TestFailure> =>
+    Check.equalI64(count, Async.run(storedJobs(app)).mapErr(dbFailed)?);
+
+async fn storedJobs(app: borrow Application) -> Result<i64, DbError> {
+    var db = await transactionConnection(app)?;
+    let count = await DB.table("jobs").count(mut db);
+    let _ = await db.close();
+    return Ok(checkedTruncate<i64>(count?) ?? -1);
+}
+
+/// Dispatches in a transaction, which is rolled back when `rejected`; how many jobs are cleared shows what was queued.
+async fn bulkWithin(app: borrow Application, rejected: bool) -> Result<void, DbError> {
+    let state = app.app.state();
+    var db = await transactionConnection(app)?;
+    let result = await db.transaction<void>(async (tx) => {
+        let bulk = Queue.bulk(ProcessPodcast.create(1)).add(Ping {}).add(ProcessPodcast.create(2)).add(Ping {});
+        let ids = (await bulk.sendIn(tx, state)).mapErr(inTransaction)?;
+        if (ids.length != 4) {
+            return Err(DbError.create("four IDs"));
+        }
+        return if (rejected) Err(DbError.create("rolled back")) else Ok();
+    });
+    let _ = await db.close();
+    return result;
+}
+
+const BULK_WORK: StringView = "--queue=podcasts,default,urgent";
+
+fn bulkOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = bulkApp(at, at.queue())?;
+    Check.isTrue(Async.run(bulkWithin(app, true)).isErr(), "a rollback")?;
+    let _ = worked(app, BULK_WORK)?;
+    Check.equalText("", records(app)?.view())?;
+    Async.run(bulkWithin(app, false)).mapErr(dbFailed)?;
+    let _ = sentBulk(app, Queue.bulk(ProcessPodcast.create(3)).add(ProcessPodcast.create(4)).onQueue("urgent"))?;
+    if (at.redis.isNull()) {
+        Check.equalText(
+            "podcasts 0 0 | default 0 0 | podcasts 0 0 | default 0 0 | urgent 0 0 | urgent 0 0",
+            queueRows(app)?.view(),
+        )?;
+    }
+    let _ = worked(app, BULK_WORK)?;
+    let on = at.queue();
+    recordedWere(
+        app,
+        String.format(
+            $"processed 1 on {on}/podcasts as attempt 1 | processed 2 on {on}/podcasts as attempt 1 | ping | ping | processed 3 on {on}/urgent as attempt 1 | processed 4 on {on}/urgent as attempt 1",
+        ).mapErr(queueMemory)?.view(),
+    )?;
+
+    // More than one request holds.
+    var many = Vector<Ping>.create();
+    for (_ in 0..2300) {
+        many.push(Ping {}).mapErr(queueMemory)?;
+    }
+    Check.equalU64(2300, sentBulk(app, Queue.bulkEach<Ping>(many.view()))?.length as u64)?;
+    errorShows(borrow succeeded(app, "queue:clear --force")?, "2300 jobs cleared")?;
+
+    // From a job.
+    let _ = pushedNow(app, FansOut {})?;
+    let _ = worked(app, "")?;
+    return recordedWere(app, "fanned out 2 | ping | ping");
+}
+
+@test
+fn aBulkDispatchWaitsForTheCommitAndKeepsItsOrder() -> Result<void, TestFailure> => onEachQueue(bulkOn);
+
+/// A debounced job replaces those before it, and a unique one is held off, in a bulk dispatch too.
+fn bulkAloneOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    var app = bulkApp(at, at.queue())?;
+    let ids = sentBulk(
+        app,
+        Queue.bulk(noteOf("first")?)
+            .add(reindex(1, "old"))
+            .add(reindex(1, "new"))
+            .add(ImportFeed { id: 5, then: String.create() })
+            .add(ImportFeed { id: 5, then: String.create() })
+            .add(noteOf("last")?),
+    )?;
+    Check.equalU64(6, ids.length as u64)?;
+    Check.equalText(ids[3].view(), ids[4].view())?;
+    Check.isTrue(ids[1].view() != ids[2].view(), "a replaced job has its own ID")?;
+    let _ = worked(app, "")?;
+    let now = records(app)?;
+    Check.isTrue(now.view().startsWith("first | ") && now.view().endsWith(" | last"), now.view())?;
+    Check.equalI64(3, countOf(now.view(), " | ") + 1)?;
+    later(mut app, 31);
+    Check.equalI64(1, countOf(worked(app, "")?.errorOutput.view(), " debounced  "))?;
+    return Check.isTrue(records(app)?.view().endsWith(" | last | reindexed 1 at new"), records(app)?.view());
+}
+
+@test
+fn debouncedAndUniqueJobsStaySoInABulkDispatch() -> Result<void, TestFailure> => onEachQueue(bulkAloneOn);
+
+// ---- maxErrors
+
+async fn markRun(app: borrow AppState, id: StringView, errors: i64) -> Result<void, CacheError> {
+    let running = String.format($"laravel:job-running:{id}").mapErr((e) => CacheError.create("out of memory"))?;
+    let counted = String.format($"laravel:job-errors:{id}").mapErr((e) => CacheError.create("out of memory"))?;
+    let yes = true;
+    await app.cache().put<bool>(running.view(), borrow yes, Span.hours(1))?;
+    if (errors > 0) {
+        await app.cache().put<i64>(counted.view(), borrow errors, Span.hours(1))?;
+    }
+    return Ok();
+}
+
+fn erringOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    var app = bulkApp(at, at.queue())?;
+    let id = pushedNow(app, Unsteady { id: 1 })?;
+    errorShows(borrow worked(app, "")?, " released  ")?;
+    later(mut app, 30);
+    let result = worked(app, "")?;
+    errorShows(borrow result, " retrying  ")?;
+    errorShows(borrow result, " failed  ")?;
+    recordedWere(app, "unsteady 1 ran as attempt 1 | unsteady 1 ran as attempt 2 | unsteady 1 ran as attempt 3")?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(1, failures.length as u64)?;
+    Check.equalText(id.view(), failures[0].jobId.view())?;
+    Check.equalText("unsteady 1 broke", failures[0].error.view())?;
+
+    // Its errors are forgotten, so it starts afresh when it is retried.
+    let _ = succeeded(app, String.format($"queue:retry {id}").mapErr(queueMemory)?.view())?;
+    errorShows(borrow worked(app, "")?, " released  ")?;
+    recordedWere(app, "unsteady 1 ran as attempt 1")?;
+
+    // A run that stopped its worker is an error, and here the last one.
+    Async.run(markRun(app.app.state(), id.view(), 1)).mapErr(cacheFailed)?;
+    later(mut app, 30);
+    errorShows(borrow worked(app, "")?, " failed  ")?;
+    recordedWere(app, "")?;
+    let stopped = keptFailures(app)?;
+    Check.equalU64(1, stopped.length as u64)?;
+    Check.isTrue(stopped[0].error.view().contains("stopped its worker"), stopped[0].error.view())?;
+
+    // The first of two lets the job go on.
+    let other = pushedNow(app, Unsteady { id: 2 })?;
+    Async.run(markRun(app.app.state(), other.view(), 0)).mapErr(cacheFailed)?;
+    errorShows(borrow worked(app, "")?, " released  ")?;
+    later(mut app, 30);
+    let last = worked(app, "")?;
+    errorShows(borrow last, " failed  ")?;
+    Check.equalI64(0, countOf(last.errorOutput.view(), " retrying  "))?;
+    return recordedWere(app, "unsteady 2 ran as attempt 1 | unsteady 2 ran as attempt 2");
+}
+
+@test
+fn maxErrorsFailsAJobAfterItsErrorsNotItsReleases() -> Result<void, TestFailure> => onEachQueue(erringOn);
+
+// ---- On the servers
+
+fn bulkAndErrorsOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    bulkOn(at)?;
+    bulkAloneOn(at)?;
+    return erringOn(at);
+}
+
+/// On LARAVEL_TEST_POSTGRES_URL's database, which the test empties.
+@test
+fn bulkDispatchesRunOnPostgres() -> Result<void, TestFailure> => withPostgresPlace(bulkAndErrorsOn);
+
+/// On LARAVEL_TEST_MYSQL_URL's database, which the test empties.
+@test
+fn bulkDispatchesRunOnMySql() -> Result<void, TestFailure> => withMySqlPlace(bulkAndErrorsOn);

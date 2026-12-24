@@ -15,6 +15,7 @@
 // the message carries its key.
 import json;
 import aws.AwsError;
+import aws.SqsBatchEntry;
 import aws.SqsClient;
 import aws.SqsReceiveOptions;
 import aws.SqsSendOptions;
@@ -25,6 +26,8 @@ const SQS_MAX_DELAY: i64 = 15 * 60;
 const SQS_MAX_VISIBILITY: i64 = 12 * 60 * 60;
 /// The largest message body SQS takes, in bytes.
 const SQS_MAX_MESSAGE: usize = 1024 * 1024;
+/// The most messages SQS takes in one request, which hold `SQS_MAX_MESSAGE` together at most.
+const SQS_MAX_ENTRIES: usize = 10;
 /// The start of the cache key of a payload too large for a message.
 const SQS_OVERFLOW_PREFIX: StringView = "laravel:sqs-payloads:";
 /// How long the cache keeps a payload too large for a message: 14 days, SQS's longest retention.
@@ -230,6 +233,80 @@ struct SqsJobs {
         deduplication: StringView?,
         now: UnixTime,
     ) -> Result<void, JobError> {
+        let entry = await this.message(app, url, given, delay, deduplication, now)?;
+        return match (await client.sendMessage(url, entry.body.view(), borrow entry.options)) {
+            Ok(_) => Ok(),
+            Err(e) => Err(sqsFailure("send a job to", url, borrow e)),
+        };
+    }
+
+    /// Adds `payloads` to `queue`, in order, up to ten in one request, and stops at the first request that SQS doesn't
+    /// take in full, so that no job arrives ahead of one that wasn't sent. Laravel for Rust's `send_batches`.
+    async fn pushAll(
+        borrow this,
+        app: borrow AppState,
+        queue: StringView,
+        payloads: Slice<String>,
+        now: UnixTime,
+    ) -> Result<void, JobError> {
+        let client = await this.client()?;
+        let url = await this.url(borrow client, queue)?;
+        var entries = Vector<SqsBatchEntry>.create();
+        var size: usize = 0;
+        for (i in 0..payloads.length) {
+            let (envelope, deduplication) = SqsEnvelope.grouped(payloads[i].view()).mapErr(jobMemory)?;
+            let dedup = labelOf(borrow deduplication);
+            let entry = await this.message(app, url.view(), envelope, Span.zero(), dedup, now)?;
+            if (entries.length == SQS_MAX_ENTRIES ||
+                (entries.length > 0 && size + entry.body.length > SQS_MAX_MESSAGE)) {
+                await this.sendEntries(borrow client, url.view(), entries.view())?;
+                entries.clear();
+                size = 0;
+            }
+            size += entry.body.length;
+            var numbered = entry;
+            numbered.id = String.create();
+            numbered.id.appendNumber(entries.length).mapErr(jobMemory)?;
+            entries.push(numbered).mapErr(jobMemory)?;
+        }
+        if (entries.length > 0) {
+            await this.sendEntries(borrow client, url.view(), entries.view())?;
+        }
+        return Ok();
+    }
+
+    async fn sendEntries(
+        borrow this,
+        client: borrow SqsClient,
+        url: StringView,
+        entries: Slice<SqsBatchEntry>,
+    ) -> Result<void, JobError> {
+        let result = match (await client.sendMessageBatch(url, entries)) {
+            Ok(r) => r,
+            Err(e) => { return Err(sqsFailure("send jobs to", url, borrow e)); },
+        };
+        if (result.failed.length > 0) {
+            let count = result.failed.length;
+            let code = result.failed[0].code.view();
+            let reason = result.failed[0].message.view();
+            return Err(JobError.owned(
+                JobErrorKind.Failed,
+                String.format($"SQS refused {count} of the jobs sent to the queue `{url}`: {code} {reason}"),
+            ));
+        }
+        return Ok();
+    }
+
+    /// The message of a job's envelope to the queue at `url`, as `send` says.
+    async fn message(
+        borrow this,
+        app: borrow AppState,
+        url: StringView,
+        given: SqsEnvelope,
+        delay: Span,
+        deduplication: StringView?,
+        now: UnixTime,
+    ) -> Result<SqsBatchEntry, JobError> {
         var envelope = given;
         let fifo = url.endsWith(".fifo");
         let seconds = wholeSeconds(delay);
@@ -275,10 +352,7 @@ struct SqsJobs {
         if (body.length > SQS_MAX_MESSAGE || always) {
             body = await this.overflow(app, envelope, body.length, now)?;
         }
-        return match (await client.sendMessage(url, body.view(), borrow options)) {
-            Ok(_) => Ok(),
-            Err(e) => Err(sqsFailure("send a job to", url, borrow e)),
-        };
+        return Ok(SqsBatchEntry { id: String.create(), body: body, options: options });
     }
 
     /// Keeps the envelope's payload in the overflow's cache store, and gives the message's body, which carries the

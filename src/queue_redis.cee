@@ -31,6 +31,18 @@ const PUSH_SCRIPT: StringView = """
     end
     """;
 
+/// Adds a job for each two arguments, its ID and its payload, in order.
+const PUSH_ALL_SCRIPT: StringView = """
+    for i = 1, #ARGV, 2 do
+        redis.call('hset', payloads, ARGV[i], ARGV[i + 1])
+        redis.call('rpush', available, ARGV[i])
+        redis.call('rpush', notify, 1)
+    end
+    """;
+
+/// How many jobs one script adds.
+const PUSH_ALL_JOBS: usize = 1000;
+
 const RESERVE_SCRIPT: StringView = """
     -- A hundred at a time, so a large delayed dispatch coming due doesn't block the server.
     local due = redis.call('zrangebyscore', delayed, '-inf', ARGV[1], 'limit', 0, 100)
@@ -209,6 +221,33 @@ struct RedisJobs {
             let _ = await this.run(app, borrow script, queue, [id.view(), payload, due.view()][..])?;
         } else {
             let _ = await this.run(app, borrow script, queue, [id.view(), payload][..])?;
+        }
+        return Ok();
+    }
+
+    /// Adds `payloads` to `queue`, in order, up to a thousand in one request.
+    async fn pushAll(
+        borrow this,
+        app: borrow AppState,
+        queue: StringView,
+        payloads: Slice<String>,
+        now: UnixTime,
+    ) -> Result<void, JobError> {
+        let script = queueScript(PUSH_ALL_SCRIPT, false)?;
+        var start: usize = 0;
+        while (start < payloads.length) {
+            let end = (start + PUSH_ALL_JOBS).min(payloads.length);
+            var ids = Vector<String>.create();
+            for (_ in start..end) {
+                ids.push(newJobId(now)?).mapErr(jobMemory)?;
+            }
+            var args = Vector<StringView>.create();
+            for (i in start..end) {
+                args.push(ids[i - start].view()).mapErr(jobMemory)?;
+                args.push(payloads[i].view()).mapErr(jobMemory)?;
+            }
+            let _ = await this.run(app, borrow script, queue, args.view())?;
+            start = end;
         }
         return Ok();
     }
@@ -404,8 +443,8 @@ impl JobStore {
         JobStore.Sqs(q) => await q.push(app, queue, payload, delay, now),
     };
 
-    /// Adds `payloads` to `queue`, in order: together in a database, and one after another elsewhere, where a failure
-    /// leaves those before it queued.
+    /// Adds `payloads` to `queue`, in order: all or none in a database, and in requests of up to 1,000 jobs to Redis and
+    /// ten to SQS, where a failure leaves those of the requests before it queued.
     async fn pushAll(
         borrow this,
         app: borrow AppState,
@@ -415,12 +454,8 @@ impl JobStore {
     ) -> Result<void, JobError> {
         match (this) {
             JobStore.Database(d) => { return await d.pushAll(app, queue, payloads, now); }
-            _ => {
-                for (i in 0..payloads.length) {
-                    await this.push(app, queue, payloads[i].view(), Span.zero(), now)?;
-                }
-                return Ok();
-            }
+            JobStore.Redis(r) => { return await r.pushAll(app, queue, payloads, now); }
+            JobStore.Sqs(q) => { return await q.pushAll(app, queue, payloads, now); }
         }
     }
 
