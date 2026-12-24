@@ -96,6 +96,12 @@ struct Background {
         this.arrived.raise();
     }
 
+    /// Takes no more work, and starts no more of `app`'s ticks.
+    fn closeWith(borrow this, ticks: borrow TickManager) {
+        this.close();
+        ticks.changed.raise();
+    }
+
     /// Logs the work that panicked, `crashed` in all, once each.
     async fn logCrashes(borrow this, crashed: u64) {
         while (this.logged.load() < crashed) {
@@ -201,24 +207,35 @@ async fn startWaiting(set: borrow TaskSet<NetError>, app: borrow Arc<AppState>) 
     }
 }
 
-/// Runs the background work until the queue is closed and empty, or until `graceMs` after it closed: whether all of it
-/// finished.
+/// Runs the background work and the ticks until the queue is closed and empty, then the ticks marked `runOnShutdown`, or
+/// until `graceMs` after it closed: whether all of it finished.
 async fn runBackground(app: borrow Arc<AppState>, graceMs: u64) -> Result<bool, NetError> {
     let background = app.get().background.get();
     let raced: Result<Raced<bool>, NetError> = await Async.race(
         async () => {
-            let ran = await Async.tasks(BACKGROUND_TASKS, NetError.Reset, async (set) => await startWaiting(set, app));
-            await background.logCrashes(background.started.load() - background.ended.load());
-            // A panic is the set's `Reset`.
-            return match (ran) {
-                Ok() => Ok(true),
-                Err(NetError.Reset) => Ok(true),
-                Err(e) => Err(e),
-            };
+            await Async.scope(NetError.OutOfMemory, (s) => {
+                s.spawn(async () => await runAllWaiting(app));
+                s.spawn(async () => await repeatTicks(app));
+            })?;
+            // The work and the ticks above may have left something for these to save.
+            await finishTicks(app)?;
+            return Ok(true);
         },
         async () => await graceAfterClose(background, graceMs),
     );
     return Ok(raced?.value);
+}
+
+/// Runs the waiting work until the queue is closed and empty.
+async fn runAllWaiting(app: borrow Arc<AppState>) -> Result<void, NetError> {
+    let background = app.get().background.get();
+    let ran = await Async.tasks(BACKGROUND_TASKS, NetError.Reset, async (set) => await startWaiting(set, app));
+    await background.logCrashes(background.started.load() - background.ended.load());
+    // A panic is the set's `Reset`.
+    return match (ran) {
+        Err(NetError.Reset) => Ok(),
+        other => other,
+    };
 }
 
 /// The second thread that runs a command's or a worker's background work: Laravel for Rust's runs beside the command
@@ -242,7 +259,7 @@ impl BackgroundThread {
     /// `Application::run`, once its command finished.
     fn finish(this) {
         let background = this.app.get().background.get();
-        background.close();
+        background.closeWith(this.app.get().ticks.get());
         this.thread.join();
         background.serving.store(false);
     }
@@ -278,10 +295,12 @@ async fn serveWithBackground(
     let background = app.get().background.get();
     let finished = AtomicBool.create(false);
     background.serving.store(true);
+    let ticks = app.get().ticks.get();
+    ticks.start(Host.Server);
     let outcome = await Async.scope(NetError.OutOfMemory, (s) => {
         s.spawn(async move () => {
             let served = await server.run(listener, acceptor, limits, drain);
-            background.close();
+            background.closeWith(ticks);
             return match (served) {
                 Ok(_) => Ok(),
                 Err(e) => Err(e),
@@ -291,7 +310,7 @@ async fn serveWithBackground(
             let ran = await runBackground(borrow app, limits.graceMs);
             finished.store(true);
             if (!ran?) {
-                await Log.warn("The server stopped before its background work finished").target(
+                await Log.warn("The server stopped before its background work and ticks finished").target(
                     "laravel::background",
                 ).write();
             }

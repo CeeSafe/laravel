@@ -176,7 +176,7 @@ The [skeleton](skeleton) also has a job, an event with a listener, a scheduled t
 | **Security** | Encrypted cookies, sessions, CSRF protection, login, request guards, policies, email verification, password resets |
 | **Database** | SQLite, PostgreSQL, MySQL and MariaDB; query builder, schema builder, migrations, schema dumps, transactions, pagination |
 | **Models** | Relationships with eager loading, casts, hooks, events, factories, seeders |
-| **Background** | Queues (database, Redis, SQS), events and queued listeners, the scheduler, durable workflows |
+| **Background** | Queues (database, Redis, SQS), events and queued listeners, the scheduler, ticks, durable workflows |
 | **Cache** | Memory, database, Redis and failover stores, locks, stale-while-revalidate, rate limits |
 | **Redis** | Pools, clusters, Sentinel, Pub/Sub |
 | **Messages** | Mail (Resend, SES), notifications, Slack, SMS (Telnyx), broadcasting and a Reverb WebSocket server |
@@ -206,7 +206,7 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 
 ## Status
 
-**Checked:** the package's 999 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.121.
+**Checked:** the package's 1007 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.121.
 [`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
 their answers: 44 of 45 match, and one differs on purpose.
 

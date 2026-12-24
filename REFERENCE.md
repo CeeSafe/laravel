@@ -464,6 +464,18 @@ differences.
   every 100 ms. A command or a worker has the work run on a second thread, and once it ends the program waits for the
   work, for `SERVER_SHUTDOWN_TIMEOUT` at most. In a test, or a program that doesn't call `Application.run`, the work
   runs before the call returns.
+- Ticks, Laravel for Rust's `with_ticks`: `.withTicks((ticks) => { ticks.every(Span.seconds(10),
+  flushViewCounts).name("flush-view-counts").jitter(Span.seconds(2)).runOnShutdown().when((host, app) =>
+  host.isServer()); })` repeats an `async fn(borrow AppState) -> Result<void, AppError>` in each `serve` and
+  `queue:work` process; `everyOwning` takes a closure that owns what it captures. The interval counts from the end of the
+  last run, so runs of one tick never overlap. `immediately()` runs it at the start too, `jitter` varies each wait, and
+  `when` is asked before each run. Each run has a context and a `tick` span of its own; an error or a panic is reported,
+  and the next run goes on as usual. A process that stops waits for the runs in progress and the background work, then
+  runs the `runOnShutdown` ticks together, all within `SERVER_SHUTDOWN_TIMEOUT`. `ctx.state().host()` is the `Host`:
+  `Server`, `Worker` with its connection and queues, or `Command` for a command whose `withTicks()` is true. The
+  scheduler and other commands run no ticks. In a test `await app.tick("flush-view-counts")` runs one once, without asking
+  its `when`, and returns its error. An empty or repeated name, an interval of zero or a jitter not below the interval
+  stops the application from running.
 - Redis: the `redis` section of the configuration (`REDIS_URL`, else PHP Laravel's `REDIS_HOST`, `REDIS_PORT`,
   `REDIS_USERNAME` and `REDIS_PASSWORD`; `REDIS_DB` for the `default` connection and `REDIS_CACHE_DB` for `cache`),
   and `ctx.state().redis()`, Laravel for Rust's `RedisManager`: each named connection is a pool of the `redis`
@@ -1123,7 +1135,10 @@ differences.
   that logs, a channel's file through `Async.blocking`, not by a background writer. Spans a job on the `sync` connection,
   a workflow run or a step opens are entered on the running span rather than bound with a scope (CEESAFE_GAPS.md), so
   a line of operations running at once in an `Async.scope` may carry another's span.
-- OpenTelemetry has no spans for ticks, and none of its own for background work. A Redis command that the application
+- A worker's or a command's ticks run on the thread of its background work, beside the jobs' own. `app.tick` returns an
+  error for an unknown name, where Laravel for Rust panics, and a tick's condition gets the application's state beside
+  the host.
+- OpenTelemetry has no spans of their own for background work. A Redis command that the application
   sends through `redis().acquire(..)` has none either, as the `redis` package has no hook for one (CEESAFE_GAPS.md). An
   error is known by its message, not its type, so a span is told by a summary only when the error's message still holds
   the failed query's or command's own; and a request's `5xx` is described by its status, as a handler's error holds no
