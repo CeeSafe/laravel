@@ -1,0 +1,395 @@
+// Queued syncs of searchable models' rows, against the `queued` module of Laravel for Rust's tests/search.rs, with the
+// jobs in SQLite, on the servers that LARAVEL_TEST_POSTGRES_URL and LARAVEL_TEST_MYSQL_URL name, and in Redis where
+// redis-server is installed. The engine notes each write that reaches it.
+import json;
+
+/// Notes the rows it is sent and the keys it is told to drop, or fails every write when `down`.
+struct NotingSearch {
+    notes: Arc<Mutex<Vector<String>>>;
+    down: bool;
+}
+
+fn noteSync(notes: borrow Arc<Mutex<Vector<String>>>, line: Result<String, AllocError>) -> Result<void, SearchError> {
+    let text = line.mapErr((e) => SearchError.create("out of memory"))?;
+    var guard = locked(notes.get());
+    return guard.data().push(text).mapErr((e) => SearchError.create("out of memory"));
+}
+
+impl SearchEngine for NotingSearch {
+    async fn upsert(
+        borrow this,
+        index: borrow SearchIndex,
+        documents: Slice<SearchDocument>,
+    ) -> Result<void, SearchError> {
+        if (this.down) {
+            return Err(SearchError.create("the engine is down"));
+        }
+        let name = index.name.view();
+        for (d in documents) {
+            let key = d.key.asI64() ?? -1;
+            let title = match (d.fields.get("title")) {
+                Some(t) => t.asStr() ?? "",
+                null => "",
+            };
+            noteSync(borrow this.notes, String.format($"{name} {key} {title}"))?;
+        }
+        return Ok();
+    }
+
+    async fn delete(borrow this, index: borrow SearchIndex, keys: Slice<JsonValue>) -> Result<void, SearchError> {
+        let name = index.name.view();
+        for (k in keys) {
+            let key = k.asI64() ?? -1;
+            noteSync(borrow this.notes, String.format($"{name} drops {key}"))?;
+        }
+        return Ok();
+    }
+
+    async fn search(
+        borrow this,
+        index: borrow SearchIndex,
+        search: borrow SearchRequest,
+    ) -> Result<SearchHits, SearchError> =>
+        Ok(SearchHits.none());
+
+    async fn flush(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> => Ok();
+
+    async fn syncIndex(borrow this, index: borrow SearchIndex) -> Result<void, SearchError> => Ok();
+
+    async fn deleteIndex(borrow this, name: StringView) -> Result<bool, SearchError> => Ok(false);
+}
+
+/// What an application's engine noted.
+struct Synced {
+    notes: Arc<Mutex<Vector<String>>>;
+
+    fn create() -> Result<Synced, TestFailure> {
+        let lines = Mutex<Vector<String>>.create(Vector<String>.create()).mapErr(noMemory)?;
+        return Ok(Synced { notes: Arc<Mutex<Vector<String>>>.create(lines).mapErr(noMemory)? });
+    }
+
+    /// Checks the lines noted since the last check, which come in any order from Redis.
+    fn are(borrow this, at: borrow QueuePlace, expected: StringView) -> Result<void, TestFailure> {
+        var text = String.create();
+        {
+            var guard = locked(this.notes.get());
+            for (line in guard.data().drain()) {
+                if (text.length > 0) {
+                    text.append(" | ").mapErr(noMemory)?;
+                }
+                text.append(line.view()).mapErr(noMemory)?;
+            }
+        }
+        return inTurn(at, expected, text.view());
+    }
+}
+
+/// An application whose writes of posts sync from the queue of `at`, with `prefix` before its indexes' names.
+fn syncingApp(
+    at: borrow QueuePlace,
+    synced: borrow Synced,
+    prefix: StringView,
+    down: bool,
+) -> Result<Application, TestFailure> {
+    var env = at.env(at.queue())?;
+    let set = env.set("SEARCH_ENGINE", "noting").isOk() && env.set("SEARCH_QUEUE", "true").isOk() &&
+        env.set("SEARCH_PREFIX", prefix).isOk();
+    Check.isTrue(set, "the environment")?;
+    let notes = synced.notes.clone();
+    var app = Application.configure()
+        .withEnv(env)
+        .withMigrations((migrations) => {
+            migrations.add(CreateQueueTables {});
+            migrations.add(CreatePosts {});
+        })
+        .withSearch((search) => {
+            search.model<Post>();
+            search.extend("noting", NotingSearch { notes: notes.clone(), down: down });
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    // The servers' tests share one database.
+    let _ = succeeded(app, "migrate:fresh --force")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+async fn createPost(app: borrow Application, title: StringView) -> Result<Post, TestFailure> {
+    var db = await withPostsDb(app)?;
+    let post = await ModelWriter.insertOne<Post>(mut db, postRow(title, "Ownership", null, true, 1));
+    let _ = await db.close();
+    return post.mapErr(dbFailed);
+}
+
+async fn retitle(app: borrow Application, post: borrow mut Post, title: StringView) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    let written = await ModelWriter.update<Post>(
+        post,
+        mut db,
+        ModelValues.create().with("title", ModelField.textValue(title)),
+    );
+    let _ = await db.close();
+    return written.mapErr(dbFailed);
+}
+
+/// Syncs every post by hand, after an update of them all by a query, which syncs none, when `hidden`.
+async fn syncPosts(app: borrow Application, hidden: bool) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    if (hidden) {
+        let _ = (await DB.table("posts").update(mut db, Values.create().set("rank", -1))).mapErr(dbFailed)?;
+    }
+    let sent = await Search.syncQuery<Post>(mut db, ModelQuery<Post>.create());
+    let _ = await db.close();
+    return sent.mapErr(searchFailed);
+}
+
+/// How many jobs a worker's output says were replaced.
+fn replacedJobs(result: borrow CommandResult) -> i64 => countOf(result.errorOutput.view(), " debounced ");
+
+// ---- Waiting for more writes
+
+/// A row's sync waits five seconds, and only the last of its writes syncs it; a sync by hand doesn't wait.
+fn writtenOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let synced = Synced.create()?;
+    var app = syncingApp(at, borrow synced, "", false)?;
+    var post = Async.run(createPost(app, "Rust tips"))?;
+    Async.run(retitle(app, mut post, "Rust tricks"))?;
+    let _ = Async.run(createPost(app, "Go tips"))?;
+    jobsKept(app, at, 3)?;
+
+    later(mut app, 4);
+    Check.equalI64(0, replacedJobs(borrow worked(app, "")?))?;
+    synced.are(at, "")?;
+    jobsKept(app, at, 3)?;
+
+    later(mut app, 2);
+    Check.equalI64(1, replacedJobs(borrow worked(app, "")?))?;
+    synced.are(at, "posts 1 Rust tricks | posts 2 Go tips")?;
+    jobsKept(app, at, 0)?;
+
+    // One job syncs every row, at once.
+    Async.run(syncPosts(app, true))?;
+    jobsKept(app, at, 1)?;
+    let _ = worked(app, "")?;
+    synced.are(at, "posts drops 1 | posts drops 2")?;
+    return jobsKept(app, at, 0);
+}
+
+@test
+fn queuedSyncsWaitForMoreWritesOfTheRowThenSyncOnce() -> Result<void, TestFailure> => onEachQueue(writtenOn);
+
+/// A row that keeps changing syncs once its first write has waited a minute.
+fn changingOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let synced = Synced.create()?;
+    var app = syncingApp(at, borrow synced, "", false)?;
+    var post = Async.run(createPost(app, "Version 0"))?;
+    for (i in 1..15) {
+        later(mut app, 4);
+        Async.run(retitle(app, mut post, String.format($"Version {i}").mapErr(noMemory)?.view()))?;
+        let _ = worked(app, "")?;
+        synced.are(at, "")?;
+    }
+    later(mut app, 4);
+    Async.run(retitle(app, mut post, "Version 15"))?;
+    let _ = worked(app, "")?;
+    synced.are(at, "posts 1 Version 15")?;
+
+    // The next write waits again.
+    Async.run(retitle(app, mut post, "Version 16"))?;
+    later(mut app, 4);
+    let _ = worked(app, "")?;
+    synced.are(at, "")?;
+    later(mut app, 2);
+    let _ = worked(app, "")?;
+    synced.are(at, "posts 1 Version 16")?;
+    return jobsKept(app, at, 0);
+}
+
+@test
+fn aRowThatKeepsChangingSyncsAfterAMinute() -> Result<void, TestFailure> => onEachQueue(changingOn);
+
+async fn postInTransaction(app: borrow Application, kept: bool) -> Result<void, DbError> {
+    let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+    var db = await manager.defaultConnection()?;
+    await db.beginTransaction()?;
+    var post = await ModelWriter.insertOne<Post>(mut db, postRow("Draft", "Ownership", null, true, 1))?;
+    let final = ModelValues.create().with("title", ModelField.textValue("Final"));
+    await ModelWriter.update<Post>(mut post, mut db, final)?;
+    if (kept) {
+        await db.commit()?;
+    } else {
+        await db.rollBack()?;
+    }
+    let _ = await db.close();
+    return Ok();
+}
+
+/// A transaction's writes of a row sync it once, after the commit; a rollback syncs nothing.
+fn committedOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let synced = Synced.create()?;
+    var app = syncingApp(at, borrow synced, "", false)?;
+    Async.run(postInTransaction(app, false)).mapErr(dbFailed)?;
+    jobsKept(app, at, 0)?;
+    Async.run(postInTransaction(app, true)).mapErr(dbFailed)?;
+    later(mut app, 6);
+    Check.equalI64(1, replacedJobs(borrow worked(app, "")?))?;
+    let written = Async.run(lastPost(app))?;
+    let id = written.id;
+    return synced.are(at, String.format($"posts {id} Final").mapErr(noMemory)?.view());
+}
+
+async fn lastPost(app: borrow Application) -> Result<Post, TestFailure> {
+    var db = await withPostsDb(app)?;
+    let found = await ModelQuery<Post>.create().orderBy(col("id").desc()).first(mut db);
+    let _ = await db.close();
+    return Ok(found.mapErr(dbFailed)? ?? { return Err(TestFailure.create("a post")); });
+}
+
+@test
+fn aTransactionsWritesOfARowSyncItOnce() -> Result<void, TestFailure> => onEachQueue(committedOn);
+
+// ---- Another sync of the row, and failures
+
+/// The lock is held through several releases, as a slow write to the engine might hold it, and the sync still runs
+/// once it is free. The lock's name has SEARCH_PREFIX.
+fn lockedOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let synced = Synced.create()?;
+    var app = syncingApp(at, borrow synced, "staging_", false)?;
+    let _ = Async.run(createPost(app, "Rust tips"))?;
+    let state = app.app.state().copied().mapErr(noMemory)?;
+    let lock = state.cache().lock("laravel:search:staging_posts:1", Span.minutes(10)).mapErr(cacheFailed)?;
+    Check.isTrue(Async.run(lock.acquire()).mapErr(cacheFailed)?, "the lock is free")?;
+
+    later(mut app, 6);
+    for (_ in 0..5) {
+        let _ = worked(app, "")?;
+        later(mut app, 2);
+    }
+    synced.are(at, "")?;
+    jobsKept(app, at, 1)?;
+
+    let _ = Async.run(lock.release()).mapErr(cacheFailed)?;
+    let _ = worked(app, "")?;
+    synced.are(at, "staging_posts 1 Rust tips")?;
+    return jobsKept(app, at, 0);
+}
+
+@test
+fn aQueuedSyncWaitsWhileAnotherSyncOfTheRowHoldsItsLock() -> Result<void, TestFailure> => onEachQueue(lockedOn);
+
+/// Runs the worker until the queue's syncs have used their ten tries.
+fn failForGood(app: borrow mut Application) -> Result<void, TestFailure> {
+    for (_ in 0..12) {
+        let _ = worked(app, "")?;
+        later(app, 31);
+    }
+    return Ok();
+}
+
+/// A sync that fails for good names its row in the failed job, and one of several rows the first three.
+fn failingOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let synced = Synced.create()?;
+    var app = syncingApp(at, borrow synced, "", true)?;
+    let _ = Async.run(createPost(app, "Rust tips"))?;
+    later(mut app, 6);
+    failForGood(mut app)?;
+    Async.run(threeMore(app))?;
+    Async.run(syncPosts(app, false))?;
+    failForGood(mut app)?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(2, failures.length as u64)?;
+    Check.equalText("syncing `Post` 1: the engine is down", failures[0].error.view())?;
+    Check.equalText(
+        "syncing `Post` 4 rows, with the keys 1, 2, 3 and 1 more: the engine is down",
+        failures[1].error.view(),
+    )?;
+    return jobsKept(app, at, 0);
+}
+
+/// Writes three posts that don't sync.
+async fn threeMore(app: borrow Application) -> Result<void, TestFailure> {
+    var db = await withPostsDb(app)?;
+    db.withoutSyncing();
+    for (title in ["Rust traits", "Rust macros", "Rust async"]) {
+        let _ = (await ModelWriter.insertOne<Post>(
+            mut db,
+            postRow(title, "Ownership", null, true, 1),
+        )).mapErr(dbFailed)?;
+    }
+    let _ = await db.close();
+    return Ok();
+}
+
+@test
+fn aFailedQueuedSyncNamesItsRows() -> Result<void, TestFailure> => onEachQueue(failingOn);
+
+// ---- Settings
+
+/// `config.search.debounceFor` sets how long a row's sync waits.
+@test
+fn theApplicationSetsHowLongASyncWaits() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    var env = at.env("database")?;
+    Check.isTrue(
+        env.set("SEARCH_ENGINE", "discard").isOk() && env.set("SEARCH_QUEUE", "true").isOk(),
+        "the environment",
+    )?;
+    var app = Application.configure()
+        .withEnv(env)
+        .withConfig((config) => {
+            config.search.debounceFor = Span.seconds(20);
+            config.search.maxWait = Span.seconds(30);
+        })
+        .withMigrations((migrations) => {
+            migrations.add(CreateQueueTables {});
+            migrations.add(CreatePosts {});
+        })
+        .withSearch((search) => { search.model<Post>(); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let _ = succeeded(app, "migrate --force")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    var post = Async.run(createPost(app, "Rust tips"))?;
+    later(mut app, 30);
+    Async.run(retitle(app, mut post, "Rust tricks"))?;
+    Async.run(syncPosts(app, false))?;
+    return Check.equalText("default 0 20 | default 0 30 | default 0 30", queueRows(app)?.view());
+});
+
+/// The ID a sync is debounced by.
+fn debounceIdOf(prefix: StringView, index: StringView, keys: Slice<u64>) -> Result<String, TestFailure> {
+    var rows = Vector<JsonValue>.create();
+    for (k in keys) {
+        rows.push(JsonValue.fromU64(k)).mapErr(noMemory)?;
+    }
+    return syncDebounceId(prefix, index, rows.view()).mapErr(searchFailed);
+}
+
+/// Applications with different prefixes that share a cache don't replace each other's syncs, and only a sync of the
+/// same rows replaces one of several.
+@test
+fn aSyncsDebounceIdNamesItsIndexAndRows() -> Result<void, TestFailure> {
+    Check.equalText("staging_posts:5", debounceIdOf("staging_", "posts", [5][..])?.view())?;
+    Check.equalText("posts:5", debounceIdOf("", "posts", [5][..])?.view())?;
+    let both = debounceIdOf("", "posts", [1, 2][..])?;
+    Check.equalText(both.view(), debounceIdOf("", "posts", [1, 2][..])?.view())?;
+    Check.isTrue(both.view() != debounceIdOf("", "posts", [1, 3][..])?.view(), "other rows")?;
+    return Check.isTrue(both.view() != debounceIdOf("", "posts", [12][..])?.view(), "one row");
+}
+
+// ---- On the servers
+
+fn syncsOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    writtenOn(at)?;
+    changingOn(at)?;
+    committedOn(at)?;
+    lockedOn(at)?;
+    return failingOn(at);
+}
+
+/// On LARAVEL_TEST_POSTGRES_URL's database, which the test empties.
+@test
+fn queuedSyncsRunOnPostgres() -> Result<void, TestFailure> => withPostgresPlace(syncsOn);
+
+/// On LARAVEL_TEST_MYSQL_URL's database, which the test empties.
+@test
+fn queuedSyncsRunOnMySql() -> Result<void, TestFailure> => withMySqlPlace(syncsOn);
