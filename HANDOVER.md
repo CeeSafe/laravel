@@ -79,6 +79,10 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   database.
 - That day a built program's `queue:work` ran jobs that start background work: the jobs didn't wait for it, and the
   worker did before it exited, with `--stop-when-empty` and on `SIGTERM`.
+- `queue:work --concurrency` came on 2026-12-24 (tests/worker_concurrency.cee): each job runs in an isolated task of one
+  task set, and only the loop writes the output. That day a built program's workers were tried as processes: Ctrl+C with
+  four jobs running waited for the four and took no more, two processes shared 40 jobs, and a job that panicked beside
+  another stopped the worker once the other was done.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).

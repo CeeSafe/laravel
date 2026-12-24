@@ -1,0 +1,397 @@
+// `queue:work --concurrency` and workers side by side, against the tests of Laravel for Rust's tests/queue_worker.rs,
+// tests/queue_redis.rs and tests/queue_batches.rs that need them, on SQLite, on the servers that
+// LARAVEL_TEST_POSTGRES_URL and LARAVEL_TEST_MYSQL_URL name, and on Redis where redis-server is installed. Jobs that run
+// at once can't note what they did in the cache's one list, so they count it in this file's statics: `ceesafec test`
+// runs each test in a process of its own.
+import json;
+
+/// How often a shift ran, and the bits of their numbers.
+static SHIFTS_RUN: AtomicU64 = AtomicU64.constant(0);
+static SHIFTS_SEEN: AtomicU64 = AtomicU64.constant(0);
+/// The shifts running now, and the most that did at once.
+static SHIFTS_NOW: AtomicU64 = AtomicU64.constant(0);
+static SHIFTS_MOST: AtomicU64 = AtomicU64.constant(0);
+/// The `then` and `finally` of batches.
+static SHIFTS_THEN: AtomicU64 = AtomicU64.constant(0);
+static SHIFTS_FINALLY: AtomicU64 = AtomicU64.constant(0);
+
+/// What a `Shift` does.
+enum ShiftKind {
+    /// Returns at once.
+    Quick,
+    /// Works for a while.
+    Long,
+    /// Waits until another shift runs beside it.
+    Meet,
+    /// Works for a while, then queues a quick one.
+    Queues,
+    Panics,
+}
+
+impl ShiftKind {
+    fn name(this) -> StringView => match (this) {
+        ShiftKind.Quick => "quick",
+        ShiftKind.Long => "long",
+        ShiftKind.Meet => "meet",
+        ShiftKind.Queues => "queues",
+        ShiftKind.Panics => "panics",
+    };
+
+    fn named(name: StringView) -> ShiftKind {
+        for (kind in [ShiftKind.Long, ShiftKind.Meet, ShiftKind.Queues, ShiftKind.Panics]) {
+            if (kind.name() == name) {
+                return kind;
+            }
+        }
+        return ShiftKind.Quick;
+    }
+}
+
+struct Shift {
+    id: u32;
+    kind: ShiftKind;
+}
+
+impl ToJson for Shift {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("id")?;
+        w.u64(this.id as u64)?;
+        w.key("kind")?;
+        w.string(this.kind.name())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Shift {
+    fn fromJson(value: borrow JsonValue) -> Result<Shift, DecodeError> => Ok(Shift {
+        id: Decode.field<u32>(value, "id")?,
+        kind: ShiftKind.named(Decode.field<String>(value, "kind")?.view()),
+    });
+}
+
+impl Job for Shift {
+    @effects() fn name() -> StringView => "shift";
+
+    fn options(options: borrow mut JobOptions) {
+        options.timeout(Span.seconds(20));
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        let now = SHIFTS_NOW.fetchAdd(1) + 1;
+        var most = SHIFTS_MOST.load();
+        while (now > most) {
+            match (SHIFTS_MOST.compareExchange(most, now)) {
+                Ok(_) => { break; }
+                Err(other) => { most = other; }
+            }
+        }
+        let worked = await this.working(app);
+        let _ = SHIFTS_NOW.fetchSub(1);
+        worked?;
+        let _ = SHIFTS_RUN.fetchAdd(1);
+        let _ = SHIFTS_SEEN.fetchOr(1u64 << this.id);
+        return Ok();
+    }
+}
+
+impl Shift {
+    async fn working(borrow this, app: borrow AppState) -> Result<void, JobError> {
+        match (this.kind) {
+            ShiftKind.Quick => {}
+            ShiftKind.Long => { let _ = await Timer.sleep(300); }
+            ShiftKind.Meet => {
+                // Two seconds, as the shifts of one worker never meet.
+                for (_ in 0..200) {
+                    if (SHIFTS_MOST.load() >= 2) {
+                        return Ok();
+                    }
+                    let _ = await Timer.sleep(10);
+                }
+                return Err(JobError.create("nobody came"));
+            }
+            ShiftKind.Queues => {
+                let _ = await Timer.sleep(300);
+                let _ = await Queue.dispatch(Shift { id: this.id + 1, kind: ShiftKind.Quick }).send(app)?;
+            }
+            ShiftKind.Panics => {
+                let nobody: u32? = null;
+                let _ = nobody!;
+            }
+        }
+        return Ok();
+    }
+}
+
+struct ShiftsDone {}
+
+impl ToJson for ShiftsDone {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for ShiftsDone {
+    fn fromJson(value: borrow JsonValue) -> Result<ShiftsDone, DecodeError> => Ok(ShiftsDone {});
+}
+
+impl BatchCallback for ShiftsDone {
+    @effects() fn name() -> StringView => "shifts.done";
+
+    async fn then(borrow this, batch: borrow Batch, app: borrow AppState) -> Result<void, JobError> {
+        let _ = SHIFTS_THEN.fetchAdd(1);
+        return Ok();
+    }
+
+    async fn finally(borrow this, batch: borrow Batch, app: borrow AppState) -> Result<void, JobError> {
+        let _ = SHIFTS_FINALLY.fetchAdd(1);
+        return Ok();
+    }
+}
+
+/// An application at `at`, whose tables are made anew, and the counts at 0.
+fn shiftApp(at: borrow QueuePlace) -> Result<Application, TestFailure> {
+    SHIFTS_RUN.store(0);
+    SHIFTS_SEEN.store(0);
+    SHIFTS_NOW.store(0);
+    SHIFTS_MOST.store(0);
+    SHIFTS_THEN.store(0);
+    SHIFTS_FINALLY.store(0);
+    let app = Application.configure()
+        .withEnv(at.env(at.queue())?)
+        .withMigrations((migrations) => {
+            migrations.add(CreateQueueTables {});
+            migrations.add(CreateBatchTables {});
+        })
+        .withJobs((jobs) => {
+            jobs.register<Shift>();
+            jobs.batchCallback<ShiftsDone>();
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    Check.isTrue(app.invalidQueue().isNull(), app.invalidQueue() ?? "")?;
+    let _ = succeeded(app, "migrate:fresh --force")?;
+    return Ok(app);
+}
+
+/// Queues `count` shifts, numbered from 0.
+fn shifts(app: borrow Application, count: u32, kind: ShiftKind) -> Result<void, TestFailure> {
+    for (id in 0..count) {
+        let _ = pushedNow(app, Shift { id: id, kind: kind })?;
+    }
+    return Ok();
+}
+
+/// Whether the shifts numbered below `count` ran, each once, and no other.
+fn eachRanOnce(count: u64) -> Result<void, TestFailure> {
+    Check.equalU64(count, SHIFTS_RUN.load())?;
+    return Check.equalU64((1u64 << count) - 1, SHIFTS_SEEN.load());
+}
+
+fn nothingFailed(app: borrow Application) -> Result<void, TestFailure> =>
+    Check.equalU64(0, keptFailures(app)?.length as u64);
+
+/// The work of one `queue:work --stop-when-empty` that runs `concurrency` jobs at once: how many it took.
+async fn shiftCrew(app: borrow AppState, connection: StringView, concurrency: u64) -> Result<u64, WorkStop> {
+    let worker = match (workerFor(app, connection)) {
+        Ok(w) => w,
+        Err(_) => { return Err(WorkStop.OutOfMemory); }
+    };
+    var crew = WorkCrew.create(worker, app).mapErr(workMemory)?;
+    var queues = Vector<String>.create();
+    queues.push(String.from("default").mapErr(workMemory)?).mapErr(workMemory)?;
+    let options = WorkOptions {
+        concurrency: concurrency,
+        sleepMs: 3000,
+        maxJobs: null,
+        maxTime: null,
+        stopWhenEmpty: true,
+    };
+    let none: ProcessSignals? = null;
+    var out = Output.capturing();
+    await workQueues(mut crew, connection, borrow queues, borrow options, borrow none, mut out)?;
+    // A reserve that failed is only in the output.
+    if (crew.failed) {
+        let _ = await AsyncConsole.writeErrorLine(out.errorOutput());
+        return Err(WorkStop.Panicked);
+    }
+    return Ok(crew.taken);
+}
+
+async fn crewsAtOnce(
+    app: borrow AppState,
+    connection: StringView,
+    count: u32,
+    concurrency: u64,
+) -> Result<u64, WorkStop> {
+    let taken = AtomicU64.create(0);
+    await Async.scope(WorkStop.OutOfMemory, (s) => {
+        for (_ in 0..count) {
+            s.spawn(async () => {
+                let _ = taken.fetchAdd(await shiftCrew(app, connection, concurrency)?);
+                return Ok();
+            });
+        }
+    })?;
+    return Ok(taken.load());
+}
+
+/// Runs `count` workers side by side, which take `jobs` jobs between them, `concurrency` at once each.
+fn crewsWork(
+    app: borrow Application,
+    at: borrow QueuePlace,
+    count: u32,
+    concurrency: u64,
+    jobs: u64,
+) -> Result<void, TestFailure> {
+    match (Async.run(crewsAtOnce(app.app.state(), at.queue(), count, concurrency))) {
+        Ok(taken) => { return Check.equalU64(jobs, taken); }
+        Err(_) => { return Check.fail("a worker failed"); }
+    }
+}
+
+fn meetingOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = shiftApp(at)?;
+    shifts(app, 2, ShiftKind.Meet)?;
+    let result = worked(app, "--concurrency=2")?;
+    Check.equalI64(2, countOf(result.errorOutput.view(), "shift  "))?;
+    eachRanOnce(2)?;
+    return nothingFailed(app);
+}
+
+@test
+fn aWorkerRunsJobsAtTheSameTime() -> Result<void, TestFailure> => onEachQueue(meetingOn);
+
+fn aloneOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = shiftApp(at)?;
+    shifts(app, 2, ShiftKind.Meet)?;
+    let _ = worked(app, "")?;
+    Check.equalU64(0, SHIFTS_RUN.load())?;
+    Check.equalU64(1, SHIFTS_MOST.load())?;
+    return Check.equalU64(2, keptFailures(app)?.length as u64);
+}
+
+@test
+fn aWorkerRunsOneJobAtATimeUnlessAskedForMore() -> Result<void, TestFailure> => onEachQueue(aloneOn);
+
+fn limitOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = shiftApp(at)?;
+    shifts(app, 9, ShiftKind.Long)?;
+    let _ = worked(app, "--concurrency=3")?;
+    eachRanOnce(9)?;
+    return Check.equalU64(3, SHIFTS_MOST.load());
+}
+
+@test
+fn aWorkerRunsNoMoreJobsAtOnceThanAsked() -> Result<void, TestFailure> => onEachQueue(limitOn);
+
+fn maxJobsOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = shiftApp(at)?;
+    shifts(app, 5, ShiftKind.Long)?;
+    let two = worked(app, "--concurrency=4 --max-jobs=2")?;
+    errorShows(two, "Waiting for 2 running jobs to finish.")?;
+    eachRanOnce(2)?;
+    let one = worked(app, "--concurrency=4 --max-jobs=1")?;
+    errorShows(one, "Waiting for 1 running job to finish.")?;
+    eachRanOnce(3)?;
+    let rest = worked(app, "--concurrency=4")?;
+    Check.isTrue(!rest.errorOutput.view().contains("Waiting for"), "nothing was left running")?;
+    return eachRanOnce(5);
+}
+
+@test
+fn aWorkerTakesNoMoreJobsThanMaxJobsAndWaitsForThem() -> Result<void, TestFailure> => onEachQueue(maxJobsOn);
+
+fn queuedMeanwhileOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = shiftApp(at)?;
+    shifts(app, 1, ShiftKind.Queues)?;
+    let _ = worked(app, "--concurrency=4")?;
+    return eachRanOnce(2);
+}
+
+@test
+fn aWorkerThatStopsWhenEmptyRunsWhatItsRunningJobsQueue() -> Result<void, TestFailure> =>
+    onEachQueue(queuedMeanwhileOn);
+
+fn panicOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = shiftApp(at)?;
+    let _ = pushedNow(app, Shift { id: 0, kind: ShiftKind.Long })?;
+    let _ = pushedNow(app, Shift { id: 1, kind: ShiftKind.Panics })?;
+    let result = work(app, "--concurrency=2")?;
+    Check.equalI64(1, result.exitCode as i64)?;
+    errorShows(result, "a job panicked, so the worker stops")?;
+    errorShows(result, "shift  ")?;
+    eachRanOnce(1)?;
+    // The worker still holds the job.
+    let next = worked(app, "")?;
+    Check.isTrue(!next.errorOutput.view().contains("shift"), "the job is still held")?;
+    return eachRanOnce(1);
+}
+
+@test
+fn aJobThatPanicsStopsTheWorkerOnceTheOthersFinish() -> Result<void, TestFailure> => onEachQueue(panicOn);
+
+fn sharedOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = shiftApp(at)?;
+    shifts(app, 40, ShiftKind.Quick)?;
+    crewsWork(app, at, 3, 4, 40)?;
+    eachRanOnce(40)?;
+    nothingFailed(app)?;
+    // All were settled: none is left to run again.
+    let left = worked(app, "")?;
+    return Check.isTrue(!left.errorOutput.view().contains("shift"), "no job is left");
+}
+
+@test
+fn workersShareTheJobsAndRunEachOnce() -> Result<void, TestFailure> => onEachQueue(sharedOn);
+
+fn batchedOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = shiftApp(at)?;
+    var list = Vector<Shift>.create();
+    for (id in 0..30u32) {
+        list.push(Shift { id: id, kind: ShiftKind.Quick }).mapErr(queueMemory)?;
+    }
+    let batch = Queue.batchEach<Shift>(list.view()).then(ShiftsDone {}).finally(ShiftsDone {});
+    let id = sendBatch(app, batch)?;
+    crewsWork(app, at, 2, 8, 30)?;
+    eachRanOnce(30)?;
+    Check.equalU64(1, SHIFTS_THEN.load())?;
+    Check.equalU64(1, SHIFTS_FINALLY.load())?;
+    return batchIs(app, borrow id, "30 0 0 finished");
+}
+
+@test
+fn aBatchThatTwoWorkersShareFinishesOnce() -> Result<void, TestFailure> => onEachQueue(batchedOn);
+
+@test
+fn theConcurrencyOptionTakesANumberFromOne() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = shiftApp(at)?;
+    for (wrong in ["0", "65536", "many", "-1"]) {
+        let result = work(app, String.format($"--concurrency={wrong}").mapErr(queueMemory)?.view())?;
+        Check.equalI64(2, result.exitCode as i64)?;
+        errorShows(result, "--concurrency")?;
+    }
+    return Ok();
+});
+
+// ---- On the servers
+
+fn concurrencyOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    meetingOn(at)?;
+    aloneOn(at)?;
+    limitOn(at)?;
+    maxJobsOn(at)?;
+    queuedMeanwhileOn(at)?;
+    panicOn(at)?;
+    sharedOn(at)?;
+    return batchedOn(at);
+}
+
+/// On LARAVEL_TEST_POSTGRES_URL's database, which the test empties.
+@test
+fn workersRunJobsAtOnceOnPostgres() -> Result<void, TestFailure> => withPostgresPlace(concurrencyOn);
+
+/// On LARAVEL_TEST_MYSQL_URL's database, which the test empties.
+@test
+fn workersRunJobsAtOnceOnMySql() -> Result<void, TestFailure> => withMySqlPlace(concurrencyOn);
