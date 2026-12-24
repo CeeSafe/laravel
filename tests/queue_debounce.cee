@@ -1,8 +1,7 @@
 // Debounced jobs, against Laravel for Rust's tests/queue_debounce.rs and the debounced listener of its
 // tests/queue_listeners.rs, with the jobs in SQLite, on the servers that LARAVEL_TEST_POSTGRES_URL and
 // LARAVEL_TEST_MYSQL_URL name, and in Redis where redis-server is installed. The jobs note what they ran in the
-// application's cache, which keeps the latest dispatches too. The part with a job that its middleware holds back isn't
-// ported, as the queue has no middleware.
+// application's cache, which keeps the latest dispatches too.
 import json;
 
 /// Indexes a product, debounced by the product for 30 seconds.
@@ -93,15 +92,40 @@ impl Job for RebuildSitemap {
 /// Debounced for 30 seconds, and for a minute at most.
 struct Recount {
     revision: u32;
+    /// Whether its middleware holds it back.
+    hold: bool;
 }
 
+fn recount(revision: u32, hold: bool) -> Recount => Recount { revision: revision, hold: hold };
+
 impl ToJson for Recount {
-    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => writeRevision(this.revision, w);
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("revision")?;
+        w.u64(this.revision as u64)?;
+        w.key("hold")?;
+        w.bool(this.hold)?;
+        return w.endObject();
+    }
 }
 
 impl FromJson for Recount {
     fn fromJson(value: borrow JsonValue) -> Result<Recount, DecodeError> =>
-        Ok(Recount { revision: Decode.field<u32>(value, "revision")? });
+        Ok(Recount { revision: Decode.field<u32>(value, "revision")?, hold: Decode.field<bool>(value, "hold")? });
+}
+
+struct HoldBack {}
+
+impl JobMiddleware for HoldBack {
+    async fn handle(
+        borrow this,
+        attempt: borrow Attempt,
+        next: JobNext,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        attempt.release(Span.hours(1));
+        return Ok();
+    }
 }
 
 impl Job for Recount {
@@ -109,6 +133,12 @@ impl Job for Recount {
 
     fn options(options: borrow mut JobOptions) {
         options.debounceFor(Span.seconds(30)).maxWait(Span.minutes(1));
+    }
+
+    fn middleware(borrow this, group: borrow mut JobMiddlewareGroup) {
+        if (this.hold) {
+            group.add(HoldBack {});
+        }
     }
 
     async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
@@ -327,12 +357,12 @@ fn fakesRecordTheDebouncedDelay() -> Result<void, TestFailure> => withSqlitePlac
     let fake = app.fakeQueue().mapErr(queueMemory)?;
     let _ = pushedNow(app, reindex(1, "first"))?;
     let _ = Async.run(Queue.dispatch(reindex(1, "second")).delay(Span.seconds(5)).send(state)).mapErr(jobFailed)?;
-    let _ = pushedNow(app, Recount { revision: 1 })?;
+    let _ = pushedNow(app, recount(1, false))?;
     later(mut app, 50);
-    let _ = pushedNow(app, Recount { revision: 2 })?;
+    let _ = pushedNow(app, recount(2, false))?;
     later(mut app, 11);
-    let _ = pushedNow(app, Recount { revision: 3 })?;
-    let _ = pushedNow(app, Recount { revision: 4 })?;
+    let _ = pushedNow(app, recount(3, false))?;
+    let _ = pushedNow(app, recount(4, false))?;
     // A dispatch's own delay wins.
     Check.equalText("30 5", delaysOf<Reindex>(borrow fake)?.view())?;
     // The one a minute after the first runs without waiting, and the next starts a new wait.
@@ -387,12 +417,12 @@ fn aWorkerRunsOnlyTheLatestDispatchOfEachDebounceId() -> Result<void, TestFailur
 
 fn longestOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
     var app = debounceApp(at, at.queue())?;
-    let _ = pushedNow(app, Recount { revision: 1 })?;
+    let _ = pushedNow(app, recount(1, false))?;
     later(mut app, 50);
-    let _ = pushedNow(app, Recount { revision: 2 })?;
+    let _ = pushedNow(app, recount(2, false))?;
     later(mut app, 11);
-    let _ = pushedNow(app, Recount { revision: 3 })?;
-    let _ = pushedNow(app, Recount { revision: 33 })?;
+    let _ = pushedNow(app, recount(3, false))?;
+    let _ = pushedNow(app, recount(33, false))?;
     if (at.redis.isNull()) {
         Check.equalText("default 0 30 | default 0 80 | default 0 61 | default 0 91", queueRows(app)?.view())?;
     }
@@ -405,14 +435,23 @@ fn longestOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
 
     // A job that runs ends the wait too, so one dispatched over a minute after it waits again.
     later(mut app, 600);
-    let _ = pushedNow(app, Recount { revision: 4 })?;
+    let _ = pushedNow(app, recount(4, false))?;
     later(mut app, 30);
     worksThrough(app, "recount 3 | recount 33 | recount 4")?;
     later(mut app, 31);
-    let _ = pushedNow(app, Recount { revision: 5 })?;
+    let _ = pushedNow(app, recount(5, false))?;
     worksThrough(app, "recount 3 | recount 33 | recount 4")?;
     later(mut app, 30);
-    return worksThrough(app, "recount 3 | recount 33 | recount 4 | recount 5");
+    worksThrough(app, "recount 3 | recount 33 | recount 4 | recount 5")?;
+
+    // One that its middleware holds back doesn't, so the dispatch a minute after it runs without waiting.
+    later(mut app, 600);
+    let _ = pushedNow(app, recount(6, true))?;
+    later(mut app, 30);
+    errorShows(borrow worked(app, "")?, " released  ")?;
+    later(mut app, 31);
+    let _ = pushedNow(app, recount(7, false))?;
+    return worksThrough(app, "recount 3 | recount 33 | recount 4 | recount 5 | recount 7");
 }
 
 @test

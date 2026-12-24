@@ -1,0 +1,423 @@
+// Job middleware, against Laravel for Rust's tests/queue_middleware.rs, the middleware parts of its
+// tests/queue_worker.rs and tests/queue_listeners.rs, with the jobs of a worker in SQLite, on the servers that
+// LARAVEL_TEST_POSTGRES_URL and LARAVEL_TEST_MYSQL_URL name, and in Redis where redis-server is installed. The panics
+// aren't ported, as a panic ends the program.
+import json;
+
+/// Records when it starts and how the rest of the job ended.
+struct Recorded {
+    label: String;
+}
+
+impl JobMiddleware for Recorded {
+    async fn handle(
+        borrow this,
+        attempt: borrow Attempt,
+        next: JobNext,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let label = this.label.view();
+        await recordLine(app, String.format($"{label} before"))?;
+        let result = await next.run();
+        match (borrow result) {
+            Ok() => { await recordLine(app, String.format($"{label} after"))?; }
+            Err(e) => {
+                let reason = e.message();
+                await recordLine(app, String.format($"{label} after: {reason}"))?;
+            }
+        }
+        return result;
+    }
+}
+
+/// Ends the attempt as `decision` says.
+struct Decide {
+    decision: String;
+}
+
+impl JobMiddleware for Decide {
+    async fn handle(
+        borrow this,
+        attempt: borrow Attempt,
+        next: JobNext,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let decision = this.decision.view();
+        if (decision == "run") {
+            return await next.run();
+        }
+        if (decision == "release") {
+            attempt.release(Span.seconds(30));
+        } else if (decision == "delete") {
+            attempt.delete();
+        } else if (decision == "fail") {
+            attempt.fail(JobError.create("the middleware refused"));
+        } else if (decision == "error") {
+            return Err(JobError.create("the middleware refused"));
+        } else if (decision == "release on error") {
+            if ((await next.run()).isErr()) {
+                attempt.release(Span.minutes(1));
+            }
+        }
+        // Else the job is skipped.
+        return Ok();
+    }
+}
+
+/// A job that `Decide` guards, between two `Recorded`.
+struct Guarded {
+    decision: String;
+    breaks: bool;
+}
+
+fn deciding(decision: StringView) -> Guarded => Guarded { decision: String.from(decision)!, breaks: false };
+
+impl ToJson for Guarded {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("decision")?;
+        w.string(this.decision.view())?;
+        w.key("breaks")?;
+        w.bool(this.breaks)?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Guarded {
+    fn fromJson(value: borrow JsonValue) -> Result<Guarded, DecodeError> => Ok(Guarded {
+        decision: Decode.field<String>(value, "decision")?,
+        breaks: Decode.field<bool>(value, "breaks")?,
+    });
+}
+
+impl Job for Guarded {
+    @effects() fn name() -> StringView => "guarded";
+
+    fn options(options: borrow mut JobOptions) {
+        options.tries(3).backoff([Span.seconds(10)][..]);
+    }
+
+    fn middleware(borrow this, group: borrow mut JobMiddlewareGroup) {
+        group.add(Recorded { label: String.from("outer")! });
+        group.add(Decide { decision: String.from(this.decision.view())! });
+        recordedInside(group);
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        await recordLine(app, String.from("handled"))?;
+        return if (this.breaks) Err(JobError.create("the handler broke")) else Ok();
+    }
+
+    async fn failed(
+        borrow this,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let reason = error.message();
+        return await recordLine(app, String.format($"failed hook: {reason}"));
+    }
+}
+
+/// What jobs share.
+fn recordedInside(group: borrow mut JobMiddlewareGroup) {
+    group.add(Recorded { label: String.from("inner")! });
+}
+
+const WRAPPED: StringView = "outer before | inner before | handled | inner after | outer after";
+
+/// Lets one job a minute run, and releases the others until then.
+struct OneAMinute {}
+
+impl JobMiddleware for OneAMinute {
+    async fn handle(
+        borrow this,
+        attempt: borrow Attempt,
+        next: JobNext,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let allowed = (await app.rateLimiter().attempt("mail", Limit.perMinute(1))).mapErr(
+            (e) => JobError.create(e.message()),
+        )?;
+        match (allowed) {
+            Ok(_) => { return await next.run(); }
+            Err(limited) => { return Err(JobError.tooManyAttempts(borrow limited)); }
+        }
+    }
+}
+
+/// Mails, once a minute.
+struct Letter {
+    id: u32;
+}
+
+impl ToJson for Letter {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => writeRevision(this.id, w);
+}
+
+impl FromJson for Letter {
+    fn fromJson(value: borrow JsonValue) -> Result<Letter, DecodeError> =>
+        Ok(Letter { id: Decode.field<u32>(value, "revision")? });
+}
+
+impl Job for Letter {
+    @effects() fn name() -> StringView => "letter";
+
+    fn options(options: borrow mut JobOptions) {
+        options.retryFor(Span.hours(1));
+    }
+
+    fn middleware(borrow this, group: borrow mut JobMiddlewareGroup) {
+        group.add(OneAMinute {});
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        await recordLine(app, String.from("mailed"));
+}
+
+/// Waits for longer than its job may take, and goes on even when the wait was cut short.
+struct Stalls {}
+
+impl JobMiddleware for Stalls {
+    async fn handle(
+        borrow this,
+        attempt: borrow Attempt,
+        next: JobNext,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let _ = await Timer.sleep(20000);
+        return await next.run();
+    }
+}
+
+struct Stalled {}
+
+impl ToJson for Stalled {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => writeRevision(1, w);
+}
+
+impl FromJson for Stalled {
+    fn fromJson(value: borrow JsonValue) -> Result<Stalled, DecodeError> => Ok(Stalled {});
+}
+
+impl Job for Stalled {
+    @effects() fn name() -> StringView => "stalled";
+
+    fn options(options: borrow mut JobOptions) {
+        options.tries(1).timeout(Span.seconds(1));
+    }
+
+    fn middleware(borrow this, group: borrow mut JobMiddlewareGroup) {
+        group.add(Stalls {});
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        await recordLine(app, String.from("handled"));
+}
+
+/// Tells which event it runs for.
+struct NotesOrder {
+    order: u32;
+}
+
+impl JobMiddleware for NotesOrder {
+    async fn handle(
+        borrow this,
+        attempt: borrow Attempt,
+        next: JobNext,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let order = this.order;
+        await recordLine(app, String.format($"middleware for {order}"))?;
+        return await next.run();
+    }
+}
+
+struct WrapGift {}
+
+impl QueuedListener<ProductUpdated> for WrapGift {
+    @effects() fn name() -> StringView => "wrap_gift";
+
+    fn middleware(event: borrow ProductUpdated, group: borrow mut JobMiddlewareGroup) {
+        group.add(NotesOrder { order: event.product });
+    }
+
+    async fn handle(
+        event: borrow ProductUpdated,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> {
+        let product = event.product;
+        return await recordLine(app, String.format($"gift {product}"));
+    }
+}
+
+fn guardedApp(at: borrow QueuePlace, connection: StringView) -> Result<Application, TestFailure> {
+    var app = Application.configure()
+        .withEnv(at.env(connection)?)
+        .withMigrations((migrations) => { migrations.add(CreateQueueTables {}); })
+        .withJobs((jobs) => {
+            jobs.register<Guarded>();
+            jobs.register<Letter>();
+            jobs.register<Stalled>();
+        })
+        .withEvents((events) => { events.listenQueued<ProductUpdated, WrapGift>(); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    // The servers' tests share one database.
+    let _ = succeeded(app, "migrate:fresh --force")?;
+    app.travelTo(workerAt(WORKER_NOW));
+    return Ok(app);
+}
+
+/// Checks what the jobs recorded since the last check.
+fn recordedWere(app: borrow Application, expected: StringView) -> Result<void, TestFailure> {
+    Check.equalText(expected, records(app)?.view())?;
+    let _ = Async.run(app.cache().forget("records")).mapErr(cacheFailed)?;
+    return Ok();
+}
+
+// ---- Where a job runs
+
+@test
+fn middlewareWrapAJobInOrderWhereverItRuns() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = guardedApp(at, "sync")?;
+    let _ = pushedNow(app, deciding("run"))?;
+    recordedWere(app, WRAPPED)?;
+    Async.run(Queue.dispatchSync(app.app.state(), deciding("run"))).mapErr(jobFailed)?;
+    recordedWere(app, WRAPPED)?;
+    app.runJob(deciding("run")).assertSucceeded()?;
+    return recordedWere(app, WRAPPED);
+});
+
+@test
+fn middlewareDecideHowAnAttemptEnds() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = guardedApp(at, "database")?;
+    app.runJob(deciding("skip")).assertSucceeded()?;
+    app.runJob(deciding("release")).assertReleasedAfter(Span.seconds(30))?;
+    app.runJob(deciding("delete")).assertDeleted()?;
+    let refused = app.runJob(deciding("fail"));
+    Check.equalText("the middleware refused", endedWith(borrow refused)?.view())?;
+    recordedWere(
+        app,
+        "outer before | outer after | outer before | outer after | outer before | outer after | outer before | outer after",
+    )?;
+    let failed = app.runJob(deciding("error"));
+    Check.equalText("the middleware refused", endedWith(borrow failed)?.view())?;
+    recordedWere(app, "outer before | outer after: the middleware refused")?;
+
+    // A middleware sees the error of `handle`, and can release the job instead.
+    let released = app.runJob(Guarded { decision: String.from("release on error")!, breaks: true });
+    released.assertReleasedAfter(Span.minutes(1))?;
+    recordedWere(app, "outer before | inner before | handled | inner after: the handler broke | outer after")?;
+    let broken = app.runJob(Guarded { decision: String.from("run")!, breaks: true });
+    Check.equalText("the handler broke", endedWith(borrow broken)?.view())?;
+    return recordedWere(
+        app,
+        "outer before | inner before | handled | inner after: the handler broke | outer after: the handler broke",
+    );
+});
+
+/// The error a job's run failed with.
+fn endedWith(run: borrow JobRun) -> Result<String, TestFailure> {
+    run.assertFailed()?;
+    let error = run.error() ?? { return Err(TestFailure.create("an error")); };
+    return String.from(error.message()).mapErr(queueMemory);
+}
+
+@test
+fn theSyncConnectionAppliesAMiddlewaresDecisionOnce() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = guardedApp(at, "sync")?;
+    let _ = pushedNow(app, deciding("release"))?;
+    let _ = pushedNow(app, deciding("delete"))?;
+    recordedWere(app, "outer before | outer after | outer before | outer after")?;
+    Check.equalText("the middleware refused", dispatchFailure(app, deciding("fail"))?.view())?;
+    return recordedWere(app, "outer before | outer after | failed hook: the middleware refused");
+});
+
+// ---- On a worker
+
+fn guardedOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = guardedApp(at, at.queue())?;
+    for (decision in ["run", "skip", "release", "error", "fail"]) {
+        let _ = pushedNow(app, deciding(decision))?;
+    }
+    let result = worked(app, "")?;
+    errorShows(borrow result, " released  ")?;
+    errorShows(borrow result, " retrying  ")?;
+    errorShows(borrow result, " failed  ")?;
+    if (at.redis.isNull()) {
+        // The release waits its delay, and the error its backoff.
+        Check.equalText("default 1 30 | default 1 10", queueRows(app)?.view())?;
+    }
+    let failures = keptFailures(app)?;
+    Check.equalU64(1, failures.length as u64)?;
+    Check.equalText("the middleware refused", failures[0].error.view())?;
+    return recordedWere(
+        app,
+        "outer before | inner before | handled | inner after | outer after | outer before | outer after | outer before | outer after | outer before | outer after: the middleware refused | outer before | outer after | failed hook: the middleware refused",
+    );
+}
+
+@test
+fn aWorkerRunsJobsThroughTheirMiddleware() -> Result<void, TestFailure> => onEachQueue(guardedOn);
+
+/// A middleware that a rate limit refuses holds the job back until the limit allows it.
+fn limitedOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    var app = guardedApp(at, at.queue())?;
+    let _ = pushedNow(app, Letter { id: 1 })?;
+    let _ = pushedNow(app, Letter { id: 2 })?;
+    errorShows(borrow worked(app, "")?, " released  ")?;
+    recordedWere(app, "mailed")?;
+    later(mut app, 30);
+    let _ = worked(app, "")?;
+    recordedWere(app, "")?;
+    later(mut app, 31);
+    let _ = worked(app, "")?;
+    recordedWere(app, "mailed")?;
+    return Check.equalU64(0, keptFailures(app)?.length as u64);
+}
+
+@test
+fn aRateLimitInAMiddlewareHoldsTheJobBack() -> Result<void, TestFailure> => onEachQueue(limitedOn);
+
+fn stalledOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = guardedApp(at, at.queue())?;
+    let _ = pushedNow(app, Stalled {})?;
+    let _ = worked(app, "")?;
+    let failures = keptFailures(app)?;
+    Check.equalU64(1, failures.length as u64)?;
+    Check.isTrue(failures[0].error.view().contains("ran longer than its timeout"), failures[0].error.view())?;
+    return recordedWere(app, "");
+}
+
+@test
+fn aJobsTimeoutCoversItsMiddleware() -> Result<void, TestFailure> => onEachQueue(stalledOn);
+
+fn listenerWrappedOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    let app = guardedApp(at, at.queue())?;
+    Async.run(app.dispatch(ProductUpdated { product: 9, version: 1 })).mapErr((e) => TestFailure.create(e.message()))?;
+    recordedWere(app, "")?;
+    let _ = worked(app, "")?;
+    return recordedWere(app, "middleware for 9 | gift 9");
+}
+
+@test
+fn aQueuedListenerRunsThroughItsMiddleware() -> Result<void, TestFailure> => onEachQueue(listenerWrappedOn);
+
+// ---- On the servers
+
+fn middlewareOn(at: borrow QueuePlace) -> Result<void, TestFailure> {
+    guardedOn(at)?;
+    limitedOn(at)?;
+    stalledOn(at)?;
+    return listenerWrappedOn(at);
+}
+
+/// On LARAVEL_TEST_POSTGRES_URL's database, which the test empties.
+@test
+fn jobMiddlewareRunOnPostgres() -> Result<void, TestFailure> => withPostgresPlace(middlewareOn);
+
+/// On LARAVEL_TEST_MYSQL_URL's database, which the test empties.
+@test
+fn jobMiddlewareRunOnMySql() -> Result<void, TestFailure> => withMySqlPlace(middlewareOn);

@@ -604,6 +604,14 @@ differences.
   what `Broadcasting` builds; `sendNow` publishes at once all the same) wait in the same way. Mail and notifications
   are rendered and checked at the call, and their fakes record at the commit; a workflow's unique key and claimed
   tokens are checked at the commit.
+- Job middleware: a job's `middleware(group)` adds structs with an `impl JobMiddleware`, `group.add(MailLimit {});`, which
+  wrap its `handle` on each attempt, the first outermost. Each gets `handle(attempt, next, app)`: `await next.run()` runs
+  the rest of the job and returns its result, so a middleware can work before and after it, skip it, turn its error into a
+  release, or `attempt.release(..)`, `delete()` or `fail(..)` the job. Returning
+  `JobError.tooManyAttempts(borrow limited)` for a refusal of `app.rateLimiter()` releases the job until the limit allows
+  it. Middleware run on workers, on `sync`, in `dispatchSync` and in `app.runJob`, within the job's `timeout`, and not
+  around its `failed` hook. A plain `if` adds one only at times, a function that takes the `JobMiddlewareGroup` shares
+  some between jobs, and a queued listener has `middleware(event, group)`.
 - Debounced jobs: `options.debounceFor(Span.seconds(30))` makes each dispatch wait that long, and runs only the latest of
   those with the same `debounceId()` (by default, one ID for the type); a worker deletes the others, with the outcome
   `Debounced`, and their chains don't run. A dispatch's own `delay` takes the place of the wait, and
@@ -945,8 +953,8 @@ differences.
   the server's grace is cancelled at its next wait. Events' listeners aren't
   discovered: each is registered with `withEvents`, and a type listens for one event. A dispatch within a
   transaction names its connection (`dispatchIn(tx, event)`), where Laravel for Rust finds the task's transaction,
-  so a plain `dispatch` inside a transaction runs every listener at once. Queued listeners have no middleware
-  or `Inject<T>` services (`app` reaches them), and their event is copied through its JSON when it is
+  so a plain `dispatch` inside a transaction runs every listener at once. Queued listeners have no
+  `Inject<T>` services (`app` reaches them), and their event is copied through its JSON when it is
   queued, so it has no model fields stored as keys (`Queueable`). `event:list` has no `-v` columns.
 - The cache's `flexible` refreshes a stale value in the call that finds it stale, holding a lock, before it returns
   the stale value, as its closure is borrowed; `flexibleOwning`, whose closure is owned, refreshes in the
@@ -956,7 +964,8 @@ differences.
   join a transaction on its connection. Values that are text go in as
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
-  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). There are no job middleware, `max_errors`,
+  SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). A job's middleware are
+  structs, with no `#[middleware]` functions, and a panic in one ends the program, as anywhere. There are no `max_errors`,
   context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
   A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
   `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications,

@@ -205,7 +205,7 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 
 ## Status
 
-**Checked:** the package's 951 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.121.
+**Checked:** the package's 960 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.121.
 [`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
 their answers: 44 of 45 match, and one differs on purpose.
 
@@ -218,7 +218,7 @@ tests use fakes. AWS has only been sent requests with made-up keys, over HTTPS, 
 
 **Larger gaps:**
 
-- Queues have no job middleware, and no bulk dispatch outside a batch.
+- Queues have no bulk dispatch outside a batch.
 - A job, email, notification, broadcast, or workflow start or resume in a database transaction waits for the commit
   only when it is given the transaction (`sendIn(tx, app)`); a plain `send` goes at once.
 - There is no debug page, and no error reporters.

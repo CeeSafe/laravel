@@ -1,0 +1,131 @@
+// Job middleware: Laravel for Rust's `queue::middleware`. Its `#[middleware]` functions are structs with an `impl
+// JobMiddleware` here, and a job adds them in `Job.middleware`.
+
+/// Code that runs around a job's `handle`, such as a check that decides whether the job runs now. A job adds its
+/// middleware in `Job.middleware`, afresh for each attempt. A middleware runs the rest of the job with `next.run()`; it
+/// may do work before and after that, skip the rest by not calling it, or release, delete or fail the job through
+/// `attempt`:
+///
+/// ```
+/// struct WaitForMaintenance {}
+///
+/// impl JobMiddleware for WaitForMaintenance {
+///     async fn handle(
+///         borrow this,
+///         attempt: borrow Attempt,
+///         next: JobNext,
+///         app: borrow AppState,
+///     ) -> Result<void, JobError> {
+///         if (isDown()) {
+///             attempt.release(Span.minutes(5));
+///             return Ok();
+///         }
+///         return await next.run();
+///     }
+/// }
+/// ```
+///
+/// A middleware that skips the job without releasing, deleting or failing it lets the attempt succeed. The job's
+/// `timeout` covers its middleware and `handle` together, and middleware don't wrap the job's `failed` hook. A job's
+/// middleware are part of its type, not of its data, so a change to them applies to the jobs already queued. Laravel
+/// for Rust's `Middleware`.
+public interface JobMiddleware {
+    /// Handles the attempt, usually by running the rest of the job with `next`. An error fails the attempt, as an
+    /// error of the job's `handle` does.
+    async fn handle(
+        borrow this,
+        attempt: borrow Attempt,
+        next: JobNext,
+        app: borrow AppState,
+    ) -> Result<void, JobError>;
+}
+
+/// The middleware of a job, in order: the first added runs first, around the rest. A function that takes one can add
+/// what several jobs share: `fn mailing(group: borrow mut JobMiddlewareGroup) { group.add(MailLimit {}); }`. Laravel
+/// for Rust's `MiddlewareGroup`.
+public struct JobMiddlewareGroup {
+    list: Vector<Box<dyn JobMiddleware + Send + Share>>;
+    outOfMemory: bool;
+
+    fn create() -> JobMiddlewareGroup => JobMiddlewareGroup {
+        list: Vector<Box<dyn JobMiddleware + Send + Share>>.create(),
+        outOfMemory: false,
+    };
+
+    /// Adds `middleware` after those already there.
+    public fn add<M: JobMiddleware + Send + Share>(borrow mut this, middleware: M) {
+        let added = match (Box.create(middleware)) {
+            Ok(b) => {
+                let boxed: Box<dyn JobMiddleware + Send + Share> = b;
+                this.list.push(boxed)
+            },
+            Err(e) => Err(e),
+        };
+        if (added.isErr()) {
+            this.outOfMemory = true;
+        }
+    }
+}
+
+/// A job's `handle`, whatever its type.
+interface JobHandle {
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError>;
+}
+
+struct HandleOf<region r, J> {
+    job: borrow(r) J;
+}
+
+impl<region r, J: Job> JobHandle for HandleOf<r, J> {
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> =>
+        await handleJob<J>(this.job, attempt, app);
+}
+
+/// The rest of a job's middleware, and its `handle`. Laravel for Rust's `Next`.
+public struct JobNext<region r> {
+    rest: Slice<r, Box<dyn JobMiddleware + Send + Share>>;
+    job: borrow(r) dyn JobHandle;
+    attempt: borrow(r) Attempt;
+    app: borrow(r) AppState;
+}
+
+impl<region r> JobNext<r> {
+    /// Runs the rest of the job, once, and returns its error or that of a middleware in it. Once the attempt has run
+    /// longer than its timeout, it runs nothing and fails.
+    public async fn run(this) -> Result<void, JobError> {
+        // A middleware that goes on after its cancelled wait must not start a job that has already failed.
+        if (Async.isCancelled()) {
+            return Err(JobError.create("the attempt was stopped"));
+        }
+        if (this.rest.length == 0) {
+            return await this.job.handle(this.attempt, this.app);
+        }
+        let next = JobNext { rest: this.rest[1..], job: this.job, attempt: this.attempt, app: this.app };
+        return await this.rest[0].handle(this.attempt, next, this.app);
+    }
+}
+
+/// Runs `job` through its middleware.
+async fn runThrough<J: Job>(
+    job: borrow J,
+    attempt: borrow Attempt,
+    app: borrow AppState,
+) -> Result<void, JobError> {
+    var group = JobMiddlewareGroup.create();
+    job.middleware(mut group);
+    if (group.outOfMemory) {
+        return Err(JobError.outOfMemory());
+    }
+    if (group.list.length == 0) {
+        return await handleJob<J>(job, attempt, app);
+    }
+    let handle = HandleOf<J> { job: job };
+    let next = JobNext { rest: group.list.view(), job: borrow handle, attempt: attempt, app: app };
+    return await next.run();
+}
+
+/// Runs `job`'s own `handle`. A debounced job that gets here ends its wait; one that its middleware holds back doesn't.
+async fn handleJob<J: Job>(job: borrow J, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+    await endDebounceWait(app, attempt);
+    return await job.handle(attempt, app);
+}

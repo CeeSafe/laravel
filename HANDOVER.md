@@ -88,6 +88,9 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   run on SQS. Queued search syncs are debounced through them (`dispatchSync` in `src/search_sync.cee`,
   tests/search_queued.cee): their wait is a setting of the application, which a job's `options` can't read, so the
   dispatch carries it (`PendingDispatch.debouncedBy`).
+- Job middleware came on 2026-12-24 (`src/queue_middleware.cee`, tests/queue_middleware.cee). `runThrough` is the one place
+  that runs a job, for workers, `sync` and test runs. A debounced job ends its wait only when its own `handle` starts, so
+  the attempt carries the debounce ID.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).
