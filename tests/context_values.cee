@@ -1,0 +1,519 @@
+// Context values, against Laravel for Rust's tests/context_values.rs and the context parts of its tests/logging.rs,
+// tests/queue_chains.rs, tests/queue_batches.rs, tests/queue_worker.rs, tests/schedule.rs and tests/workflows.rs, with the
+// jobs of a worker in SQLite, and in Redis where redis-server is installed. The jobs write what they saw to the
+// application's cache, under `records`.
+import web_http;
+import httpserver.Context;
+import httpserver.Flow;
+import httpserver.RouteError;
+import json;
+
+fn contextFailed(e: ContextError) -> TestFailure => TestFailure.create(e.message());
+
+fn contextJob(e: ContextError) -> JobError => JobError.create(e.message());
+
+/// The text `key` holds, or `-`.
+fn seenText(key: StringView) -> String => AppContext.get<String>(key) ?? String.from("-")!;
+
+fn seenHidden(key: StringView) -> String => AppContext.getHidden<String>(key) ?? String.from("-")!;
+
+// ---- Values
+
+@test
+async fn contextValuesAreAddedReadAndForgotten() -> Result<void, TestFailure> {
+    Check.isTrue(AppContext.addText("tenant", "acme").isErr(), "nothing is added outside a context")?;
+    Check.isFalse(AppContext.has("tenant"), "nothing is there outside a context")?;
+    let checked: Result<void, TestFailure> = (await AppContext.scope(async () => {
+        let user: i64 = 42;
+        AppContext.add("user_id", borrow user).mapErr(contextFailed)?;
+        AppContext.addText("tenant", "initech").mapErr(contextFailed)?;
+        AppContext.addText("tenant", "acme").mapErr(contextFailed)?;
+        AppContext.addHiddenText("token", "secret").mapErr(contextFailed)?;
+        Check.equalI64(42, AppContext.get<i64>("user_id") ?? 0)?;
+        Check.isTrue(AppContext.get<String>("user_id").isNull(), "a value of another type")?;
+        Check.equalText("acme", seenText("tenant").view())?;
+        Check.equalText("-", seenText("token").view())?;
+        Check.equalText("secret", seenHidden("token").view())?;
+        Check.isTrue(AppContext.has("tenant"), "added")?;
+        Check.isFalse(AppContext.has("token"), "hidden values don't count")?;
+        let all = AppContext.all().mapErr(queueMemory)?;
+        Check.equalText("{\"user_id\":42,\"tenant\":\"acme\"}", String.fromUtf8(Json.encode(borrow all)!)!.view())?;
+        AppContext.forget("tenant");
+        AppContext.forget("token");
+        Check.isFalse(AppContext.has("tenant"), "forgotten")?;
+        Check.equalText("secret", seenHidden("token").view())?;
+        AppContext.forgetHidden("token");
+        return Check.equalText("-", seenHidden("token").view());
+    }))!;
+    checked?;
+    let next = (await AppContext.scope(async () => AppContext.has("user_id")))!;
+    return Check.isFalse(next, "each scope has values of its own");
+}
+
+@test
+async fn contextValuesAreInLogLines() -> Result<void, TestFailure> {
+    let lines = Log.capture()!;
+    let checked: Result<void, TestFailure> = (await AppContext.scope(async () => {
+        let user: i64 = 7;
+        AppContext.add("user.id", borrow user).mapErr(contextFailed)?;
+        AppContext.addText("tenant", "acme").mapErr(contextFailed)?;
+        AppContext.addHiddenText("token", "hush").mapErr(contextFailed)?;
+        let line = lineFor(LogLevel.Info, "post published").number("post.id", 42);
+        let text = textLine(borrow line, [][..], Clock.now(), false, false)!;
+        Check.isTrue(
+            text.view().endsWith(" app::orders: post published post.id=42 user.id=7 tenant=\"acme\""),
+            text.view(),
+        )?;
+        await lineFor(LogLevel.Error, "a line in a context").number("post.id", 42).write();
+        return Ok();
+    }))!;
+    checked?;
+    await lineFor(LogLevel.Error, "a line outside one").write();
+    let inside = lines.find("a line in a context")! ?? { return Check.fail("the line is logged"); };
+    let json = String.fromUtf8(Json.encode(borrow inside)!)!;
+    Check.isTrue(
+        json.view().contains("\"fields\":{\"post.id\":42},\"context\":{\"user.id\":7,\"tenant\":\"acme\"}"),
+        json.view(),
+    )?;
+    Check.isFalse(json.view().contains("hush"), "hidden values aren't logged")?;
+    let outside = lines.find("a line outside one")! ?? { return Check.fail("the other line is logged"); };
+    return Check.isTrue(outside.get("context").isNull(), "no values, no `context`");
+}
+
+// ---- Requests
+
+/// Adds the user the `x-user` header names.
+struct NamesUser {}
+
+impl RouteMiddleware for NamesUser {
+    @effects() fn name(borrow this) -> StringView => "NamesUser";
+
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<Flow, HandlerError> {
+        match (request.headers().getNamed("x-user")) {
+            Some(user) => {
+                AppContext.addText("user", StringView.fromUtf8(user) ?? "").mapErr((e) => e.httpError())?;
+            }
+            null => {}
+        }
+        return Ok(Flow.Continue);
+    }
+}
+
+async fn tellsUser(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> => await exchange.send(Status.ok(), seenText("user").view().bytes());
+
+/// Answers with the user as a child task sees it.
+async fn tellsUserInATask(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    var user = String.create();
+    await Async.scope(HandlerError.Internal, (s) => {
+        s.spawn(async () => {
+            user = seenText("user");
+            return Ok();
+        });
+    })?;
+    return await exchange.send(Status.ok(), user.view().bytes());
+}
+
+async fn failsForUser(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> => Err(AppError.create("the disk is gone").named("DiskError").raise());
+
+async fn degradesForUser(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    await AppError.create("the cache is down").named("CacheDown").report();
+    return await exchange.send(Status.ok(), "served without the cache".bytes());
+}
+
+fn contextRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.middleware(NamesUser {}).get("/me", Route.of(tellsUser))?;
+    route.middleware(NamesUser {}).get("/task", Route.of(tellsUserInATask))?;
+    route.middleware(NamesUser {}).get("/broken", Route.of(failsForUser))?;
+    route.middleware(NamesUser {}).get("/degraded", Route.of(degradesForUser))?;
+    return Ok();
+}
+
+/// Keeps each error's message and the user of the request it was reported in.
+struct UserTracker {
+    seen: Arc<Mutex<Vector<String>>>;
+}
+
+impl ErrorReporter for UserTracker {
+    async fn report(borrow this, error: borrow AppError) {
+        let message = error.message();
+        let user = seenText("user");
+        var guard = locked(this.seen.get());
+        guard.data().push(String.format($"{message} for {user}")!)!;
+    }
+}
+
+fn contextApp(seen: borrow Arc<Mutex<Vector<String>>>) -> Result<Application, TestFailure> =>
+    Application.configure()
+        .withConfig(keyed)
+        .withErrors((errors) => { errors.reportAll(UserTracker { seen: seen.clone() }); })
+        .withRouting((routing) => { routing.api(contextRoutes); })
+        .create()
+        .mapErr((e) => TestFailure.create("the routes were refused"));
+
+@test
+async fn contextValuesAddedByMiddlewareReachTheHandler() -> Result<void, TestFailure> {
+    let app = contextApp(borrow trackerNotes())?;
+    (await app.getWith("/api/me", "x-user: 42")?).assertSee("42")?;
+    (await app.get("/api/me")?).assertSee("-")?;
+    return (await app.getWith("/api/task", "x-user: 42")?).assertSee("42");
+}
+
+@test
+async fn contextValuesAreThereWhenErrorsAreReported() -> Result<void, TestFailure> {
+    let seen = trackerNotes();
+    let app = contextApp(borrow seen)?;
+    let lines = Log.capture()!;
+    (await app.getWith("/api/broken", "x-user: 42")?).assertStatus(500)?;
+    trackedWere(borrow seen, "the disk is gone for 42\n")?;
+    let line = lines.find("the disk is gone")! ?? { return Check.fail("the failure is logged"); };
+    Check.equalText("42", pointerText(borrow line, "/context/user"))?;
+    let degraded = await app.getWith("/api/degraded", "x-user: 7")?;
+    degraded.assertOk()?;
+    degraded.assertReported("CacheDown")?;
+    trackedWere(borrow seen, "the cache is down for 7\n")?;
+    // The failure of a request without a user has none.
+    let _ = await app.get("/api/broken")?;
+    return trackedWere(borrow seen, "the disk is gone for -\n");
+}
+
+// ---- Jobs
+
+/// Notes the tenant, secret and trail it sees, adds its title to the trail, then does what `then` says: `fail`, `retry`,
+/// `slow`, `nest` or `forget`.
+struct Carries {
+    title: String;
+    then: String;
+}
+
+fn carries(title: StringView, then: StringView) -> Carries =>
+    Carries { title: String.from(title)!, then: String.from(then)! };
+
+impl ToJson for Carries {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.key("title")?;
+        w.string(this.title.view())?;
+        w.key("then")?;
+        w.string(this.then.view())?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for Carries {
+    fn fromJson(value: borrow JsonValue) -> Result<Carries, DecodeError> => Ok(Carries {
+        title: Decode.field<String>(value, "title")?,
+        then: Decode.field<String>(value, "then")?,
+    });
+}
+
+/// Notes `who` with the values it sees.
+async fn notesContext(app: borrow AppState, who: StringView) -> Result<void, JobError> {
+    let tenant = seenText("tenant");
+    let secret = seenHidden("secret");
+    let trail = seenText("trail");
+    return await recordLine(app, String.format($"{who} {tenant} {secret} {trail}"));
+}
+
+impl Job for Carries {
+    @effects() fn name() -> StringView => "context.carries";
+
+    fn options(options: borrow mut JobOptions) {
+        options.tries(2).backoff([Span.zero()][..]).timeout(Span.milliseconds(400));
+    }
+
+    async fn handle(borrow this, attempt: borrow Attempt, app: borrow AppState) -> Result<void, JobError> {
+        await notesContext(app, this.title.view())?;
+        let before = AppContext.get<String>("trail") ?? String.create();
+        let title = this.title.view();
+        AppContext.addText("trail", String.format($"{before}{title}").mapErr(jobMemory)?.view()).mapErr(contextJob)?;
+        let then = this.then.view();
+        if (then == "nest") {
+            let _ = await Queue.dispatch(carries("inner", "")).send(app)?;
+            await notesContext(app, "after the inner")?;
+        } else if (then == "slow") {
+            let _ = await Timer.sleep(30000);
+        } else if (then == "fail") {
+            attempt.fail(JobError.create("broke"));
+        } else if (then == "retry") {
+            return Err(JobError.create("broke"));
+        } else if (then == "forget") {
+            AppContext.forget("tenant");
+        }
+        return Ok();
+    }
+
+    async fn failed(
+        borrow this,
+        error: borrow JobError,
+        attempt: borrow Attempt,
+        app: borrow AppState,
+    ) -> Result<void, JobError> => await notesContext(app, "hook");
+}
+
+/// Notes the values it sees, then adds to the trail, which nothing else may see.
+struct CatchSees {}
+
+impl ToJson for CatchSees {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for CatchSees {
+    fn fromJson(value: borrow JsonValue) -> Result<CatchSees, DecodeError> => Ok(CatchSees {});
+}
+
+impl ChainCatch for CatchSees {
+    @effects() fn name() -> StringView => "context.catch";
+
+    async fn catch(borrow this, error: borrow JobError, app: borrow AppState) -> Result<void, JobError> {
+        await notesContext(app, "catch")?;
+        return AppContext.addText("trail", "from the callback").mapErr(contextJob);
+    }
+}
+
+/// Notes the values a `JobFailed` listener sees.
+struct FailedSees {}
+
+impl EventListener<JobFailed> for FailedSees {
+    async fn handle(borrow this, event: borrow JobFailed, app: borrow AppState) -> Result<void, EventError> =>
+        (await notesContext(app, "event")).mapErr((e) => EventError.create(e.message()));
+}
+
+fn carriesApp(at: borrow QueuePlace, connection: StringView) -> Result<Application, TestFailure> {
+    var app = Application.configure()
+        .withEnv(at.env(connection)?)
+        .withMigrations((migrations) => {
+            migrations.add(CreateQueueTables {});
+            migrations.add(CreateBatchTables {});
+        })
+        .withJobs((jobs) => {
+            jobs.register<Carries>();
+            jobs.callback<CatchSees>();
+        })
+        .withEvents((events) => { events.listen<JobFailed, FailedSees>(FailedSees {}); })
+        .create()
+        .mapErr((e) => TestFailure.create("the application could not be created"))?;
+    let _ = succeeded(app, "migrate:fresh --force")?;
+    return Ok(app);
+}
+
+/// What `send` returns, run where the tenant is `acme` and the secret `s1`.
+fn asAcme(send: borrow mut fn() -> Result<String, JobError>) -> Result<void, TestFailure> {
+    let context = contextOf(ContextValues.create()).mapErr(queueMemory)?;
+    let sent = CONTEXT.scope<Result<String, JobError>>(context, () => {
+        AppContext.addText("tenant", "acme").mapErr(contextJob)?;
+        AppContext.addHiddenText("secret", "s1").mapErr(contextJob)?;
+        let id = send()?;
+        // Added after the dispatch, so no job sees it.
+        AppContext.addText("tenant", "later").mapErr(contextJob)?;
+        return Ok(id);
+    });
+    let _ = sent.mapErr(jobFailed)?;
+    return Ok();
+}
+
+@test
+fn contextValuesAreInAJobsPayload() -> Result<void, TestFailure> {
+    let context = contextOf(ContextValues.create())!;
+    return CONTEXT.scope<Result<void, TestFailure>>(context, () => {
+        let job = carries("a", "");
+        let bare = JobPayload.of<Carries>(borrow job, "id-1", workerAt(5)).mapErr(jobFailed)?;
+        let without = bare.encode().mapErr(jobFailed)?;
+        Check.isFalse(without.view().contains("context\":"), without.view())?;
+        AppContext.addText("tenant", "acme").mapErr(contextFailed)?;
+        AppContext.addHiddenText("secret", "s1").mapErr(contextFailed)?;
+        let payload = JobPayload.of<Carries>(borrow job, "id-1", workerAt(5)).mapErr(jobFailed)?;
+        let text = payload.encode().mapErr(jobFailed)?;
+        Check.isTrue(
+            text.view().contains("},\"context\":{\"tenant\":\"acme\"},\"hidden_context\":{\"secret\":\"s1\"},\"dispatched_at\":"),
+            text.view(),
+        )?;
+        // As `queue:retry` writes it again.
+        let again = JobPayload.decode(text.view()).mapErr(jobFailed)?.encode().mapErr(jobFailed)?;
+        Check.equalText(text.view(), again.view())?;
+        return Check.isTrue(JobPayload.decode(without.view()).mapErr(jobFailed)?.context.isEmpty(), "none");
+    });
+}
+
+fn carriedAlongAChain(at: borrow QueuePlace, connection: StringView) -> Result<void, TestFailure> {
+    let app = carriesApp(at, connection)?;
+    let state = app.app.state();
+    asAcme(() => Async.run(
+        Queue.chain(carries("a", "")).then(carries("b", "")).then(carries("c", "fail")).catch(CatchSees {}).send(state),
+    ))?;
+    if (connection != "sync") {
+        let _ = worked(app, "")?;
+    }
+    // Each step starts with the values the one before it ended with, and what a callback adds stays there.
+    return recordedWere(
+        app,
+        "a acme s1 - | b acme s1 a | c acme s1 ab | catch acme s1 abc | hook acme s1 abc | event acme s1 abc",
+    );
+}
+
+@test
+fn contextValuesGoAlongAQueuedChain() -> Result<void, TestFailure> =>
+    onEachQueue((at) => carriedAlongAChain(at, if (at.redis.isSome()) "redis" else "database"));
+
+@test
+fn contextValuesOfARetryStartAgain() -> Result<void, TestFailure> => onEachQueue((at) => {
+    let app = carriesApp(at, if (at.redis.isSome()) "redis" else "database")?;
+    let state = app.app.state();
+    asAcme(() => Async.run(Queue.dispatch(carries("a", "retry")).send(state)))?;
+    let _ = worked(app, "")?;
+    recordedWere(app, "a acme s1 - | a acme s1 - | hook acme s1 a | event acme s1 a")?;
+    // A timed-out attempt's values are lost with it.
+    asAcme(() => Async.run(Queue.dispatch(carries("z", "slow")).send(state)))?;
+    let _ = worked(app, "")?;
+    return recordedWere(app, "z acme s1 - | z acme s1 - | hook acme s1 - | event acme s1 -");
+});
+
+@test
+fn contextValuesOfAnInlineJobAreItsOwn() -> Result<void, TestFailure> => withSqlitePlace((at) => {
+    let app = carriesApp(at, "sync")?;
+    let state = app.app.state();
+    let context = contextOf(ContextValues.create()).mapErr(queueMemory)?;
+    CONTEXT.scope<Result<void, TestFailure>>(context, () => {
+        AppContext.addText("tenant", "acme").mapErr(contextFailed)?;
+        let _ = Async.run(Queue.dispatch(carries("outer", "nest")).send(state)).mapErr(jobFailed)?;
+        recordedWere(app, "outer acme - - | inner acme - outer | after the inner acme - outer")?;
+        let _ = Async.run(Queue.dispatch(carries("f", "forget")).send(state)).mapErr(jobFailed)?;
+        recordedWere(app, "f acme - -")?;
+        Check.equalText("acme", seenText("tenant").view())?;
+        return Check.isFalse(AppContext.has("trail"), "a job's values don't reach its dispatcher");
+    })?;
+    asAcme(() => Async.run(
+        Queue.chain(carries("a", "")).then(carries("b", "fail")).catch(CatchSees {}).send(state),
+    )).isOk();
+    return recordedWere(app, "a acme s1 - | b acme s1 a | catch acme s1 ab | hook acme s1 ab");
+});
+
+@test
+fn contextValuesOfABatchAreItsDispatchers() -> Result<void, TestFailure> => onEachQueue((at) => {
+    let app = carriesApp(at, if (at.redis.isSome()) "redis" else "database")?;
+    let state = app.app.state();
+    let jobs = [carries("a", ""), carries("b", "")];
+    asAcme(() => Async.run(Queue.batchEach<Carries>(jobs[..]).send(state)))?;
+    // The values of the time of the dispatch, though the jobs are pushed after the commit.
+    let _ = Async.run(batchAsTenant(app)).mapErr((e) => TestFailure.create(e.message()))?;
+    let _ = worked(app, "")?;
+    return recordedWere(app, "a acme s1 - | b acme s1 - | held acme - -");
+});
+
+/// Dispatches a batch in a transaction, and changes the tenant before the commit.
+async fn batchAsTenant(app: borrow Application) -> Result<bool, DbError> {
+    let context = contextOf(ContextValues.create()).mapErr((e) => DbError.outOfMemory())?;
+    return await CONTEXT.scope<Result<bool, DbError>>(context, async () => {
+        let manager = app.database().mapErr((e) => DbError.outOfMemory())?;
+        var db = await manager.defaultConnection()?;
+        let _ = AppContext.addText("tenant", "acme");
+        await db.beginTransaction()?;
+        let jobs = [carries("held", "")];
+        let _ = (await Queue.batchEach<Carries>(jobs[..]).sendIn(mut db, app.app.state())).mapErr(
+            (e) => DbError.create(e.message()),
+        )?;
+        let _ = AppContext.addText("tenant", "changed");
+        await db.commit()?;
+        return Ok(true);
+    });
+}
+
+// ---- Scheduled tasks and commands
+
+fn addsTaskOnly(app: borrow Application, out: borrow mut Output) -> Result<void, TaskError> {
+    let seen = AppContext.has("task-only");
+    let added = AppContext.addText("task-only", "yes").isOk();
+    out.line(if (seen) "seen" else if (added) "added" else "no context");
+    return Ok();
+}
+
+@test
+fn contextValuesOfAScheduledTaskAreItsOwn() -> Result<void, TestFailure> {
+    var app = configured((schedule) => {
+        schedule.call(addsTaskOnly).name("one").everyMinute();
+        schedule.call(addsTaskOnly).name("two").everyMinute();
+    })?;
+    at(mut app, "2026-10-05T09:05:00Z")?;
+    return Check.equalText("added\nadded\n", app.command("schedule:run").output.view());
+}
+
+// ---- Workflow runs
+
+/// Notes the tenant, sleeps a day, and notes it again.
+struct KeepsTenant {}
+
+impl ToJson for KeepsTenant {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        return w.endObject();
+    }
+}
+
+impl FromJson for KeepsTenant {
+    fn fromJson(value: borrow JsonValue) -> Result<KeepsTenant, DecodeError> => Ok(KeepsTenant {});
+}
+
+impl Workflow for KeepsTenant {
+    @effects() fn name() -> StringView => "context.tenant";
+}
+
+async fn tenantNote(app: borrow AppState, when: StringView) -> Result<NoOutput, WorkflowError> {
+    let tenant = seenText("tenant");
+    let secret = seenHidden("secret");
+    return await wfNote(app, String.format($"{when} {tenant} {secret}"));
+}
+
+impl WorkflowHandler<NoOutput> for KeepsTenant {
+    async fn handle(borrow this, run: borrow Run, app: borrow AppState) -> Result<NoOutput, WorkflowError> {
+        await run.step("before").run(async () => {
+            let noted = await tenantNote(app, "before");
+            // A step runs once, so only the first advance adds it.
+            let _ = AppContext.addText("tenant", "of the first advance");
+            return noted;
+        })?;
+        await run.sleep(Span.days(1))?;
+        return await run.step("after").run(async () => await tenantNote(app, "after"));
+    }
+}
+
+@test
+fn contextValuesOfAWorkflowRunLastOverItsAdvances() -> Result<void, TestFailure> {
+    var app = workflowApp()?;
+    let context = contextOf(ContextValues.create()).mapErr(queueMemory)?;
+    CONTEXT.scope<Result<void, TestFailure>>(context, () => {
+        AppContext.addText("tenant", "acme").mapErr(contextFailed)?;
+        AppContext.addHiddenText("secret", "s1").mapErr(contextFailed)?;
+        let _ = Async.run(app.workflows().start(KeepsTenant {}).send()).mapErr(wfFailed)?;
+        return Ok();
+    })?;
+    travel(mut app, Span.days(1));
+    let woken = app.command("workflow:recover");
+    commandRan(borrow woken, 0)?;
+    Check.equalText("before acme s1 | after acme s1", wfRecords(app)?.view())?;
+    let values = ContextValues.decode("{\"logged\":{\"tenant\":\"acme\"},\"hidden\":{}}").mapErr(queueMemory)?;
+    Check.equalU64(1, values.logged.length() as u64)?;
+    return Check.isTrue(ContextValues.decode("not JSON").mapErr(queueMemory)?.isEmpty(), "none");
+}

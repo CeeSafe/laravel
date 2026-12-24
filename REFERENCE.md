@@ -914,6 +914,18 @@ differences.
   request, without its cookies and credentials, and its JSON has `error`, `file`, `line` and `causes`; otherwise both say
   "Server Error". Leave it off in production. In tests, `response.assertReported("DbError")`, `assertNotReported(..)`
   and `assertNothingReported()` check what a request reported.
+- **Context values**: `AppContext.addText("tenant", tenant)` and `AppContext.add("user_id", borrow id)`, for any `ToJson`,
+  add a value to the running request, command, job, scheduled task or workflow run (Laravel for Rust's
+  `laravel::context`). Every log line written there carries it: after the line's own fields in the text format, and under
+  `context` in JSON. `get<T>(key)`, `has`, `forget` and `all` read and remove them, in an error reporter too.
+  `addHidden`, `addHiddenText`, `getHidden<T>` and `forgetHidden` are for values that aren't logged; they aren't
+  encrypted, and are stored with the job or run in plain text. A job starts each attempt with the values of the code that
+  dispatched it, at the time of the dispatch; the chain's next step, the `catch` callbacks, the `failed` hook, the
+  failure's report and the `JobFailed` event have those its last attempt ended with, or the dispatched ones after a
+  timeout. A batch's jobs have the dispatcher's, and every advance of a workflow run those it was started with. Child
+  tasks share the values. Elsewhere, as in a test, `await AppContext.scope(async () => ..)` gives work a context of its
+  own; adding a value outside any is a `ContextError`, where Laravel for Rust panics, and so is a value that doesn't write
+  as JSON, which Laravel for Rust logs.
 
 ## Not yet, or different
 
@@ -997,8 +1009,8 @@ differences.
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
   SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). A job's middleware are
-  structs, with no `#[middleware]` functions, and a panic in one ends the program, as anywhere. There are no
-  context values carried into a job, and no `queue:listen`.
+  structs, with no `#[middleware]` functions, and a panic in one ends the program, as anywhere. There is
+  no `queue:listen`.
   A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
   `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications,
   broadcasts, and workflow starts and resumes.
@@ -1078,8 +1090,7 @@ differences.
   has no unwinding. The runtime can't tell when `handle` awaits something outside an operation (Laravel for Rust's
   "awaited something outside a step"), as a task's suspension can't be observed. A run's operations are told that
   the run suspended by an error (`isSuspension`) that `handle` passes on with `?`, where Laravel for Rust leaves the
-  future pending; a sleep or wait first waits for the operations beside it to finish. Runs keep no context values
-  (`laravel::context`), as there are none; a start waits for a database transaction's commit only when
+  future pending; a sleep or wait first waits for the operations beside it to finish. A start waits for a database transaction's commit only when
   given it (`sendIn`), as a resume does (`resumeIn`).
   Tokens are text, not typed `Token<T>`. One store serves the application (`WORKFLOW_STORE`), and the `database`
   store opens a connection for each operation. The resume route isn't listed by `route:list`, and `respond` takes a route's name, where Laravel for Rust's
@@ -1095,10 +1106,9 @@ differences.
   A custom engine is one registered instance, not a factory with settings of its own. The embedder is the
   application's `impl SearchEmbedder`, as there is no AI service to call. A connection syncs only when it was opened
   through the application (it carries a copy of the `AppState`), where Laravel for Rust finds the application from
-  the task's context, which the application doesn't set yet.
+  the task's context; the context here holds values, not the application.
 - Logging has no Laravel Cloud socket channel (`laravel-cloud-socket`), as there is no `cloud` section, no extra
-  `tracing` layers (`logging.layer(..)`, such as Sentry's), no `log` crate bridge, and no context values
-  (`laravel::context::add`, a JSON line's `context`), as there is no context. Lines are values built and written by
+  `tracing` layers (`logging.layer(..)`, such as Sentry's), and no `log` crate bridge. Lines are values built and written by
   the caller, not macros, so a line's fields are always built, and a filter's span directives (`[span{..}]`) aren't
   read. Text fields are quoted as JSON strings, where `tracing` writes a `%` value bare; a command's failure isn't left
   out of the console channels, and a request whose client leaves isn't logged as `499`. Writes are made by the task

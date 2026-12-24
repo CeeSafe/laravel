@@ -129,7 +129,8 @@ impl Worker {
         return processed;
     }
 
-    /// `processRun`, with a database routing of the job's own: once it wrote, its reads use the write server.
+    /// `processRun`, with the context values the job was dispatched with, and a database routing of its own: once it
+    /// wrote, its reads use the write server.
     async fn routedRun(
         borrow this,
         app: borrow AppState,
@@ -137,8 +138,11 @@ impl Worker {
         started: u64,
         span: borrow Arc<LogSpan>,
     ) -> Result<Processed, JobError> {
-        let routing = DatabaseRouting.create().mapErr(jobMemory)?;
-        return await DB_ROUTING.scope(routing, async () => await this.processRun(app, run, started, span));
+        let context = contextOf(run.payload.context.copy().mapErr(jobMemory)?).mapErr(jobMemory)?;
+        return await CONTEXT.scope<Result<Processed, JobError>>(context, async () => {
+            let routing = DatabaseRouting.create().mapErr(jobMemory)?;
+            return await DB_ROUTING.scope(routing, async () => await this.processRun(app, run, started, span));
+        });
     }
 
     /// `process`'s attempt and settling, in the job's span.
@@ -260,6 +264,11 @@ impl Worker {
                 if (e.isTimeout()) {
                     let _ = run.attempt.take();
                     let _ = run.attempt.takeChanges();
+                    // What the stopped attempt added goes with it.
+                    match (run.payload.context.copy()) {
+                        Ok(values) => { restoreContext(values); }
+                        Err(_) => {}
+                    }
                     return Outcome.Failed(e);
                 }
                 return outcomeOf(run.attempt.take(), Err(e));
@@ -496,19 +505,23 @@ impl Worker {
         }
         await this.record(app, borrow run.job, run.payload.id.view(), error);
         await releaseUnique(app, borrow run.payload);
-        await settleFailure(app, borrow run.payload, error);
-        await this.catching(app, run, error);
+        // The callbacks and the hook each start with the values the attempt ended with.
+        let _ = await CONTEXT.scope(contextCopy().mapErr(jobMemory)?, async () => {
+            await settleFailure(app, borrow run.payload, error);
+            await this.catching(app, run, error);
+            return true;
+        });
         match (run.index) {
             Some(index) => {
                 let manager = app.queues.get();
                 let registered = borrow manager.jobs.list[index];
                 let limit = run.options.allowedTime();
-                let timedOut = JobError.timedOut(run.payload.job.view(), limit);
-                let hooked = await Async.timeout(
+                let context = contextCopy().mapErr(jobMemory)?;
+                let hooked = await CONTEXT.scope(context, async () => await Async.timeout(
                     millisOf(limit),
-                    timedOut,
+                    JobError.timedOut(run.payload.job.view(), limit),
                     async () => await registered.runner.failed(borrow run.payload.data, error, borrow run.attempt, app),
-                );
+                ));
                 match (hooked) {
                     Ok() => {}
                     Err(e) => {
