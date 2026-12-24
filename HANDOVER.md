@@ -91,6 +91,9 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
 - Job middleware came on 2026-12-24 (`src/queue_middleware.cee`, tests/queue_middleware.cee). `runThrough` is the one place
   that runs a job, for workers, `sync` and test runs. A debounced job ends its wait only when its own `handle` starts, so
   the attempt carries the debounce ID.
+- Bulk dispatches and `maxErrors` came on 2026-12-24 (`src/queue_bulk.cee`, `src/queue_errors.cee`,
+  tests/queue_bulk.cee). `JobStore.pushAll` is behind both bulk dispatches and batches, so a batch's jobs go to Redis and
+  SQS in few requests too. SQS has only answered through the fake server of the tests.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).

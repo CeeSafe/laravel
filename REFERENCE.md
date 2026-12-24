@@ -604,6 +604,17 @@ differences.
   what `Broadcasting` builds; `sendNow` publishes at once all the same) wait in the same way. Mail and notifications
   are rendered and checked at the call, and their fakes record at the commit; a workflow's unique key and claimed
   tokens are checked at the commit.
+- Bulk dispatches: `await Queue.bulk(first).add(second).send(app)`, or `Queue.bulkEach<NotifySubscriber>(jobs.view())`
+  and `addEach` for a list, push many jobs in few requests, and return their IDs in order: 500 rows an insert in a
+  database, 1,000 jobs a script on Redis, and ten messages a request to SQS. Each job keeps its own options and goes to
+  its own queue, unless `onQueue` names one for all; `onConnection` names the connection. Jobs in a row for one queue go
+  together, and a debounced or a unique one goes on its own. The jobs aren't tracked together, as a batch's are. When
+  the connection fails partway, those before may be queued already; on `sync` each runs at once, and the first failure
+  ends the dispatch. `sendIn(tx, app)` waits for the commit, and a fake records each job.
+- `options.maxErrors(3)` beside `tries(25)` fails a job for good after three failed runs, whatever tries it has left:
+  a release or a rate limit's refusal isn't one, so a job can wait many times and still fail soon. A run that stopped its
+  worker counts. The errors are counted in the default cache store for a day, under Laravel for Rust's keys, so every
+  worker must share it; when it can't be reached, an error isn't counted, with a warning. `queue:retry` starts afresh.
 - Job middleware: a job's `middleware(group)` adds structs with an `impl JobMiddleware`, `group.add(MailLimit {});`, which
   wrap its `handle` on each attempt, the first outermost. Each gets `handle(attempt, next, app)`: `await next.run()` runs
   the rest of the job and returns its result, so a middleware can work before and after it, skip it, turn its error into a
@@ -965,8 +976,8 @@ differences.
   a `String`, and lists as a type of the application's own (CEESAFE_GAPS.md).
 - The `sqs` driver signs with the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` alone, with no profile,
   SSO or role credentials, and makes a client for each operation (CEESAFE_GAPS.md). A job's middleware are
-  structs, with no `#[middleware]` functions, and a panic in one ends the program, as anywhere. There are no `max_errors`,
-  context values carried into a job, bulk dispatch (`queue::bulk`), queue sizes (`queue:monitor`) or `queue:listen`.
+  structs, with no `#[middleware]` functions, and a panic in one ends the program, as anywhere. There are no
+  context values carried into a job, queue sizes (`queue:monitor`) or `queue:listen`.
   A dispatch inside a transaction waits for the commit only when it is given the transaction (`sendIn`,
   `dispatchJobIn`), where Laravel for Rust's finds the one around it (CEESAFE_GAPS.md). So do mail, notifications,
   broadcasts, and workflow starts and resumes.

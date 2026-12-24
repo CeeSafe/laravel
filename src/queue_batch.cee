@@ -739,19 +739,29 @@ async fn dispatchBatch(app: borrow AppState, spec: BatchSpec) -> Result<String, 
 }
 
 /// Jobs that go to one queue of one connection, pushed together.
-struct BatchPush {
+struct JobsTogether {
     connection: String;
     queue: String;
     payloads: Vector<String>;
     /// The IDs of the jobs, and of those chained after them.
     members: Vector<String>;
 
-    fn create() -> BatchPush => BatchPush {
+    fn create() -> JobsTogether => JobsTogether {
         connection: String.create(),
         queue: String.create(),
         payloads: Vector<String>.create(),
         members: Vector<String>.create(),
     };
+
+    /// Adds the job `text`, which goes to `route`, after pushing those that go elsewhere.
+    async fn add(borrow mut this, app: borrow AppState, route: QueueRoute, text: String) -> Result<void, JobError> {
+        if (this.connection.view() != route.connection.view() || this.queue.view() != route.queue.view()) {
+            await this.flush(app)?;
+            this.connection = route.connection;
+            this.queue = route.queue;
+        }
+        return this.payloads.push(text).mapErr(jobMemory);
+    }
 
     /// Pushes the jobs. When that fails, they stay in `members`.
     async fn flush(borrow mut this, app: borrow AppState) -> Result<void, JobError> {
@@ -768,8 +778,8 @@ struct BatchPush {
     }
 }
 
-/// Where a batch's job goes.
-enum BatchPlace {
+/// Where a job of a batch or a bulk dispatch goes.
+enum JobPlace {
     /// Nowhere: a fake recorded it, or its connection discards it.
     Kept,
     /// It is dispatched by itself: it runs here, on a `sync` connection, or is debounced.
@@ -778,7 +788,7 @@ enum BatchPlace {
     Queued(QueueRoute),
 }
 
-fn placeOf(app: borrow AppState, payload: borrow JobPayload, text: StringView) -> Result<BatchPlace, JobError> {
+fn placeOf(app: borrow AppState, payload: borrow JobPayload, text: StringView) -> Result<JobPlace, JobError> {
     let manager = app.queues.get();
     let index = manager.jobs.indexOf(payload.job.view()) ?? { return Err(unregisteredJob(payload.job.view())); };
     let config = borrow app.settings.get().queue;
@@ -787,6 +797,18 @@ fn placeOf(app: borrow AppState, payload: borrow JobPayload, text: StringView) -
         labelOf(borrow payload.chain.connection),
         labelOf(borrow payload.chain.queue) ?? manager.jobs.list[index].options.queue(),
     )?;
+    return placeAt(app, payload, text, borrow route);
+}
+
+/// Where the job in `payload`, stored as `text`, goes when it is sent to `route`; a fake records it.
+fn placeAt(
+    app: borrow AppState,
+    payload: borrow JobPayload,
+    text: StringView,
+    route: borrow QueueRoute,
+) -> Result<JobPlace, JobError> {
+    let manager = app.queues.get();
+    let config = borrow app.settings.get().queue;
     let recorded = manager.record(
         payload.job.view(),
         payload.id.view(),
@@ -796,16 +818,16 @@ fn placeOf(app: borrow AppState, payload: borrow JobPayload, text: StringView) -
         Span.zero(),
     ).mapErr(jobMemory)?;
     if (recorded) {
-        return Ok(BatchPlace.Kept);
+        return Ok(JobPlace.Kept);
     }
     // As in `storingJob`, the `testing` environment has one connection.
     let targetName = if (app.isTesting()) config.default.view() else route.connection.view();
     let target = config.connection(targetName) ?? { return Err(undefinedConnection(targetName)); };
     match (borrow target.kind) {
-        QueueConnectionKind.Discard => { return Ok(BatchPlace.Kept); }
-        QueueConnectionKind.Sync => { return Ok(BatchPlace.Inline); }
+        QueueConnectionKind.Discard => { return Ok(JobPlace.Kept); }
+        QueueConnectionKind.Sync => { return Ok(JobPlace.Inline); }
         _ => {
-            return Ok(BatchPlace.Queued(QueueRoute {
+            return Ok(JobPlace.Queued(QueueRoute {
                 connection: String.from(targetName).mapErr(jobMemory)?,
                 queue: String.from(route.queue.view()).mapErr(jobMemory)?,
             }));
@@ -835,7 +857,7 @@ async fn pushBatch(
     while (given.length > 0) {
         rest.push(given.pop() ?? { break; }).mapErr(jobMemory)?;
     }
-    var waiting = BatchPush.create();
+    var waiting = JobsTogether.create();
     while (rest.length > 0) {
         let chain = rest.pop() ?? { break; };
         let members = idsOfChain(borrow chain).mapErr(jobMemory)?;
@@ -856,7 +878,7 @@ async fn pushingChain(
     id: StringView,
     options: borrow BatchOptions,
     chain: JobChain,
-    waiting: borrow mut BatchPush,
+    waiting: borrow mut JobsTogether,
 ) -> Result<void, JobError> {
     var placed = chain;
     if (options.connection.isSome()) {
@@ -871,24 +893,18 @@ async fn pushingChain(
         NextStep.Job(payload) => {
             let text = payload.encode()?;
             // A debounced job is pushed on its own, as it claims its debounce ID.
-            let place = if (isDebounced(app, payload)) BatchPlace.Inline else placeOf(app, payload, text.view())?;
+            let place = if (isDebounced(app, payload)) JobPlace.Inline else placeOf(app, payload, text.view())?;
             match (place) {
-                BatchPlace.Kept => { return Ok(); }
-                BatchPlace.Queued(route) => {
-                    if (waiting.connection.view() != route.connection.view() ||
-                        waiting.queue.view() != route.queue.view()) {
-                        await waiting.flush(app)?;
-                        waiting.connection = route.connection;
-                        waiting.queue = route.queue;
-                    }
-                    waiting.payloads.push(text).mapErr(jobMemory)?;
+                JobPlace.Kept => { return Ok(); }
+                JobPlace.Queued(route) => {
+                    await waiting.add(app, route, text)?;
                     var ids = members;
                     for (member in ids.drain()) {
                         waiting.members.push(member).mapErr(jobMemory)?;
                     }
                     return Ok();
                 }
-                BatchPlace.Inline => {}
+                JobPlace.Inline => {}
             }
         }
         NextStep.Batch(_) => {}

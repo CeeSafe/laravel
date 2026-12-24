@@ -150,7 +150,15 @@ impl Worker {
         span: borrow Arc<LogSpan>,
     ) -> Result<Processed, JobError> {
         let outcome = await this.advanced(app, run, await this.attempt(app, run));
+        let counts = run.options.errorsAllowed.isSome();
+        if (counts) {
+            await errorRunEnds(app, run.payload.id.view());
+        }
         let settled = await this.settle(app, run, outcome)?;
+        // A job that runs again keeps counting its errors.
+        if (counts && settled.outcome != JobOutcome.Released && settled.outcome != JobOutcome.Retrying) {
+            await forgetErrors(app, run.payload.id.view());
+        }
         let took = Clock.monotonicNanos() - started;
         match (borrow settled.error) {
             Some(e) => {
@@ -202,6 +210,18 @@ impl Worker {
             Some(e) => { return Outcome.FailedForGood(e); }
             null => {}
         }
+        match (run.options.errorsAllowed) {
+            Some(most) => {
+                if (await this.stoppedWorker(app, run, most)) {
+                    let name = run.payload.job.view();
+                    return Outcome.FailedForGood(JobError.owned(
+                        JobErrorKind.Failed,
+                        String.format($"`{name}` stopped its worker, and that was the last of its {most} `max_errors`"),
+                    ));
+                }
+            }
+            null => {}
+        }
         if (run.payload.version != PAYLOAD_VERSION) {
             let name = run.payload.job.view();
             let version = run.payload.version;
@@ -236,6 +256,17 @@ impl Worker {
             }
             Ok() => { return outcomeOf(run.attempt.take(), Ok()); }
         }
+    }
+
+    /// Whether the job's last run stopped its worker, and was the last of the `most` errors it may have.
+    async fn stoppedWorker(borrow this, app: borrow AppState, run: borrow WorkerRun, most: u32) -> bool {
+        let id = run.payload.id.view();
+        if (await errorRunStarts(app, id)) {
+            return false;
+        }
+        await Log.warn("The worker running this job stopped before it finished, which counts as an error")
+            .target("laravel::queue").text("job", run.payload.job.view()).write();
+        return await errorsReach(app, id, most);
     }
 
     /// Tells the job's batch how it ended, and dispatches the next step of its chain once it has ended well, while the
@@ -399,7 +430,7 @@ impl Worker {
             await this.fail(app, run, borrow expired)?;
             return Ok(Settled { outcome: JobOutcome.Failed, error: Some(expired) });
         }
-        if (!retry || this.outOfRetries(run, now)) {
+        if (!retry || await this.outOfRetries(app, run, now)) {
             await this.fail(app, run, borrow error)?;
             return Ok(Settled { outcome: JobOutcome.Failed, error: Some(error) });
         }
@@ -407,11 +438,15 @@ impl Worker {
         return Ok(Settled { outcome: JobOutcome.Retrying, error: Some(error) });
     }
 
-    fn outOfRetries(borrow this, run: borrow WorkerRun, now: UnixTime) -> bool {
-        if (run.options.retryWindow.isSome()) {
-            return expiresWithin(run, Span.zero(), now);
+    /// Whether a failed job may not run again: it is out of tries or time, or this was the last of its `maxErrors`.
+    async fn outOfRetries(borrow this, app: borrow AppState, run: borrow WorkerRun, now: UnixTime) -> bool {
+        let out = if (run.options.retryWindow.isSome()) expiresWithin(run, Span.zero(), now)
+            else run.job.attempts >= run.options.allowedTries();
+        if (out) {
+            return true;
         }
-        return run.job.attempts >= run.options.allowedTries();
+        let most = run.options.errorsAllowed ?? { return false; };
+        return await errorsReach(app, run.payload.id.view(), most);
     }
 
     /// Deletes the job, and lets another like it be dispatched when it is unique.

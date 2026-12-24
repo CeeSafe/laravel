@@ -1,0 +1,210 @@
+// Bulk dispatches: Laravel for Rust's `queue::bulk`, which pushes many jobs in as few requests as their connection
+// allows.
+import json;
+
+/// Several jobs on their way to the queue together: `await Queue.bulkEach<NotifySubscriber>(jobs.view())
+/// .onQueue("notifications").send(app)`. Each keeps its own options and middleware, and goes to its own queue unless
+/// `onQueue` names one for all of them. Unlike a batch's, the jobs aren't tracked together. Laravel for Rust's
+/// `PendingBulk`.
+public struct PendingBulk {
+    jobs: Vector<ChainLink>;
+    connection: String?;
+    queue: String?;
+    /// The first job that couldn't be stored, which `send` returns.
+    problem: JobError?;
+
+    fn create() -> PendingBulk =>
+        PendingBulk { jobs: Vector<ChainLink>.create(), connection: null, queue: null, problem: null };
+
+    fn failing(borrow mut this, error: JobError) {
+        if (this.problem.isNull()) {
+            this.problem = Some(error);
+        }
+    }
+
+    fn adding<J: Job + ToJson>(borrow mut this, job: borrow J) {
+        match (ChainLink.of<J>(job)) {
+            Ok(link) => {
+                if (this.jobs.push(link).isErr()) {
+                    this.failing(JobError.outOfMemory());
+                }
+            }
+            Err(e) => { this.failing(e); }
+        }
+    }
+
+    /// Adds `job`, which may be of another type than the others.
+    public fn add<J: Job + ToJson>(this, job: J) -> PendingBulk {
+        var pending = this;
+        pending.adding<J>(borrow job);
+        return pending;
+    }
+
+    /// Adds each of `jobs`.
+    public fn addEach<J: Job + ToJson>(this, jobs: Slice<J>) -> PendingBulk {
+        var pending = this;
+        for (i in 0..jobs.length) {
+            pending.adding<J>(borrow jobs[i]);
+        }
+        return pending;
+    }
+
+    /// Pushes the jobs to the connection `name` instead of the default one.
+    public fn onConnection(this, name: StringView) -> PendingBulk {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.connection = Some(n); }
+            Err(_) => { pending.failing(JobError.outOfMemory()); }
+        }
+        return pending;
+    }
+
+    /// Pushes the jobs to the queue `name` instead of their own or the connection's.
+    public fn onQueue(this, name: StringView) -> PendingBulk {
+        var pending = this;
+        match (String.from(name)) {
+            Ok(n) => { pending.queue = Some(n); }
+            Err(_) => { pending.failing(JobError.outOfMemory()); }
+        }
+        return pending;
+    }
+
+    /// Pushes the jobs, in order, and returns their IDs. Jobs in a row that go to one queue are pushed together; a
+    /// debounced or a unique job is pushed on its own, and the ID of a unique one that isn't dispatched is that of the
+    /// job like it. When the connection fails partway, those before may be queued already. On the `sync` connection each
+    /// runs at once, and the first failure is the error, which leaves out the jobs after it. A fake records each job.
+    public async fn send(this, app: borrow AppState) -> Result<Vector<String>, JobError> =>
+        await sendBulk(app, this.prepared(app)?);
+
+    /// `send` within `db`'s open transaction: the jobs wait until the outermost transaction commits, and a rollback
+    /// drops them, as `PendingDispatch.sendIn` says.
+    public async fn sendIn(
+        this,
+        db: borrow mut Connection,
+        app: borrow AppState,
+    ) -> Result<Vector<String>, JobError> {
+        let ready = this.prepared(app)?;
+        if (!db.inTransaction()) {
+            return await sendBulk(app, ready);
+        }
+        let ids = ready.ids().mapErr(jobMemory)?;
+        let held = HeldBulk { app: app.copied().mapErr(jobMemory)?, ready: Some(ready) };
+        (await db.afterCommit(held)).mapErr(jobDatabase)?;
+        return Ok(ids);
+    }
+
+    /// Gives each job its ID and its route.
+    fn prepared(this, app: borrow AppState) -> Result<ReadyBulk, JobError> {
+        var pending = this;
+        match (pending.problem.take()) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        let manager = app.queues.get();
+        let known = borrow manager.jobs;
+        let now = app.now();
+        var ready = ReadyBulk { jobs: Vector<BulkJob>.create() };
+        for (link in pending.jobs.drain()) {
+            let name = link.job.view();
+            let index = known.indexOf(name) ?? { return Err(unregisteredIn("bulk dispatch", "job", name)); };
+            let route = routeOf(
+                borrow app.settings.get().queue,
+                labelOf(borrow pending.connection),
+                labelOf(borrow pending.queue) ?? known.list[index].options.queue(),
+            )?;
+            var identified = link;
+            identified.identify(now)?;
+            let payload = JobPayload.stored(identified, JobChain.create(), now).mapErr(jobMemory)?;
+            ready.jobs.push(BulkJob { index: index, payload: payload, route: route }).mapErr(jobMemory)?;
+        }
+        return Ok(ready);
+    }
+}
+
+/// A job of a bulk dispatch, with its type's place among the registered ones.
+struct BulkJob {
+    index: usize;
+    payload: JobPayload;
+    route: QueueRoute;
+}
+
+/// A bulk dispatch whose jobs are encoded.
+struct ReadyBulk {
+    jobs: Vector<BulkJob>;
+
+    fn ids(borrow this) -> Result<Vector<String>, AllocError> {
+        var ids = Vector<String>.create();
+        for (i in 0..this.jobs.length) {
+            ids.push(String.from(this.jobs[i].payload.id.view())?)?;
+        }
+        return Ok(ids);
+    }
+}
+
+/// A bulk dispatch that waits for a transaction to commit.
+struct HeldBulk {
+    app: AppState;
+    /// The dispatch, until it is sent.
+    ready: ReadyBulk?;
+}
+
+impl AfterCommit for HeldBulk {
+    async fn afterCommit(borrow mut this, db: borrow mut Connection) -> Result<void, DbError> {
+        let ready = this.ready.take() ?? { return Ok(); };
+        let _ = (await sendBulk(borrow this.app, ready)).mapErr((e) => DbError.create(e.message()))?;
+        return Ok();
+    }
+}
+
+/// Pushes the jobs of `ready`, in order, and returns their IDs. Laravel for Rust's `send_bulk`.
+async fn sendBulk(app: borrow AppState, ready: ReadyBulk) -> Result<Vector<String>, JobError> {
+    let manager = app.queues.get();
+    var jobs = ready.jobs;
+    var ids = Vector<String>.create();
+    var waiting = JobsTogether.create();
+    for (job in jobs.drain()) {
+        let options = borrow manager.jobs.list[job.index].options;
+        if (options.debounceWindow.isNull() && options.uniqueWindow.isNull()) {
+            let text = job.payload.encode()?;
+            match (placeAt(app, borrow job.payload, text.view(), borrow job.route)?) {
+                JobPlace.Kept => {
+                    ids.push(job.payload.id).mapErr(jobMemory)?;
+                    continue;
+                }
+                JobPlace.Queued(route) => {
+                    await waiting.add(app, route, text)?;
+                    ids.push(job.payload.id).mapErr(jobMemory)?;
+                    continue;
+                }
+                JobPlace.Inline => {}
+            }
+        }
+        await waiting.flush(app)?;
+        ids.push(await sendAlone(app, job)?).mapErr(jobMemory)?;
+    }
+    await waiting.flush(app)?;
+    return Ok(ids);
+}
+
+/// Dispatches one job of a bulk dispatch by itself, and returns its ID, or that of the unique job that holds it off.
+async fn sendAlone(app: borrow AppState, job: BulkJob) -> Result<String, JobError> {
+    let manager = app.queues.get();
+    let registered = borrow manager.jobs.list[job.index];
+    var payload = job.payload;
+    let unique = registered.runner.uniqueLock(borrow payload.data)?;
+    let debounce = registered.runner.debounce(borrow payload.data)?;
+    match (await claimUnique(app, mut payload, unique)?) {
+        Some(holder) => { return Ok(holder); }
+        null => {}
+    }
+    match (await storeJob(app, mut payload, borrow job.route, null, debounce)?) {
+        Some(connection) => {
+            let run = StoredRun { index: job.index };
+            let queue = job.route.queue.view();
+            let next = await runInline<StoredRun>(borrow run, app, borrow payload, connection.view(), queue)?;
+            await sendNext(app, next)?;
+        }
+        null => {}
+    }
+    return Ok(payload.id);
+}
