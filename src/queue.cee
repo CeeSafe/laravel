@@ -892,13 +892,15 @@ fn isJobId(text: StringView) -> bool {
 const PAYLOAD_VERSION: u64 = 1;
 
 /// A stored job: its ID, its registered name, its data, and when it was dispatched. Laravel for Rust's `Payload`,
-/// which this writes and reads in the same JSON, without its context fields, and with
-/// one of its own, `unique`.
+/// which this writes and reads in the same JSON, with one field of its own, `unique`.
 struct JobPayload {
     version: u64;
     id: String;
     job: String;
     data: JsonValue;
+    /// The context values of the code that dispatched the job, which each of its attempts starts with: Laravel for
+    /// Rust's `context` and `hidden_context`.
+    context: ContextValues;
     dispatchedAt: i64;
     /// What `queue:work` calls the job when its name doesn't say, such as the workflow a framework job advances:
     /// `PendingDispatch.displayName`.
@@ -928,6 +930,7 @@ struct JobPayload {
             id: String.from(id).mapErr(jobMemory)?,
             job: String.from(J.name()).mapErr(jobMemory)?,
             data: data,
+            context: ContextValues.current().mapErr(jobMemory)?,
             dispatchedAt: now.seconds,
             displayName: null,
             group: null,
@@ -946,6 +949,7 @@ struct JobPayload {
         id: link.id,
         job: link.job,
         data: link.data,
+        context: ContextValues.current()?,
         dispatchedAt: now.seconds,
         displayName: null,
         group: null,
@@ -981,6 +985,14 @@ struct JobPayload {
         }
         w.key("data")?;
         w.json(borrow this.data)?;
+        if (!this.context.logged.isEmpty()) {
+            w.key("context")?;
+            writeMembers(mut w, borrow this.context.logged)?;
+        }
+        if (!this.context.hidden.isEmpty()) {
+            w.key("hidden_context")?;
+            writeMembers(mut w, borrow this.context.hidden)?;
+        }
         w.key("dispatched_at")?;
         w.i64(this.dispatchedAt)?;
         match (borrow this.group) {
@@ -1067,6 +1079,7 @@ struct JobPayload {
             id: String.from(id.asStr() ?? { return Err(unreadablePayload("id")); }).mapErr(jobMemory)?,
             job: String.from(job.asStr() ?? { return Err(unreadablePayload("job")); }).mapErr(jobMemory)?,
             data: data.clone().mapErr(jobMemory)?,
+            context: ContextValues.read(borrow value, "context", "hidden_context").mapErr(jobMemory)?,
             dispatchedAt: at.asI64() ?? { return Err(unreadablePayload("dispatched_at")); },
             displayName: memberText(borrow value, "display_name").mapErr(jobMemory)?,
             group: memberText(borrow value, "group").mapErr(jobMemory)?,
@@ -1956,7 +1969,8 @@ async fn runInline<R: InlineRun>(
     // Not `LOG_SPAN.scope`: a job that dispatches another inline would make that task contain itself (N0343), so the
     // span is entered on the running one's.
     let entered = enterSpan(borrow span);
-    let ran = await runInlineAttempt<R>(run, app, payload, connection, queue);
+    let step = InlineStep<R> { run: run, app: app, payload: payload, connection: connection, queue: queue };
+    let ran = await inContextOf(borrow step, borrow payload.context);
     leaveSpan(borrow entered);
     match (borrow ran) {
         Err(e) => { failJobSpan(borrow span, e); }
@@ -1964,6 +1978,31 @@ async fn runInline<R: InlineRun>(
     }
     span.get().end();
     return ran;
+}
+
+/// An inline attempt, called through `dyn` so that the task of its context doesn't contain itself (N0343) when the job
+/// dispatches another inline.
+interface ContextStep {
+    async fn attempt(borrow this) -> Result<NextStep?, JobError>;
+}
+
+struct InlineStep<region r, R> {
+    run: borrow(r) R;
+    app: borrow(r) AppState;
+    payload: borrow(r) JobPayload;
+    connection: StringView<r>;
+    queue: StringView<r>;
+}
+
+impl<region r, R: InlineRun> ContextStep for InlineStep<r, R> {
+    async fn attempt(borrow this) -> Result<NextStep?, JobError> =>
+        await runInlineAttempt<R>(this.run, this.app, this.payload, this.connection, this.queue);
+}
+
+/// Runs `step` in a context of its own that starts with `values`.
+async fn inContextOf(step: borrow dyn ContextStep, values: borrow ContextValues) -> Result<NextStep?, JobError> {
+    let context = contextOf(values.copy().mapErr(jobMemory)?).mapErr(jobMemory)?;
+    return await CONTEXT.scope(context, async () => await step.attempt());
 }
 
 /// `runInline`'s attempt, in its span.
@@ -2003,9 +2042,11 @@ async fn runInlineAttempt<R: InlineRun>(
         Ok(_) => {}
         Err(e) => { await report("a job's batch couldn't be updated", e.message()); }
     }
+    // The hook starts with the values the attempt ended with, whatever a callback adds.
+    let ended = contextCopy().mapErr(jobMemory)?;
     await settleFailure(app, payload, borrow error);
     await payload.chain.callCatch(app, borrow error);
-    match (await run.failed(payload, borrow error, borrow attempt, app)) {
+    match (await CONTEXT.scope(ended, async () => await run.failed(payload, borrow error, borrow attempt, app))) {
         Ok() => {}
         Err(e) => {
             let name = payload.job.view();

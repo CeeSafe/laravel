@@ -1,0 +1,217 @@
+// Values that belong to a request, command, queued job, scheduled task or workflow run, such as its tenant: Laravel for
+// Rust's `laravel::context`, without its helpers, as this package's code is given its application. Every log line written
+// there carries them, the report of a failure included, and a job starts with those of the code that dispatched it.
+import json;
+import web_http;
+
+/// A context's values: those its log lines carry, and the hidden ones. Laravel for Rust's `Values`.
+struct ContextValues {
+    logged: JsonObject;
+    hidden: JsonObject;
+
+    fn create() -> ContextValues => ContextValues { logged: JsonObject.create(), hidden: JsonObject.create() };
+
+    fn copy(borrow this) -> Result<ContextValues, AllocError> =>
+        Ok(ContextValues { logged: this.logged.clone()?, hidden: this.hidden.clone()? });
+
+    fn isEmpty(borrow this) -> bool => this.logged.isEmpty() && this.hidden.isEmpty();
+
+    /// A copy of the running task's values; none outside a context.
+    fn current() -> Result<ContextValues, AllocError> =>
+        CONTEXT.with((slot) => {
+            var guard = locked(slot.get());
+            return guard.data().copy();
+        }) ?? Ok(ContextValues.create());
+
+    /// The values as a workflow run keeps them: `{"logged": .., "hidden": ..}`, or `{}` for none.
+    fn encode(borrow this) -> Result<String, JsonWriteError> {
+        var w = JsonWriter.compact();
+        w.beginObject()?;
+        if (!this.isEmpty()) {
+            w.key("logged")?;
+            writeMembers(mut w, borrow this.logged)?;
+            w.key("hidden")?;
+            writeMembers(mut w, borrow this.hidden)?;
+        }
+        w.endObject()?;
+        let bytes = w.finish()?;
+        return String.from(StringView.fromUtf8(bytes.view()) ?? "{}").mapErr((e) => JsonWriteError.OutOfMemory);
+    }
+
+    /// What `encode` wrote; none for what isn't that.
+    fn decode(text: StringView) -> Result<ContextValues, AllocError> {
+        let value = Json.parse(text.bytes()).ok() ?? { return Ok(ContextValues.create()); };
+        return ContextValues.read(borrow value, "logged", "hidden");
+    }
+
+    /// The values in the members `logged` and `hidden` of `value`.
+    fn read(value: borrow JsonValue, logged: StringView, hidden: StringView) -> Result<ContextValues, AllocError> =>
+        Ok(ContextValues { logged: contextMembers(value, logged)?, hidden: contextMembers(value, hidden)? });
+}
+
+fn contextMembers(value: borrow JsonValue, name: StringView) -> Result<JsonObject, AllocError> {
+    let found = value.get(name) ?? { return Ok(JsonObject.create()); };
+    let object = found.asObject() ?? { return Ok(JsonObject.create()); };
+    return object.clone();
+}
+
+fn writeMembers(w: borrow mut JsonWriter, object: borrow JsonObject) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    for (i in 0..object.length()) {
+        w.key(object.keyAt(i))?;
+        w.json(object.valueAt(i))?;
+    }
+    return w.endObject();
+}
+
+/// The values of the running task's context, which the tasks it starts share.
+static CONTEXT: TaskLocal<Arc<Mutex<ContextValues>>> = TaskLocal<Arc<Mutex<ContextValues>>>.create();
+
+/// A context of its own that holds `values`: bind it with `CONTEXT.scope`.
+fn contextOf(values: ContextValues) -> Result<Arc<Mutex<ContextValues>>, AllocError> =>
+    Arc<Mutex<ContextValues>>.create(Mutex<ContextValues>.create(values)?);
+
+/// A context of its own that starts with the running task's values, so that what its work adds isn't seen elsewhere.
+fn contextCopy() -> Result<Arc<Mutex<ContextValues>>, AllocError> => contextOf(ContextValues.current()?);
+
+/// The running task's context, to share with work it hands to another task.
+fn currentContext() -> Arc<Mutex<ContextValues>>? => CONTEXT.with((slot) => slot.clone());
+
+/// Puts `values` in place of the running task's.
+fn restoreContext(values: ContextValues) {
+    var given: ContextValues? = Some(values);
+    let _ = CONTEXT.with((slot) => {
+        let restored = given.take() ?? { return false; };
+        var guard = locked(slot.get());
+        guard.data().logged = restored.logged;
+        guard.data().hidden = restored.hidden;
+        return true;
+    });
+}
+
+/// Why a value wasn't added to the context.
+public enum ContextError {
+    /// The code runs outside a request, command, job, scheduled task or `AppContext.scope`.
+    NoContext,
+    /// The value doesn't write as JSON.
+    Unwritable,
+    OutOfMemory,
+}
+
+impl ContextError {
+    /// What went wrong.
+    public fn message(borrow this) -> StringView => match (this) {
+        ContextError.NoContext =>
+            "the context can only be used in a request, a command, a job, a scheduled task or `AppContext.scope`",
+        ContextError.Unwritable => "the context value can't be written as JSON",
+        ContextError.OutOfMemory => "out of memory",
+    };
+
+    /// The error a handler or middleware returns for it, a 500: `.mapErr((e) => e.httpError())?`.
+    @tracksCaller
+    public fn httpError(borrow this) -> HandlerError => raised("ContextError", this.message(), statusError(500));
+}
+
+/// The values of the running request, command, job, scheduled task or workflow run. Laravel for Rust's
+/// `laravel::context`.
+///
+/// ```
+/// AppContext.addText("tenant", tenant).mapErr((e) => e.httpError())?;
+/// ```
+public struct AppContext {
+    /// Adds `value` under `key`, in place of an earlier one: every log line written in the context from then on carries
+    /// it, and so do the jobs and workflow runs dispatched there.
+    public fn add<T: ToJson>(key: StringView, value: borrow T) -> Result<void, ContextError> =>
+        AppContext.put(key, contextValue<T>(value)?, false);
+
+    /// `add` for a text.
+    public fn addText(key: StringView, value: StringView) -> Result<void, ContextError> =>
+        AppContext.put(key, JsonValue.string(value).mapErr(contextMemory)?, false);
+
+    /// Adds a value that log lines don't carry, for `getHidden` to read. It isn't encrypted: jobs and workflow runs keep
+    /// it as it is where they are stored.
+    public fn addHidden<T: ToJson>(key: StringView, value: borrow T) -> Result<void, ContextError> =>
+        AppContext.put(key, contextValue<T>(value)?, true);
+
+    /// `addHidden` for a text.
+    public fn addHiddenText(key: StringView, value: StringView) -> Result<void, ContextError> =>
+        AppContext.put(key, JsonValue.string(value).mapErr(contextMemory)?, true);
+
+    fn put(key: StringView, value: JsonValue, hidden: bool) -> Result<void, ContextError> {
+        var given: JsonValue? = Some(value);
+        let added = CONTEXT.with((slot) => {
+            let v = given.take() ?? { return true; };
+            var guard = locked(slot.get());
+            if (hidden) {
+                return guard.data().hidden.insert(key, v).isOk();
+            }
+            return guard.data().logged.insert(key, v).isOk();
+        }) ?? { return Err(ContextError.NoContext); };
+        return if (added) Ok() else Err(ContextError.OutOfMemory);
+    }
+
+    /// The value `add` gave `key`; null when it has none, or it isn't a `T`.
+    public fn get<T: FromJson>(key: StringView) -> T? => contextRead<T>(key, false);
+
+    /// The value `addHidden` gave `key`; null when it has none, or it isn't a `T`.
+    public fn getHidden<T: FromJson>(key: StringView) -> T? => contextRead<T>(key, true);
+
+    /// Whether `add` gave `key` a value. Hidden values don't count.
+    public fn has(key: StringView) -> bool =>
+        CONTEXT.with((slot) => {
+            var guard = locked(slot.get());
+            return guard.data().logged.contains(key);
+        }) ?? false;
+
+    /// Removes the value `add` gave `key`.
+    public fn forget(key: StringView) {
+        let _ = CONTEXT.with((slot) => {
+            var guard = locked(slot.get());
+            return guard.data().logged.remove(key).isSome();
+        });
+    }
+
+    /// Removes the value `addHidden` gave `key`.
+    public fn forgetHidden(key: StringView) {
+        let _ = CONTEXT.with((slot) => {
+            var guard = locked(slot.get());
+            return guard.data().hidden.remove(key).isSome();
+        });
+    }
+
+    /// Every value `add` gave, without the hidden ones: an object, empty outside a context.
+    public fn all() -> Result<JsonValue, AllocError> => Ok(JsonValue.Object(ContextValues.current()?.logged));
+
+    /// Runs `work` in a context of its own, with no values, for work outside a request, command or job, such as a
+    /// test's: `await AppContext.scope(async () => await charge(app, cart))?`. Laravel for Rust's `Application::scope`.
+    @effectsOf(work)
+    public async fn scope<T: Send>(work: borrow mut fn() -> T) -> Result<T, AllocError> {
+        let context = contextOf(ContextValues.create())?;
+        return Ok(CONTEXT.scope(context, work));
+    }
+}
+
+fn contextMemory(e: AllocError) -> ContextError => ContextError.OutOfMemory;
+
+fn contextValue<T: ToJson>(value: borrow T) -> Result<JsonValue, ContextError> {
+    // Encoded before the lock, as it may log and read the values.
+    let bytes = Json.encode<T>(value).mapErr((e) => ContextError.Unwritable)?;
+    return Json.parse(bytes.view()).mapErr((e) => ContextError.Unwritable);
+}
+
+fn contextRead<T: FromJson>(key: StringView, hidden: bool) -> T? {
+    let found = CONTEXT.with((slot) => {
+        var guard = locked(slot.get());
+        if (hidden) {
+            return memberCopy(borrow guard.data().hidden, key);
+        }
+        return memberCopy(borrow guard.data().logged, key);
+    }) ?? { return null; };
+    let value = found ?? { return null; };
+    return T.fromJson(borrow value).ok();
+}
+
+fn memberCopy(object: borrow JsonObject, key: StringView) -> JsonValue? {
+    let value = object.get(key) ?? { return null; };
+    return value.clone().ok();
+}

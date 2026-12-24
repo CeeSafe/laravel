@@ -13,12 +13,15 @@ struct BatchSpec {
     name: String?;
     jobs: Vector<JobChain>;
     options: BatchOptions;
+    /// The context values its jobs start with, once it is dispatched.
+    context: ContextValues;
 
     fn create() -> BatchSpec => BatchSpec {
         id: String.create(),
         name: null,
         jobs: Vector<JobChain>.create(),
         options: BatchOptions.create(),
+        context: ContextValues.create(),
     };
 
     fn copy(borrow this) -> Result<BatchSpec, AllocError> {
@@ -31,6 +34,7 @@ struct BatchSpec {
             name: copiedText(borrow this.name)?,
             jobs: jobs,
             options: this.options.copy()?,
+            context: this.context.copy()?,
         });
     }
 
@@ -653,6 +657,7 @@ public struct PendingBatch {
         var spec = this.checked()?;
         spec.checkRegistered(borrow app.queues.get().jobs)?;
         spec.identify(app.now())?;
+        spec.context = ContextValues.current().mapErr(jobMemory)?;
         return Ok(spec);
     }
 
@@ -723,7 +728,8 @@ async fn dispatchBatch(app: borrow AppState, spec: BatchSpec) -> Result<String, 
         BatchCreated.Pending => {}
     }
     let options = spec.options;
-    match (await pushBatch(app, borrow store, id.view(), borrow options, spec.jobs)) {
+    let context = spec.context;
+    match (await pushBatch(app, borrow store, id.view(), borrow options, spec.jobs, borrow context)) {
         Ok() => {}
         Err(e) => {
             match (borrow options.continuation) {
@@ -842,7 +848,8 @@ fn isDebounced(app: borrow AppState, payload: borrow JobPayload) -> bool {
     return jobs.list[index].options.debounceWindow.isSome();
 }
 
-/// Dispatches `jobs`, whose steps have their IDs, for the batch `id`. When one can't be, the batch is cancelled, that
+/// Dispatches `jobs`, whose steps have their IDs, for the batch `id`, with the `context` values of the code that
+/// dispatched it. When one can't be, the batch is cancelled, that
 /// one and those after it are recorded as skipped, and that is the error. Laravel for Rust's `push`.
 async fn pushBatch(
     app: borrow AppState,
@@ -850,6 +857,7 @@ async fn pushBatch(
     id: StringView,
     options: borrow BatchOptions,
     jobs: Vector<JobChain>,
+    context: borrow ContextValues,
 ) -> Result<void, JobError> {
     // The last first, to take each off the end.
     var rest = Vector<JobChain>.create();
@@ -861,7 +869,7 @@ async fn pushBatch(
     while (rest.length > 0) {
         let chain = rest.pop() ?? { break; };
         let members = idsOfChain(borrow chain).mapErr(jobMemory)?;
-        match (await pushingChain(app, id, options, chain, mut waiting)) {
+        match (await pushingChain(app, id, options, chain, context, mut waiting)) {
             Ok() => {}
             Err(e) => { return await skipBatch(app, store, id, e, waiting.members, members, borrow rest); }
         }
@@ -878,6 +886,7 @@ async fn pushingChain(
     id: StringView,
     options: borrow BatchOptions,
     chain: JobChain,
+    context: borrow ContextValues,
     waiting: borrow mut JobsTogether,
 ) -> Result<void, JobError> {
     var placed = chain;
@@ -888,7 +897,7 @@ async fn pushingChain(
         placed.queue = copiedText(borrow options.queue).mapErr(jobMemory)?;
     }
     let members = idsOfChain(borrow placed).mapErr(jobMemory)?;
-    let step = placed.start(Some(String.from(id).mapErr(jobMemory)?), app.now())?;
+    let step = placed.start(Some(String.from(id).mapErr(jobMemory)?), app.now())?.with(context).mapErr(jobMemory)?;
     match (borrow step) {
         NextStep.Job(payload) => {
             let text = payload.encode()?;
@@ -1127,7 +1136,8 @@ async fn joinBatch(app: borrow AppState, id: StringView, chains: Vector<JobChain
     }
     let members = idsOfChains(borrow jobs).mapErr(jobMemory)?;
     let options = await store.add(app, id, members.view())?;
-    return await pushBatch(app, borrow store, id, borrow options, jobs);
+    let context = ContextValues.current().mapErr(jobMemory)?;
+    return await pushBatch(app, borrow store, id, borrow options, jobs, borrow context);
 }
 
 /// Records that the job `member` of the batch `id` ended as `ended`, with the jobs chained after it, `rest`, and those it
@@ -1143,7 +1153,19 @@ async fn recordInBatch(
 ) -> Result<void, JobError> {
     let store = batchStore(app)?;
     match (await store.record(app, id, member, ended, rest, joined)?) {
-        Some(reached) => { await fireBatch(app, id, reached, error); }
+        Some(point) => {
+            // What a callback adds to the context isn't the ended job's.
+            let context = contextCopy().mapErr(jobMemory)?;
+            var reached: BatchReached? = Some(point);
+            var why = error;
+            let _ = await CONTEXT.scope(context, async () => {
+                match (reached.take()) {
+                    Some(r) => { await fireBatch(app, id, r, why.take()); }
+                    null => {}
+                }
+                return true;
+            });
+        }
         null => {}
     }
     return Ok();
