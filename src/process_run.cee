@@ -1,0 +1,756 @@
+// Drives a started program: feeds its input, reads its output, holds it to its limits and notices its end. Laravel for
+// Rust's `process/driver.rs` and `process/running.rs`.
+
+/// How long output is still read once a program has ended. Programs it left in the background may hold its streams open,
+/// and aren't waited for.
+const PROCESS_DRAIN_MS: u64 = 100;
+
+/// The longest wait before looking again whether a program ended: nothing says so when its streams are closed, or held
+/// open by another program.
+const PROCESS_LONGEST_PAUSE_MS: u64 = 50;
+
+/// How much is read or written at once.
+const PROCESS_PIECE: usize = 65536;
+
+struct ProcessState {
+    /// The program; null for a fake's.
+    group: ProgramGroup?;
+    /// Whether `RunningProcess` was dropped: nobody wants the result.
+    abandoned: bool;
+    finished: bool;
+    /// The result, until it is taken.
+    outcome: Result<ProcessResult, ProcessError>?;
+    /// Whether output is kept for `RunningProcess.next`.
+    keeps: bool;
+    pieces: Vector<ProcessOutput>;
+}
+
+/// What a program's driver and its `RunningProcess` share. The last of them that is dropped kills the program.
+struct ProcessShared {
+    state: Mutex<ProcessState>;
+    /// Raised when there is output, and when the process has finished.
+    changed: AsyncSignal;
+
+    fn create(keeps: bool) -> Result<ProcessShared, AllocError> => Ok(ProcessShared {
+        state: Mutex<ProcessState>.create(ProcessState {
+            group: null,
+            abandoned: false,
+            finished: false,
+            outcome: null,
+            keeps: keeps,
+            pieces: Vector<ProcessOutput>.create(),
+        })?,
+        changed: AsyncSignal.create(),
+    });
+
+    fn hold(borrow this, group: ProgramGroup) {
+        var guard = locked(borrow this.state);
+        guard.data().group = Some(group);
+    }
+
+    /// Whether the program was abandoned, and how it ended, if it has.
+    fn look(borrow this) -> ProgramNews {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        let ended: ChildExit? = match (borrow mut state.group) {
+            Some(group) => group.exit(),
+            null => null,
+        };
+        return ProgramNews { abandoned: state.abandoned, ended: ended };
+    }
+
+    /// Sends `signal`: whether there is a program to get it.
+    fn signal(borrow this, signal: i32) -> bool {
+        var guard = locked(borrow this.state);
+        return match (borrow guard.data().group) {
+            Some(group) => group.signal(signal),
+            null => false,
+        };
+    }
+
+    /// Reads what the program wrote to one of its streams.
+    fn read(borrow this, kind: OutputKind, into: SliceMut<u8>) -> PipeNews {
+        var guard = locked(borrow this.state);
+        match (borrow mut guard.data().group) {
+            Some(group) => {
+                let pipe = if (kind == OutputKind.Stdout) borrow mut group.output else borrow mut group.errors;
+                if (!pipe.isOpen()) {
+                    return PipeNews { count: 0, closed: false };
+                }
+                let count = pipe.read(into);
+                return PipeNews { count: count, closed: !pipe.isOpen() };
+            }
+            null => { return PipeNews { count: 0, closed: false }; }
+        }
+    }
+
+    /// Writes the start of `rest` to the program's input, and closes the input when nothing is left: how much is
+    /// written, which is all of it when the program doesn't read any more.
+    fn write(borrow this, rest: Slice<u8>) -> usize {
+        var guard = locked(borrow this.state);
+        match (borrow mut guard.data().group) {
+            Some(group) => {
+                if (!group.input.isOpen()) {
+                    return rest.length;
+                }
+                let most = if (rest.length > PROCESS_PIECE) PROCESS_PIECE else rest.length;
+                let count = if (most == 0) 0 else group.input.write(rest[..most]);
+                if (count == rest.length) {
+                    group.input.close();
+                }
+                return if (group.input.isOpen()) count else rest.length;
+            }
+            null => { return rest.length; }
+        }
+    }
+
+    fn files(borrow this) -> ProgramFiles {
+        var guard = locked(borrow this.state);
+        return match (borrow guard.data().group) {
+            Some(group) => ProgramFiles {
+                input: group.input.file,
+                output: group.output.file,
+                errors: group.errors.file,
+            },
+            null => ProgramFiles { input: -1, output: -1, errors: -1 },
+        };
+    }
+
+    fn keep(borrow this, piece: ProcessOutput) -> Result<void, AllocError> {
+        {
+            var guard = locked(borrow this.state);
+            let state = guard.data();
+            if (!state.keeps) {
+                return Ok();
+            }
+            state.pieces.push(piece)?;
+        }
+        this.changed.raise();
+        return Ok();
+    }
+
+    /// Keeps no more output: nobody will ask for it.
+    fn stopKeeping(borrow this) {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        state.keeps = false;
+        state.pieces.clear();
+    }
+
+    fn finish(borrow this, outcome: Result<ProcessResult, ProcessError>) {
+        {
+            var guard = locked(borrow this.state);
+            let state = guard.data();
+            state.finished = true;
+            state.outcome = Some(outcome);
+        }
+        this.changed.raise();
+    }
+
+    fn isFinished(borrow this) -> bool {
+        var guard = locked(borrow this.state);
+        return guard.data().finished;
+    }
+
+    /// Kills the program, whose result nobody wants.
+    fn abandon(borrow this) {
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        state.abandoned = true;
+        if (!state.finished) {
+            match (borrow state.group) {
+                Some(group) => { let _ = group.signal(SIGKILL); }
+                null => {}
+            }
+        }
+    }
+}
+
+struct ProgramNews {
+    abandoned: bool;
+    ended: ChildExit?;
+}
+
+struct PipeNews {
+    count: usize;
+    /// Whether this read found the stream's end.
+    closed: bool;
+}
+
+/// The parent's ends of a program's streams; -1 for a closed one.
+struct ProgramFiles {
+    input: i32;
+    output: i32;
+    errors: i32;
+}
+
+/// Starts the program of `invocation` for `shared`, and gives its process id.
+fn startChild(
+    invocation: borrow ProcessInvocation,
+    scope: borrow ProcessScope,
+    shared: borrow Arc<ProcessShared>,
+) -> Result<u32, ProcessError> {
+    if (invocation.program().length == 0) {
+        return Err(processRefused(String.from("a process needs a program to run"), false));
+    }
+    let environment = invocation.environment(scope).mapErr(processMemory)?;
+    var searchPath: StringView = "/usr/bin:/bin";
+    for (variable in environment.view()) {
+        if (variable.view().startsWith("PATH=")) {
+            searchPath = variable.view()[5..];
+        }
+    }
+    let directory = absoluteDirectory(invocation.path()).mapErr((e) => startFailure(invocation, e))?;
+    let started = startProgram(ProgramStart {
+        program: invocation.program(),
+        arguments: invocation.arguments(),
+        environment: environment.view(),
+        directory: directory.view(),
+        searchPath: searchPath,
+        takesInput: invocation.input().isSome(),
+    });
+    match (started) {
+        Ok(group) => {
+            let id = truncate<u32>(group.id);
+            shared.get().hold(group);
+            return Ok(id);
+        }
+        Err(error) => { return Err(startFailure(invocation, error)); }
+    }
+}
+
+/// `failed to start `node report.js` in `/app`: No such file or directory`.
+fn startFailure(invocation: borrow ProcessInvocation, why: IoError) -> ProcessError {
+    match (startFailureText(invocation, why)) {
+        Ok(text) => { return ProcessError.NotStarted(ProcessStartFailure { text: text, why: why }); }
+        Err(_) => { return ProcessError.OutOfMemory; }
+    }
+}
+
+fn startFailureText(invocation: borrow ProcessInvocation, why: IoError) -> Result<String, AllocError> {
+    let command = invocation.command();
+    let directory = invocation.path();
+    var spaced = false;
+    for (b in invocation.program().bytes()) {
+        spaced = spaced || b == 32 || (b >= 9 && b <= 13);
+    }
+    let hint = if (spaced) "; pass its arguments as separate items, such as `[\"node\", \"report.js\"]`" else "";
+    let reason = why.message();
+    return String.format($"failed to start `{command}` in `{directory}`{hint}: {reason}");
+}
+
+// ---- Output
+
+/// Where a program's output goes: the result, the listener, and `RunningProcess.next`.
+struct ProcessSink {
+    shared: Arc<ProcessShared>;
+    quiet: bool;
+    listener: Box<dyn async mut fn(borrow ProcessOutput) + Send>?;
+    standard: Vector<u8>;
+    errors: Vector<u8>;
+    /// The start of a character whose end hasn't been read yet, for each stream.
+    standardTail: Vector<u8>;
+    errorsTail: Vector<u8>;
+
+    fn create(
+        shared: Arc<ProcessShared>,
+        quiet: bool,
+        listener: Box<dyn async mut fn(borrow ProcessOutput) + Send>?,
+    ) -> ProcessSink => ProcessSink {
+        shared: shared,
+        quiet: quiet,
+        listener: listener,
+        standard: Vector<u8>.create(),
+        errors: Vector<u8>.create(),
+        standardTail: Vector<u8>.create(),
+        errorsTail: Vector<u8>.create(),
+    };
+
+    async fn push(borrow mut this, kind: OutputKind, bytes: Slice<u8>) -> Result<void, AllocError> {
+        if (!this.quiet) {
+            if (kind == OutputKind.Stdout) {
+                this.standard.extend(bytes)?;
+            } else {
+                this.errors.extend(bytes)?;
+            }
+        }
+        var waiting = Vector<u8>.create();
+        waiting.extend(if (kind == OutputKind.Stdout) this.standardTail.view() else this.errorsTail.view())?;
+        waiting.extend(bytes)?;
+        let whole = waiting.length - unfinishedCharacter(waiting.view());
+        let tail = copyBytes(waiting.view()[whole..])?;
+        if (kind == OutputKind.Stdout) {
+            this.standardTail = tail;
+        } else {
+            this.errorsTail = tail;
+        }
+        return if (whole == 0) Ok() else await this.emit(kind, waiting.view()[..whole]);
+    }
+
+    /// Passes on what is left of a stream that has ended.
+    async fn finish(borrow mut this, kind: OutputKind) -> Result<void, AllocError> {
+        let tail = copyBytes(if (kind == OutputKind.Stdout) this.standardTail.view() else this.errorsTail.view())?;
+        if (tail.length == 0) {
+            return Ok();
+        }
+        if (kind == OutputKind.Stdout) {
+            this.standardTail.clear();
+        } else {
+            this.errorsTail.clear();
+        }
+        return await this.emit(kind, tail.view());
+    }
+
+    async fn emit(borrow mut this, kind: OutputKind, bytes: Slice<u8>) -> Result<void, AllocError> {
+        let piece = ProcessOutput.of(kind, bytes)?;
+        match (borrow mut this.listener) {
+            Some(listener) => { await listener(borrow piece); }
+            null => {}
+        }
+        return this.shared.get().keep(piece);
+    }
+
+    /// Passes on what is left of both streams, and makes the result.
+    async fn result(borrow mut this, command: StringView, code: i32?) -> Result<ProcessResult, AllocError> {
+        await this.finish(OutputKind.Stdout)?;
+        await this.finish(OutputKind.Stderr)?;
+        return Ok(ProcessResult {
+            ran: String.from(command)?,
+            code: code,
+            standard: ProgramText.of(copyBytes(this.standard.view())?)?,
+            errors: ProgramText.of(copyBytes(this.errors.view())?)?,
+        });
+    }
+
+    /// Passes on a fake's output, a line at a time, and gives its result.
+    async fn replay(
+        borrow mut this,
+        invocation: borrow ProcessInvocation,
+        faked: borrow FakeProcess,
+    ) -> Result<ProcessResult, ProcessError> {
+        (await this.replayLines(OutputKind.Stdout, faked.standard.view())).mapErr(processMemory)?;
+        (await this.replayLines(OutputKind.Stderr, faked.errors.view())).mapErr(processMemory)?;
+        if (!faked.outOfTime) {
+            return (await this.result(invocation.command(), Some(faked.code))).mapErr(processMemory);
+        }
+        let result = (await this.result(invocation.command(), null)).mapErr(processMemory)?;
+        return Err(ProcessError.TimedOut(ProcessTimeout {
+            left: result,
+            limit: invocation.limit ?? (invocation.idleLimit ?? Span.zero()),
+            idle: invocation.limit.isNull() && invocation.idleLimit.isSome(),
+        }));
+    }
+
+    async fn replayLines(borrow mut this, kind: OutputKind, bytes: Slice<u8>) -> Result<void, AllocError> {
+        var start: usize = 0;
+        for (i in 0..bytes.length) {
+            if (bytes[i] == 10 || i + 1 == bytes.length) {
+                await this.push(kind, bytes[start..i + 1])?;
+                start = i + 1;
+            }
+        }
+        return await this.finish(kind);
+    }
+}
+
+/// How many bytes at the end of `bytes` start a character that isn't complete.
+fn unfinishedCharacter(bytes: Slice<u8>) -> usize {
+    let most: usize = if (bytes.length < 3) bytes.length else 3;
+    for (back in 1..most + 1) {
+        let b = bytes[bytes.length - back];
+        if (b & 0xC0 != 0x80) {
+            let width: usize = if (b >= 0xF0 && b <= 0xF7) 4 else if (b >= 0xE0 && b < 0xF0) 3
+                else if (b >= 0xC0 && b < 0xE0) 2 else 1;
+            return if (width > back) back else 0;
+        }
+    }
+    return 0;
+}
+
+// ---- The driver
+
+/// What a round of reading and writing did.
+struct ProcessRound {
+    moved: bool;
+    /// Whether the program wrote something.
+    heard: bool;
+}
+
+struct ProcessDriver {
+    shared: Arc<ProcessShared>;
+    sink: ProcessSink;
+    command: String;
+    program: String;
+    limit: Span?;
+    idleLimit: Span?;
+    input: Vector<u8>;
+    /// How much of the input is written.
+    written: usize;
+    buffer: Vector<u8>;
+
+    fn create(
+        shared: Arc<ProcessShared>,
+        invocation: ProcessInvocation,
+        sink: ProcessSink,
+    ) -> Result<ProcessDriver, AllocError> {
+        var buffer = Vector<u8>.create();
+        buffer.resize(PROCESS_PIECE, 0)?;
+        return Ok(ProcessDriver {
+            shared: shared,
+            sink: sink,
+            command: invocation.line.clone()?,
+            program: String.from(invocation.program())?,
+            limit: invocation.limit,
+            idleLimit: invocation.idleLimit,
+            input: invocation.given ?? Vector<u8>.create(),
+            written: 0,
+            buffer: buffer,
+        });
+    }
+
+    /// Runs the program to its end, or to a limit.
+    async fn drive(borrow mut this) -> Result<ProcessResult, ProcessError> {
+        let began = Clock.monotonicNanos();
+        var heardAt = began;
+        var pause: u64 = 1;
+        var ended: ChildExit? = null;
+        while (ended.isNull()) {
+            // Looked at before reading, so that all the program wrote itself is there to read once it has ended.
+            let news = this.shared.get().look();
+            if (news.abandoned) {
+                await this.reaped()?;
+                return Err(ProcessError.Cancelled);
+            }
+            ended = news.ended;
+            let round = (await this.round()).mapErr(processMemory)?;
+            let now = Clock.monotonicNanos();
+            if (round.heard) {
+                heardAt = now;
+            }
+            if (ended.isSome()) {
+                break;
+            }
+            let left = nanosLeft(this.limit, began, now);
+            if (left == 0) {
+                return await this.cutShort(false);
+            }
+            let idleLeft = nanosLeft(this.idleLimit, heardAt, now);
+            if (idleLeft == 0) {
+                return await this.cutShort(true);
+            }
+            if (round.moved) {
+                pause = 1;
+                (await Timer.sleep(0)).mapErr(processStopped)?;
+                continue;
+            }
+            let sooner = if (left < idleLeft) left else idleLeft;
+            let most = sooner / 1000000 + 1;
+            await this.rest(if (pause < most) pause else most)?;
+            pause = if (pause * 2 > PROCESS_LONGEST_PAUSE_MS) PROCESS_LONGEST_PAUSE_MS else pause * 2;
+        }
+        await this.drain()?;
+        let code: i32? = match (ended) {
+            Some(ChildExit.Status(status)) => Some(status),
+            _ => null,
+        };
+        await this.logEnd(code, Clock.monotonicNanos() - began);
+        return (await this.sink.result(this.command.view(), code)).mapErr(processMemory);
+    }
+
+    /// Reads and writes what can be without waiting.
+    async fn round(borrow mut this) -> Result<ProcessRound, AllocError> {
+        var round = ProcessRound { moved: false, heard: false };
+        for (kind in [OutputKind.Stdout, OutputKind.Stderr][..]) {
+            let news = this.shared.get().read(kind, this.buffer.viewMut());
+            if (news.count > 0) {
+                await this.sink.push(kind, this.buffer.view()[..news.count])?;
+                round = ProcessRound { moved: true, heard: true };
+            }
+            if (news.closed) {
+                await this.sink.finish(kind)?;
+                round.moved = true;
+            }
+        }
+        // Without input the pipe isn't open, and this does nothing.
+        let count = this.shared.get().write(this.input.view()[this.written..]);
+        if (count > 0) {
+            this.written += count;
+            round.moved = true;
+        }
+        return Ok(round);
+    }
+
+    /// Waits until a stream may be read or written, and at most `ms`.
+    async fn rest(borrow this, ms: u64) -> Result<void, ProcessError> {
+        let files = this.shared.get().files();
+        if (files.output < 0 && files.errors < 0 && files.input < 0) {
+            return (await Timer.sleep(ms)).mapErr(processStopped);
+        }
+        let raced: Result<Raced<bool>, ProcessError> = await Async.race(
+            async () => await streamReady(files.input, true, ms),
+            async () => {
+                let read: Result<Raced<bool>, ProcessError> = await Async.race(
+                    async () => await streamReady(files.output, false, ms),
+                    async () => await streamReady(files.errors, false, ms),
+                );
+                return Ok(read?.value);
+            },
+        );
+        let _ = raced?;
+        return Ok();
+    }
+
+    /// Reads what the program wrote before it ended, for a moment at most.
+    async fn drain(borrow mut this) -> Result<void, ProcessError> {
+        let until = Clock.monotonicNanos() + PROCESS_DRAIN_MS * 1000000;
+        loop {
+            let files = this.shared.get().files();
+            if ((files.output < 0 && files.errors < 0) || Clock.monotonicNanos() >= until) {
+                return Ok();
+            }
+            if (!(await this.round()).mapErr(processMemory)?.moved) {
+                await this.rest(5)?;
+            }
+        }
+    }
+
+    /// Kills the program and what it started, because its time is up.
+    async fn cutShort(borrow mut this, idle: bool) -> Result<ProcessResult, ProcessError> {
+        let _ = this.shared.get().signal(SIGKILL);
+        await this.reaped()?;
+        let result = (await this.sink.result(this.command.view(), null)).mapErr(processMemory)?;
+        let limit = if (idle) this.idleLimit else this.limit;
+        return Err(ProcessError.TimedOut(ProcessTimeout { left: result, limit: limit ?? Span.zero(), idle: idle }));
+    }
+
+    /// Waits for the end of the program, which was killed.
+    async fn reaped(borrow this) -> Result<void, ProcessError> {
+        while (this.shared.get().look().ended.isNull()) {
+            (await Timer.sleep(1)).mapErr(processStopped)?;
+        }
+        return Ok();
+    }
+
+    /// Logs the end at the debug level: the program, but not its arguments, which may hold secrets.
+    async fn logEnd(borrow this, code: i32?, nanos: u64) {
+        var line = Log.debug("Process finished").target("laravel::process").text("program", this.program.view());
+        match (code) {
+            Some(c) => { line = line.number("exit_code", c as i64); }
+            null => {}
+        }
+        await line.decimal("duration_ms", durationMs(nanos)).write();
+    }
+}
+
+/// How much of `limit` is left at `now` for what began at `since`: the most there is without a limit.
+fn nanosLeft(limit: Span?, since: u64, now: u64) -> u64 {
+    let span = limit ?? { return 0xFFFFFFFFFFFFFFFF; };
+    let whole = truncate<u64>(span.inNanoseconds());
+    let spent = now - since;
+    return if (spent >= whole) 0 else whole - spent;
+}
+
+/// Waits until `file` may be read, or written, and at most `ms`; for a closed one, `ms`.
+async fn streamReady(file: i32, writes: bool, ms: u64) -> Result<bool, ProcessError> {
+    if (file < 0) {
+        (await Timer.sleep(ms)).mapErr(processStopped)?;
+        return Ok(false);
+    }
+    let ready = await Async.timeout(ms, AsyncError.TimedOut, async () => {
+        return if (writes) await AsyncFd.writable(file) else await AsyncFd.readable(file);
+    });
+    match (ready) {
+        Ok() => { return Ok(true); }
+        Err(AsyncError.Cancelled) => { return Err(ProcessError.Cancelled); }
+        Err(AsyncError.TimedOut) => { return Ok(false); }
+        // A system that can't wait for the stream: look again soon.
+        Err(_) => {
+            (await Timer.sleep(ms)).mapErr(processStopped)?;
+            return Ok(false);
+        }
+    }
+}
+
+/// Drives a program on a thread of its own, so that it goes on whatever the task that started it does. The log lines
+/// belong to that task's span.
+fn driveBeside(given: ProcessDriver?, span: Arc<LogSpan>?) -> Result<void, ProcessError> {
+    let driver = given ?? { return Err(ProcessError.Cancelled); };
+    let started = Thread.service("laravel-process", move () => {
+        let shared = driver.shared.clone();
+        shared.get().finish(Async.run(drivenWithin(span, driver)));
+    });
+    return match (started) {
+        Ok() => Ok(),
+        Err(_) => Err(ProcessError.OutOfMemory),
+    };
+}
+
+async fn drivenWithin(span: Arc<LogSpan>?, driver: ProcessDriver) -> Result<ProcessResult, ProcessError> {
+    var mine = driver;
+    match (span) {
+        Some(s) => { return await LOG_SPAN.scope(s, async () => await mine.drive()); }
+        null => { return await mine.drive(); }
+    }
+}
+
+// ---- A running process
+
+/// A signal for `RunningProcess.signal`.
+public enum ProcessSignal {
+    /// SIGHUP, which many programs take as a request to read their configuration again.
+    Hangup,
+    /// SIGINT, as Ctrl+C sends it.
+    Interrupt,
+    Quit,
+    /// SIGTERM, which asks a program to end.
+    Terminate,
+    /// SIGKILL, which ends a program at once.
+    Kill,
+    User1,
+    User2,
+    /// The system's signal of this number.
+    Number(i32),
+}
+
+impl ProcessSignal {
+    fn number(borrow this) -> i32 => match (this) {
+        ProcessSignal.Hangup => 1,
+        ProcessSignal.Interrupt => 2,
+        ProcessSignal.Quit => 3,
+        ProcessSignal.Kill => 9,
+        ProcessSignal.Terminate => 15,
+        ProcessSignal.User1 => SIGUSR1,
+        ProcessSignal.User2 => SIGUSR2,
+        ProcessSignal.Number(n) => n,
+    };
+}
+
+/// A process that `PendingProcess.start` started. Dropping it kills the program and everything it started, unless it has
+/// finished. Laravel for Rust's `RunningProcess`.
+@noncopy
+public struct RunningProcess {
+    line: String;
+    pid: u32?;
+    shared: Arc<ProcessShared>;
+    /// Output taken from the driver, the next piece last.
+    pieces: Vector<ProcessOutput>;
+
+    drop {
+        this.shared.get().abandon();
+    }
+
+    fn of(line: String, pid: u32?, shared: Arc<ProcessShared>) -> RunningProcess =>
+        RunningProcess { line: line, pid: pid, shared: shared, pieces: Vector<ProcessOutput>.create() };
+
+    /// The command line, as `ProcessResult.command` gives it.
+    public fn command(borrow this) -> StringView => this.line.view();
+
+    /// Its process id; null for a fake's.
+    public fn id(borrow this) -> u32? => this.pid;
+
+    /// Whether it still runs.
+    public fn running(borrow this) -> bool => !this.shared.get().isFinished();
+
+    /// The next piece of output, as soon as there is one; null once the program has ended and all of it was given.
+    /// Laravel for Rust's `chunks()`, a stream.
+    public async fn next(borrow mut this) -> Result<ProcessOutput?, ProcessError> {
+        loop {
+            match (this.pieces.pop()) {
+                Some(piece) => { return Ok(Some(piece)); }
+                null => {}
+            }
+            var finished = false;
+            {
+                var guard = locked(borrow this.shared.get().state);
+                let state = guard.data();
+                finished = state.finished;
+                loop {
+                    let piece = state.pieces.pop() ?? { break; };
+                    this.pieces.push(piece).mapErr(processMemory)?;
+                }
+            }
+            if (this.pieces.length > 0) {
+                continue;
+            }
+            if (finished) {
+                return Ok(null);
+            }
+            (await this.shared.get().changed.wait()).mapErr(processStopped)?;
+        }
+    }
+
+    /// Waits for a piece of output for which `matches` holds: false when the program ended without one. The output up
+    /// to it is used up. A piece may hold several lines, or a part of one.
+    public async fn waitUntil(
+        borrow mut this,
+        matches: borrow @effects(alloc) fn(borrow ProcessOutput) -> bool,
+    ) -> Result<bool, ProcessError> {
+        loop {
+            let piece = await this.next()? ?? { return Ok(false); };
+            if (matches(borrow piece)) {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Sends `signal` to the program and everything it started. It does nothing to a fake.
+    public fn signal(borrow this, signal: ProcessSignal) -> Result<void, ProcessError> {
+        if (this.pid.isNull()) {
+            return Ok();
+        }
+        let number = signal.number();
+        let command = this.line.view();
+        if (!isSignal(number)) {
+            return Err(processRefused(
+                String.format($"can't send signal {number} to `{command}`: it isn't a signal"),
+                false,
+            ));
+        }
+        if (this.shared.get().isFinished() || !this.shared.get().signal(number)) {
+            return Err(processRefused(String.format($"the process `{command}` has already finished"), false));
+        }
+        return Ok();
+    }
+
+    async fn ended(borrow this) -> Result<void, ProcessError> {
+        while (!this.shared.get().isFinished()) {
+            (await this.shared.get().changed.wait()).mapErr(processStopped)?;
+        }
+        return Ok();
+    }
+
+    fn outcome(borrow this) -> Result<ProcessResult, ProcessError> {
+        var guard = locked(borrow this.shared.get().state);
+        return guard.data().outcome.take() ?? Err(ProcessError.Cancelled);
+    }
+
+    /// Waits for its end, as `run` does. If the task is cancelled, the program is killed.
+    public async fn wait(this) -> Result<ProcessResult, ProcessError> {
+        this.shared.get().stopKeeping();
+        await this.ended()?;
+        return this.outcome();
+    }
+
+    /// Asks the program and everything it started to end, with SIGTERM, and kills them if it hasn't ended after `grace`.
+    public async fn stop(this, grace: Span) -> Result<ProcessResult, ProcessError> {
+        this.shared.get().stopKeeping();
+        let _ = this.shared.get().signal(15);
+        let graceMs = if (grace.isPositive()) millisOf(grace) else 0;
+        if (graceMs > 0) {
+            let waited = await Async.timeout(
+                graceMs,
+                ProcessError.OutOfMemory,
+                async () => await this.ended(),
+            );
+            match (waited) {
+                Err(ProcessError.Cancelled) => { return Err(ProcessError.Cancelled); }
+                _ => {}
+            }
+        }
+        if (!this.shared.get().isFinished()) {
+            let _ = this.shared.get().signal(SIGKILL);
+        }
+        await this.ended()?;
+        return this.outcome();
+    }
+}

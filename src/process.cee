@@ -1,0 +1,792 @@
+// Runs other programs: `(await app.processes().command(["git", "status"][..]).run())?.output()`. Laravel for Rust's
+// `laravel::process`. The program's own process is in src/process_child.cee, its driver and `RunningProcess` in
+// src/process_run.cee, and the fakes in src/process_fake.cee.
+import web_http.HandlerError;
+
+/// How long a program may run, unless `timeout` or `forever` says otherwise.
+const PROCESS_TIMEOUT_SECONDS: i64 = 60;
+
+/// How much of a program's output an error's message shows, from its end.
+const PROCESS_MESSAGE_LIMIT: usize = 2000;
+
+// ---- What a program wrote
+
+/// Which of a program's streams a piece of output came from.
+@derive(Equal)
+public enum OutputKind {
+    Stdout,
+    Stderr,
+}
+
+/// Bytes that are text, most often.
+struct ProgramText {
+    contents: Vector<u8>;
+    /// The text with replacement characters, when the bytes aren't UTF-8.
+    lossy: String?;
+
+    fn of(contents: Vector<u8>) -> Result<ProgramText, AllocError> {
+        let lossy: String? = if (StringView.fromUtf8(contents.view()).isSome()) null else Some(
+            lossyText(contents.view())?,
+        );
+        return Ok(ProgramText { contents: contents, lossy: lossy });
+    }
+
+    fn text(borrow this) -> StringView =>
+        labelOf(borrow this.lossy) ?? (StringView.fromUtf8(this.contents.view()) ?? "");
+
+    fn copied(borrow this) -> Result<ProgramText, AllocError> => ProgramText.of(copyBytes(this.contents.view())?);
+}
+
+/// A piece of a program's output, as it was read: often a part of a line, or several lines. It never ends within a
+/// character. Laravel for Rust's `process::Output`.
+public struct ProcessOutput {
+    from: OutputKind;
+    written: ProgramText;
+
+    fn of(kind: OutputKind, bytes: Slice<u8>) -> Result<ProcessOutput, AllocError> =>
+        Ok(ProcessOutput { from: kind, written: ProgramText.of(copyBytes(bytes)?)? });
+
+    fn copied(borrow this) -> Result<ProcessOutput, AllocError> =>
+        Ok(ProcessOutput { from: this.from, written: this.written.copied()? });
+
+    public fn kind(borrow this) -> OutputKind => this.from;
+
+    /// The piece as text, with a replacement character for what isn't UTF-8.
+    public fn text(borrow this) -> StringView => this.written.text();
+
+    public fn bytes(borrow this) -> Slice<u8> => this.written.contents.view();
+}
+
+// ---- Results
+
+/// What a program that ended left: Laravel for Rust's `ProcessResult`.
+public struct ProcessResult {
+    ran: String;
+    /// Null when a signal ended it.
+    code: i32?;
+    standard: ProgramText;
+    errors: ProgramText;
+
+    /// The command line, as a shell would take it: `convert 'my photo.png' out.png`. A `shell` command's is its script.
+    public fn command(borrow this) -> StringView => this.ran.view();
+
+    /// Whether its exit code was 0.
+    public fn successful(borrow this) -> bool => this.code == Some(0);
+
+    public fn failed(borrow this) -> bool => !this.successful();
+
+    /// The exit code; null when a signal ended the program.
+    public fn exitCode(borrow this) -> i32? => this.code;
+
+    /// What it wrote to its standard output, with a replacement character for what isn't UTF-8. Empty after `quietly`.
+    public fn output(borrow this) -> StringView => this.standard.text();
+
+    public fn outputBytes(borrow this) -> Slice<u8> => this.standard.contents.view();
+
+    /// What it wrote to its standard error.
+    public fn errorOutput(borrow this) -> StringView => this.errors.text();
+
+    public fn errorOutputBytes(borrow this) -> Slice<u8> => this.errors.contents.view();
+
+    public fn seeInOutput(borrow this, text: StringView) -> bool => this.output().contains(text);
+
+    public fn seeInErrorOutput(borrow this, text: StringView) -> bool => this.errorOutput().contains(text);
+
+    /// The result, or `ProcessError.Failed` with it unless the exit code was 0:
+    /// `(await app.processes().run(["make"][..]))?.ensureSuccessful()?`.
+    public fn ensureSuccessful(this) -> Result<ProcessResult, ProcessError> =>
+        if (this.successful()) Ok(this) else Err(ProcessError.Failed(this));
+}
+
+/// A program that was killed because its time was up: Laravel for Rust's `ProcessTimedOut`.
+public struct ProcessTimeout {
+    left: ProcessResult;
+    limit: Span;
+    idle: bool;
+
+    /// What it wrote until then; it has no exit code.
+    public fn result(borrow this) -> borrow(this) ProcessResult => borrow this.left;
+
+    /// The limit it exceeded.
+    public fn timeout(borrow this) -> Span => this.limit;
+
+    /// Whether the limit was `idleTimeout`'s, rather than `timeout`'s.
+    public fn isIdle(borrow this) -> bool => this.idle;
+}
+
+/// A program that couldn't be started.
+public struct ProcessStartFailure {
+    text: String;
+    why: IoError;
+
+    /// Why: `IoError.NotFound` when there is no such program, or no such directory to run it in.
+    public fn kind(borrow this) -> IoError => this.why;
+}
+
+/// Why something couldn't be done with a process.
+public struct ProcessRefusal {
+    text: String;
+    stray: bool;
+
+    /// Whether a fake refused it, as `preventStrayProcesses` asks.
+    public fn isStray(borrow this) -> bool => this.stray;
+}
+
+/// Why running a program failed. A program that ends with another exit code than 0 is no error until
+/// `ensureSuccessful`.
+public enum ProcessError {
+    NotStarted(ProcessStartFailure),
+    /// It ended with another exit code than 0, or a signal ended it: what `ensureSuccessful` gives.
+    Failed(ProcessResult),
+    /// It was killed at the end of its `timeout` or `idleTimeout`.
+    TimedOut(ProcessTimeout),
+    /// It can't be done: there is no program to run, the process has ended, or a fake refuses it.
+    Invalid(ProcessRefusal),
+    OutOfMemory,
+    /// The task that waited for it was cancelled; the program was killed.
+    Cancelled,
+}
+
+impl ProcessError {
+    /// What went wrong, with the end of what the program wrote.
+    public fn message(borrow this) -> Result<String, AllocError> => match (this) {
+        ProcessError.NotStarted(f) => f.text.clone(),
+        ProcessError.Failed(r) => processFailedText(r),
+        ProcessError.TimedOut(t) => processTimeoutText(t),
+        ProcessError.Invalid(r) => r.text.clone(),
+        ProcessError.OutOfMemory => String.from("out of memory"),
+        ProcessError.Cancelled => String.from("the task that ran the process was cancelled"),
+    };
+
+    /// What the program had done: the result of `Failed` and `TimedOut`.
+    public fn result(borrow this) -> borrow(this) ProcessResult? => match (this) {
+        ProcessError.Failed(r) => Some(r),
+        ProcessError.TimedOut(t) => Some(t.result()),
+        _ => null,
+    };
+
+    /// Whether a time limit ended the program.
+    public fn isTimeout(borrow this) -> bool => match (this) {
+        ProcessError.TimedOut(_) => true,
+        _ => false,
+    };
+
+    /// The error a handler returns for it, a 500: `.mapErr((e) => e.httpError())?`.
+    @tracksCaller
+    public fn httpError(borrow this) -> HandlerError {
+        let text = this.message().ok() ?? String.create();
+        return raised("ProcessError", text.view(), HandlerError.Internal);
+    }
+}
+
+fn processMemory(e: AllocError) -> ProcessError => ProcessError.OutOfMemory;
+
+fn processStopped(e: AsyncError) -> ProcessError => ProcessError.Cancelled;
+
+fn processRefused(text: Result<String, AllocError>, stray: bool) -> ProcessError => match (text) {
+    Ok(t) => ProcessError.Invalid(ProcessRefusal { text: t, stray: stray }),
+    Err(_) => ProcessError.OutOfMemory,
+};
+
+fn processFailedText(result: borrow ProcessResult) -> Result<String, AllocError> {
+    let command = result.command();
+    var text = match (result.code) {
+        Some(code) => String.format($"the command `{command}` failed with exit code {code}")?,
+        null => String.format($"the command `{command}` was killed by a signal")?,
+    };
+    appendOutputs(mut text, result)?;
+    return Ok(text);
+}
+
+fn processTimeoutText(timeout: borrow ProcessTimeout) -> Result<String, AllocError> {
+    let command = timeout.left.command();
+    let limit = lengthText(timeout.limit)?;
+    var text = if (timeout.idle) String.format(
+        $"the command `{command}` produced no output for {limit} and was killed",
+    )? else String.format($"the command `{command}` exceeded its timeout of {limit} and was killed")?;
+    appendOutputs(mut text, borrow timeout.left)?;
+    return Ok(text);
+}
+
+fn appendOutputs(text: borrow mut String, result: borrow ProcessResult) -> Result<void, AllocError> {
+    appendOutput(mut text, "Output", result.output())?;
+    return appendOutput(mut text, "Error output", result.errorOutput());
+}
+
+/// Adds the end of `output` under `title`, unless there is none.
+fn appendOutput(text: borrow mut String, title: StringView, output: StringView) -> Result<void, AllocError> {
+    let shown = output.trimEnd();
+    if (shown.length == 0) {
+        return Ok();
+    }
+    text.append("\n\n")?;
+    text.append(title)?;
+    text.append(":\n")?;
+    if (shown.length <= PROCESS_MESSAGE_LIMIT) {
+        return text.append(shown);
+    }
+    var start = shown.length - PROCESS_MESSAGE_LIMIT;
+    while (start < shown.length && shown.bytes()[start] & 0xC0 == 0x80) {
+        start += 1;
+    }
+    text.append("…")?;
+    return text.append(shown[start..]);
+}
+
+/// `span` in the units it has: `1m`, `1h 30m`, `1s 500ms`. Laravel for Rust's `ExactDuration`.
+fn lengthText(span: Span) -> Result<String, AllocError> {
+    var rest = if (span.isPositive()) truncate<u64>(span.inNanoseconds()) else 0;
+    var text = String.create();
+    for (unit in [
+        TimeUnit { nanos: 3600000000000, name: "h" },
+        TimeUnit { nanos: 60000000000, name: "m" },
+        TimeUnit { nanos: 1000000000, name: "s" },
+        TimeUnit { nanos: 1000000, name: "ms" },
+        TimeUnit { nanos: 1000, name: "µs" },
+        TimeUnit { nanos: 1, name: "ns" },
+    ][..]) {
+        let count = rest / unit.nanos;
+        rest = rest % unit.nanos;
+        if (count > 0) {
+            if (text.view().length > 0) {
+                text.append(" ")?;
+            }
+            text.append(String.format($"{count}{unit.name}")?.view())?;
+        }
+    }
+    return if (text.view().length == 0) String.from("0s") else Ok(text);
+}
+
+struct TimeUnit<region r> {
+    nanos: u64;
+    name: StringView<r>;
+}
+
+// ---- The command line
+
+/// `words` as a shell would take them, each quoted where it has to be: the `shlex` crate's `join`, which Laravel for
+/// Rust uses. With a zero byte, which no program can be given, they are only joined.
+fn quotedWords(words: Slice<String>) -> Result<String, AllocError> {
+    var plain = false;
+    for (word in words) {
+        plain = plain || hasNul(word.view());
+    }
+    var text = String.create();
+    for (i in 0..words.length) {
+        if (i > 0) {
+            text.append(" ")?;
+        }
+        if (plain) {
+            text.append(words[i].view())?;
+        } else {
+            appendShellWord(mut text, words[i].view())?;
+        }
+    }
+    return Ok(text);
+}
+
+/// How a run of a word's characters can be written.
+struct Quoting {
+    bare: bool;
+    single: bool;
+    double: bool;
+
+    fn any(borrow this) -> bool => this.bare || this.single || this.double;
+}
+
+fn appendShellWord(text: borrow mut String, word: StringView) -> Result<void, AllocError> {
+    if (word.length == 0) {
+        return text.append("''");
+    }
+    var rest = word;
+    while (rest.length > 0) {
+        // As many characters as one way of quoting can take. A `^` stands only right after an opening single quote.
+        let bytes = rest.bytes();
+        var ways = Quoting { bare: true, single: true, double: true };
+        var end: usize = 0;
+        if (bytes[0] == 94) {
+            ways = Quoting { bare: false, single: true, double: false };
+            end = 1;
+        }
+        while (end < bytes.length) {
+            let b = bytes[end];
+            let next = Quoting {
+                bare: ways.bare && isBareByte(b),
+                single: ways.single && b != 39 && b != 94 && b != 92,
+                double: ways.double && b != 96 && b != 36 && b != 33 && b != 94,
+            };
+            if (!next.any()) {
+                break;
+            }
+            ways = next;
+            end += 1;
+        }
+        let run = rest[..end];
+        if (ways.bare) {
+            text.append(run)?;
+        } else if (ways.single) {
+            text.append("'")?;
+            text.append(run)?;
+            text.append("'")?;
+        } else {
+            text.append("\"")?;
+            for (b in run.bytes()) {
+                if (b == 34 || b == 92) {
+                    text.append("\\")?;
+                }
+                text.appendUtf8([b][..])?;
+            }
+            text.append("\"")?;
+        }
+        rest = rest[end..];
+    }
+    return Ok();
+}
+
+/// Whether a shell takes `b` as it is: a letter, a digit, or one of `+-./:@]_`.
+fn isBareByte(b: u8) -> bool => (b >= 97 && b <= 122) || (b >= 64 && b <= 90) || (b >= 45 && b <= 58) || b == 43 ||
+    b == 93 || b == 95;
+
+// ---- What is run
+
+/// A variable that a process is given, or that is kept from it.
+struct ProcessVariable {
+    name: String;
+    value: String?;
+}
+
+/// A process to run, as a fake sees it: Laravel for Rust's `process::Invocation`.
+public struct ProcessInvocation {
+    line: String;
+    /// The program, then its arguments.
+    words: Vector<String>;
+    directory: String;
+    limit: Span?;
+    idleLimit: Span?;
+    changes: Vector<ProcessVariable>;
+    inherits: bool;
+    given: Vector<u8>?;
+
+    fn copied(borrow this) -> Result<ProcessInvocation, AllocError> {
+        var words = Vector<String>.create();
+        for (word in this.words.view()) {
+            words.push(word.clone()?)?;
+        }
+        var changes = Vector<ProcessVariable>.create();
+        for (i in 0..this.changes.length) {
+            let value = copiedText(borrow this.changes[i].value)?;
+            changes.push(ProcessVariable { name: this.changes[i].name.clone()?, value: value })?;
+        }
+        let given: Vector<u8>? = match (borrow this.given) {
+            Some(bytes) => Some(copyBytes(bytes.view())?),
+            null => null,
+        };
+        return Ok(ProcessInvocation {
+            line: this.line.clone()?,
+            words: words,
+            directory: this.directory.clone()?,
+            limit: this.limit,
+            idleLimit: this.idleLimit,
+            changes: changes,
+            inherits: this.inherits,
+            given: given,
+        });
+    }
+
+    /// The command line, as `ProcessResult.command` gives it.
+    public fn command(borrow this) -> StringView => this.line.view();
+
+    /// The program: `sh` for a `shell` command.
+    public fn program(borrow this) -> StringView => if (this.words.length == 0) "" else this.words[0].view();
+
+    public fn arguments(borrow this) -> Slice<String> =>
+        if (this.words.length == 0) this.words.view() else this.words.view()[1..];
+
+    /// The directory it runs in, joined to the application's.
+    public fn path(borrow this) -> StringView => this.directory.view();
+
+    /// How long it may run; null after `forever`.
+    public fn timeout(borrow this) -> Span? => this.limit;
+
+    public fn idleTimeout(borrow this) -> Span? => this.idleLimit;
+
+    /// The variable `name` that `env` gave it. Inherited ones aren't seen.
+    public fn env(borrow this, name: StringView) -> StringView? {
+        for (i in 0..this.changes.length) {
+            if (this.changes[i].name.view() == name) {
+                return labelOf(borrow this.changes[i].value);
+            }
+        }
+        return null;
+    }
+
+    /// Whether it gets the application's environment.
+    public fn inheritsEnv(borrow this) -> bool => this.inherits;
+
+    /// What it is given on its standard input.
+    public fn input(borrow this) -> Slice<u8>? => match (borrow this.given) {
+        Some(bytes) => Some(bytes.view()),
+        null => null,
+    };
+
+    /// Its variables, `NAME=value` each: the application's, those that its `.env` file adds, then the changes.
+    fn environment(borrow this, scope: borrow ProcessScope) -> Result<Vector<String>, AllocError> {
+        var variables = Vector<ProcessVariable>.create();
+        if (this.inherits) {
+            match (Environment.variables()) {
+                Ok(own) => {
+                    for (v in own) {
+                        variables.push(
+                            ProcessVariable { name: String.from(v.name)?, value: Some(String.from(v.value)?) },
+                        )?;
+                    }
+                }
+                Err(_) => {}
+            }
+            for (i in 0..scope.dotEnv.length) {
+                let name = scope.dotEnv[i].name.view();
+                if (variableAt(variables.view(), name).isNull()) {
+                    let value = scope.dotEnv[i].value.clone()?;
+                    variables.push(ProcessVariable { name: String.from(name)?, value: Some(value) })?;
+                }
+            }
+        }
+        for (i in 0..this.changes.length) {
+            setVariable(mut variables, this.changes[i].name.view(), copiedText(borrow this.changes[i].value)?)?;
+        }
+        var texts = Vector<String>.create();
+        for (i in 0..variables.length) {
+            match (borrow variables[i].value) {
+                Some(value) => {
+                    let name = variables[i].name.view();
+                    texts.push(String.format($"{name}={value}")?)?;
+                }
+                null => {}
+            }
+        }
+        return Ok(texts);
+    }
+}
+
+fn variableAt(variables: Slice<ProcessVariable>, name: StringView) -> usize? {
+    for (i in 0..variables.length) {
+        if (variables[i].name.view() == name) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+fn setVariable(
+    variables: borrow mut Vector<ProcessVariable>,
+    name: StringView,
+    value: String?,
+) -> Result<void, AllocError> {
+    let at = variableAt(variables.view(), name) ?? {
+        return variables.push(ProcessVariable { name: String.from(name)?, value: value });
+    };
+    variables[at].value = value;
+    return Ok();
+}
+
+// ---- The builder
+
+/// What an application's processes share: where they run, the variables of its `.env` file, and the fakes.
+struct ProcessScope {
+    base: String;
+    dotEnv: Vector<EnvVar>;
+    fakes: Mutex<Vector<Arc<ProcessRecording>>>;
+    nextFake: AtomicU64;
+
+    fn create(base: StringView, env: borrow Env?) -> Result<ProcessScope, AllocError> {
+        var variables = Vector<EnvVar>.create();
+        match (env) {
+            Some(e) => {
+                let assigned = e.dotEnv();
+                for (i in 0..assigned.length) {
+                    variables.push(EnvVar.of(assigned[i].name.view(), assigned[i].value.view())?)?;
+                }
+            }
+            null => {}
+        }
+        return Ok(ProcessScope {
+            base: String.from(base)?,
+            dotEnv: variables,
+            fakes: Mutex<Vector<Arc<ProcessRecording>>>.create(Vector<Arc<ProcessRecording>>.create())?,
+            nextFake: AtomicU64.create(1),
+        });
+    }
+
+    fn startFake(borrow this) -> Result<Arc<ProcessRecording>, AllocError> {
+        let recording = Arc<ProcessRecording>.create(ProcessRecording.create(this.nextFake.fetchAdd(1))?)?;
+        var fakes = locked(borrow this.fakes);
+        fakes.data().push(recording.clone())?;
+        return Ok(recording);
+    }
+
+    fn endFake(borrow this, id: u64) {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        for (i in 0..active.length) {
+            if (active[i].get().id == id) {
+                let _ = active.remove(i);
+                return;
+            }
+        }
+    }
+
+    /// The newest fake's recording, if there is a fake.
+    fn activeFake(borrow this) -> Arc<ProcessRecording>? {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        return if (active.length == 0) null else Some(active[active.length - 1].clone());
+    }
+}
+
+/// Starts other programs for the application: `app.processes()`. Laravel for Rust's `laravel::process`.
+public struct Processes {
+    scope: Arc<ProcessScope>;
+
+    /// A process that runs a program with arguments: `command(["convert", "photo.png", "photo.webp"][..])`. No shell
+    /// reads them, so they need no quotes, and user input among them can't run anything else. Laravel for Rust's
+    /// `Process::new`.
+    public fn command(borrow this, words: Slice<StringView>) -> PendingProcess {
+        var process = PendingProcess.of(this.scope.clone());
+        for (word in words) {
+            process.addWord(word);
+        }
+        match (quotedWords(process.invocation.words.view())) {
+            Ok(line) => { process.invocation.line = line; }
+            Err(_) => { process.outOfMemory = true; }
+        }
+        return process;
+    }
+
+    /// A process that runs `script` with `sh`, for pipes, redirections and wildcards: `shell("du -sh * | sort -h")`.
+    /// Never put user input in the script: give it with `env`, and write `"$NAME"`.
+    public fn shell(borrow this, script: StringView) -> PendingProcess {
+        var process = this.command(["sh", "-c", script][..]);
+        match (String.from(script)) {
+            Ok(line) => { process.invocation.line = line; }
+            Err(_) => { process.outOfMemory = true; }
+        }
+        return process;
+    }
+
+    /// Runs a program to its end with the defaults: `command(words).run()`.
+    public async fn run(borrow this, words: Slice<StringView>) -> Result<ProcessResult, ProcessError> =>
+        await this.command(words).run();
+}
+
+/// Keeps the application's processes in its state, whose type doesn't name theirs: see `HttpClientHolder`.
+interface ProcessesHolder {
+    @effects()
+    fn held(borrow this) -> borrow(this) Processes;
+}
+
+impl ProcessesHolder for Processes {
+    @effects()
+    fn held(borrow this) -> borrow(this) Processes => this;
+}
+
+fn heldProcesses(scope: ProcessScope) -> Result<Arc<Box<dyn ProcessesHolder + Send + Share>>, AllocError> {
+    let boxed: Box<dyn ProcessesHolder + Send + Share> = Box.create(Processes {
+        scope: Arc<ProcessScope>.create(scope)?,
+    })?;
+    return Arc<Box<dyn ProcessesHolder + Send + Share>>.create(boxed);
+}
+
+/// A process that hasn't been started: what `app.processes().command(..)` gives. Laravel for Rust's `Process`.
+public struct PendingProcess {
+    scope: Arc<ProcessScope>;
+    invocation: ProcessInvocation;
+    quiet: bool;
+    listener: Box<dyn async mut fn(borrow ProcessOutput) + Send>?;
+    outOfMemory: bool;
+
+    fn of(scope: Arc<ProcessScope>) -> PendingProcess => PendingProcess {
+        scope: scope,
+        invocation: ProcessInvocation {
+            line: String.create(),
+            words: Vector<String>.create(),
+            directory: String.create(),
+            limit: Some(Span.seconds(PROCESS_TIMEOUT_SECONDS)),
+            idleLimit: null,
+            changes: Vector<ProcessVariable>.create(),
+            inherits: true,
+            given: null,
+        },
+        quiet: false,
+        listener: null,
+        outOfMemory: false,
+    };
+
+    fn addWord(borrow mut this, word: StringView) {
+        match (String.from(word)) {
+            Ok(w) => {
+                if (this.invocation.words.push(w).isErr()) {
+                    this.outOfMemory = true;
+                }
+            }
+            Err(_) => { this.outOfMemory = true; }
+        }
+    }
+
+    /// The directory it runs in, from the application's unless it is absolute. The application's by default.
+    public fn path(this, path: StringView) -> PendingProcess {
+        var process = this;
+        match (String.from(path)) {
+            Ok(p) => { process.invocation.directory = p; }
+            Err(_) => { process.outOfMemory = true; }
+        }
+        return process;
+    }
+
+    /// How long it may run before it is killed with everything it started: a minute by default. `Span.zero()` is no
+    /// limit.
+    public fn timeout(this, limit: Span) -> PendingProcess {
+        var process = this;
+        process.invocation.limit = if (limit.isPositive()) Some(limit) else null;
+        return process;
+    }
+
+    /// Lets it run without a limit.
+    public fn forever(this) -> PendingProcess => this.timeout(Span.zero());
+
+    /// How long it may go without writing anything before it is killed.
+    public fn idleTimeout(this, limit: Span) -> PendingProcess {
+        var process = this;
+        process.invocation.idleLimit = if (limit.isPositive()) Some(limit) else null;
+        return process;
+    }
+
+    fn change(this, name: StringView, value: Result<String?, AllocError>) -> PendingProcess {
+        var process = this;
+        match (value) {
+            Ok(v) => {
+                if (setVariable(mut process.invocation.changes, name, v).isErr()) {
+                    process.outOfMemory = true;
+                }
+            }
+            Err(_) => { process.outOfMemory = true; }
+        }
+        return process;
+    }
+
+    /// Sets the variable `name` for it, beside the application's own.
+    public fn env(this, name: StringView, value: StringView) -> PendingProcess =>
+        this.change(name, String.from(value).map((v) => Some(v)));
+
+    /// Keeps the application's variable `name` from it.
+    public fn removeEnv(this, name: StringView) -> PendingProcess => this.change(name, Ok(null));
+
+    /// Gives it only the variables that `env` sets. A program without a `/` in its name is then looked for in `/usr/bin`
+    /// and `/bin`, unless `env` sets `PATH`.
+    public fn withoutInheritingEnv(this) -> PendingProcess {
+        var process = this;
+        process.invocation.inherits = false;
+        return process;
+    }
+
+    /// What it reads from its standard input, which is empty by default.
+    public fn input(this, text: StringView) -> PendingProcess => this.inputBytes(text.bytes());
+
+    /// `input` with bytes.
+    public fn inputBytes(this, bytes: Slice<u8>) -> PendingProcess {
+        var process = this;
+        match (copyBytes(bytes)) {
+            Ok(b) => { process.invocation.given = Some(b); }
+            Err(_) => { process.outOfMemory = true; }
+        }
+        return process;
+    }
+
+    /// Leaves its output out of the result, for a program that writes much; `onOutput` still gets it.
+    public fn quietly(this) -> PendingProcess {
+        var process = this;
+        process.quiet = true;
+        return process;
+    }
+
+    /// Calls `listener` with each piece of output as it arrives:
+    /// `.onOutput(Box.create(async move (output) => { … }))`. For `start`, it runs on another thread.
+    public fn onOutput(
+        this,
+        listener: Result<Box<dyn async mut fn(borrow ProcessOutput) + Send>, AllocError>,
+    ) -> PendingProcess {
+        var process = this;
+        match (listener) {
+            Ok(l) => { process.listener = Some(l); }
+            Err(_) => { process.outOfMemory = true; }
+        }
+        return process;
+    }
+
+    /// The process with its directory, or why it can't be one.
+    fn prepared(this) -> Result<PendingProcess, ProcessError> {
+        var process = this;
+        if (process.outOfMemory) {
+            return Err(ProcessError.OutOfMemory);
+        }
+        let given = process.invocation.directory.view();
+        let base = process.scope.get().base.view();
+        let directory = if (given.length == 0) String.from(
+            base,
+        ) else if (given.startsWith(
+            "/",
+        ) || base.length == 0) String.from(given) else if (base.endsWith("/")) String.format($"{base}{given}")
+            else String.format($"{base}/{given}");
+        process.invocation.directory = directory.mapErr(processMemory)?;
+        return Ok(process);
+    }
+
+    /// Runs it to its end. Another exit code than 0 is no error: see `ProcessResult.ensureSuccessful`. If the task is
+    /// cancelled, the program and everything it started are killed.
+    public async fn run(this) -> Result<ProcessResult, ProcessError> {
+        let process = this.prepared()?;
+        let scope = process.scope.clone();
+        let shared = Arc<ProcessShared>.create(ProcessShared.create(false).mapErr(processMemory)?).mapErr(
+            processMemory,
+        )?;
+        var sink = ProcessSink.create(shared.clone(), process.quiet, process.listener);
+        match (scope.get().activeFake()) {
+            Some(fake) => {
+                let faked = fake.get().answer(borrow process.invocation)?;
+                return await sink.replay(borrow process.invocation, borrow faked);
+            }
+            null => {}
+        }
+        startChild(borrow process.invocation, scope.get(), borrow shared)?;
+        var driver = ProcessDriver.create(shared, process.invocation, sink).mapErr(processMemory)?;
+        return await driver.drive();
+    }
+
+    /// Starts it, and gives it back while it runs: `RunningProcess`.
+    public async fn start(this) -> Result<RunningProcess, ProcessError> {
+        let process = this.prepared()?;
+        let scope = process.scope.clone();
+        let shared = Arc<ProcessShared>.create(ProcessShared.create(true).mapErr(processMemory)?).mapErr(
+            processMemory,
+        )?;
+        let command = process.invocation.line.clone().mapErr(processMemory)?;
+        var sink = ProcessSink.create(shared.clone(), process.quiet, process.listener);
+        match (scope.get().activeFake()) {
+            Some(fake) => {
+                let faked = fake.get().answer(borrow process.invocation)?;
+                let result = await sink.replay(borrow process.invocation, borrow faked);
+                shared.get().finish(result);
+                return Ok(RunningProcess.of(command, null, shared));
+            }
+            null => {}
+        }
+        let id = startChild(borrow process.invocation, scope.get(), borrow shared)?;
+        let running = RunningProcess.of(command, Some(id), shared.clone());
+        var driver: ProcessDriver? = Some(
+            ProcessDriver.create(shared, process.invocation, sink).mapErr(processMemory)?,
+        );
+        var span = currentSpan();
+        // A task may not start a thread itself.
+        await Async.blocking(() => driveBeside(driver.take(), span.take()))?;
+        return Ok(running);
+    }
+}

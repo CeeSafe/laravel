@@ -1,0 +1,634 @@
+// A program that leads a process group of its own, for src/process.cee. lib/std's `Process.spawn` can't give a child a
+// group or a working directory, and reading its pipes blocks a thread (CEESAFE_GAPS.md), so this calls `posix_spawn`.
+// Nothing here waits: a read, a write or a look at whether the program ended returns at once.
+
+@cfg("target.unix")
+@header("spawn.h", "unistd.h", "fcntl.h", "signal.h", "sys/wait.h")
+extern "C" {
+    @effects()
+    @cname("pipe")
+    fn systemPipe(ends: *mut i32) -> i32;
+    @effects()
+    @cname("close")
+    fn systemClose(file: i32) -> i32;
+    @effects()
+    @cname("read")
+    fn systemRead(file: i32, into: *mut void, length: usize) -> isize;
+    @effects()
+    @cname("write")
+    fn systemWrite(file: i32, from: *void, length: usize) -> isize;
+    @effects()
+    @cname("open")
+    fn systemOpen(path: *CChar, flags: i32, ...) -> i32;
+    @effects()
+    fn fcntl(file: i32, command: i32, ...) -> i32;
+    @effects()
+    @cname("getcwd")
+    fn systemGetcwd(into: *mut CChar, length: usize) -> *mut CChar;
+    @effects()
+    @cname("access")
+    fn systemAccess(path: *CChar, mode: i32) -> i32;
+    @effects()
+    fn killpg(group: i32, signal: i32) -> i32;
+    @effects()
+    fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
+    @effects()
+    fn posix_spawn(
+        id: *mut i32,
+        path: *CChar,
+        files: *SpawnFiles,
+        attributes: *SpawnAttributes,
+        arguments: *(*mut CChar),
+        environment: *(*mut CChar),
+    ) -> i32;
+    @effects()
+    fn posix_spawn_file_actions_init(files: *mut SpawnFiles) -> i32;
+    @effects()
+    fn posix_spawn_file_actions_destroy(files: *mut SpawnFiles) -> i32;
+    @effects()
+    fn posix_spawn_file_actions_adddup2(files: *mut SpawnFiles, from: i32, to: i32) -> i32;
+    @effects()
+    fn posix_spawn_file_actions_addchdir_np(files: *mut SpawnFiles, path: *CChar) -> i32;
+    @effects()
+    fn posix_spawnattr_init(attributes: *mut SpawnAttributes) -> i32;
+    @effects()
+    fn posix_spawnattr_destroy(attributes: *mut SpawnAttributes) -> i32;
+    @effects()
+    fn posix_spawnattr_setflags(attributes: *mut SpawnAttributes, flags: i16) -> i32;
+    @effects()
+    fn posix_spawnattr_setpgroup(attributes: *mut SpawnAttributes, group: i32) -> i32;
+    @effects()
+    fn posix_spawnattr_setsigdefault(attributes: *mut SpawnAttributes, signals: *SignalSet) -> i32;
+    @effects()
+    fn posix_spawnattr_setsigmask(attributes: *mut SpawnAttributes, signals: *SignalSet) -> i32;
+}
+
+@cfg("target.macos")
+@header("errno.h")
+extern "C" {
+    @effects()
+    @cname("__error")
+    fn errnoOnMac() -> *mut i32;
+}
+
+@cfg("target.linux")
+@header("errno.h", "signal.h", "unistd.h")
+extern "C" {
+    @effects()
+    @cname("__errno_location")
+    fn errnoOnLinux() -> *mut i32;
+    @effects()
+    fn pipe2(ends: *mut i32, flags: i32) -> i32;
+    @effects()
+    fn pthread_sigmask(how: i32, signals: *SignalSet, before: *mut SignalSet) -> i32;
+    @effects()
+    fn sigpending(signals: *mut SignalSet) -> i32;
+    @effects()
+    fn sigwait(signals: *SignalSet, signal: *mut i32) -> i32;
+}
+
+@header("spawn.h", "unistd.h", "fcntl.h", "signal.h", "sys/wait.h", "errno.h")
+extern "C" {
+    @ctype("posix_spawn_file_actions_t")
+    struct SpawnFiles;
+    @ctype("posix_spawnattr_t")
+    struct SpawnAttributes;
+    @ctype("sigset_t")
+    struct SignalSet;
+
+    const O_RDWR: i32;
+    const O_NONBLOCK: i32;
+    const F_GETFL: i32;
+    const F_SETFL: i32;
+    const X_OK: i32;
+    const WNOHANG: i32;
+    const SIGKILL: i32;
+    const SIGUSR1: i32;
+    const SIGUSR2: i32;
+    const EAGAIN: i32;
+    const EINTR: i32;
+    const ENOENT: i32;
+    const ENOEXEC: i32;
+    const ENOTDIR: i32;
+    const EACCES: i32;
+    const ENOMEM: i32;
+    const EINVAL: i32;
+    const EMFILE: i32;
+    const ENFILE: i32;
+    const POSIX_SPAWN_SETPGROUP: i32;
+    const POSIX_SPAWN_SETSIGDEF: i32;
+    const POSIX_SPAWN_SETSIGMASK: i32;
+}
+
+/// `O_CLOEXEC`. glibc's headers hide it, and the constants below, from a C11 program, which ceesafec's output is.
+fn closeOnExec() -> i32 {
+    if (cfg("target.linux")) {
+        return 0x80000;
+    }
+    return 0x1000000;
+}
+
+/// `F_DUPFD_CLOEXEC`.
+fn copyClosedOnExec() -> i32 {
+    if (cfg("target.linux")) {
+        return 1030;
+    }
+    return 67;
+}
+
+/// Linux's `SIG_BLOCK` and `SIG_SETMASK`.
+const HOLD_SIGNALS: i32 = 0;
+const SET_SIGNALS: i32 = 2;
+
+/// macOS's `F_SETNOSIGPIPE`, which Linux's headers don't have.
+const NO_PIPE_SIGNAL: i32 = 73;
+
+/// macOS's `POSIX_SPAWN_CLOEXEC_DEFAULT`: the child gets the three standard files alone. macOS has no `pipe2`, so
+/// another thread's pipe may be open for children for a moment.
+const ONLY_GIVEN_FILES: i32 = 0x4000;
+
+/// The programs that were killed as their `ProgramGroup` was dropped, and that the system may still have to forget.
+static KILLED_PROGRAMS: [AtomicU64; 64] = [AtomicU64.constant(0); 64];
+
+/// One end of a pipe; -1 once it is closed.
+@noncopy
+struct PipeEnd {
+    file: i32;
+
+    drop {
+        this.close();
+    }
+
+    fn none() -> PipeEnd => PipeEnd { file: -1 };
+
+    fn isOpen(borrow this) -> bool => this.file >= 0;
+
+    /// Safety: the file is this value's alone, and is forgotten as it is closed.
+    @effects()
+    fn close(borrow mut this) {
+        if (this.file >= 0) {
+            if (cfg("target.unix")) {
+                AsyncFd.closing(this.file);
+                let _ = unsafe { systemClose(this.file) };
+            }
+            this.file = -1;
+        }
+    }
+
+    /// Makes reads and writes return at once.
+    /// Safety: only the open file's flags change.
+    fn neverWait(borrow this) -> bool {
+        if (cfg("target.unix")) {
+            let flags = unsafe { fcntl(this.file, F_GETFL) };
+            return flags >= 0 && unsafe { fcntl(this.file, F_SETFL, withFlag(flags, O_NONBLOCK)) } == 0;
+        }
+        return false;
+    }
+
+    /// Reads what has arrived into `into`: how many bytes, 0 for none so far. At the pipe's end it closes this.
+    /// Safety: the system writes at most the slice's length.
+    fn read(borrow mut this, into: SliceMut<u8>) -> usize {
+        if (cfg("target.unix")) {
+            let got = unsafe { systemRead(this.file, into.ptr as *mut void, into.length) };
+            if (got > 0) {
+                return truncate<usize>(got);
+            }
+            if (got == 0 || !canTryAgain()) {
+                this.close();
+            }
+        }
+        return 0;
+    }
+
+    /// Writes what the pipe has room for: how many of `bytes`. When nobody reads any more it closes this.
+    /// Safety: the system reads at most the slice's length.
+    fn write(borrow mut this, bytes: Slice<u8>) -> usize {
+        if (cfg("target.unix")) {
+            let put = writeQuietly(this.file, bytes);
+            if (put >= 0) {
+                return truncate<usize>(put);
+            }
+            if (!canTryAgain()) {
+                this.close();
+            }
+        }
+        return 0;
+    }
+}
+
+/// `flags` with `flag`, both not negative.
+fn withFlag(flags: i32, flag: i32) -> i32 => truncate<i32>(truncate<u32>(flags) | truncate<u32>(flag));
+
+/// The last call's `errno`.
+/// Safety: the place is the thread's own.
+fn lastErrno() -> i32 {
+    if (cfg("target.macos")) {
+        return unsafe { errnoOnMac().read() };
+    } else if (cfg("target.linux")) {
+        return unsafe { errnoOnLinux().read() };
+    }
+    return 0;
+}
+
+fn canTryAgain() -> bool {
+    let error = lastErrno();
+    return error == EAGAIN || error == EINTR;
+}
+
+/// `write`, without the signal that ends a program which writes to a pipe that nobody reads: macOS's pipes were told
+/// not to raise it, and on Linux the thread holds it back and takes it.
+/// Safety: the buffers are larger than C's types, and all zeroes is an empty set.
+fn writeQuietly(file: i32, bytes: Slice<u8>) -> isize {
+    if (cfg("target.linux")) {
+        var one = pipeSignal();
+        var old: [u64; 32] = [0; 32];
+        let signals = one[..].ptr as *mut void as *mut SignalSet;
+        let before = old[..].ptr as *mut void as *mut SignalSet;
+        let _ = unsafe { pthread_sigmask(HOLD_SIGNALS, signals, before) };
+        let put = unsafe { systemWrite(file, bytes.ptr as *void, bytes.length) };
+        let error = lastErrno();
+        var waiting: [u64; 32] = [0; 32];
+        // A process that ignores the signal doesn't get it.
+        if (put < 0 && unsafe { sigpending(waiting[..].ptr as *mut void as *mut SignalSet) } == 0 &&
+            waiting[0] & one[0] != 0) {
+            var taken: [i32; 1] = [0];
+            let _ = unsafe { sigwait(signals, taken[..].ptr as *mut i32) };
+        }
+        let _ = unsafe { pthread_sigmask(SET_SIGNALS, before, 0usize as *mut SignalSet) };
+        unsafe { errnoOnLinux().write(error); }
+        return put;
+    } else if (cfg("target.unix")) {
+        return unsafe { systemWrite(file, bytes.ptr as *void, bytes.length) };
+    }
+    return -1;
+}
+
+/// A signal set with SIGPIPE, 13, alone. `sigaddset` is a macro on macOS; both systems keep signal n in bit n - 1.
+fn pipeSignal() -> [u64; 32] {
+    var set: [u64; 32] = [0; 32];
+    set[0] = 1u64 << 12;
+    return set;
+}
+
+/// The two ends of a pipe, for reading and for writing, neither of which another child inherits.
+struct PipeEnds {
+    reads: PipeEnd;
+    writes: PipeEnd;
+}
+
+/// Safety: `pipe` fills the two files that the array holds.
+fn openPipe() -> Result<PipeEnds, i32> {
+    var ends: [i32; 2] = [-1, -1];
+    if (cfg("target.linux")) {
+        // Closed in every other child from the start, as another thread may start one at any time.
+        if (unsafe { pipe2(ends[..].ptr as *mut i32, closeOnExec()) } != 0) {
+            return Err(lastErrno());
+        }
+    } else if (cfg("target.unix")) {
+        if (unsafe { systemPipe(ends[..].ptr as *mut i32) } != 0) {
+            return Err(lastErrno());
+        }
+    }
+    let first = PipeEnd { file: ends[0] };
+    let second = PipeEnd { file: ends[1] };
+    let made = PipeEnds { reads: keptApart(first)?, writes: keptApart(second)? };
+    if (cfg("target.macos")) {
+        let _ = unsafe { fcntl(made.writes.file, NO_PIPE_SIGNAL, 1i32) };
+    }
+    return Ok(made);
+}
+
+/// `end` as a file that no other child inherits, and that isn't one of the three standard ones, which this process may
+/// have closed.
+/// Safety: the new file is the result's alone.
+fn keptApart(end: PipeEnd) -> Result<PipeEnd, i32> {
+    if (cfg("target.unix")) {
+        let file = unsafe { fcntl(end.file, copyClosedOnExec(), 3i32) };
+        return if (file < 0) Err(lastErrno()) else Ok(PipeEnd { file: file });
+    }
+    return Err(0);
+}
+
+/// A program to start.
+struct ProgramStart<region r> {
+    program: StringView<r>;
+    arguments: Slice<r, String>;
+    /// Its variables, `NAME=value` each.
+    environment: Slice<r, String>;
+    /// Where it runs, an absolute path.
+    directory: StringView<r>;
+    /// Where a program without a `/` in its name is looked for.
+    searchPath: StringView<r>;
+    takesInput: bool;
+}
+
+/// A started program, which leads a process group of its own, so that a signal reaches everything it started. Dropping
+/// it while the program runs kills the whole group. Once the program has ended, what it left running is left alone.
+@noncopy
+struct ProgramGroup {
+    id: i32;
+    input: PipeEnd;
+    output: PipeEnd;
+    errors: PipeEnd;
+    ended: ChildExit?;
+
+    drop {
+        if (this.ended.isNull()) {
+            let _ = this.signal(SIGKILL);
+            if (this.exit().isNull()) {
+                forgetLater(this.id);
+            }
+        }
+    }
+
+    /// How the program ended, if it has.
+    /// Safety: the id is this value's child, which nothing else waits for.
+    @effects()
+    fn exit(borrow mut this) -> ChildExit? {
+        if (this.ended.isSome()) {
+            return this.ended;
+        }
+        if (cfg("target.unix")) {
+            var status: [i32; 1] = [0];
+            if (unsafe { waitpid(this.id, status[..].ptr as *mut i32, WNOHANG) } == this.id) {
+                let word = truncate<u32>(status[0]);
+                let signal = word & 127;
+                this.ended = Some(
+                    if (signal == 0) ChildExit.Status(truncate<i32>((word >> 8) & 255))
+                        else ChildExit.Signal(truncate<i32>(signal)),
+                );
+            }
+        }
+        return this.ended;
+    }
+
+    /// Sends `signal` to the program and what it started: false if its end was seen, as its id may name another group
+    /// then.
+    /// Safety: `killpg` takes plain integers, and the id is a child's that hasn't been waited for.
+    @effects()
+    fn signal(borrow this, signal: i32) -> bool {
+        if (this.ended.isSome()) {
+            return false;
+        }
+        if (cfg("target.unix")) {
+            let _ = unsafe { killpg(this.id, signal) };
+        }
+        return true;
+    }
+}
+
+/// Whether the system has a signal `number`. On Linux the C library keeps 32 and 33 for itself.
+fn isSignal(number: i32) -> bool {
+    if (cfg("target.linux")) {
+        return number >= 1 && number <= 64 && number != 32 && number != 33;
+    }
+    return number >= 1 && number <= 31;
+}
+
+/// Keeps `id`, a killed child's, until the system says that it ended; without that it would stay in its table.
+/// Safety: the id is a child's that nothing else waits for.
+@effects()
+fn forgetLater(id: i32) {
+    for (i in 0..KILLED_PROGRAMS.length) {
+        if (KILLED_PROGRAMS[i].compareExchange(0, truncate<u64>(id)).isOk()) {
+            return;
+        }
+    }
+    // There is no place left, and it ends at once.
+    if (cfg("target.unix")) {
+        var status: [i32; 1] = [0];
+        let _ = unsafe { waitpid(id, status[..].ptr as *mut i32, 0) };
+    }
+}
+
+/// Forgets the killed children that have ended.
+/// Safety: the ids are children's that nothing else waits for.
+fn forgetKilled() {
+    for (i in 0..KILLED_PROGRAMS.length) {
+        let id = KILLED_PROGRAMS[i].load();
+        if (id != 0) {
+            if (cfg("target.unix")) {
+                var status: [i32; 1] = [0];
+                if (unsafe { waitpid(truncate<i32>(id), status[..].ptr as *mut i32, WNOHANG) } != 0) {
+                    KILLED_PROGRAMS[i].store(0);
+                }
+            }
+        }
+    }
+}
+
+/// Starts a program.
+fn startProgram(start: borrow ProgramStart) -> Result<ProgramGroup, IoError> {
+    if (!cfgUnix()) {
+        return Err(IoError.Unsupported);
+    }
+    return startSomewhere(start).mapErr(systemError);
+}
+
+fn cfgUnix() -> bool {
+    if (cfg("target.unix")) {
+        return true;
+    }
+    return false;
+}
+
+fn systemError(error: i32) -> IoError => if (error == ENOENT) IoError.NotFound
+    else if (error == EACCES) IoError.PermissionDenied else if (error == ENOTDIR) IoError.NotDirectory
+    else if (error == EINVAL) IoError.InvalidInput else if (error == ENOMEM) IoError.OutOfMemory
+    else if (error == EMFILE || error == ENFILE) IoError.TooManyOpenFiles else IoError.Other(error);
+
+/// `path`, from this process's directory unless it is absolute.
+/// Safety: the system writes at most the buffer's length, which it is given, and ends the text with a zero byte.
+fn absoluteDirectory(path: StringView) -> Result<String, IoError> {
+    if (path.startsWith("/")) {
+        return String.from(path).mapErr((e) => IoError.OutOfMemory);
+    }
+    var buffer: [u8; 4096] = [0; 4096];
+    if (cfg("target.unix")) {
+        if (unsafe { systemGetcwd(buffer[..].ptr as *mut CChar, buffer.length) } as usize == 0) {
+            return Err(systemError(lastErrno()));
+        }
+    }
+    var length: usize = 0;
+    while (length < buffer.length && buffer[length] != 0) {
+        length += 1;
+    }
+    let here = StringView.fromUtf8(buffer[..length]) ?? { return Err(IoError.InvalidInput); };
+    return programPath(here, path).mapErr(systemError);
+}
+
+/// Starts a program where it is found; `errno` when it can't be.
+fn startSomewhere(start: borrow ProgramStart) -> Result<ProgramGroup, i32> {
+    forgetKilled();
+    // As the system does it, a name with a `/` is a path from where the program runs, and another is looked for.
+    if (start.program.contains("/")) {
+        return startAt(start, programPath(start.directory, start.program)?);
+    }
+    var failure = ENOENT;
+    for (place in start.searchPath.split(":")) {
+        let directory = programPath(start.directory, place)?;
+        let path = programPath(directory.view(), start.program)?;
+        match (startAt(start, path)) {
+            Ok(group) => { return Ok(group); }
+            Err(error) => {
+                if (error == EACCES) {
+                    failure = EACCES;
+                } else if (error != ENOENT && error != ENOTDIR) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    return Err(failure);
+}
+
+/// `path`, from `directory` unless it is absolute.
+fn programPath(directory: StringView, path: StringView) -> Result<String, i32> {
+    if (path.startsWith("/")) {
+        return String.from(path).mapErr((e) => ENOMEM);
+    }
+    return String.format($"{directory}/{path}").mapErr((e) => ENOMEM);
+}
+
+/// Texts for C: each ends in a zero byte, and a null pointer ends the list of their addresses.
+struct ProgramTexts {
+    texts: Vector<String>;
+    places: Vector<*mut CChar>;
+
+    fn create() -> ProgramTexts => ProgramTexts {
+        texts: Vector<String>.create(),
+        places: Vector<*mut CChar>.create(),
+    };
+
+    fn add(borrow mut this, text: StringView) -> Result<void, i32> {
+        if (hasNul(text)) {
+            return Err(EINVAL);
+        }
+        let copy = String.format($"{text}\0").mapErr((e) => ENOMEM)?;
+        // The text's bytes stay where they are when the string moves into the list.
+        let place = copy.view().ptr as *mut CChar;
+        this.texts.push(copy).mapErr((e) => ENOMEM)?;
+        return this.places.push(place).mapErr((e) => ENOMEM);
+    }
+
+    fn end(borrow mut this) -> Result<void, i32> => this.places.push(0usize as *mut CChar).mapErr((e) => ENOMEM);
+}
+
+/// Starts the program at `path`. A script that doesn't say what runs it is run by `sh`, as a shell runs it.
+fn startAt(start: borrow ProgramStart, path: String) -> Result<ProgramGroup, i32> {
+    var arguments = ProgramTexts.create();
+    arguments.add(start.program)?;
+    for (argument in start.arguments) {
+        arguments.add(argument.view())?;
+    }
+    arguments.end()?;
+    match (spawnGroup(start, path.view(), borrow arguments)) {
+        Ok(group) => { return Ok(group); }
+        Err(error) => {
+            if (error != ENOEXEC) {
+                return Err(error);
+            }
+        }
+    }
+    var script = ProgramTexts.create();
+    script.add("sh")?;
+    script.add(path.view())?;
+    for (argument in start.arguments) {
+        script.add(argument.view())?;
+    }
+    script.end()?;
+    return spawnGroup(start, "/bin/sh", borrow script);
+}
+
+/// Safety: every text ends in a zero byte and outlives the call, each list ends in a null pointer, and the buffers are
+/// larger than C's types (336 bytes at most, on Linux), which the system fills in before it reads them.
+fn spawnGroup(
+    start: borrow ProgramStart,
+    path: StringView,
+    arguments: borrow ProgramTexts,
+) -> Result<ProgramGroup, i32> {
+    var variables = ProgramTexts.create();
+    for (variable in start.environment) {
+        variables.add(variable.view())?;
+    }
+    variables.end()?;
+    let program = String.format($"{path}\0").mapErr((e) => ENOMEM)?;
+    let place = start.directory;
+    let directory = String.format($"{place}\0").mapErr((e) => ENOMEM)?;
+    if (cfg("target.unix")) {
+        if (unsafe { systemAccess(program.view().ptr as *CChar, X_OK) } != 0) {
+            return Err(lastErrno());
+        }
+        var input = PipeEnd.none();
+        var theirInput = PipeEnd.none();
+        if (start.takesInput) {
+            let ends = openPipe()?;
+            input = ends.writes;
+            theirInput = ends.reads;
+        } else {
+            let nothing = "/dev/null\0";
+            let file = unsafe { systemOpen(nothing.ptr as *CChar, withFlag(O_RDWR, closeOnExec())) };
+            if (file < 0) {
+                return Err(lastErrno());
+            }
+            theirInput = keptApart(PipeEnd { file: file })?;
+        }
+        let output = openPipe()?;
+        let errors = openPipe()?;
+        if ((input.isOpen() && !input.neverWait()) || !output.reads.neverWait() || !errors.reads.neverWait()) {
+            return Err(lastErrno());
+        }
+
+        var fileBuffer: [u64; 64] = [0; 64];
+        var attributeBuffer: [u64; 64] = [0; 64];
+        let none: [u64; 32] = [0; 32];
+        let normal = pipeSignal();
+        let files = fileBuffer[..].ptr as *mut void as *mut SpawnFiles;
+        let attributes = attributeBuffer[..].ptr as *mut void as *mut SpawnAttributes;
+        var ids: [i32; 1] = [0];
+        var error = unsafe { posix_spawn_file_actions_init(files) };
+        if (error != 0) {
+            return Err(error);
+        }
+        error = unsafe { posix_spawnattr_init(attributes) };
+        if (error == 0) {
+            var flags = withFlag(withFlag(POSIX_SPAWN_SETPGROUP, POSIX_SPAWN_SETSIGDEF), POSIX_SPAWN_SETSIGMASK);
+            if (cfg("target.macos")) {
+                flags = withFlag(flags, ONLY_GIVEN_FILES);
+            }
+            // The first that fails gives the error.
+            let steps: [i32; 8] = [
+                unsafe { posix_spawn_file_actions_addchdir_np(files, directory.view().ptr as *CChar) },
+                unsafe { posix_spawn_file_actions_adddup2(files, theirInput.file, 0) },
+                unsafe { posix_spawn_file_actions_adddup2(files, output.writes.file, 1) },
+                unsafe { posix_spawn_file_actions_adddup2(files, errors.writes.file, 2) },
+                unsafe { posix_spawnattr_setpgroup(attributes, 0) },
+                unsafe { posix_spawnattr_setsigmask(attributes, none[..].ptr as *void as *SignalSet) },
+                unsafe { posix_spawnattr_setsigdefault(attributes, normal[..].ptr as *void as *SignalSet) },
+                unsafe { posix_spawnattr_setflags(attributes, truncate<i16>(flags)) },
+            ];
+            for (step in steps[..]) {
+                error = if (error == 0) step else error;
+            }
+            if (error == 0) {
+                error = unsafe { posix_spawn(
+                    ids[..].ptr as *mut i32,
+                    program.view().ptr as *CChar,
+                    files,
+                    attributes,
+                    arguments.places.view().ptr,
+                    variables.places.view().ptr,
+                ) };
+            }
+            let _ = unsafe { posix_spawnattr_destroy(attributes) };
+        }
+        let _ = unsafe { posix_spawn_file_actions_destroy(files) };
+        if (error != 0) {
+            return Err(error);
+        }
+        return Ok(
+            ProgramGroup { id: ids[0], input: input, output: output.reads, errors: errors.reads, ended: null },
+        );
+    }
+    return Err(ENOENT);
+}

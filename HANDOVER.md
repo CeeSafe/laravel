@@ -122,8 +122,14 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   server of tests/http_site.cee), over CeeSafe.Web's `web_client` rather than CeeSafe/httpclient, which the providers use.
   `ClientTransport` opens two of its clients: `single`, for requests that can't be sent twice, keeps idle connections a
   second. The state holds the client behind an interface, and hooks, retry rules and fakes' callbacks are kept behind
-  interfaces too: named directly, their types bring N0266 in every route (CEESAFE_GAPS.md). Processes
-  (`laravel::process`) are still missing.
+  interfaces too: named directly, their types bring N0266 in every route (CEESAFE_GAPS.md).
+- Processes are there since 2026-12-25 (`src/process*.cee`). `src/process_child.cee` calls `posix_spawn` itself, as lib/std
+  gives a child neither a process group nor a directory (CEESAFE_GAPS.md). The tests of tests/processes.cee
+  also passed on Ubuntu 24.04 (arm64), from a test binary that `ceesafec test --target linux --cc <script>` built on
+  macOS, where the script runs `zig cc -target aarch64-linux-gnu.2.38`. Do that after a change to an `extern "C"` block:
+  ceesafec compiles as C11, under which glibc's headers hide names that macOS's show. A task waits for the pipes with
+  `AsyncFd`, and looks every 50 ms at most whether the program has ended. A started process is driven by a thread of its
+  own (`Thread.service`), as a task that outlives its caller has nowhere else to run.
 - Event streams came the same day (`src/event_stream.cee`, tests/event_streams.cee), and so did `Streamed` and
   `JsonStream` (`src/streamed.cee`, tests/streamed.cee), which has what the three share. The response races only waits: the
   queue, the quiet time, the client's leaving and the server's drain. A write is never in a race, as cancelling one breaks the
