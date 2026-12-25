@@ -12,6 +12,11 @@ import httpserver.RouteError;
 import httpserver_static.Files;
 import httpserver_static.FilesOptions;
 
+/// One call of `withHttpClient`.
+struct HttpClientChange {
+    change: @effects(alloc) fn(HttpClient, borrow Config) -> HttpClient;
+}
+
 /// One call of `withHead`.
 struct HeadSection {
     set: @effects(alloc) fn(borrow mut HeadConfig, borrow Config);
@@ -46,6 +51,7 @@ public struct AppState {
     ticks: Arc<TickManager>;
     /// The metadata of every page.
     headConfig: Arc<HeadConfig>;
+    outgoingHttp: Arc<Box<dyn HttpClientHolder + Send + Share>>;
 
     /// A copy that shares this state's services, for a connection of `database()` to write models through. It has no
     /// Inertia middleware, which only requests use.
@@ -71,6 +77,7 @@ public struct AppState {
         errors: this.errors.clone(),
         ticks: this.ticks.clone(),
         headConfig: this.headConfig.clone(),
+        outgoingHttp: this.outgoingHttp.clone(),
     });
 
     /// The application's name: `APP_NAME`, else "Laravel". Laravel for Rust's `config().app.name`.
@@ -78,6 +85,10 @@ public struct AppState {
 
     /// The application's configuration: Laravel for Rust's `config()`.
     public fn config(borrow this) -> borrow(this) Config => this.settings.get();
+
+    /// The application's HTTP client: `await ctx.state().httpClient().get("https://example.com").send()`. Laravel for Rust's
+    /// `laravel::http::client`.
+    public fn httpClient(borrow this) -> borrow(this) HttpClient => this.outgoingHttp.get().held();
 
     /// Hashes and checks passwords with the configuration's rounds. Laravel for Rust's `laravel::hash`.
     public fn hasher(borrow this) -> Hasher => Hasher.create(this.settings.get().hashing.rounds);
@@ -263,6 +274,7 @@ public struct Application {
             features: FeatureRegistry.create(),
             ticks: Ticks.create(),
             headSections: Vector<HeadSection>.create(),
+            httpChanges: Vector<HttpClientChange>.create(),
             featureStores: Vector<NamedFeatureStore>.create(),
             workflows: WorkflowRegistry.create(),
             workflowStores: Vector<NamedWorkflowStore>.create(),
@@ -443,6 +455,14 @@ public struct Application {
         let recording = manager.get().startFake()?;
         return Ok(MailFake { manager: manager, recording: recording });
     }
+
+    /// The application's HTTP client: `await app.httpClient().get("https://example.com").send()`.
+    public fn httpClient(borrow this) -> borrow(this) HttpClient => this.app.state().httpClient();
+
+    /// Answers the application's HTTP requests in place of the network and records them, until the fake is dropped:
+    /// `let http = app.fakeHttp()?.on("api.github.com/*", FakeResponse.json(user));` then `http.assertSentCount(1)?`.
+    /// Laravel for Rust's `http::client::fake()`. A newer fake takes over until it is dropped.
+    public fn fakeHttp(borrow this) -> Result<HttpFake, AllocError> => HttpFake.start(this.httpClient().scope.clone());
 
     /// Records the application's notifications instead of sending or queueing them, until the fake is dropped:
     /// `let notifications = app.fakeNotifications()?;` then `notifications.assertSentTo<InvoicePaid, User>(borrow
@@ -1157,6 +1177,7 @@ public struct ApplicationBuilder {
     features: FeatureRegistry;
     ticks: Ticks;
     headSections: Vector<HeadSection>;
+    httpChanges: Vector<HttpClientChange>;
     featureStores: Vector<NamedFeatureStore>;
     workflows: WorkflowRegistry;
     workflowStores: Vector<NamedWorkflowStore>;
@@ -1223,6 +1244,20 @@ public struct ApplicationBuilder {
     ) -> ApplicationBuilder {
         var b = this;
         if (b.headSections.push(HeadSection { set: section }).isErr()) {
+            b.outOfMemory = true;
+        }
+        return b;
+    }
+
+    /// Changes the application's HTTP client, such as its limits and hooks: `.withHttpClient((client, config) =>
+    /// client.timeout(Span.seconds(5)).beforeSending((request) => request.header("X-App", "shop")))`. Called again, it
+    /// changes what the earlier calls gave. Laravel for Rust registers a `Client` with `app.instance(..)`.
+    public fn withHttpClient(
+        this,
+        change: @effects(alloc) fn(HttpClient, borrow Config) -> HttpClient,
+    ) -> ApplicationBuilder {
+        var b = this;
+        if (b.httpChanges.push(HttpClientChange { change: change }).isErr()) {
             b.outOfMemory = true;
         }
         return b;
@@ -1783,6 +1818,15 @@ public struct ApplicationBuilder {
             let set = section.set;
             set(mut headConfig, borrow settings);
         }
+        var httpClient = HttpClient.create(
+            Arc<ClientScope>.create(ClientScope.create(base.view(), clock.clone()).mapErr(routeMemory)?).mapErr(
+                routeMemory,
+            )?,
+        ).mapErr(routeMemory)?;
+        for (i in 0..builder.httpChanges.length) {
+            let change = builder.httpChanges[i].change;
+            httpClient = change(httpClient, borrow settings);
+        }
         let headProblem = headConfig.problem().mapErr(routeMemory)? ?? invalidHeadText(
             labelOf(borrow routing.webRoutes.headProblem) ?? labelOf(borrow routing.apiRoutes.headProblem),
         ).mapErr(routeMemory)?;
@@ -1809,6 +1853,7 @@ public struct ApplicationBuilder {
             errors: errors.clone(),
             ticks: Arc<TickManager>.create(TickManager.create(builder.ticks).mapErr(routeMemory)?).mapErr(routeMemory)?,
             headConfig: Arc<HeadConfig>.create(headConfig).mapErr(routeMemory)?,
+            outgoingHttp: heldClient(httpClient).mapErr(routeMemory)?,
         };
         installErrors(errors);
         // The transport's limit is one for every route, so it is the largest of theirs; each route holds its own.

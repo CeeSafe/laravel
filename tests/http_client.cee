@@ -1,0 +1,594 @@
+// The HTTP client over a real server, against Laravel for Rust's tests/http_client.rs, tests/http_client_retries.rs and
+// tests/http_client_uploads.rs. tests/http_client_fakes.cee has the fakes.
+import json;
+import web_http;
+
+// ---- Helpers
+
+fn clientApp() -> Result<Application, TestFailure> =>
+    Application.configure().withConfig(keyed).create().mapErr((e) => TestFailure.create("the application is created"));
+
+/// Runs `body` with `app` and a server, which stops once the application, and so its connections, are gone.
+fn onSite(
+    app: Application,
+    body: async fn(borrow Application, borrow HttpSite) -> Result<void, TestFailure>,
+) -> Result<void, TestFailure> {
+    let site = HttpSite.start();
+    let result = onSiteWith(app, borrow site, body);
+    site.finish();
+    return result;
+}
+
+fn onSiteWith(
+    app: Application,
+    site: borrow HttpSite,
+    body: async fn(borrow Application, borrow HttpSite) -> Result<void, TestFailure>,
+) -> Result<void, TestFailure> => Async.run(body(borrow app, site));
+
+fn clientFailed(error: HttpClientError) -> TestFailure {
+    let text = error.message().ok() ?? String.create();
+    return TestFailure.create(text.view());
+}
+
+fn clientTestMemory(e: AllocError) -> TestFailure => TestFailure.create("out of memory");
+
+/// The error of a request that must fail.
+fn clientError<T>(result: Result<T, HttpClientError>) -> Result<HttpClientError, TestFailure> => match (result) {
+    Ok(_) => Err(TestFailure.create("the request should fail")),
+    Err(e) => Ok(e),
+};
+
+/// Fails unless `result` is an `Invalid` error whose message contains `part`.
+fn invalidWith<T>(result: Result<T, HttpClientError>, part: StringView) -> Result<void, TestFailure> {
+    let error = clientError<T>(result)?;
+    let text = error.message().mapErr(clientTestMemory)?;
+    return match (error) {
+        HttpClientError.Invalid(_) => Check.isTrue(text.view().contains(part), text.view()),
+        _ => Check.fail(text.view()),
+    };
+}
+
+/// The status of a `Status` error.
+fn failedStatus<T>(result: Result<T, HttpClientError>) -> Result<u64, TestFailure> {
+    let error = clientError<T>(result)?;
+    let status = match (error.response()) {
+        Some(response) => response.status() as u64,
+        null => 0,
+    };
+    return if (status == 0) Err(clientFailed(error)) else Ok(status);
+}
+
+/// Fails unless the request that gave `result` ran out of time.
+fn timedOutRequest<T>(result: Result<T, HttpClientError>) -> Result<void, TestFailure> {
+    let error = clientError<T>(result)?;
+    let text = error.message().mapErr(clientTestMemory)?;
+    return Check.isTrue(error.isTimeout(), text.view());
+}
+
+/// The text at `pointer` of the response's JSON.
+fn echoed(response: borrow HttpResponse, pointer: StringView) -> Result<String, TestFailure> {
+    let value = response.json<JsonValue>().mapErr(clientFailed)?;
+    return String.from(pointerText(borrow value, pointer)).mapErr(clientTestMemory);
+}
+
+/// Fails unless the server got `expected` as the request's part `pointer`.
+fn echoes(response: borrow HttpResponse, pointer: StringView, expected: StringView) -> Result<void, TestFailure> =>
+    Check.equalText(expected, echoed(response, pointer)?.view());
+
+fn elapsedMs(since: u64) -> u64 => (Clock.monotonicNanos() - since) / 1000000;
+
+// ---- Requests
+
+@test
+fn clientRequestsSendTheirJsonBodiesQueryAndHeaders() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let base = site.at("/api/");
+        let body = Json.parse("{\"name\":\"Taylor\"}".bytes()).mapErr((e) => TestFailure.create("JSON"))?;
+        let request = app.httpClient().baseUrl(base.view()).token("secret").acceptJson().post("/users?source=test");
+        let response = (await request
+            .queryNumber("page", 2)
+            .query("name", "Taylor Otwell")
+            .json(borrow body)
+            .send()).mapErr(clientFailed)?;
+        Check.isTrue(response.successful(), "the response is successful")?;
+        Check.equalText("application/json", response.header("content-type") ?? "")?;
+        echoes(borrow response, "/method", "POST")?;
+        echoes(borrow response, "/path", "/api/users")?;
+        echoes(borrow response, "/query", "source=test&page=2&name=Taylor+Otwell")?;
+        echoes(borrow response, "/content-type", "application/json")?;
+        echoes(borrow response, "/accept", "application/json")?;
+        echoes(borrow response, "/authorization", "Bearer secret")?;
+        let agent = echoed(borrow response, "/user-agent")?;
+        Check.isTrue(agent.view().startsWith("Laravel-CeeSafe/"), agent.view())?;
+        return echoes(borrow response, "/body", "{\"name\":\"Taylor\"}");
+    });
+
+@test
+fn clientRequestsSendFormsRawBodiesAndCredentials() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let http = app.httpClient();
+        let address = site.at("/form");
+        let form = (await http
+            .put(address.view())
+            .basicAuth("taylor@laravel.com", "secret")
+            .userAgent("Acme/1.0")
+            .form("name", "Sara")
+            .form("role", "Privacy Consultant")
+            .send()).mapErr(clientFailed)?;
+        echoes(borrow form, "/method", "PUT")?;
+        echoes(borrow form, "/content-type", "application/x-www-form-urlencoded")?;
+        echoes(borrow form, "/body", "name=Sara&role=Privacy+Consultant")?;
+        echoes(borrow form, "/authorization", "Basic dGF5bG9yQGxhcmF2ZWwuY29tOnNlY3JldA==")?;
+        echoes(borrow form, "/user-agent", "Acme/1.0")?;
+        let raw = (await http
+            .patch(address.view())
+            .body("raw bytes".bytes(), "image/jpeg")
+            .header("Host", "photos.example.com")
+            .send()).mapErr(clientFailed)?;
+        echoes(borrow raw, "/content-type", "image/jpeg")?;
+        echoes(borrow raw, "/body", "raw bytes")?;
+        echoes(borrow raw, "/host", "photos.example.com")?;
+        // Credentials in the URL are sent as the header, never in the request line.
+        let port = site.port;
+        let secret = String.format($"http://user:p%40ss@127.0.0.1:{port}/login").mapErr(clientTestMemory)?;
+        let login = (await http.get(secret.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow login, "/authorization", "Basic dXNlcjpwQHNz")?;
+        let shown = site.at("/login");
+        return Check.equalText(shown.view(), login.url());
+    });
+
+@test
+fn clientRequestsWithoutABodySendAZeroLengthWhenTheirMethodExpectsOne() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let http = app.httpClient();
+        let address = site.at("/action");
+        let post = (await http.post(address.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow post, "/content-length", "0")?;
+        let put = (await http.put(address.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow put, "/content-length", "0")?;
+        let patch = (await http.patch(address.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow patch, "/content-length", "0")?;
+        let read = (await http.get(address.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow read, "/content-length", "")?;
+        let removed = (await http.delete(address.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow removed, "/method", "DELETE")?;
+        return echoes(borrow removed, "/content-length", "");
+    });
+
+@test
+fn clientErrorStatusesAreResponsesUnlessTheRequestEnsuresSuccess() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let http = app.httpClient();
+        let address = site.at("/missing");
+        let response = (await http.get(address.view()).send()).mapErr(clientFailed)?;
+        Check.equalU64(404, response.status() as u64)?;
+        Check.isTrue(response.failed() && response.clientError() && !response.serverError(), "a client error")?;
+        let withQuery = site.at("/missing?token=secret");
+        let error = clientError(await http.get(withQuery.view()).ensureSuccessful().send())?;
+        let shown = address.view();
+        let expected = String.format(
+            $"the HTTP request to {shown} returned 404 Not Found: \{\"message\":\"Not found\"\}",
+        ).mapErr(clientTestMemory)?;
+        Check.equalText(expected.view(), error.message().mapErr(clientTestMemory)?.view())?;
+        Check.equalU64(404, failedStatus(response.ensureSuccessful())?)?;
+        let same = site.at("/not-modified");
+        let unchanged = (await http.get(same.view()).send()).mapErr(clientFailed)?;
+        Check.isTrue(unchanged.redirect() && !unchanged.failed(), "a 304 is no failure")?;
+        return Check.equalU64(304, failedStatus(unchanged.ensureSuccessful())?);
+    });
+
+@test
+fn clientDecodingTheWrongTypeNamesTheStatusAndBody() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let address = site.at("/missing");
+        let response = (await app.httpClient().get(address.view()).send()).mapErr(clientFailed)?;
+        let error = clientError(response.json<u64>())?;
+        let shown = address.view();
+        let start = String.format($"the response from {shown} (404 Not Found) can't be decoded: ").mapErr(
+            clientTestMemory,
+        )?;
+        let text = error.message().mapErr(clientTestMemory)?;
+        Check.isTrue(text.view().startsWith(start.view()), text.view())?;
+        Check.isTrue(text.view().endsWith("(its body starts: {\"message\":\"Not found\"})"), text.view())?;
+        return match (error) {
+            HttpClientError.Decode(d) => Check.equalU64(404, d.status() as u64),
+            _ => Check.fail("a decode error"),
+        };
+    });
+
+@test
+fn clientTimeoutsAndRefusedConnectionsAreConnectionErrors() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let http = app.httpClient();
+        let slow = site.at("/slow");
+        timedOutRequest(await http.get(slow.view()).timeout(Span.milliseconds(100)).send())?;
+        // The timeout limits the whole body.
+        let trickle = site.at("/trickle");
+        timedOutRequest(await http.get(trickle.view()).timeout(Span.milliseconds(200)).send())?;
+        let refused = clientError(await http.get("http://127.0.0.1:1/users?token=secret").send())?;
+        Check.isTrue(!refused.isTimeout(), "refused, not timed out")?;
+        let text = refused.message().mapErr(clientTestMemory)?;
+        let start = "the HTTP request to http://127.0.0.1:1/users failed: ";
+        Check.isTrue(text.view().startsWith(start), text.view())?;
+        // A server without TLS can't answer an https request.
+        let port = site.port;
+        let secure = String.format($"https://127.0.0.1:{port}/").mapErr(clientTestMemory)?;
+        let error = clientError(await http.get(secure.view()).timeout(Span.seconds(5)).send())?;
+        return match (error) {
+            HttpClientError.Connection(_) => Ok(),
+            _ => Check.fail("a connection error"),
+        };
+    });
+
+// ---- Retries
+
+@test
+fn clientRetriesReachTheServerUntilItAnswers() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let pattern = site.at("/*");
+        let address = site.at("/flaky");
+        let fake = app.fakeHttp().mapErr(clientTestMemory)?.allowStrayRequests(pattern.view());
+        let started = Clock.monotonicNanos();
+        let request = app.httpClient().get(address.view()).retry(3, Span.milliseconds(100));
+        let response = (await request.send()).mapErr(clientFailed)?;
+        Check.equalText("finally", response.text())?;
+        Check.equalU64(3, site.hits())?;
+        fake.assertSentCount(3)?;
+        return Check.isTrue(elapsedMs(started) >= 200, "requests that reach the network wait between attempts");
+    });
+
+@test
+fn clientExhaustedRetriesReturnTheLastError() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let address = site.at("/unavailable");
+        var sent: u64 = 0;
+        for (times in [0u32, 1u32, 2u32]) {
+            let backoff = RetryBackoff.exponential(Span.milliseconds(1));
+            let request = app.httpClient().get(address.view()).retryWith(times, backoff);
+            Check.equalU64(503, failedStatus(await request.send())?)?;
+            sent += if (times == 0) 1 else times as u64;
+            Check.equalU64(sent, site.hits())?;
+        }
+        return Ok();
+    });
+
+@test
+fn clientRetryRulesDecideWhichFailuresAreRetried() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let address = site.at("/unavailable");
+        let asked = Arc<AtomicU64>.create(AtomicU64.create(0)).mapErr(clientTestMemory)?;
+        let counted = asked.clone();
+        let choosy = app.httpClient().get(address.view()).retry(3, Span.zero()).retryWhenOwning(
+            Box.create(move (error: borrow HttpClientError, attempt: u32) => {
+                let _ = counted.get().fetchAdd(attempt as u64);
+                return error.isTimeout();
+            }),
+        );
+        Check.equalU64(503, failedStatus(await choosy.send())?)?;
+        Check.equalU64(1, site.hits())?;
+        Check.equalU64(1, asked.get().load())?;
+        let request = app.httpClient().get(address.view()).retry(5, Span.zero()).retryWhen(
+            (error, attempt) => attempt < 3,
+        );
+        Check.equalU64(503, failedStatus(await request.send())?)?;
+        return Check.equalU64(4, site.hits());
+    });
+
+@test
+fn clientRetryAfterSetsTheShortestWait() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let address = site.at("/limited");
+        let started = Clock.monotonicNanos();
+        let request = app.httpClient().get(address.view()).retry(2, Span.milliseconds(10));
+        let response = (await request.send()).mapErr(clientFailed)?;
+        Check.equalText("done", response.text())?;
+        return Check.isTrue(elapsedMs(started) >= 1000, "the server asked for a second");
+    });
+
+@test
+fn clientAShorterRetryAfterKeepsTheBackoff() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let address = site.at("/ready");
+        let started = Clock.monotonicNanos();
+        let request = app.httpClient().get(address.view()).retry(2, Span.milliseconds(200));
+        let response = (await request.send()).mapErr(clientFailed)?;
+        Check.equalText("done", response.text())?;
+        return Check.isTrue(elapsedMs(started) >= 200, "the backoff is the shortest wait");
+    });
+
+@test
+fn clientATotalTimeoutBoundsTheAttemptsAndTheirWaits() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let slow = site.at("/slow");
+        var started = Clock.monotonicNanos();
+        let patient = app.httpClient().get(slow.view()).timeout(Span.seconds(10)).retry(3, Span.zero());
+        timedOutRequest(await patient.totalTimeout(Span.milliseconds(200)).send())?;
+        Check.isTrue(elapsedMs(started) < 1000, "the attempt was cut short")?;
+        let address = site.at("/unavailable");
+        started = Clock.monotonicNanos();
+        let backoff = RetryBackoff.exponential(Span.milliseconds(200));
+        let request = app.httpClient().get(address.view()).retryWith(5, backoff);
+        Check.equalU64(503, failedStatus(await request.totalTimeout(Span.milliseconds(500)).send())?)?;
+        Check.equalU64(2, site.hits())?;
+        return Check.isTrue(elapsedMs(started) < 500, "the second wait of 400 ms doesn't fit");
+    });
+
+// ---- The application's client
+
+@test
+fn clientDefaultsAndHooksComeFromTheApplication() -> Result<void, TestFailure> {
+    let configured = Application.configure().withConfig(keyed).withHttpClient(
+        (client, config) => client.userAgent("Acme/1.0").timeout(Span.milliseconds(150)).beforeSending(
+            (request) => request.header("X-Tenant", "acme"),
+        ),
+    ).create().mapErr((e) => TestFailure.create("the application is created"))?;
+    return onSite(configured, async (app, site) => {
+        let http = app.httpClient();
+        let address = site.at("/hooks");
+        let response = (await http.get(address.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow response, "/user-agent", "Acme/1.0")?;
+        echoes(borrow response, "/x-tenant", "acme")?;
+        let slow = site.at("/slow");
+        timedOutRequest(await http.get(slow.view()).send())?;
+        // A zero timeout means no limit.
+        let sleepy = site.at("/sleepy");
+        let patient = (await http.get(sleepy.view()).timeout(Span.zero()).send()).mapErr(clientFailed)?;
+        Check.equalU64(200, patient.status() as u64)?;
+        let seen = Arc<AtomicU64>.create(AtomicU64.create(0)).mapErr(clientTestMemory)?;
+        let counted = seen.clone();
+        let counting = http.clone().afterResponseOwning(Box.create(move (answer: borrow HttpResponse) => {
+            let _ = counted.get().fetchAdd(1);
+        }));
+        let flaky = site.at("/flaky");
+        let _ = (await counting.get(flaky.view()).retry(3, Span.zero()).send()).mapErr(clientFailed)?;
+        Check.equalU64(3, seen.get().load())?;
+        // A fresh client has none of it.
+        let plain = (await http.fresh().get(address.view()).send()).mapErr(clientFailed)?;
+        return echoes(borrow plain, "/x-tenant", "");
+    });
+}
+
+@test
+fn clientRedirectsAreFollowedUnlessTheClientSaysOtherwise() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let http = app.httpClient();
+        let address = site.at("/redirect");
+        let followed = (await http.get(address.view()).send()).mapErr(clientFailed)?;
+        Check.equalText("arrived", followed.text())?;
+        let end = site.at("/destination");
+        Check.equalText(end.view(), followed.url())?;
+        let own = http.clone().redirects(0);
+        let response = (await own.get(address.view()).send()).mapErr(clientFailed)?;
+        Check.equalU64(307, response.status() as u64)?;
+        Check.equalText("/destination", response.header("location") ?? "")?;
+        let again = (await http.get(address.view()).send()).mapErr(clientFailed)?;
+        return Check.equalU64(200, again.status() as u64);
+    });
+
+@test
+fn clientConnectionsAreSharedByCopiesUntilTheirTransportChanges() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let address = site.at("/connection");
+        let http = app.httpClient();
+        for (i in 0..3) {
+            let client = http.clone().userAgent("Other/1.0");
+            let response = (await client.get(address.view()).send()).mapErr(clientFailed)?;
+            echoes(borrow response, "/connection", "1")?;
+        }
+        let changed = http.clone().connectTimeout(Span.seconds(2));
+        let other = (await changed.get(address.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow other, "/connection", "2")?;
+        // Read to its end, a stream gives its connection back.
+        let trickle = site.at("/trickle");
+        let stream = (await http.get(trickle.view()).stream()).mapErr(clientFailed)?;
+        let _ = (await stream.intoResponse()).mapErr(clientFailed)?;
+        let last = (await http.get(address.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow last, "/connection", "1")?;
+        return Check.equalU64(2, site.connections());
+    });
+
+/// A connection that the server has closed since isn't used for a POST, which can't be sent twice.
+@test
+fn clientPostsAreSentAfterTheServerClosedAnIdleConnection() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let http = app.httpClient();
+        let closes = site.at("/closes");
+        let _ = (await http.get(closes.view()).send()).mapErr(clientFailed)?;
+        let again = (await http.get(closes.view()).send()).mapErr(clientFailed)?;
+        Check.equalText("closing", again.text())?;
+        let _ = (await http.post(closes.view()).send()).mapErr(clientFailed)?;
+        let _ = await Timer.sleep(1200);
+        let after = site.at("/after");
+        let posted = (await http.post(after.view()).form("a", "1").send()).mapErr(clientFailed)?;
+        return echoes(borrow posted, "/body", "a=1");
+    });
+
+/// The body that `client` gets from `address`, or its error's message.
+fn clientTextFrom(client: HttpClient, address: String) -> String => match (
+    Async.run(client.get(address.view()).send())
+) {
+    Ok(response) => String.from(response.text()).ok() ?? String.create(),
+    Err(e) => e.message().ok() ?? String.create(),
+};
+
+fn clientInTwoThreads(app: Application, site: borrow HttpSite) -> Result<void, TestFailure> {
+    let first = clientTextFrom(app.httpClient().clone(), site.at("/thread"));
+    Check.isTrue(first.view().contains("\"connection\":\"1\""), first.view())?;
+    let client = app.httpClient().clone();
+    let address = site.at("/thread");
+    let thread = Thread.spawn(move () => clientTextFrom(client, address)).mapErr((e) => TestFailure.create("a thread"))?;
+    let second = thread.join();
+    return Check.isTrue(second.view().contains("\"path\":\"/thread\""), second.view());
+}
+
+@test
+fn clientsWorkInOtherThreads() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let site = HttpSite.start();
+    let result = clientInTwoThreads(app, borrow site);
+    site.finish();
+    return result;
+}
+
+// ---- Streams
+
+@test
+fn clientStreamsArriveInPiecesWithATimeoutForEach() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let http = app.httpClient();
+        let address = site.at("/trickle");
+        let started = Clock.monotonicNanos();
+        let request = http.get(address.view()).timeout(Span.milliseconds(250));
+        var trickle = (await request.stream()).mapErr(clientFailed)?;
+        Check.isTrue(trickle.successful(), "the head arrives first")?;
+        let first = (await trickle.next()).mapErr(clientFailed)? ?? { return Check.fail("a piece"); };
+        Check.equalBytes("one\n".bytes(), first.view())?;
+        Check.isTrue(elapsedMs(started) < 250, "the first piece arrives before the rest")?;
+        var rest = Vector<u8>.create();
+        loop {
+            let piece = (await trickle.next()).mapErr(clientFailed)? ?? { break; };
+            rest.extend(piece.view()).mapErr(clientTestMemory)?;
+        }
+        Check.equalBytes("two\nthree\nfour\n".bytes(), rest.view())?;
+        Check.isTrue(elapsedMs(started) > 250, "the whole stream outlasts the timeout")?;
+        let stalls = site.at("/stalls");
+        let stalling = http.get(stalls.view()).timeout(Span.milliseconds(200));
+        var stalled = (await stalling.stream()).mapErr(clientFailed)?;
+        let start = (await stalled.next()).mapErr(clientFailed)? ?? { return Check.fail("a piece"); };
+        Check.equalBytes("first\n".bytes(), start.view())?;
+        timedOutRequest(await stalled.next())?;
+        let end = (await stalled.next()).mapErr(clientFailed)?;
+        return Check.isTrue(end.isNull(), "the stream ends after an error");
+    });
+
+@test
+fn clientServerSentEventsAreParsedAsTheyArrive() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let address = site.at("/completions");
+        let request = app.httpClient().post(address.view()).body("{\"stream\":true}".bytes(), "application/json");
+        let stream = (await request.ensureSuccessful().stream()).mapErr(clientFailed)?;
+        var events = stream.events();
+        var reply = String.create();
+        var ended = false;
+        loop {
+            let event = (await events.next()).mapErr(clientFailed)? ?? { break; };
+            if (event.data() == "[DONE]") {
+                ended = true;
+                break;
+            }
+            let value = event.json<JsonValue>().mapErr((e) => TestFailure.create("the event's JSON"))?;
+            reply.append(pointerText(borrow value, "/delta")).mapErr(clientTestMemory)?;
+        }
+        Check.isTrue(ended, "the last event arrives")?;
+        return Check.equalText("Hello!", reply.view());
+    });
+
+@test
+fn clientStreamedErrorStatusesSurviveStalledBrokenAndLargeBodies() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let http = app.httpClient();
+        let limit = Span.milliseconds(150);
+        let stalls = site.at("/busy-stalls");
+        var busy = (await http.get(stalls.view()).timeout(limit).stream()).mapErr(clientFailed)?;
+        Check.equalU64(429, busy.status() as u64)?;
+        Check.equalText("10", busy.header("retry-after") ?? "")?;
+        let piece = (await busy.next()).mapErr(clientFailed)?;
+        Check.isTrue(piece.isSome(), "the first piece arrives")?;
+        timedOutRequest(await busy.next())?;
+        for (path in ["/busy-stalls", "/breaks"]) {
+            let address = site.at(path);
+            let error = clientError(await http.get(address.view()).ensureSuccessful().timeout(limit).stream())?;
+            let response = error.response() ?? { return Check.fail("a status error"); };
+            Check.equalU64(if (path == "/breaks") 502 else 429, response.status() as u64)?;
+            Check.equalText("first\n", response.text())?;
+        }
+        let large = site.at("/large");
+        let error = clientError(await http.get(large.view()).ensureSuccessful().stream())?;
+        let response = error.response() ?? { return Check.fail("a status error"); };
+        return Check.equalU64(8192, response.bytes().length as u64);
+    });
+
+// ---- Bodies from files
+
+/// A directory with `storage/q3.pdf`, removed at the end.
+struct ClientFiles {
+    dir: String;
+
+    fn create() -> ClientFiles {
+        let files = ClientFiles { dir: Directory.temporary()! };
+        let storage = files.at("storage");
+        Directory.create(storage.view())!;
+        let path = files.at("storage/q3.pdf");
+        var report = File.create(path.view())!;
+        report.write("%PDF report".bytes())!;
+        return files;
+    }
+
+    fn at(borrow this, path: StringView) -> String {
+        let dir = this.dir.view();
+        return String.format($"{dir}/{path}")!;
+    }
+
+    /// An application whose base path is the directory.
+    fn app(borrow this) -> Result<Application, TestFailure> =>
+        Application.configure().withConfig(keyed).withBasePath(this.dir.view()).create().mapErr(
+            (e) => TestFailure.create("the application is created"),
+        );
+
+    drop {
+        let report = this.at("storage/q3.pdf");
+        let _ = File.remove(report.view());
+        let storage = this.at("storage");
+        let _ = Directory.remove(storage.view());
+        let _ = Directory.remove(this.dir.view());
+    }
+}
+
+@test
+fn clientFilesAreSentAsRawBodiesWithTheirLength() -> Result<void, TestFailure> {
+    let files = ClientFiles.create();
+    return onSite(files.app()?, async (app, site) => {
+        let address = site.at("/raw");
+        let request = app.httpClient().put(address.view()).bodyFile("storage/q3.pdf", "application/pdf");
+        let response = (await request.send()).mapErr(clientFailed)?;
+        echoes(borrow response, "/content-type", "application/pdf")?;
+        echoes(borrow response, "/content-length", "11")?;
+        echoes(borrow response, "/body", "%PDF report")?;
+        // A file that isn't there is the caller's mistake: nothing is sent.
+        let missing = app.httpClient().put(address.view()).bodyFile("storage/q4.pdf", "application/pdf");
+        return invalidWith(await missing.send(), "storage/q4.pdf");
+    });
+}
+
+@test
+fn clientAttachmentsAreSentAsMultipartFormsAgainForEachAttempt() -> Result<void, TestFailure> {
+    let files = ClientFiles.create();
+    return onSite(files.app()?, async (app, site) => {
+        let address = site.at("/flaky-upload");
+        let response = (await app.httpClient()
+            .post(address.view())
+            .attach("photo", Attachment.fromBytes("png bytes".bytes(), "taylor \"t\".png"))
+            .attach("report", Attachment.fromPath("storage/q3.pdf"))
+            .form("caption", "At Laracon")
+            .retry(2, Span.zero())
+            .send()).mapErr(clientFailed)?;
+        Check.equalU64(2, site.hits())?;
+        let kind = echoed(borrow response, "/content-type")?;
+        let parts = kind.view().splitOnce("multipart/form-data; boundary=") ?? { return Check.fail(kind.view()); };
+        let b = parts.right;
+        let caption = String.format(
+            $"--{b}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nAt Laracon\r\n",
+        ).mapErr(clientTestMemory)?;
+        let photo = String.format(
+            $"--{b}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"taylor %22t%22.png\"\r\nContent-Type: image/png\r\n\r\npng bytes\r\n",
+        ).mapErr(clientTestMemory)?;
+        let report = String.format(
+            $"--{b}\r\nContent-Disposition: form-data; name=\"report\"; filename=\"q3.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF report\r\n",
+        ).mapErr(clientTestMemory)?;
+        let expected = String.format($"{caption}{photo}{report}--{b}--\r\n").mapErr(clientTestMemory)?;
+        echoes(borrow response, "/body", expected.view())?;
+        let size = expected.length;
+        let length = String.format($"{size}").mapErr(clientTestMemory)?;
+        return echoes(borrow response, "/content-length", length.view());
+    });
+}

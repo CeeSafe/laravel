@@ -1,0 +1,673 @@
+// Fakes of the HTTP client, and what a request holds before it is sent: against Laravel for Rust's tests/http_client.rs,
+// tests/http_client_retries.rs and tests/http_client_uploads.rs.
+import httpserver.Context;
+import httpserver.Handler;
+import httpserver.Reply;
+import json;
+import web_http.Exchange;
+import web_http.HandlerError;
+import web_http.Method;
+import web_http.Request;
+import web_http.Status;
+
+fn fakedHttp(app: borrow Application) -> Result<HttpFake, TestFailure> => app.fakeHttp().mapErr(clientTestMemory);
+
+fn parsedJson(text: StringView) -> Result<JsonValue, TestFailure> =>
+    Json.parse(text.bytes()).mapErr((e) => TestFailure.create("the test's JSON"));
+
+/// Fails unless the fake's requests went to `expected`, in order.
+fn sentUrls(http: borrow HttpFake, expected: Slice<StringView>) -> Result<void, TestFailure> {
+    let sent = http.sent().mapErr(clientTestMemory)?;
+    for (i in 0..sent.length) {
+        Check.equalText(if (i < expected.length) expected[i] else "", sent[i].url())?;
+    }
+    return Check.equalU64(expected.length as u64, sent.length as u64);
+}
+
+// ---- What is sent
+
+@test
+async fn clientQueriesAndFormsEncodePairsAndObjects() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?;
+    let client = app.httpClient();
+    let address = "https://example.com/search?existing=1";
+    let search = parsedJson(
+        "{\"q\":\"rust lang\",\"page\":2,\"active\":true,\"sort\":null,\"score\":1.5}",
+    )?;
+    let _ = (await client.get(address).queryNumber("page", 2).queryNumber("per_page", 50).send()).mapErr(clientFailed)?;
+    let _ = (await client.get(address).query("tag", "a").query("tag", "b").send()).mapErr(clientFailed)?;
+    let _ = (await client.get(address).queryFrom(borrow search).send()).mapErr(clientFailed)?;
+    let _ = (await client.post(address).formFrom(borrow search).send()).mapErr(clientFailed)?;
+    sentUrls(
+        borrow http,
+        [
+            "https://example.com/search?existing=1&page=2&per_page=50",
+            "https://example.com/search?existing=1&tag=a&tag=b",
+            "https://example.com/search?existing=1&q=rust+lang&page=2&active=true&score=1.5",
+            address,
+        ][..],
+    )?;
+    let sent = http.sent().mapErr(clientTestMemory)?;
+    Check.equalBytes("q=rust+lang&page=2&active=true&score=1.5".bytes(), sent[3].body())?;
+    let page = sent[3].field("page").mapErr(clientTestMemory)? ?? { return Check.fail("the form's field"); };
+    Check.equalText("2", page.view())?;
+    let nested = parsedJson("{\"filter\":{\"role\":\"admin\"}}")?;
+    return invalidWith(
+        await client.get(address).queryFrom(borrow nested).send(),
+        "`filter` holds a list or an object",
+    );
+}
+
+/// Signs requests to `api.example.com`.
+@effects(alloc)
+fn signsApiRequests(request: PendingRequest) -> PendingRequest {
+    let address = request.url().ok() ?? { return request; };
+    if (!address.view().startsWith("https://api.example.com/")) {
+        return request;
+    }
+    let method = match (request.method()) {
+        Some(m) => if (m == Method.Post) "POST" else "?",
+        null => "?",
+    };
+    let version = request.headerValue("x-version") ?? "";
+    let body = request.bodyBytes() ?? { return request; };
+    let text = StringView.fromUtf8(body.view()) ?? "";
+    let signature = String.format($"{method}:{version}:{text}").ok() ?? { return request; };
+    return request.token("secret").header("x-signature", signature.view());
+}
+
+@test
+async fn clientHooksCanScopeCredentialsAndSignTheBufferedRequest() -> Result<void, TestFailure> {
+    let app = Application.configure().withConfig(keyed).withHttpClient(
+        (client, config) => client.beforeSending(signsApiRequests),
+    ).create().mapErr((e) => TestFailure.create("the application is created"))?;
+    let http = fakedHttp(borrow app)?;
+    let client = app.httpClient();
+    let request = client
+        .baseUrl("https://{host}/v1")
+        .urlParameter("host", "api.example.com")
+        .urlParameter("user", "Taylor Otwell")
+        .post("/users/{user}?source=app")
+        .queryNumber("page", 2)
+        .header("x-version", "v2")
+        .form("name", "Taylor Otwell");
+    Check.equalText("v2", request.headerValue("X-Version") ?? "")?;
+    let _ = (await request.send()).mapErr(clientFailed)?;
+    let _ = (await client.get("https://other.example.com").send()).mapErr(clientFailed)?;
+    http.assertSent(
+        (sent) => sent.url() == "https://api.example.com/v1/users/Taylor%20Otwell?source=app&page=2" &&
+            sent.hasHeader("authorization", "Bearer secret") &&
+            sent.hasHeader("x-signature", "POST:v2:name=Taylor+Otwell") &&
+            StringView.fromUtf8(sent.body()) == Some("name=Taylor+Otwell"),
+    )?;
+    return http.assertSent(
+        (sent) => sent.url() == "https://other.example.com/" && sent.header("authorization").isNull(),
+    );
+}
+
+@test
+fn clientBodiesInMemoryCanBeReadBeforeSending() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let client = app.httpClient();
+    let value = parsedJson("{\"a\":3}")?;
+    let encoded = client.post("https://example.com").json(borrow value).bodyBytes() ?? { return Check.fail("a body"); };
+    Check.equalBytes("{\"a\":3}".bytes(), encoded.view())?;
+    let raw = client.put("https://example.com").body("raw".bytes(), "text/plain").bodyBytes() ?? {
+        return Check.fail("a body");
+    };
+    Check.equalBytes("raw".bytes(), raw.view())?;
+    let none = client.get("https://example.com").bodyBytes() ?? { return Check.fail("an empty body"); };
+    Check.equalU64(0, none.length as u64)?;
+    let file = client.post("https://example.com").bodyFile("not-read", "text/plain").bodyBytes();
+    Check.isTrue(file.isNull(), "a file isn't read")?;
+    let form = client.post("https://example.com").attach("file", Attachment.fromPath("not-read")).bodyBytes();
+    return Check.isTrue(form.isNull(), "attachments aren't read");
+}
+
+@test
+async fn clientUrlParametersFillPlaceholdersWithEncodedSegments() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?;
+    let client = app.httpClient();
+    let _ = (await client
+        .get("https://example.com/users/{login}/posts")
+        .urlParameter("login", "../admin?x=1#top")
+        .send()).mapErr(clientFailed)?;
+    let github = client.baseUrl("https://api.github.com").urlParameter("owner", "laravel");
+    let _ = (await github
+        .get("/repos/{owner}/{repo}/issues/{number}")
+        .urlParameter("repo", "laravel framework")
+        .urlParameterNumber("number", 52)
+        .send()).mapErr(clientFailed)?;
+    let _ = (await client
+        .get("{+endpoint}/docs/{version}")
+        .urlParameter("endpoint", "https://laravel.com")
+        .urlParameter("version", "13.x")
+        .send()).mapErr(clientFailed)?;
+    sentUrls(
+        borrow http,
+        [
+            "https://example.com/users/..%2Fadmin%3Fx%3D1%23top/posts",
+            "https://api.github.com/repos/laravel/laravel%20framework/issues/52",
+            "https://laravel.com/docs/13.x",
+        ][..],
+    )?;
+    invalidWith(await github.get("/repos/{owner}/{repo}").send(), "`{repo}` placeholder")?;
+    let up = client.get("https://example.com/users/{login}").urlParameter("login", "..");
+    invalidWith(await up.send(), "`login` can't be `..`")?;
+    let nothing = parsedJson("{\"login\":null}")?;
+    let missing = client.get("https://example.com/users/{login}").urlParametersFrom(borrow nothing);
+    return invalidWith(await missing.send(), "`{login}` placeholder");
+}
+
+@test
+async fn clientInvalidRequestsFailWhenSent() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let client = app.httpClient();
+    invalidWith(
+        await client.get("https://example.com").header("bad header", "value").send(),
+        "`bad header` isn't a valid header name",
+    )?;
+    invalidWith(await client.get("/users").send(), "no base URL")?;
+    for (address in [
+        "/v1/users?api_key=secret",
+        "https://user:secret@example.com:99999/users?api_key=secret#secret",
+    ]) {
+        let error = clientError(await client.get(address).send())?;
+        let text = error.message().mapErr(clientTestMemory)?;
+        Check.isTrue(!text.view().contains("secret"), text.view())?;
+        invalidWith<HttpResponse>(Err(error), "")?;
+    }
+    invalidWith(await client.baseUrl("https://example.com").send(), "has no URL")?;
+    let odd = client.clone().userAgent("Acme\n1.0");
+    return invalidWith(
+        await odd.get("https://example.com").send(),
+        "the client's user agent isn't a valid header value",
+    );
+}
+
+@test
+async fn clientUrlsWithoutAnHttpSchemeAreInvalidEvenWhenFaked() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let client = app.httpClient();
+    for (address in ["localhost:8000/health", "ftp://example.com/file", "api.example.com/users"]) {
+        let request = client.get(address);
+        invalidWith(
+            await request.clone().retry(3, Span.seconds(5)).send(),
+            if (address == "api.example.com/users") "no base URL" else "must start with `http://` or `https://`",
+        )?;
+        let http = fakedHttp(borrow app)?;
+        invalidWith(await request.send(), "")?;
+        http.assertNothingSent()?;
+    }
+    return invalidWith(
+        await client.baseUrl("api.example.com").get("/users").send(),
+        "must start with `http://` or `https://`",
+    );
+}
+
+@test
+async fn clientCertificatesThatCantBeReadMakeRequestsInvalid() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let client = app.httpClient().clone().trustPem("not a certificate");
+    invalidWith(await client.get("https://example.com").send(), "the HTTP client couldn't be created")?;
+    // Fakes answer before the network is needed.
+    let http = fakedHttp(borrow app)?;
+    let response = (await client.get("https://example.com").send()).mapErr(clientFailed)?;
+    Check.equalU64(200, response.status() as u64)?;
+    return http.assertSentCount(1);
+}
+
+// ---- Fakes
+
+/// Answers the name of a GitHub user.
+async fn githubProfile(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let asked = ctx.state().httpClient().baseUrl("https://api.github.com").token("github-token").ensureSuccessful();
+    let response = (await asked.get("/users/taylor").send()).mapErr((e) => e.httpError())?;
+    let user = response.json<JsonValue>().mapErr((e) => e.httpError())?;
+    return await Reply.text(exchange, Status.ok(), pointerText(borrow user, "/name"));
+}
+
+fn githubApp() -> Result<Application, TestFailure> => Application.configure()
+    .withConfig(keyed)
+    .withRouting((routing) => {
+        routing.api((route) => route.get("/profile", Route.of(githubProfile)));
+    })
+    .create()
+    .mapErr((e) => TestFailure.create("the application is created"));
+
+@test
+async fn clientFakesAnswerTheApplicationsRequestsAndRecordThem() -> Result<void, TestFailure> {
+    let app = githubApp()?;
+    let user = parsedJson("{\"login\":\"taylor\",\"name\":\"Taylor Otwell\"}")?;
+    let http = fakedHttp(borrow app)?.on("api.github.com/users/*", FakeResponse.json(borrow user));
+    let answer = await app.get("/api/profile")?;
+    answer.assertOk()?;
+    answer.assertSee("Taylor Otwell")?;
+    http.assertSentCount(1)?;
+    http.assertSent(
+        (sent) => sent.method() == "GET" && sent.url() == "https://api.github.com/users/taylor" &&
+            sent.hasHeader("authorization", "Bearer github-token"),
+    )?;
+    http.assertNotSent((sent) => sent.method() == "DELETE")?;
+    Check.isTrue(http.assertNothingSent().isErr(), "a request was sent")?;
+    Check.isTrue(http.assertNotSent((sent) => sent.method() == "GET").isErr(), "a GET was sent")?;
+    let recorded = http.recorded().mapErr(clientTestMemory)?;
+    Check.equalU64(1, recorded.length as u64)?;
+    let response = recorded[0].response() ?? { return Check.fail("the response"); };
+    return Check.equalText("application/json", response.header("content-type") ?? "");
+}
+
+@test
+async fn clientFailuresFromFakesReachTheErrorHandler() -> Result<void, TestFailure> {
+    let app = githubApp()?;
+    let http = fakedHttp(borrow app)?.on("api.github.com/*", FakeResponse.text("down").withStatus(500));
+    let answer = await app.get("/api/profile")?;
+    answer.assertStatus(500)?;
+    answer.assertReported("HttpClientError")?;
+    return http.assertSentCount(1);
+}
+
+@test
+async fn clientUnmatchedRequestsGetAnEmptyOkByDefault() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?.on("github.com/*", FakeResponse.text("ok"));
+    http.assertNothingSent()?;
+    let matched = (await app.httpClient().get("https://github.com/laravel").send()).mapErr(clientFailed)?;
+    Check.equalText("ok", matched.text())?;
+    let unmatched = (await app.httpClient().get("https://laravel.com/docs").send()).mapErr(clientFailed)?;
+    Check.equalU64(200, unmatched.status() as u64)?;
+    Check.equalU64(0, unmatched.bytes().length as u64)?;
+    return http.assertSentCount(2);
+}
+
+@test
+fn clientPreventedStrayRequestsAreRefusedUnlessAllowed() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let pattern = site.at("/*");
+        let http = fakedHttp(app)?
+            .on("github.com/*", FakeResponse.text("ok"))
+            .preventStrayRequests()
+            .allowStrayRequests(pattern.view());
+        let client = app.httpClient();
+        let matched = (await client.get("https://github.com/laravel").send()).mapErr(clientFailed)?;
+        Check.equalText("ok", matched.text())?;
+        let error = clientError(await client.get("https://laravel.com/docs").send())?;
+        let text = error.message().mapErr(clientTestMemory)?;
+        let expected = "no fake matches the request GET https://laravel.com/docs";
+        Check.isTrue(text.view().contains(expected), text.view())?;
+        match (error) {
+            HttpClientError.Invalid(i) => { Check.isTrue(i.isStray(), "a stray request")?; }
+            _ => { return Check.fail("an invalid request"); }
+        }
+        let allowed = site.at("/allowed");
+        let real = (await client.get(allowed.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow real, "/path", "/allowed")?;
+        http.assertSentCount(2)?;
+        let recorded = http.recorded().mapErr(clientTestMemory)?;
+        let response = recorded[1].response() ?? { return Check.fail("the response"); };
+        return Check.equalU64(200, response.status() as u64);
+    });
+
+@effects(alloc)
+fn repliesAsAsked(sent: borrow SentRequest) -> FakeResponse {
+    let reply = sent.field("reply").ok() ?? null;
+    let text = reply ?? { return FakeResponse.text("none"); };
+    return FakeResponse.text(text.view());
+}
+
+@test
+async fn clientFakesGiveSequencesCallbacksAndFailedConnections() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let second = parsedJson("{\"n\":\"2\"}")?;
+    let http = fakedHttp(borrow app)?
+        .onSequence(
+            "example.com/sequence",
+            FakeSequence
+                .create()
+                .push(FakeResponse.text("first"))
+                .push(FakeResponse.json(borrow second))
+                .push(FakeResponse.status(404)),
+        )
+        .onSequence(
+            "example.com/fallback",
+            FakeSequence.create().push(FakeResponse.status(201)).whenEmpty(FakeResponse.status(204)),
+        )
+        .on("example.com/down", FakeResponse.failedConnection())
+        .onCall("example.com/echo", repliesAsAsked);
+    let client = app.httpClient();
+    let sequence = client.get("https://example.com/sequence");
+    Check.equalText("first", (await sequence.clone().send()).mapErr(clientFailed)?.text())?;
+    let json = (await sequence.clone().send()).mapErr(clientFailed)?;
+    echoes(borrow json, "/n", "2")?;
+    Check.equalU64(404, (await sequence.clone().send()).mapErr(clientFailed)?.status() as u64)?;
+    invalidWith(await sequence.send(), "no responses left")?;
+    for (expected in [201u64, 204u64, 204u64]) {
+        let response = (await client.get("https://example.com/fallback").send()).mapErr(clientFailed)?;
+        Check.equalU64(expected, response.status() as u64)?;
+    }
+    let down = clientError(await client.get("https://example.com/down").send())?;
+    match (down) {
+        HttpClientError.Connection(c) => { Check.isTrue(!c.isTimeout(), "a failed connection")?; }
+        _ => { return Check.fail("a connection error"); }
+    }
+    let ping = parsedJson("{\"reply\":\"pong\"}")?;
+    let reply = (await client.post("https://example.com/echo").json(borrow ping).send()).mapErr(clientFailed)?;
+    Check.equalText("pong", reply.text())?;
+    http.assertSentCount(9)?;
+    let recorded = http.recorded().mapErr(clientTestMemory)?;
+    return Check.equalU64(7, recorded.length as u64);
+}
+
+@test
+fn clientNestedFakesRestoreTheEnclosingOneAndThenTheNetwork() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let address = site.at("/nested");
+        let client = app.httpClient();
+        {
+            let outer = fakedHttp(app)?.on("*", FakeResponse.text("outer"));
+            {
+                let inner = fakedHttp(app)?.on("*", FakeResponse.text("inner"));
+                Check.equalText("inner", (await client.get(address.view()).send()).mapErr(clientFailed)?.text())?;
+                inner.assertSentCount(1)?;
+            }
+            Check.equalText("outer", (await client.get(address.view()).send()).mapErr(clientFailed)?.text())?;
+            outer.assertSentCount(1)?;
+        }
+        Check.equalU64(0, site.connections())?;
+        let real = (await client.get(address.view()).send()).mapErr(clientFailed)?;
+        return echoes(borrow real, "/path", "/nested");
+    });
+
+@test
+fn clientFakesBelongToOneApplication() -> Result<void, TestFailure> =>
+    onSite(clientApp()?, async (app, site) => {
+        let faked = clientApp()?;
+        let http = fakedHttp(borrow faked)?.on("*", FakeResponse.text("faked"));
+        let address = site.at("/other");
+        let real = (await app.httpClient().get(address.view()).send()).mapErr(clientFailed)?;
+        echoes(borrow real, "/path", "/other")?;
+        // A copy, and a fresh client, are of the same application.
+        let own = faked.httpClient().fresh().timeout(Span.seconds(1));
+        Check.equalText("faked", (await own.get(address.view()).send()).mapErr(clientFailed)?.text())?;
+        return http.assertSentCount(1);
+    });
+
+// ---- Faked retries
+
+fn busyFor(status: u16, value: StringView) -> FakeResponse =>
+    FakeResponse.status(status).header("retry-after", value);
+
+@test
+async fn clientFakedRetriesRunWithoutWaiting() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?.onSequence(
+        "example.com/*",
+        FakeSequence
+            .create()
+            .push(FakeResponse.failedConnection())
+            .push(FakeResponse.status(503))
+            .push(FakeResponse.text("done")),
+    );
+    let started = Clock.monotonicNanos();
+    let request = app.httpClient().get("https://example.com/flaky").retry(3, Span.seconds(60));
+    Check.equalText("done", (await request.send()).mapErr(clientFailed)?.text())?;
+    Check.isTrue(elapsedMs(started) < 5000, "faked retries don't wait")?;
+    return http.assertSentCount(3);
+}
+
+@test
+async fn clientRetryAfterLongerThanTheTimeoutReturnsTheResponse() -> Result<void, TestFailure> {
+    var app = clientApp()?;
+    app.travelTo(UnixTime { seconds: 1445412480, nanoseconds: 0 });
+    let http = fakedHttp(borrow app)?.onSequence(
+        "example.com/*",
+        FakeSequence
+            .create()
+            .push(busyFor(429, "3600"))
+            .push(busyFor(503, "Wed, 21 Oct 2015 07:28:30 GMT"))
+            .push(busyFor(503, "Wed, 21 Oct 2015 07:28:05 GMT"))
+            .push(FakeResponse.text("done")),
+    );
+    let request = app.httpClient()
+        .get("https://example.com/rates")
+        .retry(3, Span.milliseconds(100))
+        .timeout(Span.seconds(10));
+    Check.equalU64(429, failedStatus(await request.clone().send())?)?;
+    http.assertSentCount(1)?;
+    // The date is 30 seconds after the application's clock.
+    Check.equalU64(503, failedStatus(await request.clone().send())?)?;
+    http.assertSentCount(2)?;
+    Check.equalText("done", (await request.send()).mapErr(clientFailed)?.text())?;
+    return http.assertSentCount(4);
+}
+
+@test
+async fn clientRetryAfterWithoutATimeoutReturnsTheResponse() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?.onSequence(
+        "example.com/*",
+        FakeSequence.create().push(busyFor(429, "259200")).push(FakeResponse.text("done")),
+    );
+    let request = app.httpClient().get("https://example.com/rates").retry(3, Span.milliseconds(100));
+    Check.equalU64(429, failedStatus(await request.timeout(Span.zero()).send())?)?;
+    return http.assertSentCount(1);
+}
+
+@test
+async fn clientATotalTimeoutBoundsRetryAfterInsteadOfTheTimeout() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?.onSequence(
+        "example.com/*",
+        FakeSequence
+            .create()
+            .push(busyFor(429, "30"))
+            .push(FakeResponse.text("done"))
+            .push(busyFor(429, "600")),
+    );
+    let request = app.httpClient()
+        .get("https://example.com/rates")
+        .timeout(Span.seconds(1))
+        .retry(3, Span.milliseconds(100))
+        .totalTimeout(Span.minutes(5));
+    Check.equalText("done", (await request.clone().send()).mapErr(clientFailed)?.text())?;
+    http.assertSentCount(2)?;
+    Check.equalU64(429, failedStatus(await request.send())?)?;
+    return http.assertSentCount(3);
+}
+
+@test
+async fn clientFakedWaitsCountTowardTheTotalTimeout() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?.onSequence(
+        "example.com/*",
+        FakeSequence.create().push(busyFor(429, "4")).push(busyFor(429, "4")).push(FakeResponse.text("done")),
+    );
+    let request = app.httpClient().get("https://example.com/rates").retry(3, Span.milliseconds(100));
+    Check.equalU64(429, failedStatus(await request.totalTimeout(Span.seconds(6)).send())?)?;
+    return http.assertSentCount(2);
+}
+
+@test
+async fn clientRequestsAreLoggedWithTheirResends() -> Result<void, TestFailure> {
+    let lines = Log.capture()!;
+    let app = clientApp()?;
+    let busy = FakeSequence.create().push(FakeResponse.status(503)).push(FakeResponse.status(503));
+    let http = fakedHttp(borrow app)?.onSequence("example.com/*", busy.push(FakeResponse.text("done")));
+    let request = app.httpClient().get("https://example.com/feed?token=secret").retry(3, Span.zero());
+    let _ = (await request.send()).mapErr(clientFailed)?;
+    http.assertSentCount(3)?;
+    let line = lines.find("GET https://example.com/feed 200")! ?? { return Check.fail("the request is logged"); };
+    let text = String.fromUtf8(Json.encode(borrow line)!)!;
+    Check.isTrue(text.view().contains("\"http.request.resend_count\":2"), text.view())?;
+    return Check.isTrue(!text.view().contains("secret"), "the query isn't logged");
+}
+
+// ---- Streams and redaction
+
+@test
+async fn clientStreamsRetryBeforeTheirBody() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?.onSequence(
+        "example.com/*",
+        FakeSequence
+            .create()
+            .push(FakeResponse.failedConnection())
+            .push(FakeResponse.status(503))
+            .push(FakeResponse.text("one\ntwo\n")),
+    );
+    let request = app.httpClient().get("https://example.com/feed").retry(3, Span.seconds(1));
+    var stream = (await request.stream()).mapErr(clientFailed)?;
+    // Faked bodies arrive a line at a time.
+    for (expected in ["one\n", "two\n"]) {
+        let piece = (await stream.next()).mapErr(clientFailed)? ?? { return Check.fail("a line"); };
+        Check.equalBytes(expected.bytes(), piece.view())?;
+    }
+    let end = (await stream.next()).mapErr(clientFailed)?;
+    Check.isTrue(end.isNull(), "the stream ends")?;
+    return http.assertSentCount(3);
+}
+
+const CLIENT_SECRET: StringView = "SECRET_TOKEN_9876";
+
+/// The URL of `hooks.example.com` for `path`, with the secret.
+fn secretUrl(path: StringView) -> Result<String, TestFailure> =>
+    String.format($"https://hooks.example.com/{path}/{CLIENT_SECRET}").mapErr(clientTestMemory);
+
+/// Fails unless `error` names the host and not the secret.
+fn hidesTheSecret(error: borrow HttpClientError) -> Result<void, TestFailure> {
+    let text = error.message().mapErr(clientTestMemory)?;
+    Check.isTrue(text.view().contains("https://hooks.example.com"), text.view())?;
+    return Check.isTrue(!text.view().contains(CLIENT_SECRET), text.view());
+}
+
+@test
+async fn clientRedactedUrlsAreLeftOutOfErrorsAndLogs() -> Result<void, TestFailure> {
+    let lines = Log.capture()!;
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?
+        .on("hooks.example.com/services/*", FakeResponse.text("ok"))
+        .on("hooks.example.com/fail/*", FakeResponse.text("denied").withStatus(403))
+        .on("hooks.example.com/bad-json/*", FakeResponse.text("not json"))
+        .on("hooks.example.com/down/*", FakeResponse.failedConnection());
+    let client = app.httpClient();
+    let services = secretUrl("services")?;
+    let _ = (await client.post(services.view()).redactUrl().send()).mapErr(clientFailed)?;
+    sentUrls(borrow http, [services.view()][..])?;
+    let line = lines.find("POST https://hooks.example.com")! ?? { return Check.fail("the request is logged"); };
+    let text = String.fromUtf8(Json.encode(borrow line)!)!;
+    Check.isTrue(!text.view().contains(CLIENT_SECRET), text.view())?;
+    let fail = secretUrl("fail")?;
+    let failed = clientError(await client.post(fail.view()).redactUrl().ensureSuccessful().send())?;
+    hidesTheSecret(borrow failed)?;
+    let bad = secretUrl("bad-json")?;
+    let unread = (await client.post(bad.view()).redactUrl().send()).mapErr(clientFailed)?;
+    let undecoded = clientError(unread.json<JsonValue>())?;
+    hidesTheSecret(borrow undecoded)?;
+    let down = secretUrl("down")?;
+    let refused = clientError(await client.post(down.view()).redactUrl().send())?;
+    hidesTheSecret(borrow refused)?;
+    for (start in ["ftp://hooks.example.com/services", "hooks.example.com/services", "https://[bad/services"]) {
+        let address = String.format($"{start}/{CLIENT_SECRET}").mapErr(clientTestMemory)?;
+        let error = clientError(await client.post(address.view()).redactUrl().send())?;
+        let shown = error.message().mapErr(clientTestMemory)?;
+        Check.isTrue(!shown.view().contains(CLIENT_SECRET), shown.view())?;
+    }
+    let public = client.post("https://hooks.example.com/fail/public-path").ensureSuccessful();
+    let named = clientError(await public.send())?.message().mapErr(clientTestMemory)?;
+    return Check.isTrue(named.view().contains("/fail/public-path"), named.view());
+}
+
+// ---- Files
+
+@test
+fn clientFakesSeeTheFilesOfTheBasePath() -> Result<void, TestFailure> {
+    let files = ClientFiles.create();
+    let app = files.app()?;
+    return Async.run(filesInTheBasePath(borrow app));
+}
+
+async fn filesInTheBasePath(app: borrow Application) -> Result<void, TestFailure> {
+    let http = fakedHttp(app)?;
+    let client = app.httpClient();
+    let report = Attachment.fromPath("storage/q3.pdf");
+    let form = client.post("https://example.com/reports").attach("report", report).form("quarter", "3");
+    let _ = (await form.send()).mapErr(clientFailed)?;
+    let raw = client.put("https://example.com/raw").bodyFile("storage/q3.pdf", "application/pdf");
+    let _ = (await raw.send()).mapErr(clientFailed)?;
+    let sent = http.sent().mapErr(clientTestMemory)?;
+    Check.isTrue(sent[0].hasFile("report", "q3.pdf"), "the file is sent")?;
+    Check.equalBytes("%PDF report".bytes(), sent[0].files()[0].contents())?;
+    Check.equalText("application/pdf", sent[0].files()[0].contentType())?;
+    let quarter = sent[0].field("quarter").mapErr(clientTestMemory)? ?? { return Check.fail("the field"); };
+    Check.equalText("3", quarter.view())?;
+    Check.equalBytes("%PDF report".bytes(), sent[1].body())?;
+    return Check.isTrue(sent[1].hasHeader("content-type", "application/pdf"), "the body's type");
+}
+
+@test
+async fn clientFilesThatCantBeSentAreInvalid() -> Result<void, TestFailure> {
+    let app = clientApp()?;
+    let http = fakedHttp(borrow app)?;
+    let client = app.httpClient();
+    let missing = client.post("https://example.com").attach("report", Attachment.fromPath("/missing/q3.pdf"));
+    invalidWith(await missing.send(), "`/missing/q3.pdf` can't be read")?;
+    let lines = Attachment.fromBytes("<svg/>".bytes(), "a.png\r\nContent-Type: text/html");
+    let broken = client.post("https://example.com").attach("photo", lines);
+    invalidWith(await broken.send(), "the file name of the `photo` attachment")?;
+    let value = parsedJson("{\"a\":1}")?;
+    let mixed = client.post("https://example.com").json(borrow value);
+    invalidWith(
+        await mixed.attach("photo", Attachment.fromBytes("png".bytes(), "a.png")).send(),
+        "can't be attached to a JSON or raw body",
+    )?;
+    return http.assertNothingSent();
+}
+
+/// Sends the form's `photo` on.
+struct ForwardPhoto {}
+
+impl Handler<AppState> for ForwardPhoto {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        let input = await RequestInput.load(request, exchange)?;
+        let photo = input.file("avatar") ?? { return Err(HandlerError.Internal); };
+        let storage = ctx.state().httpClient().post("https://storage.example.com/photos");
+        let _ = (await storage.attachUpload("photo", photo).ensureSuccessful().send()).mapErr((e) => e.httpError())?;
+        return await Reply.text(exchange, Status.ok(), "stored");
+    }
+}
+
+@test
+fn clientUploadsCanBeForwarded() -> Result<void, TestFailure> {
+    let app = Application.configure()
+        .withConfig(keyed)
+        .withRouting((routing) => {
+            routing.api((route) => route.post("/photos", ForwardPhoto {}));
+        })
+        .create()
+        .mapErr((e) => TestFailure.create("the application is created"))?;
+    let http = fakedHttp(borrow app)?;
+    let first = avatarForm("taylor.png", "image/png", "png bytes".bytes(), "")?;
+    let stored = postUpload(borrow app, "/api/photos", first.view())?;
+    stored.assertOk()?;
+    stored.assertSee("stored")?;
+    let png = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+    let second = avatarForm("photo.txt", "text/plain", png[..], "")?;
+    postUpload(borrow app, "/api/photos", second.view())?.assertOk()?;
+    let sent = http.sent().mapErr(clientTestMemory)?;
+    Check.isTrue(sent[0].hasFile("photo", "taylor.png"), "the file is forwarded")?;
+    Check.equalBytes("png bytes".bytes(), sent[0].files()[0].contents())?;
+    Check.isTrue(sent[1].hasFile("photo", "photo.txt"), "the client's name is kept")?;
+    // Types come from the bytes.
+    return Check.equalText("image/png", sent[1].files()[0].contentType());
+}

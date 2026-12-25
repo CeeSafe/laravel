@@ -1,0 +1,661 @@
+// Fakes for the HTTP client: `let http = app.fakeHttp()?;` answers the application's requests in place of the network
+// and records them. Laravel for Rust's `http/client/fake.rs`, whose assertions panic; here they return a `TestFailure`.
+import web_http;
+import json;
+import url;
+
+/// What a fake answers with: `FakeResponse.json(user)`, `FakeResponse.status(503)`, `FakeResponse.failedConnection()`.
+public struct FakeResponse {
+    code: u16;
+    fields: Vector<ClientPair>;
+    contents: Vector<u8>;
+    disconnected: bool;
+    outOfMemory: bool;
+
+    fn create() -> FakeResponse => FakeResponse {
+        code: 200,
+        fields: Vector<ClientPair>.create(),
+        contents: Vector<u8>.create(),
+        disconnected: false,
+        outOfMemory: false,
+    };
+
+    /// An empty response with the status `code`.
+    public fn status(code: u16) -> FakeResponse => FakeResponse.create().withStatus(code);
+
+    /// A 200 response with `body`.
+    public fn text(body: StringView) -> FakeResponse => FakeResponse.create().withBody(body.bytes());
+
+    /// A 200 response with `value` as JSON.
+    public fn json<T: ToJson>(value: borrow T) -> FakeResponse => match (Json.encode(value)) {
+        Ok(bytes) => FakeResponse.create().withBody(bytes.view()).header("Content-Type", "application/json"),
+        Err(_) => {
+            var failed = FakeResponse.create();
+            failed.outOfMemory = true;
+            failed
+        },
+    };
+
+    /// No response: the connection fails.
+    public fn failedConnection() -> FakeResponse {
+        var response = FakeResponse.create();
+        response.disconnected = true;
+        return response;
+    }
+
+    /// The response with the status `code`.
+    public fn withStatus(this, code: u16) -> FakeResponse {
+        var response = this;
+        response.code = code;
+        return response;
+    }
+
+    /// The response with `body`.
+    public fn withBody(this, body: Slice<u8>) -> FakeResponse {
+        var response = this;
+        match (copyBytes(body)) {
+            Ok(b) => { response.contents = b; }
+            Err(_) => { response.outOfMemory = true; }
+        }
+        return response;
+    }
+
+    /// The response with the header `name`.
+    public fn header(this, name: StringView, value: StringView) -> FakeResponse {
+        var response = this;
+        match (ClientPair.of(name, value)) {
+            Ok(p) => {
+                if (response.fields.push(p).isErr()) {
+                    response.outOfMemory = true;
+                }
+            }
+            Err(_) => { response.outOfMemory = true; }
+        }
+        return response;
+    }
+
+    fn answer(borrow this, call: borrow PreparedCall) -> Result<HttpResponse, HttpClientError> {
+        if (this.outOfMemory) {
+            return Err(clientMemory(AllocError.OutOfMemory));
+        }
+        if (this.disconnected) {
+            return Err(connectionFailed(call.shown.view(), "the connection failed (faked)", "_OTHER"));
+        }
+        return HttpResponse.create(
+            this.code,
+            copiedPairs(borrow this.fields).mapErr(clientMemory)?,
+            copyBytes(this.contents.view()).mapErr(clientMemory)?,
+            call.address.view(),
+            call.shown.view(),
+        ).mapErr(clientMemory);
+    }
+}
+
+/// Fake responses given in turn, one to each request: `FakeSequence.create().push(FakeResponse.status(503))
+/// .push(FakeResponse.text("done"))`. A request after the last fails, unless `whenEmpty` has a response for it.
+public struct FakeSequence {
+    responses: Vector<FakeResponse>;
+    last: FakeResponse?;
+    outOfMemory: bool;
+
+    /// A sequence without responses yet.
+    public fn create() -> FakeSequence =>
+        FakeSequence { responses: Vector<FakeResponse>.create(), last: null, outOfMemory: false };
+
+    /// Adds the next response.
+    public fn push(this, response: FakeResponse) -> FakeSequence {
+        var sequence = this;
+        if (sequence.responses.push(response).isErr()) {
+            sequence.outOfMemory = true;
+        }
+        return sequence;
+    }
+
+    /// The response for every request after the last one's.
+    public fn whenEmpty(this, response: FakeResponse) -> FakeSequence {
+        var sequence = this;
+        sequence.last = Some(response);
+        return sequence;
+    }
+}
+
+struct SequenceState {
+    sequence: FakeSequence;
+    given: usize;
+}
+
+/// What gives a fake's response to a request.
+interface FakeResponder {
+    @effects(alloc)
+    fn respond(borrow this, sent: borrow SentRequest) -> FakeResponse;
+}
+
+struct PlainResponder {
+    call: @effects(alloc) fn(borrow SentRequest) -> FakeResponse;
+}
+
+impl FakeResponder for PlainResponder {
+    @effects(alloc)
+    fn respond(borrow this, sent: borrow SentRequest) -> FakeResponse => this.call(sent);
+}
+
+struct OwningResponder {
+    call: Box<dyn @effects(alloc) fn(borrow SentRequest) -> FakeResponse + Send + Share>;
+}
+
+impl FakeResponder for OwningResponder {
+    @effects(alloc)
+    fn respond(borrow this, sent: borrow SentRequest) -> FakeResponse => this.call(sent);
+}
+
+fn responderRule<R: FakeResponder + Send + Share>(responder: R) -> Result<FakeRuleKind, AllocError> {
+    let boxed: Box<dyn FakeResponder + Send + Share> = Box.create(responder)?;
+    return Ok(FakeRuleKind.Call(boxed));
+}
+
+/// How a fake answers the requests its pattern matches.
+enum FakeRuleKind {
+    Response(FakeResponse),
+    Sequence(Mutex<SequenceState>),
+    Call(Box<dyn FakeResponder + Send + Share>),
+}
+
+struct FakeRule {
+    pattern: String;
+    kind: FakeRuleKind;
+
+    fn answer(
+        borrow this,
+        sent: borrow SentRequest,
+        call: borrow PreparedCall,
+    ) -> Result<HttpResponse, HttpClientError> {
+        match (borrow this.kind) {
+            FakeRuleKind.Response(r) => { return r.answer(call); }
+            FakeRuleKind.Call(responder) => { return responder.respond(sent).answer(call); }
+            FakeRuleKind.Sequence(shared) => {
+                var guard = locked(shared);
+                let state = guard.data();
+                if (state.sequence.outOfMemory) {
+                    return Err(clientMemory(AllocError.OutOfMemory));
+                }
+                if (state.given < state.sequence.responses.length) {
+                    state.given += 1;
+                    return state.sequence.responses[state.given - 1].answer(call);
+                }
+                match (borrow state.sequence.last) {
+                    Some(r) => { return r.answer(call); }
+                    null => {}
+                }
+                let line = sent.line().mapErr(clientMemory)?;
+                return Err(invalidRequest(String.format(
+                    $"the fake response sequence for {line} has no responses left: add more, or one to give `whenEmpty`",
+                )));
+            }
+        }
+    }
+}
+
+/// What a fake does with a request.
+enum FakeOutcome {
+    Answered(Result<HttpResponse, HttpClientError>),
+    /// It goes to the network.
+    Allowed,
+    Stray(HttpClientError),
+}
+
+struct HttpRecordingState {
+    rules: Vector<Arc<FakeRule>>;
+    prevents: bool;
+    allowed: Vector<String>;
+    sent: Vector<HttpExchange>;
+    outOfMemory: bool;
+}
+
+/// A fake's rules, and the requests it has seen.
+struct HttpRecording {
+    id: u64;
+    state: Mutex<HttpRecordingState>;
+
+    fn create(id: u64) -> Result<HttpRecording, AllocError> => Ok(HttpRecording {
+        id: id,
+        state: Mutex<HttpRecordingState>.create(HttpRecordingState {
+            rules: Vector<Arc<FakeRule>>.create(),
+            prevents: false,
+            allowed: Vector<String>.create(),
+            sent: Vector<HttpExchange>.create(),
+            outOfMemory: false,
+        })?,
+    });
+
+    fn answer(borrow this, sent: borrow SentRequest, call: borrow PreparedCall) -> FakeOutcome {
+        var rule: Arc<FakeRule>? = null;
+        var allowed = false;
+        var prevents = false;
+        {
+            var guard = locked(borrow this.state);
+            let state = guard.data();
+            if (state.outOfMemory) {
+                return FakeOutcome.Answered(Err(clientMemory(AllocError.OutOfMemory)));
+            }
+            for (i in 0..state.rules.length) {
+                if (rule.isNull() && fakeMatches(state.rules[i].get().pattern.view(), sent.url())) {
+                    rule = Some(state.rules[i].clone());
+                }
+            }
+            for (i in 0..state.allowed.length) {
+                allowed = allowed || fakeMatches(state.allowed[i].view(), sent.url());
+            }
+            prevents = state.prevents;
+        }
+        match (rule) {
+            Some(r) => { return FakeOutcome.Answered(r.get().answer(sent, call)); }
+            null => {}
+        }
+        if (allowed) {
+            return FakeOutcome.Allowed;
+        }
+        if (!prevents) {
+            return FakeOutcome.Answered(FakeResponse.create().answer(call));
+        }
+        let line = sent.line().ok() ?? String.create();
+        let text = String.format(
+            $"no fake matches the request {line}, and stray requests are prevented: fake it with `on`, or allow it to reach the network with `allowStrayRequests`",
+        ).ok() ?? String.create();
+        return FakeOutcome.Stray(HttpClientError.Invalid(InvalidRequest { text: text, stray: true }));
+    }
+
+    fn record(borrow this, request: SentRequest, response: borrow HttpResponse?) {
+        let answered: HttpResponse? = match (response) {
+            Some(r) => Some(r.clone()),
+            null => null,
+        };
+        var guard = locked(borrow this.state);
+        let state = guard.data();
+        if (state.sent.push(HttpExchange { asked: request, answered: answered }).isErr()) {
+            state.outOfMemory = true;
+        }
+    }
+}
+
+/// Whether `address` matches `pattern`, which may start anywhere in it: `github.com/*` matches
+/// `https://api.github.com/users`. The address's last `/` may be missing from the pattern.
+fn fakeMatches(pattern: StringView, address: StringView) -> bool {
+    let anywhere = String.format($"*{pattern}").ok() ?? { return false; };
+    let whole = anywhere.view().bytes();
+    return wildcardMatch(address.bytes(), whole) ||
+        (address.endsWith("/") && wildcardMatch(address[..address.length - 1].bytes(), whole));
+}
+
+struct SentData {
+    verb: Method;
+    address: String;
+    fields: Vector<ClientPair>;
+    contents: Vector<u8>;
+    multipart: bool;
+    parts: Vector<ClientPair>;
+    files: Vector<SentFile>;
+}
+
+/// A file that a recorded request sent.
+public struct SentFile {
+    field: String;
+    ownName: String;
+    kind: String;
+    data: Vector<u8>;
+
+    /// The form field it was sent in.
+    public fn name(borrow this) -> StringView => this.field.view();
+
+    /// Its file name.
+    public fn fileName(borrow this) -> StringView => this.ownName.view();
+
+    /// Its content type.
+    public fn contentType(borrow this) -> StringView => this.kind.view();
+
+    /// Its contents.
+    public fn contents(borrow this) -> Slice<u8> => this.data.view();
+}
+
+/// A request that a fake recorded, as it was sent: Laravel for Rust's `http::client::Request`. Clones share it.
+public struct SentRequest {
+    held: Arc<SentData>;
+
+    /// The request with its files read into memory.
+    async fn of(
+        call: borrow PreparedCall,
+        trace: borrow Vector<ClientPair>,
+    ) -> Result<SentRequest, HttpClientError> {
+        let body = call.body.get();
+        var contents = Vector<u8>.create();
+        var files = Vector<SentFile>.create();
+        if (body.multipart) {
+            for (i in 0..body.files.length) {
+                let bytes = await body.contents(body.files[i].segment)?;
+                files.push(SentFile {
+                    field: body.files[i].field.clone().mapErr(clientMemory)?,
+                    ownName: body.files[i].fileName.clone().mapErr(clientMemory)?,
+                    kind: body.files[i].contentType.clone().mapErr(clientMemory)?,
+                    data: bytes,
+                }).mapErr(clientMemory)?;
+            }
+        } else if (body.segments.length > 0) {
+            contents = await body.contents(0)?;
+        }
+        var fields = Vector<ClientPair>.create();
+        let headers = call.sentFields(trace).mapErr(clientMemory)?;
+        for (i in 0..headers.length) {
+            let name = headers[i].name.view();
+            let value = if (body.multipart && name.equalsIgnoreAsciiCase(
+                "content-type",
+            )) "multipart/form-data" else headers[i].value.view();
+            fields.push(ClientPair.of(name, value).mapErr(clientMemory)?).mapErr(clientMemory)?;
+        }
+        return Ok(SentRequest {
+            held: Arc<SentData>.create(SentData {
+                verb: call.verb,
+                address: call.address.clone().mapErr(clientMemory)?,
+                fields: fields,
+                contents: contents,
+                multipart: body.multipart,
+                parts: copiedPairs(borrow body.fields).mapErr(clientMemory)?,
+                files: files,
+            }).mapErr(clientMemory)?,
+        });
+    }
+
+    /// Another handle to the same request.
+    public fn clone(borrow this) -> SentRequest => SentRequest { held: this.held.clone() };
+
+    /// The method, such as `POST`.
+    public fn method(borrow this) -> StringView => Methods.text(this.held.get().verb);
+
+    /// The URL, with its query.
+    public fn url(borrow this) -> StringView => this.held.get().address.view();
+
+    /// The value of the header `name`.
+    public fn header(borrow this, name: StringView) -> StringView? => fieldValue(borrow this.held.get().fields, name);
+
+    /// Whether the header `name` was sent with `value`.
+    public fn hasHeader(borrow this, name: StringView, value: StringView) -> bool =>
+        (this.header(name) ?? { return false; }) == value;
+
+    /// The body; empty for a multipart request, whose fields and files are `data` and `files`.
+    public fn body(borrow this) -> Slice<u8> => this.held.get().contents.view();
+
+    /// The body decoded from JSON.
+    public fn json<T: FromJson>(borrow this) -> Result<T, DecodeError> => Json.decode<T>(this.body());
+
+    /// The body as a JSON value: a JSON body, or an object of a form's fields; null for another body.
+    public fn data(borrow this) -> JsonValue {
+        let sent = this.held.get();
+        if (sent.multipart) {
+            return pairsObject(borrow sent.parts).ok() ?? JsonValue.Null;
+        }
+        if ((this.header("Content-Type") ?? "").startsWith("application/x-www-form-urlencoded")) {
+            return formObject(StringView.fromUtf8(this.body()) ?? "").ok() ?? JsonValue.Null;
+        }
+        return Json.parse(this.body()).ok() ?? JsonValue.Null;
+    }
+
+    /// The text of the field `name` of a form or a JSON object.
+    public fn field(borrow this, name: StringView) -> Result<String?, AllocError> {
+        let value = this.data();
+        let found = value.get(name) ?? { return Ok(null); };
+        return scalarText(found);
+    }
+
+    /// The files of a multipart request.
+    public fn files(borrow this) -> Slice<SentFile> => this.held.get().files.view();
+
+    /// Whether the file `fileName` was sent in the form field `name`.
+    public fn hasFile(borrow this, name: StringView, fileName: StringView) -> bool {
+        for (file in this.files()) {
+            if (file.name() == name && file.fileName() == fileName) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// `GET https://example.com/users`.
+    fn line(borrow this) -> Result<String, AllocError> {
+        let method = this.method();
+        let address = this.url();
+        return String.format($"{method} {address}");
+    }
+}
+
+fn pairsObject(pairs: borrow Vector<ClientPair>) -> Result<JsonValue, AllocError> {
+    var object = JsonValue.object();
+    for (i in 0..pairs.length) {
+        object.insert(pairs[i].name.view(), JsonValue.string(pairs[i].value.view())?)?;
+    }
+    return Ok(object);
+}
+
+fn formObject(text: StringView) -> Result<JsonValue, AllocError> {
+    let form = url.UrlSearchParams.parse(text)?;
+    var object = JsonValue.object();
+    for (i in 0..form.length()) {
+        object.insert(form.name(i), JsonValue.string(form.value(i))?)?;
+    }
+    return Ok(object);
+}
+
+/// A recorded request and the response it got.
+public struct HttpExchange {
+    asked: SentRequest;
+    answered: HttpResponse?;
+
+    /// The request.
+    public fn request(borrow this) -> borrow(this) SentRequest => borrow this.asked;
+
+    /// The response; null for a request that got none.
+    public fn response(borrow this) -> borrow(this) HttpResponse? => match (borrow this.answered) {
+        Some(r) => Some(r),
+        null => null,
+    };
+}
+
+/// Answers the application's HTTP requests in place of the network, and records them, until it is dropped:
+///
+///     let http = app.fakeHttp()?.on("api.github.com/users/*", FakeResponse.json(user));
+///     // …
+///     http.assertSent((request) => request.url() == "https://api.github.com/users/taylor")?;
+///
+/// A request that no pattern matches gets an empty 200, unless `preventStrayRequests` refuses it. A newer fake takes
+/// over until it is dropped. Laravel for Rust's `HttpFake`.
+public struct HttpFake {
+    scope: Arc<ClientScope>;
+    recording: Arc<HttpRecording>;
+
+    drop {
+        this.scope.get().endFake(this.recording.get().id);
+    }
+
+    fn start(scope: Arc<ClientScope>) -> Result<HttpFake, AllocError> {
+        let recording = scope.get().startFake()?;
+        return Ok(HttpFake { scope: scope, recording: recording });
+    }
+
+    fn ruled(borrow this, pattern: StringView, kind: Result<FakeRuleKind, AllocError>) {
+        let rule = fakeRule(pattern, kind);
+        var guard = locked(borrow this.recording.get().state);
+        let state = guard.data();
+        match (rule) {
+            Ok(r) => {
+                if (state.rules.push(r).isErr()) {
+                    state.outOfMemory = true;
+                }
+            }
+            Err(_) => { state.outOfMemory = true; }
+        }
+    }
+
+    /// Answers requests whose URL matches `pattern` with `response`. `*` in the pattern stands for any text, and the
+    /// pattern may match from anywhere in the URL: `github.com/*`. The first pattern added that matches answers.
+    public fn on(this, pattern: StringView, response: FakeResponse) -> HttpFake {
+        this.ruled(pattern, Ok(FakeRuleKind.Response(response)));
+        return this;
+    }
+
+    /// Answers each request that matches `pattern` with the next response of `sequence`.
+    public fn onSequence(this, pattern: StringView, sequence: FakeSequence) -> HttpFake {
+        let state = Mutex<SequenceState>.create(SequenceState { sequence: sequence, given: 0 });
+        this.ruled(pattern, state.map((s) => FakeRuleKind.Sequence(s)));
+        return this;
+    }
+
+    /// Answers each request that matches `pattern` with what `respond` gives for it. `respond` captures nothing; see
+    /// `onCallOwning`.
+    public fn onCall(
+        this,
+        pattern: StringView,
+        respond: @effects(alloc) fn(borrow SentRequest) -> FakeResponse,
+    ) -> HttpFake {
+        this.ruled(pattern, responderRule(PlainResponder { call: respond }));
+        return this;
+    }
+
+    /// `onCall` with a closure that owns what it captures, as `Box.create` makes it.
+    public fn onCallOwning(
+        this,
+        pattern: StringView,
+        respond: Result<Box<dyn @effects(alloc) fn(borrow SentRequest) -> FakeResponse + Send + Share>, AllocError>,
+    ) -> HttpFake {
+        match (respond) {
+            Ok(f) => { this.ruled(pattern, responderRule(OwningResponder { call: f })); }
+            Err(e) => { this.ruled(pattern, Err(e)); }
+        }
+        return this;
+    }
+
+    /// Fails requests that no pattern matches, instead of answering them with an empty 200.
+    public fn preventStrayRequests(this) -> HttpFake {
+        {
+            var guard = locked(borrow this.recording.get().state);
+            guard.data().prevents = true;
+        }
+        return this;
+    }
+
+    /// Lets requests that match `pattern`, and none of the fakes, reach the network. They are recorded too.
+    public fn allowStrayRequests(this, pattern: StringView) -> HttpFake {
+        {
+            var guard = locked(borrow this.recording.get().state);
+            let state = guard.data();
+            match (String.from(pattern)) {
+                Ok(p) => {
+                    if (state.allowed.push(p).isErr()) {
+                        state.outOfMemory = true;
+                    }
+                }
+                Err(_) => { state.outOfMemory = true; }
+            }
+        }
+        return this;
+    }
+
+    /// The requests sent, in order, each attempt of a retried one included. Refused stray requests aren't.
+    public fn sent(borrow this) -> Result<Vector<SentRequest>, AllocError> {
+        var list = Vector<SentRequest>.create();
+        var guard = locked(borrow this.recording.get().state);
+        let state = guard.data();
+        for (i in 0..state.sent.length) {
+            list.push(state.sent[i].asked.clone())?;
+        }
+        return Ok(list);
+    }
+
+    /// The requests that got a response, with it, in order.
+    public fn recorded(borrow this) -> Result<Vector<HttpExchange>, AllocError> {
+        var list = Vector<HttpExchange>.create();
+        var guard = locked(borrow this.recording.get().state);
+        let state = guard.data();
+        for (i in 0..state.sent.length) {
+            match (borrow state.sent[i].answered) {
+                Some(r) => {
+                    list.push(HttpExchange { asked: state.sent[i].asked.clone(), answered: Some(r.clone()) })?;
+                }
+                null => {}
+            }
+        }
+        return Ok(list);
+    }
+
+    /// `GET https://example.com/a, POST https://example.com/b`, or `none`.
+    fn listed(borrow this) -> Result<String, AllocError> {
+        let sent = this.sent()?;
+        if (sent.length == 0) {
+            return String.from("none");
+        }
+        var text = String.create();
+        for (i in 0..sent.length) {
+            if (i > 0) {
+                text.append(", ")?;
+            }
+            text.append(sent[i].line()?.view())?;
+        }
+        return Ok(text);
+    }
+
+    fn matching(
+        borrow this,
+        matches: borrow @effects(alloc) fn(borrow SentRequest) -> bool,
+    ) -> Result<bool, TestFailure> {
+        let sent = this.sent().mapErr(fakeMemory)?;
+        for (i in 0..sent.length) {
+            if (matches(borrow sent[i])) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    /// At least one request was sent for which `matches` holds.
+    public fn assertSent(
+        borrow this,
+        matches: borrow @effects(alloc) fn(borrow SentRequest) -> bool,
+    ) -> Result<void, TestFailure> {
+        if (this.matching(matches)?) {
+            return Ok();
+        }
+        let sent = this.listed().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"expected a request matching the predicate to be sent; sent: {sent}")));
+    }
+
+    /// No request was sent for which `matches` holds.
+    public fn assertNotSent(
+        borrow this,
+        matches: borrow @effects(alloc) fn(borrow SentRequest) -> bool,
+    ) -> Result<void, TestFailure> {
+        if (!this.matching(matches)?) {
+            return Ok();
+        }
+        let sent = this.listed().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"expected no request matching the predicate to be sent; sent: {sent}")));
+    }
+
+    /// Exactly `expected` requests were sent.
+    public fn assertSentCount(borrow this, expected: usize) -> Result<void, TestFailure> {
+        let count = this.sent().mapErr(fakeMemory)?.length;
+        if (count == expected) {
+            return Ok();
+        }
+        let sent = this.listed().mapErr(fakeMemory)?;
+        let noun = if (expected == 1) "request" else "requests";
+        return Err(fakeFailure(String.format($"expected {expected} {noun} to be sent, but {count} were: {sent}")));
+    }
+
+    /// No request was sent.
+    public fn assertNothingSent(borrow this) -> Result<void, TestFailure> {
+        if (this.sent().mapErr(fakeMemory)?.length == 0) {
+            return Ok();
+        }
+        let sent = this.listed().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"expected no requests to be sent; sent: {sent}")));
+    }
+}
+
+fn fakeRule(pattern: StringView, kind: Result<FakeRuleKind, AllocError>) -> Result<Arc<FakeRule>, AllocError> =>
+    Arc<FakeRule>.create(FakeRule { pattern: String.from(pattern)?, kind: kind? });

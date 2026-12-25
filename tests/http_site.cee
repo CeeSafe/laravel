@@ -1,0 +1,219 @@
+// A server for the HTTP client's tests: the routes of Laravel for Rust's tests/http_client.rs.
+import json;
+
+struct HttpSiteState {
+    /// How many requests `/flaky`, `/unavailable`, `/limited`, `/ready` and `/flaky-upload` got.
+    hits: AtomicU64;
+    /// The connections accepted.
+    connections: AtomicU64;
+}
+
+/// An HTTP/1.1 server on 127.0.0.1 whose answer depends on the path; a path it doesn't know echoes the request as JSON.
+/// It keeps connections open, each in a thread of its own.
+struct HttpSite {
+    port: u16;
+    listener: Arc<TcpListener>;
+    state: Arc<HttpSiteState>;
+    thread: Thread<u64>;
+
+    fn start() -> HttpSite {
+        let listener = Arc<TcpListener>.create(TcpListener.bind("127.0.0.1", 0)!)!;
+        let port = listener.get().port()!;
+        let state = Arc<HttpSiteState>.create(
+            HttpSiteState { hits: AtomicU64.create(0), connections: AtomicU64.create(0) },
+        )!;
+        let accepting = listener.clone();
+        let shared = state.clone();
+        let thread = Thread.spawn(move () => siteAccepts(accepting, shared))!;
+        return HttpSite { port: port, listener: listener, state: state, thread: thread };
+    }
+
+    fn at(borrow this, path: StringView) -> String {
+        let port = this.port;
+        return String.format($"http://127.0.0.1:{port}{path}")!;
+    }
+
+    fn hits(borrow this) -> u64 => this.state.get().hits.load();
+
+    fn connections(borrow this) -> u64 => this.state.get().connections.load();
+
+    /// Stops the server, once its clients have closed their connections.
+    fn finish(this) {
+        this.listener.get().shutdown()!;
+        let _ = this.thread.join();
+    }
+}
+
+fn siteAccepts(listener: Arc<TcpListener>, state: Arc<HttpSiteState>) -> u64 {
+    var serving = Vector<Thread<u64>>.create();
+    loop {
+        let stream = match (listener.get().accept()) {
+            Ok(s) => s,
+            Err(_) => { break; }
+        };
+        let number = state.get().connections.fetchAdd(1) + 1;
+        let shared = state.clone();
+        serving.push(Thread.spawn(move () => siteServes(stream, shared, number))!)!;
+    }
+    var served: u64 = 0;
+    loop {
+        let thread = serving.pop() ?? { break; };
+        served += thread.join();
+    }
+    return served;
+}
+
+/// Answers the requests of one connection, until either side closes it.
+fn siteServes(stream: TcpStream, state: Arc<HttpSiteState>, number: u64) -> u64 {
+    var open = stream;
+    var served: u64 = 0;
+    loop {
+        let request = collectedRead(mut open) ?? { break; };
+        served += 1;
+        if (!siteAnswers(mut open, borrow request, state.get(), number)) {
+            break;
+        }
+    }
+    return served;
+}
+
+fn siteWrites(stream: borrow mut TcpStream, text: StringView) -> bool => stream.write(text.bytes()).isOk();
+
+fn siteReplies(stream: borrow mut TcpStream, status: StringView, fields: StringView, body: StringView) -> bool {
+    let length = body.length;
+    let head = String.format($"HTTP/1.1 {status}\r\nContent-Length: {length}\r\n{fields}\r\n")!;
+    return siteWrites(stream, head.view()) && siteWrites(stream, body);
+}
+
+/// Sends `pieces` as a chunked body, `waitMs` apart.
+fn siteTrickles(
+    stream: borrow mut TcpStream,
+    status: StringView,
+    fields: StringView,
+    pieces: Slice<StringView>,
+    waitMs: u64,
+) -> bool {
+    let head = String.format($"HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n{fields}\r\n")!;
+    if (!siteWrites(stream, head.view())) {
+        return false;
+    }
+    for (i in 0..pieces.length) {
+        if (i > 0) {
+            Thread.sleep(waitMs);
+        }
+        let piece = pieces[i];
+        let length = piece.length;
+        let chunk = String.format($"{length:x}\r\n{piece}\r\n")!;
+        if (!siteWrites(stream, chunk.view())) {
+            return false;
+        }
+    }
+    return siteWrites(stream, "0\r\n\r\n");
+}
+
+/// Answers `request`; false when the connection ends with it.
+fn siteAnswers(
+    stream: borrow mut TcpStream,
+    request: borrow CollectedRequest,
+    state: borrow HttpSiteState,
+    connection: u64,
+) -> bool {
+    var words = request.head.view().split(" ");
+    let method = words.next() ?? "";
+    let target = words.next() ?? "";
+    let mark = target.indexOf("?") ?? target.length;
+    let path = target[..mark];
+    let query: StringView = if (mark < target.length) target[mark + 1..] else "";
+    match (path) {
+        "/slow" => {
+            Thread.sleep(1500);
+            return siteReplies(stream, "200 OK", "", "");
+        }
+        "/sleepy" => {
+            Thread.sleep(300);
+            return siteReplies(stream, "200 OK", "", "");
+        }
+        "/not-modified" => { return siteWrites(stream, "HTTP/1.1 304 Not Modified\r\n\r\n"); }
+        "/missing" => {
+            let kind = "Content-Type: application/json\r\n";
+            return siteReplies(stream, "404 Not Found", kind, "{\"message\":\"Not found\"}");
+        }
+        "/redirect" => { return siteReplies(stream, "307 Temporary Redirect", "Location: /destination\r\n", ""); }
+        "/destination" => { return siteReplies(stream, "200 OK", "", "arrived"); }
+        "/trickle" => {
+            return siteTrickles(stream, "200 OK", "", ["one\n", "two\n", "three\n", "four\n"][..], 100);
+        }
+        "/stalls" => { return siteTrickles(stream, "200 OK", "", ["first\n", "never\n"][..], 1000); }
+        "/busy-stalls" => {
+            let status = "429 Too Many Requests";
+            return siteTrickles(stream, status, "Retry-After: 10\r\n", ["first\n", "never\n"][..], 1000);
+        }
+        "/breaks" => {
+            let head = "HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = siteWrites(stream, head) && siteWrites(stream, "6\r\nfirst\n\r\n");
+            Thread.sleep(20);
+            return false;
+        }
+        "/large" => {
+            var body = String.create();
+            for (i in 0..1024) {
+                body.append("0123456789abcdef")!;
+            }
+            return siteReplies(stream, "502 Bad Gateway", "", body.view());
+        }
+        "/closes" => {
+            let _ = siteReplies(stream, "200 OK", "", "closing");
+            return false;
+        }
+        "/completions" => {
+            let pieces = [
+                "data: {\"delta\":\"Hel\"}\n\n",
+                ": keep-alive\n\ndata: {\"delta\":",
+                "\"lo!\"}\n\n",
+                "data: [DONE]\n\n",
+            ];
+            return siteTrickles(stream, "200 OK", "Content-Type: text/event-stream\r\n", pieces[..], 30);
+        }
+        "/flaky" => {
+            if (state.hits.fetchAdd(1) < 2) {
+                return siteReplies(stream, "503 Service Unavailable", "", "try again");
+            }
+            return siteReplies(stream, "200 OK", "", "finally");
+        }
+        "/unavailable" => {
+            let _ = state.hits.fetchAdd(1);
+            return siteReplies(stream, "503 Service Unavailable", "", "");
+        }
+        "/limited" => {
+            if (state.hits.fetchAdd(1) == 0) {
+                return siteReplies(stream, "429 Too Many Requests", "Retry-After: 1\r\n", "");
+            }
+            return siteReplies(stream, "200 OK", "", "done");
+        }
+        "/ready" => {
+            if (state.hits.fetchAdd(1) == 0) {
+                return siteReplies(stream, "503 Service Unavailable", "Retry-After: 0\r\n", "");
+            }
+            return siteReplies(stream, "200 OK", "", "done");
+        }
+        "/flaky-upload" => {
+            if (state.hits.fetchAdd(1) == 0) {
+                return siteReplies(stream, "503 Service Unavailable", "", "");
+            }
+        }
+        _ => {}
+    }
+    let number = String.format($"{connection}")!;
+    var echo = JsonValue.object();
+    echo.insert("method", JsonValue.string(method)!)!;
+    echo.insert("path", JsonValue.string(path)!)!;
+    echo.insert("query", JsonValue.string(query)!)!;
+    echo.insert("connection", JsonValue.string(number.view())!)!;
+    echo.insert("body", JsonValue.string(StringView.fromUtf8(request.body.view()) ?? "not text")!)!;
+    for (name in ["content-type", "content-length", "accept", "authorization", "user-agent", "x-tenant", "host"]) {
+        echo.insert(name, JsonValue.string(request.header(name))!)!;
+    }
+    let text = Json.encode(borrow echo)!;
+    let answer = StringView.fromUtf8(text.view().bytes()) ?? "";
+    return siteReplies(stream, "200 OK", "Content-Type: application/json\r\n", answer);
+}

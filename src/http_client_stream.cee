@@ -1,0 +1,306 @@
+// Responses whose bodies are read as they arrive, and the server-sent events in them: Laravel for Rust's
+// `http/client/stream.rs`.
+import web_core;
+import web_client;
+import json;
+
+/// The span of a streamed request, which ends with the stream.
+struct OpenSpan {
+    outgoing: OutgoingSpan;
+
+    drop {
+        endOutgoing(borrow this.outgoing);
+    }
+}
+
+/// A response's body still on its connection.
+struct NetworkStream {
+    built: Arc<BuiltTransport>;
+    once: bool;
+    response: web_client.ClientResponse;
+    /// How long to wait for each piece; 0 for no limit.
+    idleMs: u64;
+
+    /// The next bytes into `buffer`; 0 at the end, where the connection goes back for the next request.
+    async fn read(borrow mut this, buffer: SliceMut<u8>) -> Result<usize, web_client.ClientError> {
+        let n = if (this.idleMs == 0) await this.response.read(buffer)? else await Async.timeout(
+            this.idleMs,
+            web_client.ClientError.Net(NetError.TimedOut),
+            async () => await this.response.read(buffer),
+        )?;
+        if (n == 0) {
+            let _ = await this.response.finish(this.built.get().connectionsFor(this.once));
+        }
+        return Ok(n);
+    }
+}
+
+/// A response whose body is read as it arrives: Laravel for Rust's `StreamedResponse`. Dropping it before the end
+/// closes its connection.
+///
+///     var feed = await http.get("https://example.com/feed").stream()?;
+///     loop {
+///         let chunk = await feed.next()? ?? { break; };
+///     }
+public struct StreamedResponse {
+    /// The response without its body, or a fake's with it.
+    head: HttpResponse;
+    network: NetworkStream?;
+    /// How much of a fake's body has been read.
+    position: usize;
+    over: bool;
+    span: OpenSpan?;
+
+    fn of(response: HttpResponse) -> StreamedResponse =>
+        StreamedResponse { head: response, network: null, position: 0, over: false, span: null };
+
+    /// The status code.
+    public fn status(borrow this) -> u16 => this.head.status();
+
+    /// Whether the status is 2xx.
+    public fn successful(borrow this) -> bool => this.head.successful();
+
+    /// Whether the status is 3xx.
+    public fn redirect(borrow this) -> bool => this.head.redirect();
+
+    /// Whether the status is 4xx or 5xx.
+    public fn failed(borrow this) -> bool => this.head.failed();
+
+    /// Whether the status is 4xx.
+    public fn clientError(borrow this) -> bool => this.head.clientError();
+
+    /// Whether the status is 5xx.
+    public fn serverError(borrow this) -> bool => this.head.serverError();
+
+    /// The first value of the header `name`.
+    public fn header(borrow this, name: StringView) -> StringView? => this.head.header(name);
+
+    /// The URL that answered, after redirects.
+    public fn url(borrow this) -> StringView => this.head.url();
+
+    /// The next piece of the body, as it arrives; null at the end, and after an error. A faked body comes a line at a
+    /// time.
+    public async fn next(borrow mut this) -> Result<Vector<u8>?, HttpClientError> {
+        if (this.over) {
+            return Ok(null);
+        }
+        if (this.network.isNull()) {
+            let rest = this.head.bytes()[this.position..];
+            if (rest.length == 0) {
+                this.end();
+                return Ok(null);
+            }
+            var length: usize = 0;
+            while (length < rest.length) {
+                length += 1;
+                if (rest[length - 1] == '\n') {
+                    break;
+                }
+            }
+            this.position += length;
+            return Ok(Some(copyBytes(rest[..length]).mapErr(clientMemory)?));
+        }
+        var piece = Vector<u8>.create();
+        piece.resize(16384, 0).mapErr(clientMemory)?;
+        let read = match (borrow mut this.network) {
+            Some(network) => await network.read(piece.viewMut()),
+            null => Ok(0),
+        };
+        match (read) {
+            Ok(0) => {
+                this.end();
+                return Ok(null);
+            }
+            Ok(n) => {
+                piece.truncate(n);
+                return Ok(Some(piece));
+            }
+            Err(e) => {
+                let error = networkFailure(this.head.data.get().shown.view(), e);
+                this.failSpan(borrow error);
+                this.end();
+                return Err(error);
+            }
+        }
+    }
+
+    fn end(borrow mut this) {
+        this.over = true;
+        this.network = null;
+        this.span = null;
+    }
+
+    fn failSpan(borrow this, error: borrow HttpClientError) {
+        match (borrow this.span) {
+            Some(span) => {
+                let label = error.label().ok() ?? String.create();
+                let text = error.message().ok() ?? String.create();
+                failOutgoingAs(borrow span.outgoing, text.view(), label.view());
+            }
+            null => {}
+        }
+    }
+
+    /// Reads the rest of the body, and gives the response with it.
+    public async fn intoResponse(this) -> Result<HttpResponse, HttpClientError> {
+        if (this.network.isNull() && this.position == 0) {
+            return Ok(this.head.clone());
+        }
+        var stream = this;
+        var contents = Vector<u8>.create();
+        loop {
+            let piece = await stream.next()? ?? { break; };
+            contents.extend(piece.view()).mapErr(clientMemory)?;
+        }
+        return stream.head.withContents(contents).mapErr(clientMemory);
+    }
+
+    /// The body's first `limit` bytes, or as many as arrive before it breaks or stalls.
+    async fn startOfBody(borrow mut this, limit: usize) -> Vector<u8> {
+        let idleMs = match (borrow this.network) {
+            Some(n) => n.idleMs,
+            null => 0,
+        };
+        var start = Vector<u8>.create();
+        if (idleMs == 0) {
+            let _ = await this.fill(mut start, limit);
+        } else {
+            let _ = await Async.timeout(idleMs, AllocError.OutOfMemory, async () => await this.fill(mut start, limit));
+        }
+        start.truncate(limit);
+        return start;
+    }
+
+    async fn fill(borrow mut this, start: borrow mut Vector<u8>, limit: usize) -> Result<void, AllocError> {
+        while (start.length < limit) {
+            match (await this.next()) {
+                Ok(Some(piece)) => { start.extend(piece.view())?; }
+                Ok(null) => { break; }
+                Err(_) => { break; }
+            }
+        }
+        return Ok();
+    }
+
+    /// The server-sent events in the body, as they arrive: `text/event-stream`, as language models stream their
+    /// replies.
+    public fn events(this) -> ServerSentEvents =>
+        ServerSentEvents { stream: this, parser: EventParser.create(), ready: Vector<ServerSentEvent>.create(), at: 0 };
+}
+
+/// An event of an event stream: Laravel for Rust's `ServerSentEvent`.
+public struct ServerSentEvent {
+    eventName: String?;
+    text: String;
+    eventId: String?;
+
+    /// Its name, the `event` field, if it has one.
+    public fn name(borrow this) -> StringView? => labelOf(borrow this.eventName);
+
+    /// Its data: the `data` fields, a line each.
+    public fn data(borrow this) -> StringView => this.text.view();
+
+    /// The stream's last `id` so far, if it has sent one.
+    public fn id(borrow this) -> StringView? => labelOf(borrow this.eventId);
+
+    /// Its data decoded from JSON.
+    public fn json<T: FromJson>(borrow this) -> Result<T, DecodeError> => Json.decode<T>(this.text.view().bytes());
+}
+
+/// A response's server-sent events: `let event = await events.next()? ?? { break; };`.
+public struct ServerSentEvents {
+    stream: StreamedResponse;
+    parser: EventParser;
+    ready: Vector<ServerSentEvent>;
+    at: usize;
+
+    /// The next event, once it has arrived whole; null at the end of the body, where an unfinished event is dropped.
+    public async fn next(borrow mut this) -> Result<ServerSentEvent?, HttpClientError> {
+        while (this.ready.length == 0) {
+            let piece = await this.stream.next()? ?? { return Ok(null); };
+            this.parser.feed(piece.view(), mut this.ready).mapErr(clientMemory)?;
+        }
+        return Ok(Some(this.ready.remove(0)));
+    }
+}
+
+/// Parses an event stream, whatever pieces it arrives in and whichever line endings it has.
+struct EventParser {
+    line: Vector<u8>;
+    afterReturn: bool;
+    name: String?;
+    data: String;
+    id: String?;
+
+    fn create() -> EventParser => EventParser {
+        line: Vector<u8>.create(),
+        afterReturn: false,
+        name: null,
+        data: String.create(),
+        id: null,
+    };
+
+    /// Adds the events that `piece` finishes to `out`.
+    fn feed(borrow mut this, piece: Slice<u8>, out: borrow mut Vector<ServerSentEvent>) -> Result<void, AllocError> {
+        for (b in piece) {
+            if (b == '\n' && this.afterReturn) {
+                this.afterReturn = false;
+            } else if (b == '\n' || b == '\r') {
+                this.afterReturn = b == '\r';
+                let line = replace(mut this.line, Vector<u8>.create());
+                this.process(line.view(), out)?;
+            } else {
+                this.afterReturn = false;
+                this.line.push(b)?;
+            }
+        }
+        return Ok();
+    }
+
+    fn process(borrow mut this, line: Slice<u8>, out: borrow mut Vector<ServerSentEvent>) -> Result<void, AllocError> {
+        if (line.length == 0) {
+            return this.dispatch(out);
+        }
+        let text = lossyText(line)?;
+        var field = text.view();
+        var value: StringView = "";
+        match (field.indexOf(":")) {
+            Some(at) => {
+                value = field[at + 1..];
+                field = field[..at];
+                if (value.startsWith(" ")) {
+                    value = value[1..];
+                }
+            }
+            null => {}
+        }
+        if (field == "event") {
+            this.name = Some(String.from(value)?);
+        } else if (field == "data") {
+            this.data.append(value)?;
+            this.data.append("\n")?;
+        } else if (field == "id" && !hasNul(value)) {
+            this.id = Some(String.from(value)?);
+        }
+        return Ok();
+    }
+
+    fn dispatch(borrow mut this, out: borrow mut Vector<ServerSentEvent>) -> Result<void, AllocError> {
+        let name = this.name.take();
+        if (this.data.length == 0) {
+            return Ok();
+        }
+        let data = replace(mut this.data, String.create());
+        let text = String.from(data.view()[..data.length - 1])?;
+        return out.push(ServerSentEvent { eventName: name, text: text, eventId: copiedText(borrow this.id)? });
+    }
+}
+
+fn hasNul(text: StringView) -> bool {
+    for (b in text.bytes()) {
+        if (b == 0) {
+            return true;
+        }
+    }
+    return false;
+}

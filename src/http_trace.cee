@@ -110,16 +110,41 @@ fn startOutgoing(request: borrow mut Request, method: StringView, url: StringVie
     if (installedTracer().isNull()) {
         return OutgoingSpan { span: null };
     }
-    let attribute = otelMethod(method);
     let shown = redactedUrl(url).ok() ?? String.create();
+    let outgoing = openOutgoing("http.client", "laravel::http", method, url, shown.view(), 0);
+    let trace = traceHeaders(borrow outgoing);
+    for (i in 0..trace.length) {
+        let _ = request.header(trace[i].name.view(), trace[i].value.view());
+    }
+    return outgoing;
+}
+
+/// Starts the client span `name` of a `method` request for `url`, shown as `shown`, which was sent `resends` times
+/// before. Nothing without a tracer.
+fn openOutgoing(
+    name: StringView,
+    target: StringView,
+    method: StringView,
+    url: StringView,
+    shown: StringView,
+    resends: u32,
+) -> OutgoingSpan {
+    if (installedTracer().isNull()) {
+        return OutgoingSpan { span: null };
+    }
+    let attribute = otelMethod(method);
     let server = outgoingServerOf(url).ok();
-    var builder = Log.span("http.client").target("laravel::http").otelName(otelMethodName(method)).kind(
-        SpanKind.Client,
-    ).textAttribute("http.request.method", attribute);
+    var builder = Log.span(name).target(target).otelName(otelMethodName(method)).kind(SpanKind.Client).textAttribute(
+        "http.request.method",
+        attribute,
+    );
     if (attribute == "_OTHER") {
         builder = builder.textAttribute("http.request.method_original", method);
     }
-    builder = builder.textAttribute("url.full", shown.view());
+    if (resends > 0) {
+        builder = builder.attribute("http.request.resend_count", OtelValue.Int(resends as i64));
+    }
+    builder = builder.textAttribute("url.full", shown);
     match (server) {
         Some((host, port)) => {
             builder = builder.textAttribute("server.address", host.view()).attribute(
@@ -130,24 +155,51 @@ fn startOutgoing(request: borrow mut Request, method: StringView, url: StringVie
         null => {}
     }
     let span = builder.start().ok() ?? { return OutgoingSpan { span: null }; };
+    return OutgoingSpan { span: Some(span) };
+}
+
+/// The headers that carry the span's trace to the service: `traceparent`, and `tracestate` if there is one.
+fn traceHeaders(outgoing: borrow OutgoingSpan) -> Vector<ClientPair> {
+    var headers = Vector<ClientPair>.create();
+    let span = borrow outgoing.span ?? { return headers; };
     match (span.get().trace()) {
         Some(t) => {
             match (t.context().traceparent()) {
-                Ok(parent) => { let _ = request.header("traceparent", parent.view()); }
+                Ok(parent) => { addTraceHeader(mut headers, "traceparent", parent.view()); }
                 Err(_) => {}
             }
             let state = t.context().traceState.view();
             if (state.length > 0) {
-                let _ = request.header("tracestate", state);
+                addTraceHeader(mut headers, "tracestate", state);
             }
         }
         null => {}
     }
-    return OutgoingSpan { span: Some(span) };
+    return headers;
+}
+
+fn addTraceHeader(headers: borrow mut Vector<ClientPair>, name: StringView, value: StringView) {
+    match (ClientPair.of(name, value)) {
+        Ok(pair) => { let _ = headers.push(pair); }
+        Err(_) => {}
+    }
 }
 
 /// Ends the client span with the response's `status`, which a `4xx` or `5xx` fails.
 fn finishOutgoing(outgoing: borrow OutgoingSpan, status: u16) {
+    noteOutgoing(outgoing, status);
+    endOutgoing(outgoing);
+}
+
+fn endOutgoing(outgoing: borrow OutgoingSpan) {
+    match (borrow outgoing.span) {
+        Some(span) => { span.get().end(); }
+        null => {}
+    }
+}
+
+/// Puts the response's `status` on the span, which a `4xx` or `5xx` fails.
+fn noteOutgoing(outgoing: borrow OutgoingSpan, status: u16) {
     let span = borrow outgoing.span ?? { return; };
     match (span.get().trace()) {
         Some(t) => {
@@ -160,26 +212,34 @@ fn finishOutgoing(outgoing: borrow OutgoingSpan, status: u16) {
         }
         null => {}
     }
-    span.get().end();
 }
 
 /// Ends the client span of a request that got no response, with the failure's kind: `timeout`,
 /// `connection_refused`, `tls`, `dns` or `_OTHER`.
 fn failOutgoing(outgoing: borrow OutgoingSpan, error: borrow HttpError) {
-    let span = borrow outgoing.span ?? { return; };
     let described = HttpErrors.describe(error);
     let kind = match (error) {
         HttpError.NoAddress => "dns",
         HttpError.NoTls => "tls",
-        _ => if (described.contains(
-            "timed out",
-        ) || described.contains(
-            "timeout",
-        )) "timeout" else (if (described.contains(
-            "refused",
-        )) "connection_refused" else (if (described.contains("TLS") ||
-            described.contains("certificate")) "tls" else "_OTHER")),
+        _ => failureKind(described),
     };
+    failOutgoingAs(outgoing, described, kind);
+}
+
+/// The kind of the network failure that is described as `described`.
+fn failureKind(described: StringView) -> StringView {
+    if (described.contains("timed out") || described.contains("timeout")) {
+        return "timeout";
+    }
+    if (described.contains("refused")) {
+        return "connection_refused";
+    }
+    return if (described.contains("TLS") || described.contains("certificate")) "tls" else "_OTHER";
+}
+
+/// Ends the span of a request that failed as `kind`.
+fn failOutgoingAs(outgoing: borrow OutgoingSpan, described: StringView, kind: StringView) {
+    let span = borrow outgoing.span ?? { return; };
     noteFailure(span, described, kind, kind);
     span.get().fail(kind, kind);
     span.get().end();

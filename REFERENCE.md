@@ -969,6 +969,24 @@ differences.
   others. The result is an `Arc<T>`, as CeeSafe has no `Clone` interface. The function can't capture variables, and gets
   the application's state; keys are compared by their type and JSON. There is no `#[laravel::once]` attribute. Outside a
   context it is `ContextError.NoContext`. A value that asks for itself waits forever, as in Laravel for Rust.
+- **HTTP client**: `await ctx.state().httpClient().get("https://api.example.com/users").query("page", "2").send()` sends a
+  request (Laravel for Rust's `laravel::http::client`); outside a request it is `app.httpClient()`. `baseUrl`, `token`,
+  `basicAuth`, `header`, `accept`, `userAgent`, `query`, `queryFrom(borrow object)` and `urlParameter` (`/users/{user}`,
+  with `{+endpoint}` for a whole URL) build it; `json`, `form`, `formFrom`, `body`, `bodyFile` and `attach` give its body,
+  and `attachUpload` forwards a request's upload. Files are read as they are sent, from the application's base path. A
+  builder's mistake, such as a header name that isn't valid, is an `Invalid` error when the request is sent. A request takes
+  30 seconds at most; `timeout` and `totalTimeout`, for every attempt together, change that. `retry(3,
+  Span.milliseconds(100))` and `retryWith(3, RetryBackoff.exponential(..))` send it up to three times, until a response is
+  successful, waiting at least the `Retry-After` of a `429` or `503`; `retryWhen` chooses the failures. An error status is a
+  response, with `status()`, `failed()`, `json<T>()` and `text()`, unless the request has `retry` or `ensureSuccessful()`. `HttpClientError` is
+  `Connection`, `Status`, `Decode` or `Invalid`; its messages leave out the query, and `redactUrl()` the path too. `stream()`
+  gives a body in pieces, with the timeout for each, and `.events()` its server-sent events. `.withHttpClient((client,
+  config) => client.userAgent("Acme/1.0"))` sets the application's defaults, `beforeSending` and `afterResponse` hooks
+  among them. Each attempt is logged at `debug` on `laravel::http::client`, and has a client span whose trace the server
+  can continue. In tests, `app.fakeHttp()?.on("api.github.com/*", FakeResponse.json(borrow user))` answers instead of the
+  network until it is dropped, with `onSequence`, `onCall`, `FakeResponse.failedConnection()`, `preventStrayRequests` and
+  `allowStrayRequests`; `assertSent`, `assertNotSent`, `assertSentCount`, `assertNothingSent`, `sent` and `recorded` check
+  what was sent. Faked retries don't wait.
 
 ## Not yet, or different
 
@@ -1269,3 +1287,19 @@ differences.
   Rows come as `Rows`, not as a type. An aggregate of a distinct or limited query that joins needs its columns named,
   and one of a union can't name a member's table (`sum("peer.id")`): both are errors, where Laravel for Rust reads the
   columns' names from the database first. A `String` goes into a condition as `text.view()` (CEESAFE_GAPS.md).
+- There is no `laravel::process`: nothing runs, pools, pipes or fakes a program for the application. Only the scheduler's
+  `exec` and `shell` run one. CeeSafe's `Process.spawn` and `Process.captureWith` do it without the framework, but can't
+  set the program's working directory or stop the processes it started.
+- A handler can't answer with an event stream (`laravel::http::EventStream`), so the HTTP client's `events()` can be read
+  but not relayed to a browser. Live props and Reverb send events of their own.
+- The HTTP client is reached from the application's state or the `Application`, not by free functions, and a request is sent
+  by `send()` or `stream()`, not by awaiting it. Pairs are given one at a time (`query(name, value)`), or as an object with
+  `queryFrom`, `formFrom` and `urlParametersFrom`. In place of `configure_transport`, `connectTimeout`, `redirects` and
+  `trustPem` on a copy of the client (`clone()`, or `fresh()` without the application's defaults) give it connections of its
+  own; there are no proxies or client certificates, and none of it can be set for one request. Past the limit of redirects
+  the last redirect is the response, not an error. It speaks HTTP/1.1 only and doesn't ask for compressed bodies. A `POST`
+  or `PATCH` without an `Idempotency-Key` reuses a connection for a second at most, as a server may have closed it
+  since. Hooks, rules and fakes' callbacks capture nothing, except in their `Owning` forms (`beforeSendingOwning(Box.create(move
+  ..))`). The client can't be replaced while the application runs. A decoding error doesn't name the type. The assertions
+  return a `TestFailure` for `?`; `with` is `on`, `onSequence` and `onCall`, and there is no `Attachment::fake`. The
+  providers of mail, SMS, Slack and search don't use this client, so `fakeHttp` doesn't see their requests.
