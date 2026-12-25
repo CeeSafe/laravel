@@ -1,0 +1,402 @@
+// Fakes for processes: `let processes = app.fakeProcesses()?;` answers in place of the programs that the application
+// runs, and records them. Laravel for Rust's `process/fake.rs`, whose assertions panic; here they return a
+// `TestFailure`.
+
+/// What a fake does in place of a program: `FakeProcess.output("done\n")`, `FakeProcess.exitCode(1)`.
+public struct FakeProcess {
+    standard: Vector<u8>;
+    errors: Vector<u8>;
+    code: i32;
+    outOfTime: bool;
+    refusal: IoError?;
+    outOfMemory: bool;
+
+    /// A program that succeeds and writes nothing.
+    public fn create() -> FakeProcess => FakeProcess {
+        standard: Vector<u8>.create(),
+        errors: Vector<u8>.create(),
+        code: 0,
+        outOfTime: false,
+        refusal: null,
+        outOfMemory: false,
+    };
+
+    /// A program that succeeds and writes `text`.
+    public fn output(text: StringView) -> FakeProcess => FakeProcess.create().withOutput(text.bytes());
+
+    /// A program that ends with `code`.
+    public fn exitCode(code: i32) -> FakeProcess => FakeProcess.create().withExitCode(code);
+
+    /// A program that is killed at the end of its time: running it fails with `ProcessError.TimedOut`.
+    public fn timedOut() -> FakeProcess {
+        var process = FakeProcess.create();
+        process.outOfTime = true;
+        return process;
+    }
+
+    /// A program that can't be started: `FakeProcess.failedToStart(IoError.NotFound)` for one that isn't installed.
+    public fn failedToStart(why: IoError) -> FakeProcess {
+        var process = FakeProcess.create();
+        process.refusal = Some(why);
+        return process;
+    }
+
+    /// The program with `bytes` on its standard output.
+    public fn withOutput(this, bytes: Slice<u8>) -> FakeProcess {
+        var process = this;
+        match (copyBytes(bytes)) {
+            Ok(b) => { process.standard = b; }
+            Err(_) => { process.outOfMemory = true; }
+        }
+        return process;
+    }
+
+    /// The program with `text` on its standard error.
+    public fn withErrorOutput(this, text: StringView) -> FakeProcess {
+        var process = this;
+        match (copyBytes(text.bytes())) {
+            Ok(b) => { process.errors = b; }
+            Err(_) => { process.outOfMemory = true; }
+        }
+        return process;
+    }
+
+    /// The program with the exit code `code`.
+    public fn withExitCode(this, code: i32) -> FakeProcess {
+        var process = this;
+        process.code = code;
+        return process;
+    }
+
+    fn copied(borrow this) -> Result<FakeProcess, AllocError> =>
+        if (this.outOfMemory) Err(AllocError.OutOfMemory) else Ok(
+            FakeProcess {
+                standard: copyBytes(this.standard.view())?,
+                errors: copyBytes(this.errors.view())?,
+                code: this.code,
+                outOfTime: this.outOfTime,
+                refusal: this.refusal,
+                outOfMemory: false,
+            },
+        );
+}
+
+/// Fake programs given in turn, one to each process: `FakeProcessSequence.create().push(FakeProcess.exitCode(1))
+/// .push(FakeProcess.output("done"))`. A process after the last fails.
+public struct FakeProcessSequence {
+    programs: Vector<FakeProcess>;
+    outOfMemory: bool;
+
+    /// A sequence without programs yet.
+    public fn create() -> FakeProcessSequence =>
+        FakeProcessSequence { programs: Vector<FakeProcess>.create(), outOfMemory: false };
+
+    /// Adds the next program.
+    public fn push(this, process: FakeProcess) -> FakeProcessSequence {
+        var sequence = this;
+        if (sequence.programs.push(process).isErr()) {
+            sequence.outOfMemory = true;
+        }
+        return sequence;
+    }
+}
+
+struct ProcessSequenceState {
+    sequence: FakeProcessSequence;
+    given: usize;
+}
+
+/// What a fake does with the processes its pattern matches.
+enum ProcessRuleKind {
+    Program(FakeProcess),
+    Sequence(Mutex<ProcessSequenceState>),
+    Call(@effects(alloc) fn(borrow ProcessInvocation) -> FakeProcess),
+    OwningCall(Box<dyn @effects(alloc) fn(borrow ProcessInvocation) -> FakeProcess + Send + Share>),
+}
+
+struct ProcessRule {
+    pattern: String;
+    kind: ProcessRuleKind;
+
+    fn answer(borrow this, invocation: borrow ProcessInvocation) -> Result<FakeProcess, ProcessError> {
+        match (borrow this.kind) {
+            ProcessRuleKind.Program(p) => { return p.copied().mapErr(processMemory); }
+            ProcessRuleKind.Call(call) => { let respond = *call; return Ok(respond(invocation)); }
+            ProcessRuleKind.OwningCall(call) => { return Ok(call(invocation)); }
+            ProcessRuleKind.Sequence(shared) => {
+                var guard = locked(shared);
+                let state = guard.data();
+                if (state.sequence.outOfMemory) {
+                    return Err(ProcessError.OutOfMemory);
+                }
+                if (state.given < state.sequence.programs.length) {
+                    state.given += 1;
+                    return state.sequence.programs[state.given - 1].copied().mapErr(processMemory);
+                }
+                let command = invocation.command();
+                let pattern = this.pattern.view();
+                return Err(processRefused(
+                    String.format($"the process fake sequence for `{pattern}` has no results left for `{command}`"),
+                    false,
+                ));
+            }
+        }
+    }
+}
+
+struct ProcessRecordingState {
+    rules: Vector<Arc<ProcessRule>>;
+    prevents: bool;
+    ran: Vector<ProcessInvocation>;
+    outOfMemory: bool;
+}
+
+/// A fake's rules, and the processes it has seen.
+struct ProcessRecording {
+    id: u64;
+    state: Mutex<ProcessRecordingState>;
+
+    fn create(id: u64) -> Result<ProcessRecording, AllocError> => Ok(ProcessRecording {
+        id: id,
+        state: Mutex<ProcessRecordingState>.create(ProcessRecordingState {
+            rules: Vector<Arc<ProcessRule>>.create(),
+            prevents: false,
+            ran: Vector<ProcessInvocation>.create(),
+            outOfMemory: false,
+        })?,
+    });
+
+    /// What is done in place of `invocation`, which is recorded unless the fake refuses it.
+    fn answer(borrow this, invocation: borrow ProcessInvocation) -> Result<FakeProcess, ProcessError> {
+        var rule: Arc<ProcessRule>? = null;
+        var prevents = false;
+        let command = invocation.command();
+        {
+            var guard = locked(borrow this.state);
+            let state = guard.data();
+            if (state.outOfMemory) {
+                return Err(ProcessError.OutOfMemory);
+            }
+            for (i in 0..state.rules.length) {
+                let pattern = state.rules[i].get().pattern.view();
+                if (rule.isNull() && wildcardMatch(command.bytes(), pattern.bytes())) {
+                    rule = Some(state.rules[i].clone());
+                }
+            }
+            prevents = state.prevents;
+        }
+        let faked = match (rule) {
+            Some(r) => r.get().answer(invocation)?,
+            null => {
+                if (prevents) {
+                    return Err(processRefused(
+                        String.format($"attempted to run `{command}` without a matching process fake"),
+                        true,
+                    ));
+                }
+                FakeProcess.create()
+            },
+        };
+        if (faked.outOfMemory) {
+            return Err(ProcessError.OutOfMemory);
+        }
+        {
+            let copy = invocation.copied().mapErr(processMemory)?;
+            var guard = locked(borrow this.state);
+            guard.data().ran.push(copy).mapErr(processMemory)?;
+        }
+        return match (faked.refusal) {
+            Some(why) => Err(startFailure(invocation, why)),
+            null => Ok(faked),
+        };
+    }
+}
+
+/// Fakes the application's processes until it is dropped, and records them, for tests:
+///
+///     let processes = app.fakeProcesses()?.on("git rev-parse *", FakeProcess.output("8d1f0c2\n"));
+///     // …
+///     processes.assertRan("git rev-parse HEAD")?;
+///
+/// A process that no pattern matches succeeds without output, unless `preventStrayProcesses` refuses it. A newer fake
+/// takes over until it is dropped. Laravel for Rust's `ProcessFake`.
+@noncopy
+public struct ProcessFake {
+    scope: Arc<ProcessScope>;
+    recording: Arc<ProcessRecording>;
+
+    drop {
+        this.scope.get().endFake(this.recording.get().id);
+    }
+
+    fn start(scope: Arc<ProcessScope>) -> Result<ProcessFake, AllocError> {
+        let recording = scope.get().startFake()?;
+        return Ok(ProcessFake { scope: scope, recording: recording });
+    }
+
+    fn ruled(borrow this, pattern: StringView, kind: Result<ProcessRuleKind, AllocError>) {
+        let rule = processRule(pattern, kind);
+        var guard = locked(borrow this.recording.get().state);
+        let state = guard.data();
+        match (rule) {
+            Ok(r) => {
+                if (state.rules.push(r).isErr()) {
+                    state.outOfMemory = true;
+                }
+            }
+            Err(_) => { state.outOfMemory = true; }
+        }
+    }
+
+    /// Does `process` in place of the commands that match `pattern`, in which `*` stands for any text:
+    /// `on("git *", FakeProcess.output("done"))`. The first pattern added that matches is used.
+    public fn on(this, pattern: StringView, process: FakeProcess) -> ProcessFake {
+        this.ruled(pattern, Ok(ProcessRuleKind.Program(process)));
+        return this;
+    }
+
+    /// Does the next of `sequence` in place of each command that matches `pattern`.
+    public fn onSequence(this, pattern: StringView, sequence: FakeProcessSequence) -> ProcessFake {
+        let state = Mutex<ProcessSequenceState>.create(ProcessSequenceState { sequence: sequence, given: 0 });
+        this.ruled(pattern, state.map((s) => ProcessRuleKind.Sequence(s)));
+        return this;
+    }
+
+    /// Does what `respond` gives in place of each command that matches `pattern`. `respond` captures nothing; see
+    /// `onCallOwning`.
+    public fn onCall(
+        this,
+        pattern: StringView,
+        respond: @effects(alloc) fn(borrow ProcessInvocation) -> FakeProcess,
+    ) -> ProcessFake {
+        this.ruled(pattern, Ok(ProcessRuleKind.Call(respond)));
+        return this;
+    }
+
+    /// `onCall` with a closure that owns what it captures, as `Box.create` makes it.
+    public fn onCallOwning(
+        this,
+        pattern: StringView,
+        respond: Result<Box<dyn @effects(
+            alloc,
+        ) fn(borrow ProcessInvocation) -> FakeProcess + Send + Share>, AllocError>,
+    ) -> ProcessFake {
+        this.ruled(pattern, respond.map((f) => ProcessRuleKind.OwningCall(f)));
+        return this;
+    }
+
+    /// Fails processes that no pattern matches, instead of letting them succeed without output.
+    public fn preventStrayProcesses(this) -> ProcessFake {
+        {
+            var guard = locked(borrow this.recording.get().state);
+            guard.data().prevents = true;
+        }
+        return this;
+    }
+
+    /// The processes that ran, in order. Those the fake refused aren't among them.
+    public fn ran(borrow this) -> Result<Vector<ProcessInvocation>, AllocError> {
+        var list = Vector<ProcessInvocation>.create();
+        var guard = locked(borrow this.recording.get().state);
+        let state = guard.data();
+        for (i in 0..state.ran.length) {
+            list.push(state.ran[i].copied()?)?;
+        }
+        return Ok(list);
+    }
+
+    /// "`git pull`, `make`", or `none`.
+    fn listed(borrow this) -> Result<String, AllocError> {
+        let ran = this.ran()?;
+        if (ran.length == 0) {
+            return String.from("none");
+        }
+        var text = String.create();
+        for (i in 0..ran.length) {
+            text.append(if (i > 0) ", `" else "`")?;
+            text.append(ran[i].command())?;
+            text.append("`")?;
+        }
+        return Ok(text);
+    }
+
+    fn countOfRuns(borrow this, command: StringView) -> usize {
+        var count: usize = 0;
+        var guard = locked(borrow this.recording.get().state);
+        let state = guard.data();
+        for (i in 0..state.ran.length) {
+            if (state.ran[i].command() == command) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// `command` ran: `assertRan("convert 'my photo.png' out.png")`.
+    public fn assertRan(borrow this, command: StringView) -> Result<void, TestFailure> {
+        if (this.countOfRuns(command) > 0) {
+            return Ok();
+        }
+        let ran = this.listed().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"expected `{command}` to run; ran: {ran}")));
+    }
+
+    /// A process ran for which `matches` holds.
+    public fn assertRanWhere(
+        borrow this,
+        matches: borrow @effects(alloc) fn(borrow ProcessInvocation) -> bool,
+    ) -> Result<void, TestFailure> {
+        let all = this.ran().mapErr(fakeMemory)?;
+        for (i in 0..all.length) {
+            if (matches(borrow all[i])) {
+                return Ok();
+            }
+        }
+        let ran = this.listed().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"expected a process matching the predicate to run; ran: {ran}")));
+    }
+
+    /// `command` ran exactly `times` times.
+    public fn assertRanTimes(borrow this, command: StringView, times: usize) -> Result<void, TestFailure> {
+        let count = this.countOfRuns(command);
+        if (count == times) {
+            return Ok();
+        }
+        return Err(fakeFailure(
+            String.format($"expected `{command}` to run {times} time(s), but it ran {count} time(s)"),
+        ));
+    }
+
+    /// `commands` ran in this order, and nothing else.
+    public fn assertRanInOrder(borrow this, commands: Slice<StringView>) -> Result<void, TestFailure> {
+        let all = this.ran().mapErr(fakeMemory)?;
+        var same = all.length == commands.length;
+        for (i in 0..commands.length) {
+            same = same && all[i].command() == commands[i];
+        }
+        if (same) {
+            return Ok();
+        }
+        let ran = this.listed().mapErr(fakeMemory)?;
+        return Err(fakeFailure(String.format($"expected the processes to run in this order; ran: {ran}")));
+    }
+
+    /// `command` didn't run.
+    public fn assertNotRan(borrow this, command: StringView) -> Result<void, TestFailure> =>
+        this.assertRanTimes(command, 0);
+
+    /// No process ran.
+    public fn assertNothingRan(borrow this) -> Result<void, TestFailure> {
+        let ran = this.listed().mapErr(fakeMemory)?;
+        if (ran.view() == "none") {
+            return Ok();
+        }
+        return Err(fakeFailure(String.format($"expected no processes to run; ran: {ran}")));
+    }
+}
+
+fn processRule(
+    pattern: StringView,
+    kind: Result<ProcessRuleKind, AllocError>,
+) -> Result<Arc<ProcessRule>, AllocError> =>
+    Arc<ProcessRule>.create(ProcessRule { pattern: String.from(pattern)?, kind: kind? });

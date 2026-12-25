@@ -1,0 +1,822 @@
+// Running other programs, against Laravel for Rust's tests/processes.rs and the tests in its src/process.
+import httpserver.Context;
+import httpserver.Reply;
+import json;
+import web_http.Exchange;
+import web_http.HandlerError;
+import web_http.Request;
+import web_http.Status;
+
+/// An application in a directory of its own.
+struct ProcessBench {
+    app: Application;
+    dir: TempDir;
+
+    fn create() -> Result<ProcessBench, TestFailure> {
+        let dir = TempDir.create()?;
+        return Ok(ProcessBench { app: processApp(dir.dir.view(), Env.create())?, dir: dir });
+    }
+
+    fn run(borrow this) -> borrow(this) Processes => this.app.processes();
+
+    async fn has(borrow this, name: StringView) -> bool {
+        let path = String.format($"{this.dir.dir}/{name}")!;
+        return await Async.blocking(() => File.open(path.view()).isOk());
+    }
+
+    /// Runs `script` in the application's directory, to prepare it.
+    async fn prepare(borrow this, script: StringView) -> Result<void, TestFailure> {
+        let ran = (await this.run().shell(script).run()).mapErr(processFailed)?;
+        return Check.isTrue(ran.successful(), script);
+    }
+
+    /// Waits until a process has created the file `name`.
+    async fn appears(borrow this, name: StringView) -> Result<void, TestFailure> {
+        for (i in 0..1000) {
+            if (await this.has(name)) {
+                return Ok();
+            }
+            let _ = await Timer.sleep(10);
+        }
+        return Check.fail("the process should create the file");
+    }
+}
+
+/// Runs `body` with a bench, whose directory is removed afterwards.
+fn benched(body: async fn(borrow ProcessBench) -> Result<void, TestFailure>) -> Result<void, TestFailure> {
+    let bench = ProcessBench.create()?;
+    let result = Async.run(body(borrow bench));
+    bench.dir.remove();
+    return result;
+}
+
+fn processApp(base: StringView, env: Env) -> Result<Application, TestFailure> => Application.configure()
+    .withEnv(env)
+    .withConfig(keyed)
+    .withBasePath(base)
+    .withRouting((routing) => {
+        routing.api((route) => route.get("/branch", Route.of(currentBranch)));
+    })
+    .create()
+    .mapErr((e) => TestFailure.create("the application is created"));
+
+async fn currentBranch(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let ran = (await ctx.state().processes().run(["git", "branch", "--show-current"][..])).mapErr((e) => e.httpError())?;
+    let result = ran.ensureSuccessful().mapErr((e) => e.httpError())?;
+    return await Reply.text(exchange, Status.ok(), result.output().trim());
+}
+
+fn processFailed(e: ProcessError) -> TestFailure => TestFailure.create((e.message().ok() ?? String.create()).view());
+
+/// The error of a process that must fail.
+fn processError<T>(result: Result<T, ProcessError>) -> Result<ProcessError, TestFailure> => match (result) {
+    Ok(_) => Err(TestFailure.create("the process should fail")),
+    Err(e) => Ok(e),
+};
+
+fn messageOf(e: borrow ProcessError) -> Result<String, TestFailure> => e.message().mapErr(checkRoom);
+
+fn fakedProcesses(app: borrow Application) -> Result<ProcessFake, TestFailure> => app.fakeProcesses().mapErr(checkRoom);
+
+/// All the output that is left: what came from `kind`.
+async fn restOf(process: borrow mut RunningProcess, kind: OutputKind) -> Result<String, TestFailure> {
+    var text = String.create();
+    loop {
+        let piece = (await process.next()).mapErr(processFailed)? ?? { return Ok(text); };
+        if (piece.kind() == kind) {
+            text.append(piece.text()).mapErr(checkRoom)?;
+        }
+    }
+}
+
+// ---- Running
+
+@test
+fn runningReturnsOutputAndExitCodesWithoutFailing() -> Result<void, TestFailure> => benched(async (bench) => {
+    let result = (await bench.run().run(["sh", "-c", "echo out; echo err >&2; exit 3"][..])).mapErr(processFailed)?;
+    Check.equalText("sh -c 'echo out; echo err >&2; exit 3'", result.command())?;
+    Check.equalText("out\n", result.output())?;
+    Check.equalText("err\n", result.errorOutput())?;
+    Check.isTrue(result.exitCode() == Some(3), "the exit code")?;
+    Check.isTrue(result.failed() && result.seeInErrorOutput("err") && !result.seeInOutput("err"), "it failed")?;
+    let error = processError(result.ensureSuccessful())?;
+    Check.equalText(
+        "the command `sh -c 'echo out; echo err >&2; exit 3'` failed with exit code 3\n\nOutput:\nout\n\nError output:\nerr",
+        messageOf(borrow error)?.view(),
+    )?;
+    let shell = (await bench.run().shell("echo laravel | tr a-z A-Z").run()).mapErr(processFailed)?;
+    Check.equalText("echo laravel | tr a-z A-Z", shell.command())?;
+    Check.equalText("LARAVEL\n", shell.ensureSuccessful().mapErr(processFailed)?.output())?;
+    return Ok();
+});
+
+@test
+fn processesStartInTheBasePathAndResolveRelativePathsAgainstIt() -> Result<void, TestFailure> => benched(async (bench) => {
+    let scripts = String.format($"{bench.dir.dir}/scripts")!;
+    await bench.prepare("mkdir scripts && echo 'echo imported' > scripts/import.sh")?;
+    // `pwd -P` resolves the links to the temporary directory, as macOS has.
+    let base = (await bench.run().run(["pwd", "-P"][..])).mapErr(processFailed)?;
+    Check.isTrue(base.output().trim().endsWith(bench.dir.dir.view()), "it runs in the application's directory")?;
+    let script = (await bench.run().command(["sh", "import.sh"][..]).path("scripts").run()).mapErr(processFailed)?;
+    Check.equalText("imported\n", script.output())?;
+    let absolute = (await bench.run().command(["pwd", "-P"][..]).path(scripts.view()).run()).mapErr(processFailed)?;
+    Check.isTrue(absolute.output().trim().endsWith(scripts.view()), "an absolute directory")?;
+    // A program's own path starts at the directory it runs in, and a script without `#!` is run by `sh`.
+    await bench.prepare("chmod +x scripts/import.sh")?;
+    let own = (await bench.run().command(["./import.sh"][..]).path("scripts").run()).mapErr(processFailed)?;
+    Check.equalText("imported\n", own.output())?;
+    let gone = processError(await bench.run().command(["pwd"][..]).path("nowhere").run())?;
+    Check.isTrue(messageOf(borrow gone)?.view().endsWith("/nowhere`: No such file or directory"), "no directory")?;
+    return await bench.prepare("rm -r scripts");
+});
+
+@test
+fn inputLargerThanAPipeIsWrittenWhileOutputIsRead() -> Result<void, TestFailure> => benched(async (bench) => {
+    var input = String.create();
+    for (i in 0..100000) {
+        input.append("a line of input\n")!;
+    }
+    let result = (await bench.run().command(["cat"][..]).input(input.view()).run()).mapErr(processFailed)?;
+    Check.isTrue(result.output() == input.view(), "all of the input comes back")?;
+    // A program that doesn't read its input is no failure, and doesn't end this one with SIGPIPE.
+    let ignored = (await bench.run().command(["true"][..]).input(input.view()).run()).mapErr(processFailed)?;
+    Check.isTrue(ignored.successful(), "the input isn't read")?;
+    // Without input there is none to wait for.
+    let none = (await bench.run().command(["cat"][..]).run()).mapErr(processFailed)?;
+    Check.equalText("", none.output())?;
+    let empty = (await bench.run().command(["cat"][..]).input("").run()).mapErr(processFailed)?;
+    Check.equalText("", empty.output())?;
+    return Ok();
+});
+
+fn hasPath(result: borrow ProcessResult) -> bool =>
+    result.output().startsWith("PATH=") || result.seeInOutput("\nPATH=");
+
+@test
+fn processesInheritTheEnvironmentUnlessToldNotTo() -> Result<void, TestFailure> => benched(async (bench) => {
+    let inherited = (await bench.run()
+        .command(["env"][..])
+        .env("GREETING", "hello")
+        .env("SECOND", "1")
+        .env("SECOND", "2")
+        .run()).mapErr(processFailed)?;
+    Check.isTrue(inherited.seeInOutput("GREETING=hello\n") && inherited.seeInOutput("SECOND=2\n"), "its variables")?;
+    Check.isTrue(hasPath(borrow inherited) && !inherited.seeInOutput("SECOND=1\n"), "and the application's")?;
+    let removed = (await bench.run().command(["env"][..]).removeEnv("PATH").run()).mapErr(processFailed)?;
+    Check.isFalse(hasPath(borrow removed), "PATH is kept from it")?;
+    let isolated = (await bench.run()
+        .command(["env"][..])
+        .env("GREETING", "hello")
+        .withoutInheritingEnv()
+        .run()).mapErr(processFailed)?;
+    Check.equalText("GREETING=hello\n", isolated.output())?;
+    return Ok();
+});
+
+/// Laravel for Rust loads `.env` into its own environment, which its processes inherit.
+@test
+fn processesGetTheVariablesOfTheDotEnvFile() -> Result<void, TestFailure> {
+    let dir = TempDir.create()?;
+    let path = String.format($"{dir.dir}/.env")!;
+    File.create(path.view())!.write("REPORT_TOKEN=from-file\nPATH=/nowhere\n".bytes())!;
+    let app = processApp(dir.dir.view(), Env.fromProcessIn(dir.dir.view()))?;
+    let result = Async.run(dotEnvReaches(borrow app));
+    dir.remove();
+    return result;
+}
+
+async fn dotEnvReaches(app: borrow Application) -> Result<void, TestFailure> {
+    let shown = (await app.processes().command(["env"][..]).run()).mapErr(processFailed)?;
+    Check.isTrue(shown.seeInOutput("REPORT_TOKEN=from-file\n"), "the file's variable")?;
+    Check.isFalse(shown.seeInOutput("PATH=/nowhere\n"), "the process's own variables come first")?;
+    let isolated = (await app.processes().command(["env"][..]).withoutInheritingEnv().run()).mapErr(processFailed)?;
+    return Check.equalText("", isolated.output());
+}
+
+@test
+fn timeoutsKillTheProcessAndKeepItsOutput() -> Result<void, TestFailure> => benched(async (bench) => {
+    let started = Clock.monotonicNanos();
+    let error = processError(await bench.run()
+        .command(["sh", "-c", "echo started; sleep 5"][..])
+        .timeout(Span.milliseconds(300))
+        .run())?;
+    Check.isTrue(elapsedMs(started) >= 300 && elapsedMs(started) < 3000, "it is killed in time")?;
+    match (borrow error) {
+        ProcessError.TimedOut(t) => {
+            Check.isFalse(t.isIdle(), "the whole time")?;
+            Check.equalI64(300, t.timeout().inMilliseconds())?;
+            Check.equalText("started\n", t.result().output())?;
+            Check.isTrue(t.result().exitCode().isNull(), "no exit code")?;
+        }
+        _ => { return Check.fail("a timeout"); }
+    }
+    Check.equalText(
+        "the command `sh -c 'echo started; sleep 5'` exceeded its timeout of 300ms and was killed\n\nOutput:\nstarted",
+        messageOf(borrow error)?.view(),
+    )?;
+    let idle = processError(await bench.run()
+        .command(["sh", "-c", "echo tick; sleep 0.1; echo tick; sleep 5"][..])
+        .idleTimeout(Span.milliseconds(400))
+        .run())?;
+    match (borrow idle) {
+        ProcessError.TimedOut(t) => {
+            Check.isTrue(t.isIdle(), "silence")?;
+            Check.equalI64(400, t.timeout().inMilliseconds())?;
+            Check.equalText("tick\ntick\n", t.result().output())?;
+        }
+        _ => { return Check.fail("a timeout"); }
+    }
+    Check.isTrue(messageOf(borrow idle)?.view().contains("produced no output for 400ms and was killed"), "why")?;
+    let forever = (await bench.run()
+        .command(["sleep", "0.2"][..])
+        .timeout(Span.milliseconds(50))
+        .forever()
+        .run()).mapErr(processFailed)?;
+    Check.isTrue(forever.successful(), "no limit")?;
+    for (limit in [Span.zero(), Span.seconds(-5), Span.days(365000)]) {
+        let process = bench.run().command(["sleep", "0.1"][..]).timeout(limit).idleTimeout(limit);
+        Check.isTrue((await process.run()).mapErr(processFailed)?.successful(), "no limit, or a very long one")?;
+    }
+    return Ok();
+});
+
+@test
+fn missingProgramsFailToStart() -> Result<void, TestFailure> => benched(async (bench) => {
+    let missing = processError(await bench.run().run(["laravel-no-such-program"][..]))?;
+    let expected = String.format(
+        $"failed to start `laravel-no-such-program` in `{bench.dir.dir}`: No such file or directory",
+    )!;
+    Check.equalText(expected.view(), messageOf(borrow missing)?.view())?;
+    match (borrow missing) {
+        ProcessError.NotStarted(f) => { Check.isTrue(f.kind().message() == IoError.NotFound.message(), "the kind")?; }
+        _ => { return Check.fail("it isn't started"); }
+    }
+    Check.isTrue((await bench.run().command(["laravel-no-such-program"][..]).start()).isErr(), "nor by `start`")?;
+    let nothing = processError(await bench.run().command([""][..]).run())?;
+    Check.equalText("a process needs a program to run", messageOf(borrow nothing)?.view())?;
+    let joined = processError(await bench.run().run(["laravel-no-such-program --force"][..]))?;
+    Check.isTrue(messageOf(borrow joined)?.view().contains("pass its arguments as separate items"), "a hint")?;
+    await bench.prepare("echo text > notes.txt")?;
+    let refused = processError(await bench.run().run(["./notes.txt"][..]))?;
+    Check.isTrue(messageOf(borrow refused)?.view().endsWith("Permission denied"), "it can't be run")?;
+    return Ok();
+});
+
+@test
+fn backgroundProgramsAreNotWaitedFor() -> Result<void, TestFailure> => benched(async (bench) => {
+    let began = Clock.monotonicNanos();
+    let result = (await bench.run().shell("sleep 5 & echo started").run()).mapErr(processFailed)?;
+    Check.isTrue(elapsedMs(began) < 2000, "the shell has ended")?;
+    Check.isTrue(result.successful(), "it succeeds")?;
+    Check.equalText("started\n", result.output())?;
+    let early = (await bench.run().shell("(sleep 0.5; echo late) & echo early").run()).mapErr(processFailed)?;
+    Check.equalText("early\n", early.output())?;
+    var started = (await bench.run().shell("sleep 5 & echo started").start()).mapErr(processFailed)?;
+    Check.equalText("started\n", (await restOf(mut started, OutputKind.Stdout))?.view())?;
+    Check.isTrue((await started.wait()).mapErr(processFailed)?.successful(), "it succeeds")?;
+    let large = (await bench.run()
+        .shell("head -c 1000000 /dev/zero | tr '\\0' a; echo; echo done >&2")
+        .run()).mapErr(processFailed)?;
+    Check.equalU64(1000001, large.output().length as u64)?;
+    Check.equalText("done\n", large.errorOutput())?;
+    return Ok();
+});
+
+@test
+fn processesRunBesideOtherTasks() -> Result<void, TestFailure> => benched(async (bench) => {
+    let began = Clock.monotonicNanos();
+    var ticks: u64 = 0;
+    await Async.scope(TestFailure.create("the tasks failed"), (s) => {
+        for (i in 0..8) {
+            s.spawn(async () => {
+                let result = (await bench.run().shell("sleep 0.5; echo $$").run()).mapErr(processFailed)?;
+                return Check.isTrue(result.output().length > 1, "each its own output");
+            });
+        }
+        s.spawn(async () => {
+            for (i in 0..20) {
+                let _ = await Timer.sleep(10);
+                ticks += 1;
+            }
+            return Ok();
+        });
+    })?;
+    Check.equalU64(20, ticks)?;
+    Check.isTrue(elapsedMs(began) < 3000, "at the same time")?;
+    // A program that writes without end doesn't keep the thread to itself.
+    var later: u64 = 0;
+    await Async.scope(TestFailure.create("the tasks failed"), (s) => {
+        s.spawn(async () => {
+            let endless = await bench.run().command(["yes"][..]).quietly().timeout(Span.milliseconds(500)).run();
+            return Check.isTrue(processError(endless)?.isTimeout(), "it is killed");
+        });
+        s.spawn(async () => {
+            let from = Clock.monotonicNanos();
+            let _ = await Timer.sleep(50);
+            later = elapsedMs(from);
+            return Ok();
+        });
+    })?;
+    Check.isTrue(later < 400, "the other task goes on")?;
+    return Ok();
+});
+
+/// How many files this process has open.
+async fn openFiles() -> Result<usize, TestFailure> {
+    let names = await Async.blocking(() => Directory.list("/dev/fd"));
+    return Ok(names.mapErr((e) => TestFailure.create(e.message()))?.length);
+}
+
+@test
+fn processesLeaveNoFilesAndNoZombiesBehind() -> Result<void, TestFailure> => benched(async (bench) => {
+    let _ = (await bench.run().command(["cat"][..]).input("first").run()).mapErr(processFailed)?;
+    let before = await openFiles()?;
+    for (i in 0..50) {
+        let result = (await bench.run().command(["cat"][..]).input("again").run()).mapErr(processFailed)?;
+        Check.equalText("again", result.output())?;
+        let missing = await bench.run().command(["laravel-no-such-program"][..]).input("text").run();
+        Check.isTrue(missing.isErr(), "it isn't started")?;
+        let dropped = (await bench.run().command(["sleep", "5"][..]).start()).mapErr(processFailed)?;
+        Check.isTrue(dropped.running(), "it runs until it is dropped")?;
+    }
+    let _ = await Timer.sleep(300);
+    let after = await openFiles()?;
+    Check.isTrue(after <= before + 2, "the pipes are closed")?;
+    let left = (await bench.run()
+        .shell("ps -A -o ppid=,stat= | awk -v p=$PPID '$1 == p && $2 ~ /^Z/' | wc -l")
+        .run()).mapErr(processFailed)?;
+    return Check.equalText("0", left.output().trim());
+});
+
+// ---- Output as it arrives
+
+@test
+fn listenersGetOutputAsItIsRead() -> Result<void, TestFailure> => benched(async (bench) => {
+    let pieces = Arc<Mutex<Vector<ProcessOutput>>>.create(
+        Mutex<Vector<ProcessOutput>>.create(Vector<ProcessOutput>.create())!,
+    )!;
+    let theirs = pieces.clone();
+    let result = (await bench.run()
+        .command(["sh", "-c", "printf one; sleep 0.1; echo two >&2; sleep 0.1; printf 'three\\nfour'"][..])
+        .quietly()
+        .onOutput(Box.create(async move (output) => {
+            var guard = locked(theirs.get());
+            let _ = guard.data().push(output.copied()!);
+        }))
+        .run()).mapErr(processFailed)?;
+    Check.equalText("", result.output())?;
+    var standard = String.create();
+    var errors = String.create();
+    var guard = locked(pieces.get());
+    let list = guard.data();
+    for (i in 0..list.length) {
+        if (list[i].kind() == OutputKind.Stdout) {
+            standard.append(list[i].text())!;
+        } else {
+            errors.append(list[i].text())!;
+        }
+    }
+    Check.equalText("onethree\nfour", standard.view())?;
+    Check.equalText("two\n", errors.view())?;
+    Check.isTrue(list.length >= 3, "a piece at a time")?;
+    return Ok();
+});
+
+@test
+fn startedProcessesGiveOutputWithoutWaitingForLineEndings() -> Result<void, TestFailure> => benched(async (bench) => {
+    var process = (await bench.run()
+        .command(["sh", "-c", "printf 'Password: '; sleep 0.5; echo done"][..])
+        .start()).mapErr(processFailed)?;
+    Check.isTrue((process.id() ?? 0) > 0, "a process id")?;
+    let asked = (await process.waitUntil((output) => output.text().contains("Password: "))).mapErr(processFailed)?;
+    Check.isTrue(asked && process.running(), "it asks, and waits")?;
+    Check.equalText("done\n", (await restOf(mut process, OutputKind.Stdout))?.view())?;
+    let result = (await process.wait()).mapErr(processFailed)?;
+    Check.equalText("Password: done\n", result.output())?;
+    var quick = (await bench.run().command(["echo", "bye"][..]).start()).mapErr(processFailed)?;
+    Check.isFalse(
+        (await quick.waitUntil((output) => output.text().contains("never"))).mapErr(processFailed)?,
+        "it ends first",
+    )?;
+    return Ok();
+});
+
+fn processSink() -> Result<ProcessSink, TestFailure> =>
+    Ok(ProcessSink.create(Arc<ProcessShared>.create(ProcessShared.create(true)!)!, false, null));
+
+@test
+async fn piecesNeverSplitACharacter() -> Result<void, TestFailure> {
+    var sink = processSink()?;
+    let text = "café ✓ 🎉";
+    for (i in 0..text.length) {
+        (await sink.push(OutputKind.Stdout, text.bytes()[i..i + 1])).mapErr(checkRoom)?;
+    }
+    (await sink.push(OutputKind.Stderr, [0xE2, 0x9C][..])).mapErr(checkRoom)?;
+    let shared = sink.shared.clone();
+    let result = (await sink.result("example", Some(0))).mapErr(checkRoom)?;
+    Check.equalText(text, result.output())?;
+    Check.equalBytes([0xE2, 0x9C][..], result.errorOutputBytes())?;
+    var joined = String.create();
+    var guard = locked(borrow shared.get().state);
+    let pieces = borrow guard.data().pieces;
+    for (i in 0..pieces.length) {
+        if (pieces[i].kind() == OutputKind.Stdout) {
+            Check.isTrue(StringView.fromUtf8(pieces[i].bytes()).isSome(), "whole characters")?;
+            joined.append(pieces[i].text())!;
+        }
+    }
+    Check.equalText(text, joined.view())?;
+    return Check.equalBytes([0xE2, 0x9C][..], pieces[pieces.length - 1].bytes());
+}
+
+@test
+fn failuresShowOnlyTheEndOfLongOutput() -> Result<void, TestFailure> {
+    var output = String.create();
+    output.append("aaaaaaaaaaé")!;
+    var tail = String.create();
+    for (i in 0..2000) {
+        output.append("b")!;
+        tail.append("b")!;
+    }
+    let result = ProcessResult {
+        ran: String.from("bash import.sh")!,
+        code: Some(1),
+        standard: ProgramText.of(copyBytes(output.view().bytes())!)!,
+        errors: ProgramText.of(Vector<u8>.create())!,
+    };
+    let error = processError(result.ensureSuccessful())?;
+    let expected = String.format($"the command `bash import.sh` failed with exit code 1\n\nOutput:\n…{tail}")!;
+    Check.equalText(expected.view(), messageOf(borrow error)?.view())?;
+    let killed = ProcessResult {
+        ran: String.from("bash import.sh")!,
+        code: null,
+        standard: ProgramText.of(Vector<u8>.create())!,
+        errors: ProgramText.of(Vector<u8>.create())!,
+    };
+    Check.equalText(
+        "the command `bash import.sh` was killed by a signal",
+        messageOf(borrow processError(killed.ensureSuccessful())?)?.view(),
+    )?;
+    Check.equalText("1h 30m 5s", lengthText(Span.seconds(5405))!.view())?;
+    Check.equalText("1s 500ms", lengthText(Span.milliseconds(1500))!.view())?;
+    return Check.equalText("0s", lengthText(Span.zero())!.view());
+}
+
+/// What `words` look like as a command.
+fn commandOf(bench: borrow ProcessBench, words: Slice<StringView>) -> Result<String, TestFailure> =>
+    String.from(bench.run().command(words).invocation.command()).mapErr(checkRoom);
+
+@test
+fn commandsAreShownAsAShellTakesThem() -> Result<void, TestFailure> {
+    let bench = ProcessBench.create()?;
+    Check.equalText("git status --short", commandOf(borrow bench, ["git", "status", "--short"][..])?.view())?;
+    Check.equalText("echo '' 'a b' 'x=1'", commandOf(borrow bench, ["echo", "", "a b", "x=1"][..])?.view())?;
+    Check.equalText("echo \"it's\" '$HOME'", commandOf(borrow bench, ["echo", "it's", "$HOME"][..])?.view())?;
+    Check.equalText("echo \"it's \"'$5'", commandOf(borrow bench, ["echo", "it's $5"][..])?.view())?;
+    Check.equalText("echo a'^b' 'é'", commandOf(borrow bench, ["echo", "a^b", "é"][..])?.view())?;
+    bench.dir.remove();
+    return Ok();
+}
+
+// ---- Ending processes
+
+@test
+fn stoppingTerminatesGracefullyThenKills() -> Result<void, TestFailure> => benched(async (bench) => {
+    var graceful = (await bench.run()
+        .shell("trap 'echo stopping; exit 0' TERM; echo ready; while true; do sleep 0.05; done")
+        .start()).mapErr(processFailed)?;
+    Check.isTrue((await graceful.waitUntil((o) => o.text().contains("ready"))).mapErr(processFailed)?, "ready")?;
+    var began = Clock.monotonicNanos();
+    let result = (await graceful.stop(Span.seconds(5))).mapErr(processFailed)?;
+    Check.isTrue(elapsedMs(began) < 3000, "it ends itself")?;
+    Check.isTrue(result.successful() && result.seeInOutput("stopping"), "after its cleanup")?;
+    var stubborn = (await bench.run()
+        .shell("trap '' TERM; echo ready; while true; do sleep 5; done")
+        .start()).mapErr(processFailed)?;
+    Check.isTrue((await stubborn.waitUntil((o) => o.text().contains("ready"))).mapErr(processFailed)?, "ready")?;
+    began = Clock.monotonicNanos();
+    let killed = (await stubborn.stop(Span.milliseconds(300))).mapErr(processFailed)?;
+    Check.isTrue(elapsedMs(began) >= 300 && elapsedMs(began) < 3000, "it is killed after the grace")?;
+    Check.isTrue(killed.exitCode().isNull(), "by a signal")?;
+    let finished = (await bench.run().command(["echo", "done"][..]).start()).mapErr(processFailed)?;
+    let _ = await Timer.sleep(200);
+    Check.equalText("done\n", (await finished.stop(Span.seconds(5))).mapErr(processFailed)?.output())?;
+    return Ok();
+});
+
+@test
+fn startedProcessesCanBeSentSignals() -> Result<void, TestFailure> => benched(async (bench) => {
+    let began = Clock.monotonicNanos();
+    let terminated = (await bench.run().command(["sleep", "5"][..]).start()).mapErr(processFailed)?;
+    terminated.signal(ProcessSignal.Terminate).mapErr(processFailed)?;
+    let result = (await terminated.wait()).mapErr(processFailed)?;
+    Check.isTrue(result.exitCode().isNull() && result.failed(), "a signal ended it")?;
+    let killed = (await bench.run().command(["sleep", "5"][..]).start()).mapErr(processFailed)?;
+    for (number in [9999, 0, -1]) {
+        let error = processError(killed.signal(ProcessSignal.Number(number)))?;
+        let expected = String.format($"can't send signal {number} to `sleep 5`: it isn't a signal")!;
+        Check.equalText(expected.view(), messageOf(borrow error)?.view())?;
+    }
+    killed.signal(ProcessSignal.Number(9)).mapErr(processFailed)?;
+    Check.isTrue((await killed.wait()).mapErr(processFailed)?.exitCode().isNull(), "killed")?;
+    Check.isTrue(elapsedMs(began) < 3000, "at once")?;
+    // The background `sleep` keeps the output open after the shell has ended.
+    var ended = (await bench.run().shell("sleep 1 & echo exited").start()).mapErr(processFailed)?;
+    Check.isTrue((await ended.waitUntil((o) => o.text().contains("exited"))).mapErr(processFailed)?, "exited")?;
+    let _ = await Timer.sleep(200);
+    let late = processError(ended.signal(ProcessSignal.Terminate))?;
+    Check.equalText("the process `sleep 1 & echo exited` has already finished", messageOf(borrow late)?.view())?;
+    return Ok();
+});
+
+/// Runs `process` until it has created the file `name`, then gives it up.
+async fn givenUp(bench: borrow ProcessBench, process: PendingProcess, name: StringView) -> Result<void, TestFailure> {
+    var held: PendingProcess? = Some(process);
+    let raced: Result<Raced<bool>, TestFailure> = await Async.race(
+        async () => {
+            let mine = held.take() ?? { return Ok(true); };
+            let _ = await mine.run();
+            return Ok(true);
+        },
+        async () => {
+            await bench.appears(name)?;
+            return Ok(false);
+        },
+    );
+    return Check.isFalse(raced?.value, "the process should still be running");
+}
+
+@test
+fn droppedAndAbandonedProcessesAreKilled() -> Result<void, TestFailure> => benched(async (bench) => {
+    {
+        let running = (await bench.run().shell("touch started; sleep 1; touch finished").start()).mapErr(processFailed)?;
+        await bench.appears("started")?;
+        Check.isTrue(running.running(), "it runs until it is dropped")?;
+    }
+    await givenUp(bench, bench.run().shell("touch ran; sleep 1; touch completed"), "ran")?;
+    var waiting: RunningProcess? = Some(
+        (await bench.run().shell("touch waiting; sleep 1; touch waited").forever().start()).mapErr(processFailed)?,
+    );
+    await bench.appears("waiting")?;
+    let waited: Result<ProcessResult, ProcessError> = await Async.timeout(100, ProcessError.OutOfMemory, async () => {
+        let mine = waiting.take() ?? { return Err(ProcessError.OutOfMemory); };
+        return await mine.wait();
+    });
+    Check.isTrue(waited.isErr(), "the wait is cut short")?;
+    var stopping: RunningProcess? = Some(
+        (await bench.run()
+            .shell("trap '' TERM; touch stopping; sleep 1; touch stopped")
+            .forever()
+            .start()).mapErr(processFailed)?,
+    );
+    await bench.appears("stopping")?;
+    let stopped: Result<ProcessResult, ProcessError> = await Async.timeout(100, ProcessError.OutOfMemory, async () => {
+        let mine = stopping.take() ?? { return Err(ProcessError.OutOfMemory); };
+        return await mine.stop(Span.seconds(5));
+    });
+    Check.isTrue(stopped.isErr(), "the stop is cut short")?;
+    let _ = await Timer.sleep(1500);
+    for (name in ["finished", "completed", "waited", "stopped"]) {
+        Check.isFalse(await bench.has(name), name)?;
+    }
+    return Ok();
+});
+
+@test
+fn timeoutsDropsAndStopsEndEverythingTheProcessStarted() -> Result<void, TestFailure> => benched(async (bench) => {
+    let timed = await bench.run()
+        .shell("touch timing; (sleep 1; touch timed) & wait")
+        .timeout(Span.milliseconds(300))
+        .run();
+    Check.isTrue(processError(timed)?.isTimeout(), "its time is up")?;
+    {
+        let dropped = (await bench.run().shell("touch dropping; (sleep 1; touch dropped) & wait").start()).mapErr(
+            processFailed,
+        )?;
+        await bench.appears("dropping")?;
+        Check.isTrue(dropped.running(), "it runs until it is dropped")?;
+    }
+    let stopping = (await bench.run().shell("touch stopping; (sleep 1; touch stopped) & wait").start()).mapErr(
+        processFailed,
+    )?;
+    await bench.appears("stopping")?;
+    Check.isTrue((await stopping.stop(Span.seconds(5))).mapErr(processFailed)?.exitCode().isNull(), "a signal")?;
+    let _ = await Timer.sleep(1500);
+    Check.isTrue(await bench.has("timing"), "it started")?;
+    for (name in ["timed", "dropped", "stopped"]) {
+        Check.isFalse(await bench.has(name), name)?;
+    }
+    return Ok();
+});
+
+@test
+fn logsNameTheProgramButNotItsArguments() -> Result<void, TestFailure> => benched(async (bench) => {
+    let lines = Log.capture()!;
+    let _ = (await bench.run().run(["sh", "-c", "exit 3", "--token=hunter2"][..])).mapErr(processFailed)?;
+    let line = lines.find("Process finished")! ?? { return Check.fail("the end is logged"); };
+    let text = Json.encode(borrow line)!;
+    let shown = StringView.fromUtf8(text.view()) ?? "";
+    Check.isTrue(shown.contains("\"program\":\"sh\"") && shown.contains("\"exit_code\":3"), shown)?;
+    Check.isFalse(shown.contains("hunter2"), shown)?;
+    return Ok();
+});
+
+// ---- Fakes
+
+@test
+fn processFakesCoverRequestsAndRecordWhatRan() -> Result<void, TestFailure> => benched(async (bench) => {
+    {
+        let processes = fakedProcesses(borrow bench.app)?.on("git branch *", FakeProcess.output("main\n"));
+        let answer = await bench.app.get("/api/branch")?;
+        answer.assertOk()?;
+        answer.assertSee("main")?;
+        processes.assertRan("git branch --show-current")?;
+        processes.assertRanTimes("git branch --show-current", 1)?;
+        processes.assertNotRan("git status")?;
+        processes.assertRanWhere(
+            (p) => p.path().length > 1 && (p.timeout() ?? Span.zero()).inMilliseconds() == 60000 && p.inheritsEnv(),
+        )?;
+        let ran = processes.ran().mapErr(checkRoom)?;
+        Check.equalText(bench.dir.dir.view(), ran[0].path())?;
+        // Assertions that don't hold say what ran.
+        match (processes.assertRan("git status")) {
+            Ok() => { return Check.fail("it didn't run"); }
+            Err(e) => {
+                Check.equalText(
+                    "expected `git status` to run; ran: `git branch --show-current`",
+                    failureText(borrow e),
+                )?;
+            }
+        }
+        Check.isTrue(processes.assertNothingRan().isErr(), "something ran")?;
+        Check.isTrue(processes.assertRanWhere((p) => p.program() == "make").isErr(), "make didn't")?;
+        Check.isTrue(processes.assertRanInOrder([][..]).isErr(), "one ran")?;
+    }
+    let real = (await bench.run().run(["echo", "real"][..])).mapErr(processFailed)?;
+    Check.equalText("real\n", real.output())?;
+    return Ok();
+});
+
+fn echoesInput(process: borrow ProcessInvocation) -> FakeProcess => match (process.input()) {
+    Some(bytes) => FakeProcess.create().withOutput(bytes),
+    null => FakeProcess.exitCode(1),
+};
+
+@test
+fn processFakesGiveResultsSequencesAndCalls() -> Result<void, TestFailure> => benched(async (bench) => {
+    let branch = String.from("feature")!;
+    let processes = fakedProcesses(borrow bench.app)?
+        .on("bash import.sh", FakeProcess.output("partial\ndone\n").withErrorOutput("boom\n").withExitCode(1))
+        .onSequence(
+            "ls *",
+            FakeProcessSequence.create().push(FakeProcess.output("first\n")).push(FakeProcess.output("second\n")),
+        )
+        .onCall("cat *", echoesInput)
+        .onCallOwning("git *", Box.create(move (process) => FakeProcess.output(branch.view())));
+    let heard = Arc<Mutex<Vector<String>>>.create(Mutex<Vector<String>>.create(Vector<String>.create())!)!;
+    let theirs = heard.clone();
+    let failed = (await bench.run()
+        .command(["bash", "import.sh"][..])
+        .onOutput(Box.create(async move (output) => {
+            var guard = locked(theirs.get());
+            let _ = guard.data().push(String.from(output.text())!);
+        }))
+        .run()).mapErr(processFailed)?;
+    Check.isTrue(failed.exitCode() == Some(1), "the exit code")?;
+    Check.equalText("boom\n", failed.errorOutput())?;
+    Check.isTrue(failed.ensureSuccessful().isErr(), "it failed")?;
+    {
+        var guard = locked(heard.get());
+        let list = guard.data();
+        Check.equalU64(3, list.length as u64)?;
+        Check.equalText("partial\n", list[0].view())?;
+        Check.equalText("done\n", list[1].view())?;
+        Check.equalText("boom\n", list[2].view())?;
+    }
+    Check.equalText("first\n", (await bench.run().run(["ls", "a"][..])).mapErr(processFailed)?.output())?;
+    Check.equalText("second\n", (await bench.run().run(["ls", "b"][..])).mapErr(processFailed)?.output())?;
+    let exhausted = processError(await bench.run().run(["ls", "c"][..]))?;
+    Check.equalText(
+        "the process fake sequence for `ls *` has no results left for `ls c`",
+        messageOf(borrow exhausted)?.view(),
+    )?;
+    let echoed = (await bench.run().command(["cat", "-"][..]).input("piped").run()).mapErr(processFailed)?;
+    Check.equalText("piped", echoed.output())?;
+    Check.equalText("feature", (await bench.run().run(["git", "branch"][..])).mapErr(processFailed)?.output())?;
+    let unmatched = (await bench.run().run(["rm", "-rf", "storage"][..])).mapErr(processFailed)?;
+    Check.isTrue(unmatched.successful() && unmatched.output().length == 0, "nothing happens")?;
+    processes.assertRanInOrder(
+        ["bash import.sh", "ls a", "ls b", "cat -", "git branch", "rm -rf storage"][..],
+    )?;
+    return Ok();
+});
+
+@test
+fn processFakesCanTimeOutOrFailToStart() -> Result<void, TestFailure> => benched(async (bench) => {
+    let processes = fakedProcesses(borrow bench.app)?
+        .on("ffmpeg *", FakeProcess.timedOut().withOutput("frame=1\n".bytes()))
+        .on("convert *", FakeProcess.failedToStart(IoError.NotFound))
+        .onSequence(
+            "rsync *",
+            FakeProcessSequence.create().push(FakeProcess.timedOut()).push(FakeProcess.output("synced\n")),
+        );
+    let error = processError(await bench.run().run(["ffmpeg", "-i", "in.mp4"][..]))?;
+    Check.equalText(
+        "the command `ffmpeg -i in.mp4` exceeded its timeout of 1m and was killed\n\nOutput:\nframe=1",
+        messageOf(borrow error)?.view(),
+    )?;
+    let idle = processError(await bench.run()
+        .command(["ffmpeg", "-i", "in.mp4"][..])
+        .forever()
+        .idleTimeout(Span.seconds(5))
+        .run())?;
+    Check.isTrue(messageOf(borrow idle)?.view().contains("produced no output for 5s"), "the only limit")?;
+    let missing = processError(await bench.run().run(["convert", "a.png"][..]))?;
+    Check.isTrue(messageOf(borrow missing)?.view().startsWith("failed to start `convert a.png`"), "not started")?;
+    Check.isTrue((await bench.run().command(["convert", "b.png"][..]).start()).isErr(), "nor by `start`")?;
+    var started = (await bench.run().command(["ffmpeg", "-i", "in.mp4"][..]).start()).mapErr(processFailed)?;
+    Check.equalText("frame=1\n", (await restOf(mut started, OutputKind.Stdout))?.view())?;
+    Check.isTrue(processError(await started.wait())?.isTimeout(), "the wait fails")?;
+    Check.isTrue((await bench.run().run(["rsync", "a", "b"][..])).isErr(), "the first times out")?;
+    Check.equalText("synced\n", (await bench.run().run(["rsync", "a", "b"][..])).mapErr(processFailed)?.output())?;
+    processes.assertRan("convert a.png")?;
+    processes.assertRanTimes("rsync a b", 2)?;
+    return Ok();
+});
+
+@test
+fn strayProcessesFailWhenPrevented() -> Result<void, TestFailure> => benched(async (bench) => {
+    let processes = fakedProcesses(borrow bench.app)?.preventStrayProcesses();
+    (await bench.app.get("/api/branch"))?.assertStatus(500)?;
+    let error = processError(await bench.run().run(["git", "status"][..]))?;
+    Check.equalText(
+        "attempted to run `git status` without a matching process fake",
+        messageOf(borrow error)?.view(),
+    )?;
+    Check.isTrue((await bench.run().command(["git", "status"][..]).start()).isErr(), "nor by `start`")?;
+    processes.assertNothingRan()?;
+    return Ok();
+});
+
+@test
+fn startedFakesGiveTheirOutput() -> Result<void, TestFailure> => benched(async (bench) => {
+    let processes = fakedProcesses(borrow bench.app)?.on("node *", FakeProcess.output("booting\nListening on 13714\n"));
+    var server = (await bench.run().command(["node", "server.js"][..]).start()).mapErr(processFailed)?;
+    Check.isTrue(server.id().isNull() && !server.running(), "there is no program")?;
+    server.signal(ProcessSignal.Terminate).mapErr(processFailed)?;
+    let first = (await server.next()).mapErr(processFailed)? ?? { return Check.fail("a line"); };
+    Check.equalText("booting\n", first.text())?;
+    let second = (await server.next()).mapErr(processFailed)? ?? { return Check.fail("another line"); };
+    Check.equalText("Listening on 13714\n", second.text())?;
+    Check.isTrue((await server.next()).mapErr(processFailed)?.isNull(), "no more")?;
+    Check.equalText("booting\nListening on 13714\n", (await server.wait()).mapErr(processFailed)?.output())?;
+    var ready = (await bench.run().command(["node", "server.js"][..]).start()).mapErr(processFailed)?;
+    Check.isTrue((await ready.waitUntil((o) => o.text().startsWith("Listening"))).mapErr(processFailed)?, "ready")?;
+    processes.assertRanTimes("node server.js", 2)?;
+    return Ok();
+});
+
+@test
+fn nestedProcessFakesTakeOverUntilDropped() -> Result<void, TestFailure> => benched(async (bench) => {
+    let outer = fakedProcesses(borrow bench.app)?.on("*", FakeProcess.output("outer"));
+    {
+        let inner = fakedProcesses(borrow bench.app)?.on("*", FakeProcess.output("inner"));
+        Check.equalText("inner", (await bench.run().run(["anything"][..])).mapErr(processFailed)?.output())?;
+        inner.assertRan("anything")?;
+    }
+    Check.equalText("outer", (await bench.run().run(["anything"][..])).mapErr(processFailed)?.output())?;
+    outer.assertRanTimes("anything", 1)?;
+    // Another application has fakes of its own.
+    let other = processApp(bench.dir.dir.view(), Env.create())?;
+    Check.equalText("real\n", (await other.processes().run(["echo", "real"][..])).mapErr(processFailed)?.output())?;
+    return Ok();
+});
+
+@test
+fn invocationsHaveTheProgramAndItsExactArguments() -> Result<void, TestFailure> => benched(async (bench) => {
+    let processes = fakedProcesses(borrow bench.app)?;
+    let _ = (await bench.run()
+        .command(["convert", "my photo.png", "out.png"][..])
+        .path("images")
+        .env("QUALITY", "80")
+        .run()).mapErr(processFailed)?;
+    let _ = (await bench.run().shell("cat *.log | wc -l").run()).mapErr(processFailed)?;
+    processes.assertRan("convert 'my photo.png' out.png")?;
+    let ran = processes.ran().mapErr(checkRoom)?;
+    Check.equalText("convert", ran[0].program())?;
+    Check.equalU64(2, ran[0].arguments().length as u64)?;
+    let given = ran[0].arguments();
+    Check.equalText("my photo.png", given[0].view())?;
+    Check.isTrue(ran[0].path().endsWith("/images"), "its directory")?;
+    Check.equalText("80", ran[0].env("QUALITY") ?? "")?;
+    Check.isTrue(ran[0].env("PATH").isNull() && ran[0].input().isNull(), "nothing else was given")?;
+    Check.equalText("sh", ran[1].program())?;
+    let script = ran[1].arguments();
+    Check.equalText("-c", script[0].view())?;
+    Check.equalText("cat *.log | wc -l", script[1].view())?;
+    return Ok();
+});

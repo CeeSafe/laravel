@@ -1013,6 +1013,23 @@ differences.
   headers go out, and the session is saved, before the producer starts: add headers and cookies, and change the session,
   before `send`. A `HEAD` request gets the headers, and no producer runs. In tests, a response is there once its stream ends,
   so a stream that never ends keeps the test waiting.
+- **Processes**: `await ctx.state().processes().run(["git", "status", "--short"][..])` runs a program to its end (Laravel
+  for Rust's `laravel::process`); outside a request it is `app.processes()`. `command([..][..])` builds one with `path`,
+  `env`, `removeEnv`, `withoutInheritingEnv`, `input`, `inputBytes`, `timeout`, `idleTimeout`, `forever`, `quietly` and
+  `onOutput(Box.create(async move (output) => ..))`, then `run()`. No shell reads the arguments, so user input among them
+  can't run anything else; `shell("du -sh * | sort -h")` runs a script with `sh`, which user input should reach through
+  `env`. A program runs in the application's base path, with its environment and the variables of its `.env` file, and for a
+  minute at most. The `ProcessResult` has `output()`, `errorOutput()`, `exitCode()` and `successful()`: another exit code
+  than 0 is no error until `ensureSuccessful()`. `ProcessError` is `NotStarted`, `Failed`, `TimedOut`, `Invalid`,
+  `OutOfMemory` or `Cancelled`, and its message ends with what the program wrote. `start()` gives a `RunningProcess` with
+  `id()`, `running()`, `next()` and `waitUntil((output) => ..)` for its output, `signal(ProcessSignal.Hangup)`, `wait()` and
+  `stop(Span.seconds(5))`, which kills it when it hasn't ended by then. A timeout, a cancelled task, `stop` and a dropped
+  `RunningProcess` end everything the program started too; programs it leaves in the background when it ends itself go on,
+  and aren't waited for. The end is logged at `debug` on `laravel::process`, with the program but not its arguments. In
+  tests, `app.fakeProcesses()?.on("git *", FakeProcess.output("main\n"))` answers instead of programs until it is dropped,
+  with `onSequence`, `onCall`, `FakeProcess.exitCode(1)`, `timedOut()`, `failedToStart(..)` and `preventStrayProcesses`;
+  `assertRan`, `assertRanWhere`, `assertRanTimes`, `assertRanInOrder`, `assertNotRan`, `assertNothingRan` and `ran` check
+  what ran.
 
 ## Not yet, or different
 
@@ -1313,9 +1330,12 @@ differences.
   Rows come as `Rows`, not as a type. An aggregate of a distinct or limited query that joins needs its columns named,
   and one of a union can't name a member's table (`sum("peer.id")`): both are errors, where Laravel for Rust reads the
   columns' names from the database first. A `String` goes into a condition as `text.view()` (CEESAFE_GAPS.md).
-- There is no `laravel::process`: nothing runs, pools, pipes or fakes a program for the application. Only the scheduler's
-  `exec` and `shell` run one. CeeSafe's `Process.spawn` and `Process.captureWith` do it without the framework, but can't
-  set the program's working directory or stop the processes it started.
+- Processes differ from Laravel for Rust's in a few ways. They need macOS or Linux; elsewhere a program can't be started.
+  `start` is async, and output comes from `next()` instead of a `chunks()` stream. There is no `envs`: call `env` for each
+  variable. An error is a `ProcessError`, without the place of the call. Programs, arguments, paths and variables are
+  UTF-8 text; input and output may be any bytes (`inputBytes`, `outputBytes`). An `onOutput` closure is async, and owns
+  what it captures; for a started process it runs on that process's thread. The scheduler's `exec` and `shell` tasks don't
+  go through the fakes, as in Laravel for Rust.
 - `Streamed`, `JsonStream` and `EventStream` are sent by the handler, not returned from it, and are made from a producer, not
   from a stream of chunks, items or events. An event's data is text or JSON: a view is rendered first
   (`View.renderView`) and its text sent, so one that fails is the producer's error, where Laravel for Rust skips the event.
