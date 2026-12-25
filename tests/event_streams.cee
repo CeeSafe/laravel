@@ -1,0 +1,382 @@
+// Event streams as responses, against Laravel for Rust's tests/sse.rs, src/tests/http_sse.rs, and the relay of
+// tests/http_client.rs.
+import httpserver.Context;
+import httpserver.RouteError;
+import json;
+import web_core;
+import web_http.Exchange;
+import web_http.HandlerError;
+import web_http.Request;
+import web_http1;
+import web_transport;
+
+/// Counts the waiting producers that were dropped.
+struct ProducerGuard {
+    counts: bool;
+
+    drop {
+        if (this.counts) {
+            let _ = WAITING_STOPPED.fetchAdd(1);
+        }
+    }
+}
+
+static WAITING_STOPPED: AtomicU64 = AtomicU64.constant(0);
+static NEVER_PRODUCED: AtomicU64 = AtomicU64.constant(0);
+
+fn eventRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/events", Route.of(async (ctx, request, exchange) => {
+        return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+            await events.send(ServerSentEvent.named("task-added", "<li>Write docs</li>"))?;
+            await events.send(ServerSentEvent.named("count", "<b>1</b>").withId("1"))?;
+            await events.send(ServerSentEvent.message("hello"))?;
+            await events.send(ServerSentEvent.named("lines", "one\r\ntwo\rthree\nfour"))?;
+            await events.send(ServerSentEvent.named("done", ""))?;
+            return Ok();
+        }));
+    }))?;
+    route.get("/updates", Route.of(async (ctx, request, exchange) => {
+        return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+            await events.text("Writing docs")?;
+            var progress = JsonValue.object();
+            progress.insert("task", JsonValue.string("docs").mapErr((e) => HandlerError.Internal)?).mapErr(
+                (e) => HandlerError.Internal,
+            )?;
+            await events.json(borrow progress)?;
+            return Ok();
+        }));
+    }))?;
+    route.get("/ends-with", Route.of(async (ctx, request, exchange) => {
+        let stream = EventStream.create().endWith(ServerSentEvent.named("finished", "bye"));
+        return await stream.send(ctx, request, exchange, Box.create(async move (app, events) => await events.text("only")));
+    }))?;
+    route.get("/endless", Route.of(async (ctx, request, exchange) => {
+        let stream = EventStream.create().withoutEndEvent();
+        return await stream.send(ctx, request, exchange, Box.create(async move (app, events) => await events.text("only")));
+    }))?;
+    route.get("/refused", Route.of(async (ctx, request, exchange) => {
+        return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+            await events.send(ServerSentEvent.named("two\nlines", "data"))?;
+            await events.send(ServerSentEvent.message("data").withId("a\rb"))?;
+            await events.send(ServerSentEvent.named("fine", "still streaming"))?;
+            return Ok();
+        }));
+    }))?;
+    route.get("/fails", Route.of(async (ctx, request, exchange) => {
+        return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+            await events.text("first")?;
+            return Err(AppError.create("stream exploded").named("StreamError").raise());
+        }));
+    }))?;
+    route.get("/cookies", Route.of(async (ctx, request, exchange) => {
+        let jar = CookieJar.current() ?? { return Err(HandlerError.Internal); };
+        jar.set(Cookie.create("theme", "dark"));
+        let session = Session.current() ?? { return Err(HandlerError.Internal); };
+        session.put("seen", "yes");
+        exchange.header("x-stream", "events".bytes())?;
+        let stream = EventStream.create().withoutEndEvent();
+        return await stream.send(ctx, request, exchange, Box.create(async move (app, events) => {
+            await events.send(ServerSentEvent.named("app", app.name()))?;
+            return Ok();
+        }));
+    }))?;
+    route.get("/seen", Route.of(async (ctx, request, exchange) => {
+        let session = Session.current() ?? { return Err(HandlerError.Internal); };
+        let seen = session.get<String>("seen") ?? String.create();
+        return await exchange.write(seen.view().bytes());
+    }))?;
+    return route.get("/never", Route.of(async (ctx, request, exchange) => {
+        return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+            let _ = NEVER_PRODUCED.fetchAdd(1);
+            await events.text("a HEAD request has no body")?;
+            return Ok();
+        }));
+    }));
+}
+
+/// Sends `count` numbers, which it borrows the start of.
+struct CountsUp<region r> {
+    from: borrow(r) u64;
+    count: u64;
+}
+
+impl<region r> EventSource for CountsUp<r> {
+    async fn produce(borrow mut this, app: borrow AppState, events: borrow EventSender) -> Result<void, HandlerError> {
+        while (this.count > 0) {
+            this.count -= 1;
+            let left = *this.from + this.count;
+            let text = String.format($"{left}").mapErr((e) => HandlerError.Internal)?;
+            await events.text(text.view())?;
+        }
+        return Ok();
+    }
+}
+
+fn slowRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/waiting", Route.of(async (ctx, request, exchange) => {
+        return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+            let guard = ProducerGuard { counts: true };
+            await events.send(ServerSentEvent.named("first", "1"))?;
+            if ((await Timer.sleep(60000)).isErr()) {
+                return Err(AppError.create("a client that leaves isn't a failure").raise());
+            }
+            return Ok();
+        }));
+    }))?;
+    route.get("/quiet", Route.of(async (ctx, request, exchange) => {
+        let stream = EventStream.create().keepAlive(Span.milliseconds(40));
+        return await stream.send(ctx, request, exchange, Box.create(async move (app, events) => {
+            let _ = await Timer.sleep(100);
+            return await events.text("late");
+        }));
+    }))?;
+    route.get("/counts", Route.of(async (ctx, request, exchange) => {
+        let start: u64 = 10;
+        var source = CountsUp { from: borrow start, count: 100 };
+        return await EventStream.create().sendFrom(ctx, request, exchange, mut source);
+    }))?;
+    route.post("/unread", Route.of(async (ctx, request, exchange) => {
+        return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+            let _ = await Timer.sleep(20);
+            return await events.text("answered");
+        }));
+    }))?;
+    return route.get("/chat", Route.of(relaysChat));
+}
+
+/// Sends on what a language model answers, as it answers.
+async fn relaysChat(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let asked = ctx.state()
+        .httpClient()
+        .post("https://api.openai.com/v1/chat/completions")
+        .token("test-key")
+        .body("{\"stream\":true}".bytes(), "application/json")
+        .ensureSuccessful();
+    var replies = (await asked.stream()).mapErr((e) => e.httpError())?.events();
+    return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+        loop {
+            let reply = (await replies.next()).mapErr((e) => e.httpError())? ?? { break; };
+            if (reply.data() == "[DONE]") {
+                break;
+            }
+            let value = reply.json<JsonValue>().mapErr((e) => HandlerError.Internal)?;
+            await events.text(pointerText(borrow value, "/choices/0/delta/content"))?;
+        }
+        return Ok();
+    }));
+}
+
+fn streamingApp() -> Result<Application, TestFailure> => Application.configure()
+    .withConfig(keyed)
+    .withRouting((routing) => {
+        routing.web(eventRoutes);
+        routing.api(slowRoutes);
+    })
+    .create()
+    .mapErr((e) => TestFailure.create("the application is created"));
+
+fn streamedText(response: borrow TestResponse) -> Result<StringView, TestFailure> =>
+    StringView.fromUtf8(response.body()).okOr(TestFailure.create("text"));
+
+/// Fails unless `path` answers with exactly `expected`.
+async fn streams(app: borrow Application, path: StringView, expected: StringView) -> Result<TestResponse, TestFailure> {
+    let response = await app.get(path)?;
+    response.assertOk()?;
+    response.assertHeader("content-type", "text/event-stream")?;
+    response.assertHeader("cache-control", "no-cache")?;
+    response.assertHeader("x-accel-buffering", "no")?;
+    Check.equalTextOf(expected, response.body())?;
+    return Ok(response);
+}
+
+@test
+async fn eventStreamsSendNamedEvents() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let response = await streams(
+        borrow app,
+        "/events",
+        "event: task-added\ndata: <li>Write docs</li>\n\nevent: count\ndata: <b>1</b>\nid: 1\n\ndata: hello\n\nevent: lines\ndata: one\ndata: two\ndata: three\ndata: four\n\nevent: done\ndata: \ndata: \n\nevent: update\ndata: </stream>\n\n",
+    )?;
+    return response.assertNothingReported();
+}
+
+@test
+async fn eventStreamDataWithoutANameIsAnUpdate() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let _ = await streams(
+        borrow app,
+        "/updates",
+        "event: update\ndata: Writing docs\n\nevent: update\ndata: {\"task\":\"docs\"}\n\nevent: update\ndata: </stream>\n\n",
+    )?;
+    return Ok();
+}
+
+@test
+async fn eventStreamsEndWithTheEventTheySay() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let _ = await streams(
+        borrow app,
+        "/ends-with",
+        "event: update\ndata: only\n\nevent: finished\ndata: bye\n\n",
+    )?;
+    let _ = await streams(borrow app, "/endless", "event: update\ndata: only\n\n")?;
+    return Ok();
+}
+
+@test
+async fn eventsThatCantBeSentAreReportedAndSkipped() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let response = await streams(
+        borrow app,
+        "/refused",
+        "event: fine\ndata: still streaming\n\nevent: update\ndata: </stream>\n\n",
+    )?;
+    Check.equalU64(2, response.reports().length as u64)?;
+    let name = response.reports()[0].message();
+    Check.isTrue(name.contains("an event's name can't contain line breaks"), name)?;
+    let id = response.reports()[1].message();
+    return Check.isTrue(id.contains("an event's ID can't contain line breaks"), id);
+}
+
+@test
+async fn eventStreamsThatFailAreReportedAndHaveNoEndEvent() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let response = await streams(borrow app, "/fails", "event: update\ndata: first\n\n")?;
+    Check.equalU64(1, response.reports().length as u64)?;
+    Check.equalText("stream exploded", response.reports()[0].message())?;
+    return response.assertReported("StreamError");
+}
+
+@test
+async fn eventStreamsSaveTheSessionAndCookiesWithTheirHead() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let response = await streams(borrow app, "/cookies", "event: app\ndata: Laravel\n\n")?;
+    response.assertHeader("x-stream", "events")?;
+    Check.isTrue(response.cookie("theme").isSome(), "the cookie is sent")?;
+    let cookies = response.cookieHeader()?;
+    let again = await app.getWith("/seen", cookies.view())?;
+    return Check.equalTextOf("yes", again.body());
+}
+
+@test
+async fn eventStreamsAnswerHeadRequestsWithoutProducing() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let response = await app.call("HEAD", "/never", "".bytes())?;
+    response.assertOk()?;
+    response.assertHeader("content-type", "text/event-stream")?;
+    Check.equalU64(0, response.body().length as u64)?;
+    return Check.equalU64(0, NEVER_PRODUCED.load());
+}
+
+@test
+async fn quietEventStreamsSendComments() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let response = await app.get("/api/quiet")?;
+    let text = streamedText(borrow response)?;
+    Check.isTrue(text.startsWith(":\n\n:\n\n"), text)?;
+    return Check.isTrue(text.endsWith("event: update\ndata: late\n\nevent: update\ndata: </stream>\n\n"), text);
+}
+
+/// More events than the queue holds, from a source that borrows.
+@test
+async fn eventSourcesWaitForASlowClient() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let response = await app.get("/api/counts")?;
+    var expected = String.create();
+    for (i in 0..100u64) {
+        let left = 109 - i;
+        expected.format($"event: update\ndata: {left}\n\n").mapErr(clientTestMemory)?;
+    }
+    expected.append("event: update\ndata: </stream>\n\n").mapErr(clientTestMemory)?;
+    return Check.equalTextOf(expected.view(), response.body());
+}
+
+@test
+async fn eventStreamsAnswerRequestsWhoseBodyWasntRead() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let response = await app.call("POST", "/api/unread", "unread".bytes())?;
+    response.assertOk()?;
+    return response.assertSee("event: update\ndata: answered\n\nevent: update\ndata: </stream>\n\n");
+}
+
+@test
+async fn eventStreamsRelayWhatTheHttpClientReceives() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo!\"}}]}\n\ndata: [DONE]\n\n";
+    let answers = FakeSequence.create().push(FakeResponse.status(503)).push(
+        FakeResponse.text(reply).header("content-type", "text/event-stream"),
+    );
+    let http = fakedHttp(borrow app)?.onSequence("api.openai.com/*", answers);
+    let failed = await app.get("/api/chat")?;
+    failed.assertStatus(500)?;
+    let _ = await streams(
+        borrow app,
+        "/api/chat",
+        "event: update\ndata: Hel\n\nevent: update\ndata: lo!\n\nevent: update\ndata: </stream>\n\n",
+    )?;
+    return http.assertSentCount(2);
+}
+
+// ---- Clients that leave, and servers that stop
+
+/// Starts `drain` after `ms`, then waits to be cancelled.
+async fn drainsAfter(drain: borrow Drain, ms: u64) -> Result<bool, NetError> {
+    let _ = await Timer.sleep(ms);
+    drain.start();
+    let _ = await Timer.sleep(60000);
+    return Ok(false);
+}
+
+async fn servedStream(
+    app: borrow Application,
+    conn: borrow mut MockTransport,
+    drain: borrow Drain,
+) -> Result<bool, NetError> {
+    await web_http1.serve(conn, ConnectionContext.acceptedNow(1, drain), app.app, app.app.limits())?;
+    return Ok(true);
+}
+
+/// What `/api/waiting` answers a client that leaves after 100 ms, or, with `stops`, a server that begins to stop then.
+async fn cutShort(app: borrow Application, stops: bool) -> Result<TestResponse, TestFailure> {
+    let script = MockTransport.create("GET /api/waiting HTTP/1.1\r\nhost: localhost\r\n\r\n".bytes()).mapErr(
+        clientTestMemory,
+    )?;
+    var conn = if (stops) script.withHang() else script.withPause(100);
+    let drain = Drain.create().mapErr((e) => TestFailure.create("a drain"))?;
+    let raced: Result<Raced<bool>, NetError> = await Async.race(
+        async () => await servedStream(app, mut conn, borrow drain),
+        async () => await drainsAfter(borrow drain, if (stops) 100 else 60000),
+    );
+    let served = raced.mapErr((e) => TestFailure.create(NetErrors.describe(e)))?;
+    Check.isTrue(served.value, "the response ends")?;
+    return parseResponse(conn.written());
+}
+
+@test
+async fn eventStreamsStopTheirProducerWhenTheClientLeaves() -> Result<void, TestFailure> {
+    let lines = Log.capture()!;
+    let app = streamingApp()?;
+    let started = Clock.monotonicNanos();
+    let before = WAITING_STOPPED.load();
+    let response = await cutShort(borrow app, false)?;
+    Check.isTrue(elapsedMs(started) < 5000, "the producer doesn't go on")?;
+    Check.equalU64(before + 1, WAITING_STOPPED.load())?;
+    Check.isFalse(streamedText(borrow response)?.contains("</stream>"), "no end event")?;
+    return Check.isTrue(lines.find("isn't a failure")!.isNull(), "a client that leaves isn't reported");
+}
+
+@test
+async fn eventStreamsEndWhenTheServerBeginsToStop() -> Result<void, TestFailure> {
+    let app = streamingApp()?;
+    let started = Clock.monotonicNanos();
+    let before = WAITING_STOPPED.load();
+    let response = await cutShort(borrow app, true)?;
+    Check.isTrue(elapsedMs(started) < 5000, "the stream doesn't hold the server up")?;
+    Check.equalU64(before + 1, WAITING_STOPPED.load())?;
+    // Without an end event, a browser connects again, to the next server.
+    return Check.equalTextOf("event: first\ndata: 1\n\n", response.body());
+}
