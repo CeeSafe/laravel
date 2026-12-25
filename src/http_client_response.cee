@@ -1,0 +1,292 @@
+// What the HTTP client gives: responses, and why a request failed. Laravel for Rust's `http::client::Response` and
+// `http::client::Error`.
+import web_http;
+import json;
+
+/// How many characters of a body an error shows.
+const CLIENT_SUMMARY: usize = 120;
+
+struct ResponseData {
+    code: u16;
+    fields: Vector<ClientPair>;
+    contents: Vector<u8>;
+    /// The body as text, when it isn't UTF-8.
+    lossy: String?;
+    /// The URL that answered.
+    address: String;
+    /// The URL as errors show it.
+    shown: String;
+}
+
+/// A response, whatever its status: Laravel for Rust's `http::client::Response`. Clones share its contents.
+public struct HttpResponse {
+    data: Arc<ResponseData>;
+
+    fn create(
+        code: u16,
+        fields: Vector<ClientPair>,
+        contents: Vector<u8>,
+        address: StringView,
+        shown: StringView,
+    ) -> Result<HttpResponse, AllocError> {
+        let lossy: String? = if (StringView.fromUtf8(contents.view()).isSome()) null else Some(
+            ByteStringView.fromBytes(contents.view()).toUtf8Lossy()?,
+        );
+        return Ok(HttpResponse {
+            data: Arc<ResponseData>.create(ResponseData {
+                code: code,
+                fields: fields,
+                contents: contents,
+                lossy: lossy,
+                address: String.from(address)?,
+                shown: String.from(shown)?,
+            })?,
+        });
+    }
+
+    /// The same response with `contents` as its body.
+    fn withContents(borrow this, contents: Vector<u8>) -> Result<HttpResponse, AllocError> {
+        let data = this.data.get();
+        return HttpResponse.create(
+            data.code,
+            copiedPairs(borrow data.fields)?,
+            contents,
+            data.address.view(),
+            data.shown.view(),
+        );
+    }
+
+    /// Another handle to the same response.
+    public fn clone(borrow this) -> HttpResponse => HttpResponse { data: this.data.clone() };
+
+    /// The status code, such as 404.
+    public fn status(borrow this) -> u16 => this.data.get().code;
+
+    /// Whether the status is 2xx.
+    public fn successful(borrow this) -> bool => this.status() / 100 == 2;
+
+    /// Whether the status is 3xx: a redirect that wasn't followed, or a 304.
+    public fn redirect(borrow this) -> bool => this.status() / 100 == 3;
+
+    /// Whether the status is 4xx or 5xx.
+    public fn failed(borrow this) -> bool => this.clientError() || this.serverError();
+
+    /// Whether the status is 4xx.
+    public fn clientError(borrow this) -> bool => this.status() / 100 == 4;
+
+    /// Whether the status is 5xx.
+    public fn serverError(borrow this) -> bool => this.status() / 100 == 5;
+
+    /// The first value of the header `name`.
+    public fn header(borrow this, name: StringView) -> StringView? => fieldValue(borrow this.data.get().fields, name);
+
+    /// How many header fields there are.
+    public fn headerCount(borrow this) -> usize => this.data.get().fields.length;
+
+    /// The name of the header field at `index`.
+    public fn headerName(borrow this, index: usize) -> StringView {
+        let data = this.data.get();
+        return data.fields[index].name.view();
+    }
+
+    /// The value of the header field at `index`.
+    public fn headerText(borrow this, index: usize) -> StringView {
+        let data = this.data.get();
+        return data.fields[index].value.view();
+    }
+
+    /// The URL that answered, after redirects.
+    public fn url(borrow this) -> StringView => this.data.get().address.view();
+
+    /// The body.
+    public fn bytes(borrow this) -> Slice<u8> => this.data.get().contents.view();
+
+    /// The body as text, with a replacement character for bytes that aren't UTF-8.
+    public fn text(borrow this) -> StringView {
+        let data = this.data.get();
+        return labelOf(borrow data.lossy) ?? (StringView.fromUtf8(data.contents.view()) ?? "");
+    }
+
+    /// The body decoded from JSON: `response.json<User>()?`, or `json<JsonValue>()` for any.
+    public fn json<T: FromJson>(borrow this) -> Result<T, HttpClientError> => match (Json.decode<T>(this.bytes())) {
+        Ok(value) => Ok(value),
+        Err(e) => Err(undecodable(this, e)),
+    };
+
+    /// The response if its status is 2xx, else `HttpClientError.Status`.
+    public fn ensureSuccessful(this) -> Result<HttpResponse, HttpClientError> {
+        if (this.successful()) {
+            return Ok(this);
+        }
+        return Err(HttpClientError.Status(this));
+    }
+}
+
+/// A request that got no response.
+public struct ConnectionFailure {
+    shown: String;
+    why: String;
+    timedOut: bool;
+    /// What traces call it: `timeout`, `connection_refused`, `dns`, `tls` or `_OTHER`.
+    label: String;
+
+    /// The URL, without credentials, query and fragment.
+    public fn url(borrow this) -> StringView => this.shown.view();
+
+    /// Why, such as `Connection refused`.
+    public fn reason(borrow this) -> StringView => this.why.view();
+
+    /// Whether a time limit ended it.
+    public fn isTimeout(borrow this) -> bool => this.timedOut;
+}
+
+/// A response body that isn't the JSON the caller asked for.
+public struct DecodeFailure {
+    code: u16;
+    text: String;
+
+    /// The response's status.
+    public fn status(borrow this) -> u16 => this.code;
+
+    /// What went wrong, with the start of the body.
+    public fn message(borrow this) -> StringView => this.text.view();
+}
+
+/// A request that was never sent.
+public struct InvalidRequest {
+    text: String;
+    stray: bool;
+
+    /// What is wrong with it.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// Whether a fake refused it, as `preventStrayRequests` asks.
+    public fn isStray(borrow this) -> bool => this.stray;
+}
+
+/// Why a request failed: Laravel for Rust's `http::client::Error`.
+public enum HttpClientError {
+    /// No response came: the host is unknown, the connection failed or broke, or the time was up.
+    Connection(ConnectionFailure),
+    /// The response wasn't successful, and the request had to be: `ensureSuccessful` or `retry`.
+    Status(HttpResponse),
+    /// The response's body can't be decoded.
+    Decode(DecodeFailure),
+    /// The request can't be sent.
+    Invalid(InvalidRequest),
+}
+
+impl HttpClientError {
+    /// What went wrong, without the URL's credentials and query: `the HTTP request to https://example.com/users returned
+    /// 404 Not Found: {"message":"Not found"}`.
+    public fn message(borrow this) -> Result<String, AllocError> => match (this) {
+        HttpClientError.Connection(c) => String.format($"the HTTP request to {c.shown} failed: {c.why}"),
+        HttpClientError.Status(r) => statusMessage(r),
+        HttpClientError.Decode(d) => d.text.clone(),
+        HttpClientError.Invalid(i) => i.text.clone(),
+    };
+
+    /// The response of a `Status` error.
+    public fn response(borrow this) -> borrow(this) HttpResponse? => match (this) {
+        HttpClientError.Status(r) => Some(r),
+        _ => null,
+    };
+
+    /// Whether a time limit ended the request.
+    public fn isTimeout(borrow this) -> bool => match (this) {
+        HttpClientError.Connection(c) => c.timedOut,
+        _ => false,
+    };
+
+    /// The error a handler returns for it, a 500: `.mapErr((e) => e.httpError())?`.
+    @tracksCaller
+    public fn httpError(borrow this) -> HandlerError {
+        let text = this.message().ok() ?? String.create();
+        return raised("HttpClientError", text.view(), HandlerError.Internal);
+    }
+
+    /// What traces call the failure: the status, or the kind of failure.
+    fn label(borrow this) -> Result<String, AllocError> => match (this) {
+        HttpClientError.Connection(c) => c.label.clone(),
+        HttpClientError.Status(r) => statusText(r.status()),
+        _ => String.from("_OTHER"),
+    };
+}
+
+fn statusText(code: u16) -> Result<String, AllocError> => String.format($"{code}");
+
+/// `404 Not Found`.
+fn statusLine(code: u16) -> Result<String, AllocError> {
+    let status = StatusCode.of(code) ?? { return statusText(code); };
+    let reason = if (code == 500) "Internal Server Error" else reasonOf(status);
+    return if (reason.length == 0) statusText(code) else String.format($"{code} {reason}");
+}
+
+fn statusMessage(response: borrow HttpResponse) -> Result<String, AllocError> {
+    let line = statusLine(response.status())?;
+    let shown = response.data.get().shown.view();
+    let summary = bodySummary(response.text())?;
+    if (summary.length == 0) {
+        return String.format($"the HTTP request to {shown} returned {line}");
+    }
+    return String.format($"the HTTP request to {shown} returned {line}: {summary}");
+}
+
+/// The start of a body, for an error.
+fn bodySummary(text: StringView) -> Result<String, AllocError> {
+    let body = text.trim();
+    var count: usize = 0;
+    var end: usize = 0;
+    for (ch in body.chars()) {
+        if (count == CLIENT_SUMMARY) {
+            let start = body[..end];
+            return String.format($"{start} (truncated...)");
+        }
+        count += 1;
+        end += ch.length;
+    }
+    return String.from(body);
+}
+
+fn undecodable(response: borrow HttpResponse, error: DecodeError) -> HttpClientError {
+    let text = undecodableText(response, error);
+    return match (text) {
+        Ok(t) => HttpClientError.Decode(DecodeFailure { code: response.status(), text: t }),
+        Err(e) => clientMemory(e),
+    };
+}
+
+fn undecodableText(response: borrow HttpResponse, error: DecodeError) -> Result<String, AllocError> {
+    let line = statusLine(response.status())?;
+    let shown = response.data.get().shown.view();
+    let summary = bodySummary(response.text())?;
+    let why = decodeText(error)?;
+    if (summary.length == 0) {
+        return String.format($"the response from {shown} ({line}) can't be decoded: {why} (its body is empty)");
+    }
+    return String.format($"the response from {shown} ({line}) can't be decoded: {why} (its body starts: {summary})");
+}
+
+/// `expected u16, found string at $.servers[2].port`.
+fn decodeText(error: DecodeError) -> Result<String, AllocError> {
+    var path = String.create();
+    error.writePath(mut path)?;
+    return if (path.view() == "$") String.from(error.detail()) else located(error.detail(), path.view());
+}
+
+fn located(detail: StringView, path: StringView) -> Result<String, AllocError> => String.format($"{detail} at {path}");
+
+/// The error for a request that can't be sent, because of `text`.
+fn invalidRequest(text: Result<String, AllocError>) -> HttpClientError =>
+    HttpClientError.Invalid(InvalidRequest { text: text.ok() ?? String.create(), stray: false });
+
+fn clientMemory(e: AllocError) -> HttpClientError => invalidRequest(String.from("out of memory"));
+
+/// The error for a request to `shown` that got no response.
+fn connectionFailed(shown: StringView, why: StringView, label: StringView) -> HttpClientError =>
+    HttpClientError.Connection(ConnectionFailure {
+        shown: String.from(shown).ok() ?? String.create(),
+        why: String.from(why).ok() ?? String.create(),
+        timedOut: label == "timeout",
+        label: String.from(label).ok() ?? String.create(),
+    });

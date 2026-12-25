@@ -1,0 +1,960 @@
+// Sending the HTTP client's requests: the connections, bodies read as they are sent, attempts and their waits, and the
+// spans and log lines. Laravel for Rust's `http/client/sending.rs`, over CeeSafe.Web's `web_client`, whose connections
+// any thread may use.
+import web_core;
+import web_transport;
+import web_http;
+import web_client;
+import ceetls_web.TlsConfig;
+import ceetls_web.TlsConnector;
+
+/// How much of an unsuccessful streamed response's body its error holds.
+const CLIENT_ERROR_BODY: usize = 8192;
+
+/// A limit so long that it is none: `web_client` takes 0 as no time at all.
+const CLIENT_NO_LIMIT_MS: u64 = 315360000000;
+
+/// How long a connection may have been idle for a POST or PATCH to use it. A server may close an idle connection, which
+/// is only noticed once the request has been written, and these requests can't be sent twice.
+const CLIENT_SINGLE_IDLE_MS: u64 = 1000;
+
+// ---- Connections
+
+/// How a client connects, and its connections once the first request needs one.
+struct ClientTransport {
+    /// 0 for no limit.
+    connectMs: u64;
+    redirects: u32;
+    /// Certificate authorities to trust beside the system's, in PEM.
+    roots: String;
+    slot: AsyncMutex<TransportSlot>;
+
+    fn create(connectMs: u64, redirects: u32, roots: StringView) -> Result<ClientTransport, AllocError> => Ok(
+        ClientTransport {
+            connectMs: connectMs,
+            redirects: redirects,
+            roots: String.from(roots)?,
+            slot: AsyncMutex<TransportSlot>.create(TransportSlot { built: null })?,
+        },
+    );
+
+    /// The connections, made at the first request.
+    async fn ready(borrow this) -> Result<Arc<BuiltTransport>, HttpClientError> {
+        var guard = match (await this.slot.lock()) {
+            Ok(g) => g,
+            Err(_) => { return Err(invalidRequest(String.from("the HTTP client was stopped"))); },
+        };
+        let slot = guard.data();
+        match (borrow slot.built) {
+            Some(b) => { return Ok(b.clone()); }
+            null => {}
+        }
+        let roots = this.roots.view();
+        let made = await Async.blocking(() => clientTls(roots));
+        var problem: String? = null;
+        var connector: Arc<TlsConnector>? = null;
+        match (made) {
+            Ok(c) => { connector = Some(Arc<TlsConnector>.create(c).mapErr(clientMemory)?); }
+            Err(why) => { problem = Some(why); }
+        }
+        let built = Arc<BuiltTransport>.create(BuiltTransport {
+            repeatable: this.connections(borrow connector, 30000)?,
+            single: this.connections(borrow connector, CLIENT_SINGLE_IDLE_MS)?,
+            tlsProblem: problem,
+        }).mapErr(clientMemory)?;
+        slot.built = Some(built.clone());
+        return Ok(built);
+    }
+
+    fn connections(
+        borrow this,
+        connector: borrow Arc<TlsConnector>?,
+        idleMs: u64,
+    ) -> Result<web_client.Client, HttpClientError> {
+        var options = web_client.ClientOptions.defaults();
+        let connectMs = if (this.connectMs == 0) CLIENT_NO_LIMIT_MS else this.connectMs;
+        options.connectMs = connectMs;
+        options.tlsMs = connectMs;
+        // Each attempt has its own limit (`sendCall`).
+        options.firstByteMs = CLIENT_NO_LIMIT_MS;
+        options.maxRedirects = this.redirects;
+        options.maxPerOrigin = 1024;
+        options.maxIdlePerOrigin = 32;
+        options.idleTimeoutMs = idleMs;
+        // A connection the server closed while idle is always replaced, for a request that can be sent again.
+        options.retry.maxAttempts = 3;
+        options.retry.budgetPercent = 100;
+        let shared: Box<dyn Connector + Send + Share>? = match (connector) {
+            Some(c) => {
+                let boxed: Box<dyn Connector + Send + Share> =
+                    Box.create(SharedConnector { inner: c.clone() }).mapErr(clientMemory)?;
+                Some(boxed)
+            },
+            null => null,
+        };
+        return web_client.Client.create(options, shared).mapErr(
+            (e) => invalidRequest(String.from("the HTTP client couldn't be created")),
+        );
+    }
+}
+
+struct TransportSlot {
+    built: Arc<BuiltTransport>?;
+}
+
+struct BuiltTransport {
+    /// For requests that may be sent again when their connection turns out to be closed.
+    repeatable: web_client.Client;
+    /// For POST and PATCH requests.
+    single: web_client.Client;
+    /// Why there is no TLS, if there is none.
+    tlsProblem: String?;
+
+    fn connectionsFor(borrow this, once: bool) -> borrow(this) web_client.Client =>
+        if (once) borrow this.single else borrow this.repeatable;
+}
+
+/// One connector for both sets of connections, as a `TlsConfig` can't be copied.
+struct SharedConnector {
+    inner: Arc<TlsConnector>;
+}
+
+impl Connector for SharedConnector {
+    async fn connect(
+        borrow this,
+        stream: PlainStream,
+        host: StringView,
+        deadline: Deadline,
+    ) -> Result<Box<dyn Transport + Send>, NetError> => await this.inner.get().connect(stream, host, deadline);
+}
+
+/// A connector that trusts the system's certificate authorities and those of `roots`, or why there is none.
+fn clientTls(roots: StringView) -> Result<TlsConnector, String> {
+    var tls = TlsConfig.client().mapErr((e) => providerText("TLS couldn't be set up"))?;
+    let system = tls.trustSystem().isOk();
+    if (roots.length > 0) {
+        tls.trustPem(roots.bytes()).mapErr((e) => providerText("a certificate of `trustPem` can't be read"))?;
+    } else if (!system) {
+        return Err(providerText("the system's trusted certificates can't be read"));
+    }
+    return TlsConnector.create(tls).mapErr((e) => providerText("TLS couldn't be set up"));
+}
+
+// ---- Bodies
+
+/// A piece of a request's body.
+enum BodySegment {
+    Bytes(Vector<u8>),
+    File(BodyFile),
+}
+
+/// A file of a request's body, with its length when the request was prepared, which is sent as the `Content-Length`.
+struct BodyFile {
+    path: String;
+    length: u64;
+}
+
+/// A file of a multipart body: what fakes record of it, and the segment of its contents.
+struct CallFile {
+    field: String;
+    fileName: String;
+    contentType: String;
+    segment: usize;
+}
+
+/// A request's body as it is sent.
+struct CallBody {
+    segments: Vector<BodySegment>;
+    total: u64;
+    multipart: bool;
+    /// The text fields and the files of a multipart body.
+    fields: Vector<ClientPair>;
+    files: Vector<CallFile>;
+    /// The content type of a multipart body, with its boundary.
+    contentType: String;
+
+    fn create() -> CallBody => CallBody {
+        segments: Vector<BodySegment>.create(),
+        total: 0,
+        multipart: false,
+        fields: Vector<ClientPair>.create(),
+        files: Vector<CallFile>.create(),
+        contentType: String.create(),
+    };
+
+    fn addBytes(borrow mut this, bytes: Vector<u8>) -> Result<void, AllocError> {
+        this.total += bytes.length as u64;
+        return this.segments.push(BodySegment.Bytes(bytes));
+    }
+
+    fn addText(borrow mut this, text: String) -> Result<void, AllocError> =>
+        this.addBytes(copyBytes(text.view().bytes())?);
+
+    /// Adds the file at `path`, which must be readable.
+    async fn addFile(borrow mut this, path: String) -> Result<void, HttpClientError> {
+        let length = match (await fileLength(path.view())) {
+            Some(n) => n,
+            null => { return Err(unreadableFile(path.view())); },
+        };
+        this.total += length;
+        this.segments.push(BodySegment.File(BodyFile { path: path, length: length })).mapErr(clientMemory)?;
+        return Ok();
+    }
+
+    /// The contents of the segments, all in memory: what a fake records.
+    async fn contents(borrow this, segment: usize) -> Result<Vector<u8>, HttpClientError> =>
+        match (borrow this.segments[segment]) {
+            BodySegment.Bytes(b) => b.clone().mapErr(clientMemory),
+            BodySegment.File(f) => match (await AsyncFiles.readBytes(f.path.view())) {
+                Ok(bytes) => Ok(bytes),
+                Err(_) => Err(unreadableFile(f.path.view())),
+            },
+        };
+}
+
+async fn fileLength(path: StringView) -> u64? {
+    var file = (await AsyncFiles.openRegular(path)).ok() ?? { return null; };
+    return (await AsyncFiles.length(mut file)).ok();
+}
+
+fn unreadableFile(path: StringView) -> HttpClientError =>
+    invalidRequest(String.format($"the HTTP request is invalid: the file `{path}` can't be read"));
+
+fn invalidCall(why: StringView) -> HttpClientError =>
+    invalidRequest(String.format($"the HTTP request is invalid: {why}"));
+
+/// `path` in the application's directory `base`, unless it is absolute.
+fn clientPath(base: StringView, path: StringView) -> Result<String, AllocError> {
+    if (path.startsWith("/") || base.length == 0) {
+        return String.from(path);
+    }
+    let directory = withoutTrailingSlashes(base);
+    return String.format($"{directory}/{path}");
+}
+
+/// The body of `request`, whose files are in `base` unless their paths are absolute.
+async fn callBody(request: borrow PendingRequest, base: StringView) -> Result<CallBody, HttpClientError> {
+    if (request.files.length > 0) {
+        return await multipartBody(request, base);
+    }
+    var body = CallBody.create();
+    match (borrow request.payload) {
+        ClientPayload.Empty => {}
+        ClientPayload.Bytes(b) => { body.addBytes(b.clone().mapErr(clientMemory)?).mapErr(clientMemory)?; }
+        ClientPayload.Form(f) => { body.addBytes(encodedForm(f).mapErr(clientMemory)?).mapErr(clientMemory)?; }
+        ClientPayload.File(p) => { await body.addFile(clientPath(base, p.view()).mapErr(clientMemory)?)?; }
+    }
+    return Ok(body);
+}
+
+async fn multipartBody(request: borrow PendingRequest, base: StringView) -> Result<CallBody, HttpClientError> {
+    var body = CallBody.create();
+    body.multipart = true;
+    let boundary = randomText(40).mapErr((e) => invalidCall(e.message()))?;
+    body.contentType = String.format($"multipart/form-data; boundary={boundary}").mapErr(clientMemory)?;
+    match (borrow request.payload) {
+        ClientPayload.Empty => {}
+        ClientPayload.Form(fields) => {
+            for (i in 0..fields.length) {
+                let name = escapedPartName(fields[i].name.view()).mapErr(clientMemory)?;
+                let value = fields[i].value.view();
+                let part = String.format(
+                    $"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n",
+                ).mapErr(clientMemory)?;
+                body.addText(part).mapErr(clientMemory)?;
+            }
+            body.fields = copiedPairs(fields).mapErr(clientMemory)?;
+        }
+        _ => {
+            return Err(invalidCall(
+                "files can't be attached to a JSON or raw body: give the other fields to `form` instead",
+            ));
+        }
+    }
+    for (i in 0..request.files.length) {
+        let field = request.files[i].field.view();
+        var fileName = String.create();
+        var contentType = String.create();
+        match (borrow request.files[i].contents) {
+            ClientFileSource.Attached(a) => {
+                fileName = String.from(a.name()).mapErr(clientMemory)?;
+                contentType = String.from(a.contentType()).mapErr(clientMemory)?;
+            }
+            ClientFileSource.Uploaded(u) => {
+                fileName = String.from(u.clientName()).mapErr(clientMemory)?;
+                contentType = String.from(u.contentType() ?? mediaTypeOf(u.clientName())).mapErr(clientMemory)?;
+            }
+        }
+        if (hasControl(fileName.view())) {
+            return Err(invalidRequest(String.format(
+                $"the HTTP request is invalid: the file name of the `{field}` attachment can't hold a line break or other control character",
+            )));
+        }
+        if (hasControl(contentType.view()) || !contentType.view().contains("/")) {
+            return Err(invalidRequest(
+                String.format($"the HTTP request is invalid: the content type of `{fileName}` isn't valid"),
+            ));
+        }
+        let name = escapedPartName(field).mapErr(clientMemory)?;
+        let shownName = escapedPartName(fileName.view()).mapErr(clientMemory)?;
+        let head = String.format(
+            $"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{shownName}\"\r\nContent-Type: {contentType}\r\n\r\n",
+        ).mapErr(clientMemory)?;
+        body.addText(head).mapErr(clientMemory)?;
+        let segment = body.segments.length;
+        match (borrow request.files[i].contents) {
+            ClientFileSource.Attached(a) => {
+                match (borrow a.source) {
+                    AttachmentSource.Bytes(b) => {
+                        body.addBytes(b.clone().mapErr(clientMemory)?).mapErr(clientMemory)?;
+                    }
+                    AttachmentSource.Path(p) => {
+                        await body.addFile(clientPath(base, p.view()).mapErr(clientMemory)?)?;
+                    }
+                    AttachmentSource.Url(_) => {
+                        return Err(invalidRequest(String.format(
+                            $"the HTTP request is invalid: the `{field}` attachment is a URL, which only emails can attach",
+                        )));
+                    }
+                }
+            }
+            ClientFileSource.Uploaded(u) => { await body.addFile(String.from(u.path()).mapErr(clientMemory)?)?; }
+        }
+        body.addText(String.from("\r\n").mapErr(clientMemory)?).mapErr(clientMemory)?;
+        body.files.push(CallFile {
+            field: String.from(field).mapErr(clientMemory)?,
+            fileName: fileName,
+            contentType: contentType,
+            segment: segment,
+        }).mapErr(clientMemory)?;
+    }
+    body.addText(String.format($"--{boundary}--\r\n").mapErr(clientMemory)?).mapErr(clientMemory)?;
+    return Ok(body);
+}
+
+fn hasControl(text: StringView) -> bool {
+    for (b in text.bytes()) {
+        if (b < 32 || b == 127) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A field or file name in a `Content-Disposition`, with its quotes and line breaks encoded as browsers do.
+fn escapedPartName(name: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    var start: usize = 0;
+    let bytes = name.bytes();
+    for (i in 0..bytes.length) {
+        let code = match (bytes[i]) {
+            '"' => "%22",
+            13 => "%0D",
+            10 => "%0A",
+            _ => "",
+        };
+        if (code.length > 0) {
+            out.append(name[start..i])?;
+            out.append(code)?;
+            start = i + 1;
+        }
+    }
+    out.append(name[start..])?;
+    return Ok(out);
+}
+
+/// Reads a body for the connection, its files as they are sent.
+struct CallReader {
+    body: Arc<CallBody>;
+    at: usize;
+    offset: u64;
+    file: File?;
+    /// The segment that `file` is.
+    opened: usize;
+
+    fn of(body: Arc<CallBody>) -> CallReader => CallReader { body: body, at: 0, offset: 0, file: null, opened: 0 };
+}
+
+impl web_client.BodySource for CallReader {
+    @effects()
+    fn length(borrow this) -> u64? => Some(this.body.get().total);
+
+    async fn read(borrow mut this, into: SliceMut<u8>) -> Result<usize, NetError> {
+        loop {
+            let at = this.at;
+            let body = this.body.get();
+            if (at >= body.segments.length) {
+                return Ok(0);
+            }
+            match (borrow body.segments[at]) {
+                BodySegment.Bytes(b) => {
+                    let start = truncate<usize>(this.offset);
+                    let left = b.length - start;
+                    let n = if (left < into.length) left else into.length;
+                    if (n > 0) {
+                        let to = borrow mut into[0..n];
+                        to.copyFrom(b[start..start + n]);
+                        this.offset += n as u64;
+                        return Ok(n);
+                    }
+                }
+                BodySegment.File(f) => {
+                    let left = f.length - this.offset;
+                    if (left > 0) {
+                        if (this.file.isNull() || this.opened != at) {
+                            this.file = Some(
+                                (await AsyncFiles.openRegular(f.path.view())).mapErr((e) => NetErrors.fromAsync(e))?,
+                            );
+                            this.opened = at;
+                        }
+                        let n = if (left < into.length as u64) truncate<usize>(left) else into.length;
+                        let offset = this.offset;
+                        let got = match (borrow mut this.file) {
+                            Some(open) => (await AsyncFiles.readAt(mut open, mut into[0..n], offset)).mapErr(
+                                (e) => NetErrors.fromAsync(e),
+                            )?,
+                            null => 0,
+                        };
+                        if (got == 0) {
+                            return Err(NetError.Io(IoError.InvalidInput)); // the file became shorter
+                        }
+                        this.offset += got as u64;
+                        return Ok(got);
+                    }
+                }
+            }
+            this.at += 1;
+            this.offset = 0;
+        }
+    }
+
+    @effects()
+    fn rewind(borrow mut this) -> bool {
+        this.at = 0;
+        this.offset = 0;
+        return true;
+    }
+
+    @effects(alloc)
+    fn copyTrailers(borrow this, into: borrow mut HeaderBlock) -> Result<void, AllocError> => Ok();
+}
+
+// ---- Attempts
+
+/// What an attempt that succeeded gave.
+enum CallAnswer {
+    /// The response, with its body.
+    Whole(HttpResponse),
+    /// The response's head: its body is still to come.
+    Open(StreamedResponse),
+}
+
+/// The outcome of an attempt, and whether a fake gave it.
+struct Attempted {
+    result: Result<CallAnswer, HttpClientError>;
+    faked: bool;
+}
+
+/// A request ready to be sent, as often as its retries ask.
+struct PreparedCall {
+    verb: Method;
+    address: String;
+    /// The URL as errors and logs show it, and as traces do.
+    shown: String;
+    traced: String;
+    fields: Vector<ClientPair>;
+    body: Arc<CallBody>;
+    timeoutMs: u64;
+    totalMs: u64;
+    tries: u32?;
+    backoff: RetryBackoff;
+    rule: Arc<Box<dyn RetryRule + Send + Share>>?;
+    strict: bool;
+    hidden: bool;
+    streaming: bool;
+
+    /// How long an attempt may take after `spentMs` of the total time; 0 for no limit.
+    fn attemptLimit(borrow this, spentMs: u64) -> u64 {
+        if (this.totalMs == 0) {
+            return this.timeoutMs;
+        }
+        let left = if (this.totalMs > spentMs) this.totalMs - spentMs else 1;
+        return if (this.timeoutMs == 0 || left < this.timeoutMs) left else this.timeoutMs;
+    }
+
+    /// How long to wait before the next attempt; null if there is none.
+    fn retryWait(
+        borrow this,
+        error: borrow HttpClientError,
+        attempt: u32,
+        spentMs: u64,
+        nowSeconds: i64,
+    ) -> u64? {
+        let times = this.tries ?? { return null; };
+        let asked: u64? = match (error) {
+            HttpClientError.Connection(_) => null,
+            HttpClientError.Status(r) => retryAfterMs(r, nowSeconds),
+            _ => { return null; },
+        };
+        if (attempt >= times || !this.allows(error, attempt)) {
+            return null;
+        }
+        let backoff = this.backoff.delay(attempt);
+        let least = asked ?? 0;
+        let wait = if (least > backoff) least else backoff;
+        let fits = if (this.totalMs > 0) spentMs.saturatingAdd(wait) < this.totalMs else least <= backoff ||
+            (this.timeoutMs > 0 && least <= this.timeoutMs);
+        return if (fits) Some(wait) else null;
+    }
+
+    fn allows(borrow this, error: borrow HttpClientError, attempt: u32) -> bool {
+        let rule = borrow this.rule ?? { return true; };
+        return rule.get().allows(error, attempt);
+    }
+
+    /// One attempt, in a span of its own, which carries its trace.
+    async fn attempted(borrow this, client: borrow HttpClient, limitMs: u64, attempt: u32) -> Attempted {
+        let started = Clock.monotonicNanos();
+        let method = Methods.text(this.verb);
+        let outgoing = openOutgoing(
+            "http_client",
+            "laravel::http::client",
+            method,
+            this.address.view(),
+            this.traced.view(),
+            attempt - 1,
+        );
+        let trace = traceHeaders(borrow outgoing);
+        let recording = client.scope.get().activeFake();
+        var faked = false;
+        var sent: SentRequest? = null;
+        var result: Result<CallAnswer, HttpClientError> = Err(clientMemory(AllocError.OutOfMemory));
+        var allowed = true;
+        match (borrow recording) {
+            Some(r) => {
+                match (await SentRequest.of(this, borrow trace)) {
+                    Ok(s) => {
+                        match (r.get().answer(borrow s, this)) {
+                            FakeOutcome.Allowed => {}
+                            FakeOutcome.Answered(response) => {
+                                faked = true;
+                                allowed = false;
+                                result = response.map((whole) => CallAnswer.Whole(whole));
+                            }
+                            FakeOutcome.Stray(error) => {
+                                failOutgoingAs(borrow outgoing, "a stray request", "_OTHER");
+                                return Attempted { result: Err(error), faked: true };
+                            }
+                        }
+                        sent = Some(s);
+                    }
+                    Err(e) => {
+                        failOutgoingAs(borrow outgoing, "the request's files can't be read", "_OTHER");
+                        return Attempted { result: Err(e), faked: true };
+                    }
+                }
+            }
+            null => {}
+        }
+        if (allowed) {
+            result = await this.dispatched(client, limitMs, borrow trace);
+        }
+        if (this.streaming && this.strict) {
+            result = match (result) {
+                Ok(answer) => await this.diagnosed(answer),
+                Err(e) => Err(e),
+            };
+        }
+        let response: HttpResponse? = match (borrow result) {
+            Ok(CallAnswer.Whole(whole)) => Some(whole.clone()),
+            Ok(CallAnswer.Open(open)) => Some(open.head.clone()),
+            Err(_) => null,
+        };
+        match (recording) {
+            Some(r) => {
+                match (sent) {
+                    Some(s) => { r.get().record(s, borrow response); }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        await this.logged(borrow response, borrow result, started, attempt);
+        match (response) {
+            Some(r) => {
+                let settings = client.settings.get();
+                for (i in 0..settings.after.length) {
+                    settings.after[i].get().apply(borrow r);
+                }
+                if (this.strict && !r.successful()) {
+                    finishOutgoing(borrow outgoing, r.status());
+                    return Attempted { result: Err(HttpClientError.Status(r)), faked: faked };
+                }
+                noteOutgoing(borrow outgoing, r.status());
+            }
+            null => {}
+        }
+        match (result) {
+            Ok(CallAnswer.Open(open)) => {
+                // The span ends with the stream.
+                var stream = open;
+                stream.span = Some(OpenSpan { outgoing: outgoing });
+                return Attempted { result: Ok(CallAnswer.Open(stream)), faked: faked };
+            }
+            Ok(CallAnswer.Whole(whole)) => {
+                endOutgoing(borrow outgoing);
+                return Attempted { result: Ok(CallAnswer.Whole(whole)), faked: faked };
+            }
+            Err(e) => {
+                let label = e.label().ok() ?? String.create();
+                let text = e.message().ok() ?? String.create();
+                failOutgoingAs(borrow outgoing, text.view(), label.view());
+                return Attempted { result: Err(e), faked: faked };
+            }
+        }
+    }
+
+    /// An unsuccessful streamed response with the start of its body, for its error; another one as it is.
+    async fn diagnosed(borrow this, answer: CallAnswer) -> Result<CallAnswer, HttpClientError> {
+        match (answer) {
+            CallAnswer.Whole(whole) => {
+                if (whole.successful() || whole.bytes().length <= CLIENT_ERROR_BODY) {
+                    return Ok(CallAnswer.Whole(whole));
+                }
+                let start = copyBytes(whole.bytes()[..CLIENT_ERROR_BODY]).mapErr(clientMemory)?;
+                return Ok(CallAnswer.Whole(whole.withContents(start).mapErr(clientMemory)?));
+            }
+            CallAnswer.Open(open) => {
+                if (open.successful()) {
+                    return Ok(CallAnswer.Open(open));
+                }
+                var stream = open;
+                let start = await stream.startOfBody(CLIENT_ERROR_BODY);
+                return Ok(CallAnswer.Whole(stream.head.withContents(start).mapErr(clientMemory)?));
+            }
+        }
+    }
+
+    /// The headers of an attempt: the request's, and `trace`, which replaces a trace that the caller put there.
+    fn sentFields(borrow this, trace: borrow Vector<ClientPair>) -> Result<Vector<ClientPair>, AllocError> {
+        var fields = Vector<ClientPair>.create();
+        for (i in 0..this.fields.length) {
+            let name = this.fields[i].name.view();
+            let traces = name.equalsIgnoreAsciiCase("traceparent") || name.equalsIgnoreAsciiCase("tracestate");
+            if (trace.length == 0 || !traces) {
+                fields.push(ClientPair.of(name, this.fields[i].value.view())?)?;
+            }
+        }
+        for (i in 0..trace.length) {
+            fields.push(ClientPair.of(trace[i].name.view(), trace[i].value.view())?)?;
+        }
+        return Ok(fields);
+    }
+
+    /// Sends the request over the network.
+    async fn dispatched(
+        borrow this,
+        client: borrow HttpClient,
+        limitMs: u64,
+        trace: borrow Vector<ClientPair>,
+    ) -> Result<CallAnswer, HttpClientError> {
+        let built = await client.transport.get().ready()?;
+        if (this.address.view().startsWith("https://")) {
+            match (borrow built.get().tlsProblem) {
+                Some(why) => {
+                    return Err(invalidRequest(String.format($"the HTTP client couldn't be created: {why}")));
+                }
+                null => {}
+            }
+        }
+        var request = this.networkError(web_client.ClientRequest.create(this.verb, this.address.view()))?;
+        let fields = this.sentFields(trace).mapErr(clientMemory)?;
+        for (i in 0..fields.length) {
+            let name = fields[i].name.view();
+            let value = fields[i].value.view().bytes();
+            if (name.equalsIgnoreAsciiCase("host")) {
+                this.networkError(request.setAuthority(value))?;
+            } else {
+                this.networkError(request.header(name, value))?;
+            }
+        }
+        let once = match (this.verb) {
+            Method.Post => true,
+            Method.Patch => true,
+            _ => false,
+        } && fieldValue(borrow this.fields, "Idempotency-Key").isNull();
+        var reader = CallReader.of(this.body.clone());
+        var contents = Vector<u8>.create();
+        let connections = built.get().connectionsFor(once);
+        let streaming = this.streaming;
+        let answered = if (limitMs == 0) await exchanged(
+            connections,
+            borrow request,
+            mut reader,
+            mut contents,
+            streaming,
+        ) else await Async.timeout(
+            limitMs,
+            web_client.ClientError.Net(NetError.TimedOut),
+            async () => await exchanged(connections, borrow request, mut reader, mut contents, streaming),
+        );
+        let response = this.networkError(answered)?;
+        let address = answeredUrl(response.url()).mapErr(clientMemory)?;
+        let shown = shownUrl(address.view(), this.hidden).mapErr(clientMemory)?;
+        let head = HttpResponse.create(
+            response.status(),
+            responseFields(borrow response).mapErr(clientMemory)?,
+            contents,
+            address.view(),
+            shown.view(),
+        ).mapErr(clientMemory)?;
+        if (!streaming) {
+            return Ok(CallAnswer.Whole(head));
+        }
+        return Ok(CallAnswer.Open(StreamedResponse {
+            head: head,
+            network: Some(NetworkStream { built: built, once: once, response: response, idleMs: this.timeoutMs }),
+            position: 0,
+            over: false,
+            span: null,
+        }));
+    }
+
+    fn networkError<T>(borrow this, result: Result<T, web_client.ClientError>) -> Result<T, HttpClientError> =>
+        match (result) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(networkFailure(this.shown.view(), e)),
+        };
+
+    /// Logs the attempt, at the debug level: `GET https://example.com/feed 200 12.3ms`.
+    async fn logged(
+        borrow this,
+        response: borrow HttpResponse?,
+        result: borrow Result<CallAnswer, HttpClientError>,
+        started: u64,
+        attempt: u32,
+    ) {
+        if (!Log.enabled("laravel::http::client", LogLevel.Debug)) {
+            return;
+        }
+        let milliseconds = round<f64>(Clock.monotonicNanos() - started) / 1000000.0;
+        let method = Methods.text(this.verb);
+        let shown = this.shown.view();
+        var line = Log.debug("");
+        match (response) {
+            Some(r) => {
+                let status = r.status();
+                let text = String.format($"{method} {shown} {status} {milliseconds:.1}ms").ok() ?? String.create();
+                line = Log.debug(text.view()).number("status", status as i64);
+            }
+            null => {
+                let text = String.format($"{method} {shown} failed {milliseconds:.1}ms").ok() ?? String.create();
+                line = Log.debug(text.view());
+                match (result) {
+                    Err(e) => {
+                        let why = e.message().ok() ?? String.create();
+                        line = line.text("error", why.view());
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+        line = line.target("laravel::http::client").decimal("duration_ms", milliseconds);
+        if (attempt > 1) {
+            line = line.number("http.request.resend_count", (attempt - 1) as i64);
+        }
+        await line.write();
+    }
+}
+
+/// Sends `request` with the body of `reader`; unless `streaming`, reads the response's body into `contents` and gives
+/// the connection back.
+async fn exchanged(
+    connections: borrow web_client.Client,
+    request: borrow web_client.ClientRequest,
+    reader: borrow mut CallReader,
+    contents: borrow mut Vector<u8>,
+    streaming: bool,
+) -> Result<web_client.ClientResponse, web_client.ClientError> {
+    var response = await connections.send(request, reader)?;
+    if (!streaming) {
+        await response.readToEnd(contents, 9223372036854775807)?;
+        let _ = await response.finish(connections);
+    }
+    return Ok(response);
+}
+
+/// The URL that answered, after redirects.
+fn answeredUrl(from: borrow web_http.Url) -> Result<String, AllocError> {
+    let host = StringView.fromUtf8(from.host()) ?? "";
+    let target = StringView.fromUtf8(from.target()) ?? "";
+    let scheme = if (from.isSecure()) "https" else "http";
+    let port = from.port();
+    if (port == (if (from.isSecure()) 443 else 80)) {
+        return String.format($"{scheme}://{host}{target}");
+    }
+    return String.format($"{scheme}://{host}:{port}{target}");
+}
+
+fn lossyText(bytes: Slice<u8>) -> Result<String, AllocError> => ByteStringView.fromBytes(bytes).toUtf8Lossy();
+
+fn responseFields(response: borrow web_client.ClientResponse) -> Result<Vector<ClientPair>, AllocError> {
+    var block = HeaderBlock.create();
+    var fields = Vector<ClientPair>.create();
+    if (response.fields(mut block).isErr()) {
+        return Err(AllocError.OutOfMemory);
+    }
+    for (i in 0..block.count()) {
+        let name = lossyText(block.name(i))?;
+        let value = lossyText(block.value(i))?;
+        fields.push(ClientPair { name: name, value: value })?;
+    }
+    return Ok(fields);
+}
+
+/// The error for a request to `shown` that the network failed.
+fn networkFailure(shown: StringView, error: web_client.ClientError) -> HttpClientError {
+    let described = web_client.ClientErrors.describe(borrow error);
+    return match (error) {
+        web_client.ClientError.BadUrl(_) => invalidRequest(
+            String.format($"the HTTP request's URL `{shown}` isn't valid"),
+        ),
+        web_client.ClientError.BadRequest => invalidCall("a header can't be sent"),
+        web_client.ClientError.Net(NetError.TimedOut) => connectionFailed(shown, "operation timed out", "timeout"),
+        web_client.ClientError.NoTls => connectionFailed(shown, described, "tls"),
+        _ => connectionFailed(
+            shown,
+            described,
+            if (described.contains("ost not found")) "dns" else failureKind(described),
+        ),
+    };
+}
+
+/// How long the response asks to wait before the next request, in milliseconds: the `Retry-After` of a 429 or 503.
+fn retryAfterMs(response: borrow HttpResponse, nowSeconds: i64) -> u64? {
+    if (response.status() != 429 && response.status() != 503) {
+        return null;
+    }
+    let text = (response.header("Retry-After") ?? { return null; }).trim();
+    match (text.parseInt<u64>()) {
+        Some(seconds) => { return Some(seconds.saturatingMul(1000)); }
+        null => {}
+    }
+    let now = if (nowSeconds > 0) truncate<u64>(nowSeconds) else 0;
+    let at = HttpDate.parse(text.bytes(), now) ?? { return null; };
+    return Some(if (at > now) (at - now).saturatingMul(1000) else 0);
+}
+
+/// Sends the request, again after a failure as long as its retries allow.
+async fn sendCall(call: borrow PreparedCall, client: borrow HttpClient) -> Result<CallAnswer, HttpClientError> {
+    let started = Clock.monotonicNanos();
+    // The waits that fakes skip, which still count toward the total time.
+    var skippedMs: u64 = 0;
+    var attempt: u32 = 1;
+    loop {
+        let spent = ((Clock.monotonicNanos() - started) / 1000000).saturatingAdd(skippedMs);
+        let outcome = await call.attempted(client, call.attemptLimit(spent), attempt);
+        match (outcome.result) {
+            Ok(answer) => { return Ok(answer); }
+            Err(error) => {
+                let now = client.scope.get().clock.get().now().seconds;
+                let after = ((Clock.monotonicNanos() - started) / 1000000).saturatingAdd(skippedMs);
+                let wait = call.retryWait(borrow error, attempt, after, now) ?? { return Err(error); };
+                if (outcome.faked) {
+                    skippedMs = skippedMs.saturatingAdd(wait);
+                } else if (wait > 0) {
+                    if ((await Timer.sleep(wait)).isErr()) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        attempt += 1;
+    }
+}
+
+impl PendingRequest {
+    /// Sends the request and reads the whole response, whatever its status: an error means that no response came,
+    /// unless `ensureSuccessful` or `retry` ask for a successful one. The request can be sent again.
+    public async fn send(borrow this) -> Result<HttpResponse, HttpClientError> {
+        let request = this.hooked();
+        let call = await request.prepared(false)?;
+        return match (await sendCall(borrow call, borrow request.client)?) {
+            CallAnswer.Whole(response) => Ok(response),
+            CallAnswer.Open(stream) => await stream.intoResponse(),
+        };
+    }
+
+    /// Sends the request and gives the response once its head has arrived, to read the body as it comes. Retries end
+    /// there. The `timeout` limits the wait for the head, and then for each piece of the body.
+    public async fn stream(borrow this) -> Result<StreamedResponse, HttpClientError> {
+        let request = this.hooked();
+        let call = await request.prepared(true)?;
+        return match (await sendCall(borrow call, borrow request.client)?) {
+            CallAnswer.Whole(response) => Ok(StreamedResponse.of(response)),
+            CallAnswer.Open(stream) => Ok(stream),
+        };
+    }
+
+    async fn prepared(borrow this, streaming: bool) -> Result<PreparedCall, HttpClientError> {
+        if (this.outOfMemory) {
+            return Err(clientMemory(AllocError.OutOfMemory));
+        }
+        match (borrow this.mistake) {
+            Some(m) => { return Err(invalidCall(m.view())); }
+            null => {}
+        }
+        let settings = this.client.settings.get();
+        let resolved = this.resolvedUrl()?;
+        let verb = this.verb ?? { return Err(invalidCall("it has no method")); };
+        let body = await callBody(this, this.client.scope.get().base.view())?;
+        var fields = Vector<ClientPair>.create();
+        for (i in 0..this.fields.length) {
+            let name = this.fields[i].name.view();
+            if (body.multipart && name.equalsIgnoreAsciiCase("content-type")) {
+                continue;
+            }
+            fields.push(ClientPair.of(name, this.fields[i].value.view()).mapErr(clientMemory)?).mapErr(clientMemory)?;
+        }
+        if (body.multipart) {
+            fields.push(ClientPair.of("Content-Type", body.contentType.view()).mapErr(clientMemory)?).mapErr(
+                clientMemory,
+            )?;
+        }
+        if (fieldValue(borrow fields, "User-Agent").isNull()) {
+            if (!isFieldValue(settings.agent.view())) {
+                return Err(invalidCall("the client's user agent isn't a valid header value"));
+            }
+            fields.push(ClientPair.of("User-Agent", settings.agent.view()).mapErr(clientMemory)?).mapErr(clientMemory)?;
+        }
+        match (borrow resolved.credentials) {
+            Some(c) => {
+                if (fieldValue(borrow fields, "Authorization").isNull()) {
+                    fields.push(ClientPair.of("Authorization", c.view()).mapErr(clientMemory)?).mapErr(clientMemory)?;
+                }
+            }
+            null => {}
+        }
+        let shown = shownUrl(resolved.address.view(), this.hidden).mapErr(clientMemory)?;
+        let traced = if (this.hidden) shown.clone() else redactedUrl(resolved.address.view());
+        return Ok(PreparedCall {
+            verb: verb,
+            address: resolved.address,
+            shown: shown,
+            traced: traced.mapErr(clientMemory)?,
+            fields: fields,
+            body: Arc<CallBody>.create(body).mapErr(clientMemory)?,
+            timeoutMs: this.timeoutMs ?? settings.timeoutMs,
+            totalMs: this.totalMs,
+            tries: this.tries,
+            backoff: this.backoff,
+            rule: match (borrow this.rule) {
+                Some(r) => Some(r.clone()),
+                null => null,
+            },
+            strict: this.strict,
+            hidden: this.hidden,
+            streaming: streaming,
+        });
+    }
+}

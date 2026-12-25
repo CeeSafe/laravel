@@ -1,0 +1,1314 @@
+// The HTTP client: Laravel for Rust's `laravel::http::client`. `ctx.state().httpClient()` in a handler and `app.httpClient()`
+// elsewhere give the application's client, whose verbs start a request:
+//
+//     let response = (await ctx.state().httpClient().get("https://api.github.com/users/taylor").token(token).send())
+//         .mapErr((e) => e.httpError())?;
+//
+// Every client of an application shares its fakes (`app.fakeHttp()`, src/http_client_fake.cee). Requests are sent by
+// src/http_client_send.cee, over CeeSafe.Web's `web_client`.
+import web_http;
+import json;
+import url;
+import encoding.Base64;
+
+/// A name and its value: a header field, a query or form field, or a URL parameter.
+struct ClientPair {
+    name: String;
+    value: String;
+
+    fn of(name: StringView, value: StringView) -> Result<ClientPair, AllocError> =>
+        Ok(ClientPair { name: String.from(name)?, value: String.from(value)? });
+}
+
+fn copiedPairs(list: borrow Vector<ClientPair>) -> Result<Vector<ClientPair>, AllocError> {
+    var copy = Vector<ClientPair>.create();
+    for (i in 0..list.length) {
+        copy.push(ClientPair.of(list[i].name.view(), list[i].value.view())?)?;
+    }
+    return Ok(copy);
+}
+
+/// The value of the field `name`, whatever the case of its letters.
+fn fieldValue<region r>(list: borrow(r) Vector<ClientPair>, name: StringView) -> StringView<r>? {
+    for (i in 0..list.length) {
+        if (list[i].name.view().equalsIgnoreAsciiCase(name)) {
+            return Some(list[i].value.view());
+        }
+    }
+    return null;
+}
+
+// The hooks are kept as interfaces: a type that names a function of a `PendingRequest`, which leads back to its client,
+// is more than the compiler follows (CEESAFE_GAPS.md, N0266).
+
+/// What the client does with each request before it is sent.
+interface SendingHook {
+    @effects(alloc)
+    fn apply(borrow this, request: PendingRequest) -> PendingRequest;
+}
+
+struct PlainSendingHook {
+    hook: @effects(alloc) fn(PendingRequest) -> PendingRequest;
+}
+
+impl SendingHook for PlainSendingHook {
+    @effects(alloc)
+    fn apply(borrow this, request: PendingRequest) -> PendingRequest => this.hook(request);
+}
+
+struct OwningSendingHook {
+    hook: Box<dyn @effects(alloc) fn(PendingRequest) -> PendingRequest + Send + Share>;
+}
+
+impl SendingHook for OwningSendingHook {
+    @effects(alloc)
+    fn apply(borrow this, request: PendingRequest) -> PendingRequest => this.hook(request);
+}
+
+/// What the client does with each response.
+interface ResponseHook {
+    @effects(alloc)
+    fn apply(borrow this, response: borrow HttpResponse);
+}
+
+struct PlainResponseHook {
+    hook: @effects(alloc) fn(borrow HttpResponse);
+}
+
+impl ResponseHook for PlainResponseHook {
+    @effects(alloc)
+    fn apply(borrow this, response: borrow HttpResponse) => this.hook(response);
+}
+
+struct OwningResponseHook {
+    hook: Box<dyn @effects(alloc) fn(borrow HttpResponse) + Send + Share>;
+}
+
+impl ResponseHook for OwningResponseHook {
+    @effects(alloc)
+    fn apply(borrow this, response: borrow HttpResponse) => this.hook(response);
+}
+
+/// Which failures a request is sent again after.
+interface RetryRule {
+    @effects(alloc)
+    fn allows(borrow this, error: borrow HttpClientError, attempt: u32) -> bool;
+}
+
+struct PlainRetryRule {
+    rule: @effects(alloc) fn(borrow HttpClientError, u32) -> bool;
+}
+
+impl RetryRule for PlainRetryRule {
+    @effects(alloc)
+    fn allows(borrow this, error: borrow HttpClientError, attempt: u32) -> bool => this.rule(error, attempt);
+}
+
+struct OwningRetryRule {
+    rule: Box<dyn @effects(alloc) fn(borrow HttpClientError, u32) -> bool + Send + Share>;
+}
+
+impl RetryRule for OwningRetryRule {
+    @effects(alloc)
+    fn allows(borrow this, error: borrow HttpClientError, attempt: u32) -> bool => this.rule(error, attempt);
+}
+
+/// A hook or rule as it is kept, shared by the copies of a client or request.
+fn sharedHook<H: SendingHook + Send + Share>(
+    hook: H,
+) -> Result<Arc<Box<dyn SendingHook + Send + Share>>, AllocError> {
+    let boxed: Box<dyn SendingHook + Send + Share> = Box.create(hook)?;
+    return Arc<Box<dyn SendingHook + Send + Share>>.create(boxed);
+}
+
+fn sharedResponseHook<H: ResponseHook + Send + Share>(
+    hook: H,
+) -> Result<Arc<Box<dyn ResponseHook + Send + Share>>, AllocError> {
+    let boxed: Box<dyn ResponseHook + Send + Share> = Box.create(hook)?;
+    return Arc<Box<dyn ResponseHook + Send + Share>>.create(boxed);
+}
+
+fn sharedRule<R: RetryRule + Send + Share>(rule: R) -> Result<Arc<Box<dyn RetryRule + Send + Share>>, AllocError> {
+    let boxed: Box<dyn RetryRule + Send + Share> = Box.create(rule)?;
+    return Arc<Box<dyn RetryRule + Send + Share>>.create(boxed);
+}
+
+/// What an application's clients share: where relative paths start, the clock, and the fakes.
+struct ClientScope {
+    base: String;
+    clock: Arc<AppClock>;
+    fakes: Mutex<Vector<Arc<HttpRecording>>>;
+    nextFake: AtomicU64;
+
+    fn create(base: StringView, clock: Arc<AppClock>) -> Result<ClientScope, AllocError> => Ok(ClientScope {
+        base: String.from(base)?,
+        clock: clock,
+        fakes: Mutex<Vector<Arc<HttpRecording>>>.create(Vector<Arc<HttpRecording>>.create())?,
+        nextFake: AtomicU64.create(1),
+    });
+
+    fn startFake(borrow this) -> Result<Arc<HttpRecording>, AllocError> {
+        let recording = Arc<HttpRecording>.create(HttpRecording.create(this.nextFake.fetchAdd(1))?)?;
+        var fakes = locked(borrow this.fakes);
+        fakes.data().push(recording.clone())?;
+        return Ok(recording);
+    }
+
+    fn endFake(borrow this, id: u64) {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        for (i in 0..active.length) {
+            if (active[i].get().id == id) {
+                let _ = active.remove(i);
+                return;
+            }
+        }
+    }
+
+    /// The newest fake's recording, if there is a fake.
+    fn activeFake(borrow this) -> Arc<HttpRecording>? {
+        var fakes = locked(borrow this.fakes);
+        let active = fakes.data();
+        return if (active.length == 0) null else Some(active[active.length - 1].clone());
+    }
+}
+
+/// A client's defaults and hooks.
+struct ClientSettings {
+    /// 0 for no limit.
+    timeoutMs: u64;
+    agent: String;
+    before: Vector<Arc<Box<dyn SendingHook + Send + Share>>>;
+    after: Vector<Arc<Box<dyn ResponseHook + Send + Share>>>;
+
+    fn create() -> Result<ClientSettings, AllocError> => Ok(ClientSettings {
+        timeoutMs: 30000,
+        agent: String.format($"Laravel-CeeSafe/{VERSION}")?,
+        before: Vector<Arc<Box<dyn SendingHook + Send + Share>>>.create(),
+        after: Vector<Arc<Box<dyn ResponseHook + Send + Share>>>.create(),
+    });
+
+    fn copied(borrow this) -> Result<ClientSettings, AllocError> {
+        var before = Vector<Arc<Box<dyn SendingHook + Send + Share>>>.create();
+        for (i in 0..this.before.length) {
+            before.push(this.before[i].clone())?;
+        }
+        var after = Vector<Arc<Box<dyn ResponseHook + Send + Share>>>.create();
+        for (i in 0..this.after.length) {
+            after.push(this.after[i].clone())?;
+        }
+        return Ok(ClientSettings {
+            timeoutMs: this.timeoutMs,
+            agent: this.agent.clone()?,
+            before: before,
+            after: after,
+        });
+    }
+}
+
+/// Keeps the application's client in its state, whose type doesn't name the client's types: the compiler counts every
+/// type it reaches from the state for each route, up to a limit (CEESAFE_GAPS.md, N0266).
+interface HttpClientHolder {
+    @effects()
+    fn held(borrow this) -> borrow(this) HttpClient;
+}
+
+impl HttpClientHolder for HttpClient {
+    @effects()
+    fn held(borrow this) -> borrow(this) HttpClient => this;
+}
+
+fn heldClient(client: HttpClient) -> Result<Arc<Box<dyn HttpClientHolder + Send + Share>>, AllocError> {
+    let boxed: Box<dyn HttpClientHolder + Send + Share> = Box.create(client)?;
+    return Arc<Box<dyn HttpClientHolder + Send + Share>>.create(boxed);
+}
+
+/// Milliseconds of `span`: 0 for a zero or negative one, and at least 1 for any other.
+fn clientMillis(span: Span) -> u64 => if (span.inNanoseconds() <= 0) 0 else millisOf(span);
+
+/// Sends HTTP requests: `app.httpClient().get("https://example.com")`. Laravel for Rust's `http::client::Client`.
+///
+/// It waits 30 seconds for a response and 10 for a connection, and keeps connections open for the next requests to the
+/// same host. `withHttpClient` changes the application's client. For one service, change a copy, which keeps the
+/// application's hooks, or `fresh()`, which has none: `app.httpClient().clone().timeout(Span.seconds(5))`. Copies share the
+/// open connections, until `connectTimeout`, `redirects` or `trustPem` change how connections are made. A setting that
+/// can't be stored for lack of memory makes the client's requests fail.
+public struct HttpClient {
+    settings: Arc<ClientSettings>;
+    transport: Arc<ClientTransport>;
+    scope: Arc<ClientScope>;
+    outOfMemory: bool;
+
+    fn create(scope: Arc<ClientScope>) -> Result<HttpClient, AllocError> => Ok(HttpClient {
+        settings: Arc<ClientSettings>.create(ClientSettings.create()?)?,
+        transport: Arc<ClientTransport>.create(ClientTransport.create(10000, 10, "")?)?,
+        scope: scope,
+        outOfMemory: false,
+    });
+
+    /// A client with the same settings, connections and fakes.
+    public fn clone(borrow this) -> HttpClient => HttpClient {
+        settings: this.settings.clone(),
+        transport: this.transport.clone(),
+        scope: this.scope.clone(),
+        outOfMemory: this.outOfMemory,
+    };
+
+    /// A client with the default settings, no hooks and connections of its own, which the application's fakes answer
+    /// too: Laravel for Rust's `Client::new()`.
+    public fn fresh(borrow this) -> HttpClient => HttpClient.create(this.scope.clone()).ok() ?? this.failed();
+
+    fn failed(borrow this) -> HttpClient {
+        var client = this.clone();
+        client.outOfMemory = true;
+        return client;
+    }
+
+    fn with(this, settings: Result<ClientSettings, AllocError>) -> HttpClient {
+        var client = this;
+        match (settings) {
+            Ok(s) => {
+                match (Arc<ClientSettings>.create(s)) {
+                    Ok(shared) => { client.settings = shared; }
+                    Err(_) => { client.outOfMemory = true; }
+                }
+            }
+            Err(_) => { client.outOfMemory = true; }
+        }
+        return client;
+    }
+
+    fn over(this, transport: Result<ClientTransport, AllocError>) -> HttpClient {
+        var client = this;
+        match (transport) {
+            Ok(t) => {
+                match (Arc<ClientTransport>.create(t)) {
+                    Ok(shared) => { client.transport = shared; }
+                    Err(_) => { client.outOfMemory = true; }
+                }
+            }
+            Err(_) => { client.outOfMemory = true; }
+        }
+        return client;
+    }
+
+    /// How long a request may take, its response's body included, unless the request has its own `timeout`. Zero for no
+    /// limit.
+    public fn timeout(this, limit: Span) -> HttpClient {
+        let changed = this.settings.get().copied().map((s) => {
+            var next = s;
+            next.timeoutMs = clientMillis(limit);
+            return next;
+        });
+        return this.with(changed);
+    }
+
+    /// The `User-Agent` of requests that don't set one: `Laravel-CeeSafe/{version}` by default.
+    public fn userAgent(this, agent: StringView) -> HttpClient {
+        let changed = agentChanged(this.settings.get(), agent);
+        return this.with(changed);
+    }
+
+    /// Calls `hook` with each request before it is sent, once however often it is retried, and sends the request the
+    /// hook gives back: `.beforeSending((request) => request.header("X-Tenant", "acme"))`. Hooks run in the order they
+    /// were added. `hook` captures nothing; see `beforeSendingOwning`.
+    public fn beforeSending(this, hook: @effects(alloc) fn(PendingRequest) -> PendingRequest) -> HttpClient {
+        let changed = beforeAdded(this.settings.get(), sharedHook(PlainSendingHook { hook: hook }));
+        return this.with(changed);
+    }
+
+    /// `beforeSending` with a closure that owns what it captures, as `Box.create` makes it:
+    /// `.beforeSendingOwning(Box.create(move (request: PendingRequest) => request.token(key.view())))`.
+    public fn beforeSendingOwning(
+        this,
+        hook: Result<Box<dyn @effects(alloc) fn(PendingRequest) -> PendingRequest + Send + Share>, AllocError>,
+    ) -> HttpClient {
+        match (hook) {
+            Ok(h) => {
+                let changed = beforeAdded(this.settings.get(), sharedHook(OwningSendingHook { hook: h }));
+                return this.with(changed);
+            }
+            Err(_) => { return this.failed(); }
+        }
+    }
+
+    /// Calls `hook` with each response, those of attempts that are retried and those of fakes included. A streamed
+    /// response's body is empty here. `hook` captures nothing; see `afterResponseOwning`.
+    public fn afterResponse(this, hook: @effects(alloc) fn(borrow HttpResponse)) -> HttpClient {
+        let changed = afterAdded(this.settings.get(), sharedResponseHook(PlainResponseHook { hook: hook }));
+        return this.with(changed);
+    }
+
+    /// `afterResponse` with a closure that owns what it captures.
+    public fn afterResponseOwning(
+        this,
+        hook: Result<Box<dyn @effects(alloc) fn(borrow HttpResponse) + Send + Share>, AllocError>,
+    ) -> HttpClient {
+        match (hook) {
+            Ok(h) => {
+                let changed = afterAdded(this.settings.get(), sharedResponseHook(OwningResponseHook { hook: h }));
+                return this.with(changed);
+            }
+            Err(_) => { return this.failed(); }
+        }
+    }
+
+    /// How long finding the host and connecting to it may take, and then the TLS handshake: 10 seconds by default. Zero
+    /// for no limit but the request's own. The client gets connections of its own.
+    public fn connectTimeout(this, limit: Span) -> HttpClient {
+        let t = this.transport.get();
+        let changed = ClientTransport.create(clientMillis(limit), t.redirects, t.roots.view());
+        return this.over(changed);
+    }
+
+    /// How many redirects a request follows: 10 by default, and 0 gives the redirect's own response. The client gets
+    /// connections of its own.
+    public fn redirects(this, limit: u32) -> HttpClient {
+        let t = this.transport.get();
+        let changed = ClientTransport.create(t.connectMs, limit, t.roots.view());
+        return this.over(changed);
+    }
+
+    /// Trusts the certificate authorities in `pem` beside the system's, for a service with a private one. Requests fail
+    /// if `pem` holds no certificate. The client gets connections of its own.
+    public fn trustPem(this, pem: StringView) -> HttpClient {
+        let t = this.transport.get();
+        let changed = rootsAdded(t, pem);
+        return this.over(changed);
+    }
+
+    /// A request without a verb and URL yet.
+    fn pending(borrow this) -> PendingRequest => PendingRequest.of(this.clone());
+
+    /// A request whose verb's URL is under `base`: `.baseUrl("https://api.github.com").token(token).get("/user")`. Keep
+    /// it to start several requests from: a verb copies it.
+    public fn baseUrl(borrow this, base: StringView) -> PendingRequest => this.pending().baseUrl(base);
+
+    /// A GET request for `address`.
+    public fn get(borrow this, address: StringView) -> PendingRequest => this.request(Method.Get, address);
+
+    /// A HEAD request for `address`.
+    public fn head(borrow this, address: StringView) -> PendingRequest => this.request(Method.Head, address);
+
+    /// A POST request to `address`.
+    public fn post(borrow this, address: StringView) -> PendingRequest => this.request(Method.Post, address);
+
+    /// A PUT request to `address`.
+    public fn put(borrow this, address: StringView) -> PendingRequest => this.request(Method.Put, address);
+
+    /// A PATCH request to `address`.
+    public fn patch(borrow this, address: StringView) -> PendingRequest => this.request(Method.Patch, address);
+
+    /// A DELETE request for `address`.
+    public fn delete(borrow this, address: StringView) -> PendingRequest => this.request(Method.Delete, address);
+
+    /// A request with any method.
+    public fn request(borrow this, method: Method, address: StringView) -> PendingRequest =>
+        this.pending().started(method, address);
+}
+
+fn agentChanged(settings: borrow ClientSettings, agent: StringView) -> Result<ClientSettings, AllocError> {
+    var next = settings.copied()?;
+    next.agent = String.from(agent)?;
+    return Ok(next);
+}
+
+fn beforeAdded(
+    settings: borrow ClientSettings,
+    hook: Result<Arc<Box<dyn SendingHook + Send + Share>>, AllocError>,
+) -> Result<ClientSettings, AllocError> {
+    var next = settings.copied()?;
+    next.before.push(hook?)?;
+    return Ok(next);
+}
+
+fn afterAdded(
+    settings: borrow ClientSettings,
+    hook: Result<Arc<Box<dyn ResponseHook + Send + Share>>, AllocError>,
+) -> Result<ClientSettings, AllocError> {
+    var next = settings.copied()?;
+    next.after.push(hook?)?;
+    return Ok(next);
+}
+
+fn rootsAdded(transport: borrow ClientTransport, pem: StringView) -> Result<ClientTransport, AllocError> {
+    let roots = String.format($"{transport.roots}{pem}\n")?;
+    return ClientTransport.create(transport.connectMs, transport.redirects, roots.view());
+}
+
+/// How long to wait between a request's attempts: Laravel for Rust's `Backoff`.
+public struct RetryBackoff {
+    baseMs: u64;
+    doubles: bool;
+
+    /// The same wait before every attempt.
+    public fn fixed(wait: Span) -> RetryBackoff => RetryBackoff { baseMs: clientMillis(wait), doubles: false };
+
+    /// `base` before the second attempt, and twice the last wait before each one after it.
+    public fn exponential(base: Span) -> RetryBackoff => RetryBackoff { baseMs: clientMillis(base), doubles: true };
+
+    /// Milliseconds to wait after attempt `attempt`, counted from 1.
+    fn delay(borrow this, attempt: u32) -> u64 {
+        var wait = this.baseMs;
+        if (this.doubles) {
+            var i: u32 = 1;
+            while (i < attempt && wait < 9223372036854775807) {
+                wait = wait.saturatingMul(2);
+                i += 1;
+            }
+        }
+        return wait;
+    }
+}
+
+/// A request's body before it is sent.
+enum ClientPayload {
+    Empty,
+    Bytes(Vector<u8>),
+    Form(Vector<ClientPair>),
+    /// A file, relative to the application's directory unless absolute.
+    File(String),
+}
+
+fn copiedPayload(payload: borrow ClientPayload) -> Result<ClientPayload, AllocError> => match (payload) {
+    ClientPayload.Empty => Ok(ClientPayload.Empty),
+    ClientPayload.Bytes(b) => Ok(ClientPayload.Bytes(b.clone()?)),
+    ClientPayload.Form(f) => Ok(ClientPayload.Form(copiedPairs(f)?)),
+    ClientPayload.File(p) => Ok(ClientPayload.File(p.clone()?)),
+};
+
+/// A file of a multipart request.
+struct ClientFile {
+    field: String;
+    contents: ClientFileSource;
+}
+
+enum ClientFileSource {
+    Attached(Attachment),
+    Uploaded(UploadedFile),
+}
+
+fn copiedFiles(files: borrow Vector<ClientFile>) -> Result<Vector<ClientFile>, AllocError> {
+    var copy = Vector<ClientFile>.create();
+    for (i in 0..files.length) {
+        let contents = match (borrow files[i].contents) {
+            ClientFileSource.Attached(a) => ClientFileSource.Attached(a.clone()?),
+            ClientFileSource.Uploaded(u) => ClientFileSource.Uploaded(u.clone()?),
+        };
+        copy.push(ClientFile { field: files[i].field.clone()?, contents: contents })?;
+    }
+    return Ok(copy);
+}
+
+/// A request being built, which `send` or `stream` sends: Laravel for Rust's `PendingRequest`.
+///
+/// A mistake, such as a header name with a space, doesn't stop the building: the first one is kept, and sending the
+/// request fails with it. Sending borrows the request, so it can be sent again, and a verb copies it, so one request
+/// can be the template of others: `let github = http.baseUrl("https://api.github.com").token(token);` then
+/// `await github.get("/user").send()`.
+public struct PendingRequest {
+    client: HttpClient;
+    verb: Method?;
+    base: String?;
+    target: String?;
+    /// The query's fields, encoded.
+    queryText: String;
+    parameters: Vector<ClientPair>;
+    /// Whether URL parameters were given, even if every one was null.
+    expands: bool;
+    fields: Vector<ClientPair>;
+    payload: ClientPayload;
+    files: Vector<ClientFile>;
+    timeoutMs: u64?;
+    totalMs: u64;
+    /// How often to send it at most; null without `retry`.
+    tries: u32?;
+    backoff: RetryBackoff;
+    rule: Arc<Box<dyn RetryRule + Send + Share>>?;
+    strict: bool;
+    hidden: bool;
+    mistake: String?;
+    outOfMemory: bool;
+
+    fn of(client: HttpClient) -> PendingRequest {
+        let failed = client.outOfMemory;
+        return PendingRequest {
+            client: client,
+            verb: null,
+            base: null,
+            target: null,
+            queryText: String.create(),
+            parameters: Vector<ClientPair>.create(),
+            expands: false,
+            fields: Vector<ClientPair>.create(),
+            payload: ClientPayload.Empty,
+            files: Vector<ClientFile>.create(),
+            timeoutMs: null,
+            totalMs: 0,
+            tries: null,
+            backoff: RetryBackoff { baseMs: 0, doubles: false },
+            rule: null,
+            strict: false,
+            hidden: false,
+            mistake: null,
+            outOfMemory: failed,
+        };
+    }
+
+    fn copied(borrow this) -> Result<PendingRequest, AllocError> => Ok(PendingRequest {
+        client: this.client.clone(),
+        verb: this.verb,
+        base: copiedText(borrow this.base)?,
+        target: copiedText(borrow this.target)?,
+        queryText: this.queryText.clone()?,
+        parameters: copiedPairs(borrow this.parameters)?,
+        expands: this.expands,
+        fields: copiedPairs(borrow this.fields)?,
+        payload: copiedPayload(borrow this.payload)?,
+        files: copiedFiles(borrow this.files)?,
+        timeoutMs: this.timeoutMs,
+        totalMs: this.totalMs,
+        tries: this.tries,
+        backoff: this.backoff,
+        rule: match (borrow this.rule) {
+            Some(r) => Some(r.clone()),
+            null => null,
+        },
+        strict: this.strict,
+        hidden: this.hidden,
+        mistake: copiedText(borrow this.mistake)?,
+        outOfMemory: this.outOfMemory,
+    });
+
+    /// A copy.
+    public fn clone(borrow this) -> PendingRequest => match (this.copied()) {
+        Ok(copy) => copy,
+        Err(_) => {
+            var failed = PendingRequest.of(this.client.clone());
+            failed.outOfMemory = true;
+            failed
+        },
+    };
+
+    fn started(borrow this, method: Method, address: StringView) -> PendingRequest {
+        var request = this.clone();
+        request.verb = Some(method);
+        match (method) {
+            Method.Extension => { request.keepMistake(String.from("the method isn't one the client can send")); }
+            _ => {}
+        }
+        match (String.from(address)) {
+            Ok(a) => { request.target = Some(a); }
+            Err(_) => { request.outOfMemory = true; }
+        }
+        return request;
+    }
+
+    /// Keeps the first mistake.
+    fn keepMistake(borrow mut this, text: Result<String, AllocError>) {
+        match (text) {
+            Ok(t) => {
+                if (this.mistake.isNull()) {
+                    this.mistake = Some(t);
+                }
+            }
+            Err(_) => { this.outOfMemory = true; }
+        }
+    }
+
+    fn noted(borrow mut this, done: Result<void, AllocError>) {
+        if (done.isErr()) {
+            this.outOfMemory = true;
+        }
+    }
+
+    // ---- Verbs
+
+    /// A copy that GETs `address`, under the base URL unless it starts with `http://` or `https://`.
+    public fn get(borrow this, address: StringView) -> PendingRequest => this.started(Method.Get, address);
+
+    /// A copy that sends a HEAD request for `address`.
+    public fn head(borrow this, address: StringView) -> PendingRequest => this.started(Method.Head, address);
+
+    /// A copy that POSTs to `address`.
+    public fn post(borrow this, address: StringView) -> PendingRequest => this.started(Method.Post, address);
+
+    /// A copy that PUTs to `address`.
+    public fn put(borrow this, address: StringView) -> PendingRequest => this.started(Method.Put, address);
+
+    /// A copy that PATCHes `address`.
+    public fn patch(borrow this, address: StringView) -> PendingRequest => this.started(Method.Patch, address);
+
+    /// A copy that DELETEs `address`.
+    public fn delete(borrow this, address: StringView) -> PendingRequest => this.started(Method.Delete, address);
+
+    /// A copy with any method.
+    public fn request(borrow this, method: Method, address: StringView) -> PendingRequest =>
+        this.started(method, address);
+
+    // ---- The URL
+
+    /// The URL that the verb's URL is under.
+    public fn baseUrl(this, base: StringView) -> PendingRequest {
+        var request = this;
+        match (String.from(base)) {
+            Ok(b) => { request.base = Some(b); }
+            Err(_) => { request.outOfMemory = true; }
+        }
+        return request;
+    }
+
+    /// Adds `name=value` to the URL's query, encoded.
+    public fn query(this, name: StringView, value: StringView) -> PendingRequest {
+        var request = this;
+        let done = formPairAdded(mut request.queryText, name, value);
+        request.noted(done);
+        return request;
+    }
+
+    /// Adds a number to the URL's query: `.queryNumber("page", 2)`.
+    public fn queryNumber(this, name: StringView, value: i64) -> PendingRequest {
+        let text = String.format($"{value}").ok() ?? { return this.memoryFailed(); };
+        return this.query(name, text.view());
+    }
+
+    /// Adds the fields of `values`, a struct, a map or an array of `[name, value]` pairs, to the URL's query. A null
+    /// field is left out.
+    public fn queryFrom<T: ToJson>(this, values: borrow T) -> PendingRequest {
+        var request = this;
+        match (pairsFrom(values, "query")) {
+            Ok(pairs) => {
+                for (i in 0..pairs.length) {
+                    let done = formPairAdded(mut request.queryText, pairs[i].name.view(), pairs[i].value.view());
+                    request.noted(done);
+                }
+            }
+            Err(text) => { request.keepMistake(Ok(text)); }
+        }
+        return request;
+    }
+
+    /// Fills the `{name}` placeholder of the URL with `value`, encoded so that it stays one segment of the path:
+    /// `.get("/repos/{owner}/{repo}").urlParameter("owner", "laravel")`. `{+name}` keeps the value's `/`, `?`, `#` and
+    /// other reserved characters. Placeholders are filled only once a parameter is given, and then every one needs a
+    /// value.
+    public fn urlParameter(this, name: StringView, value: StringView) -> PendingRequest {
+        var request = this;
+        request.expands = true;
+        match (ClientPair.of(name, value)) {
+            Ok(p) => {
+                let done = request.parameters.push(p);
+                request.noted(done);
+            }
+            Err(_) => { request.outOfMemory = true; }
+        }
+        return request;
+    }
+
+    /// Fills a placeholder with a number: `.urlParameterNumber("issue", 52)`.
+    public fn urlParameterNumber(this, name: StringView, value: i64) -> PendingRequest {
+        let text = String.format($"{value}").ok() ?? { return this.memoryFailed(); };
+        return this.urlParameter(name, text.view());
+    }
+
+    /// Fills placeholders with the fields of `values`, as `queryFrom` takes them.
+    public fn urlParametersFrom<T: ToJson>(this, values: borrow T) -> PendingRequest {
+        var request = this;
+        request.expands = true;
+        match (pairsFrom(values, "URL parameters")) {
+            Ok(pairs) => {
+                for (i in 0..pairs.length) {
+                    match (ClientPair.of(pairs[i].name.view(), pairs[i].value.view())) {
+                        Ok(p) => {
+                            let done = request.parameters.push(p);
+                            request.noted(done);
+                        }
+                        Err(_) => { request.outOfMemory = true; }
+                    }
+                }
+            }
+            Err(text) => { request.keepMistake(Ok(text)); }
+        }
+        return request;
+    }
+
+    // ---- Headers
+
+    /// Sets the header `name`, replacing an earlier value.
+    public fn header(this, name: StringView, value: StringView) -> PendingRequest {
+        var request = this;
+        request.setField(name, value);
+        return request;
+    }
+
+    fn setField(borrow mut this, name: StringView, value: StringView) {
+        if (!Ascii.isToken(name.bytes())) {
+            this.keepMistake(String.format($"`{name}` isn't a valid header name"));
+            return;
+        }
+        for (own in ["content-length", "transfer-encoding"]) {
+            if (name.equalsIgnoreAsciiCase(own)) {
+                this.keepMistake(String.format($"the client sets the `{own}` header itself"));
+                return;
+            }
+        }
+        if (!isFieldValue(value)) {
+            this.keepMistake(String.format($"the `{name}` header's value isn't valid"));
+            return;
+        }
+        this.dropField(name);
+        match (ClientPair.of(name, value)) {
+            Ok(p) => {
+                let done = this.fields.push(p);
+                this.noted(done);
+            }
+            Err(_) => { this.outOfMemory = true; }
+        }
+    }
+
+    fn dropField(borrow mut this, name: StringView) {
+        var i: usize = 0;
+        while (i < this.fields.length) {
+            if (this.fields[i].name.view().equalsIgnoreAsciiCase(name)) {
+                let _ = this.fields.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// The response types the client accepts, as the `Accept` header.
+    public fn accept(this, contentType: StringView) -> PendingRequest => this.header("Accept", contentType);
+
+    /// Asks for a JSON response.
+    public fn acceptJson(this) -> PendingRequest => this.accept("application/json");
+
+    /// Sends `token` as a bearer token.
+    public fn token(this, token: StringView) -> PendingRequest {
+        let text = String.format($"Bearer {token}").ok() ?? { return this.memoryFailed(); };
+        return this.header("Authorization", text.view());
+    }
+
+    /// Sends a user name and password with HTTP basic authentication.
+    public fn basicAuth(this, username: StringView, password: StringView) -> PendingRequest {
+        let text = basicCredentials(username, password).ok() ?? { return this.memoryFailed(); };
+        return this.header("Authorization", text.view());
+    }
+
+    /// The `User-Agent` of this request.
+    public fn userAgent(this, agent: StringView) -> PendingRequest => this.header("User-Agent", agent);
+
+    fn memoryFailed(this) -> PendingRequest {
+        var request = this;
+        request.outOfMemory = true;
+        return request;
+    }
+
+    // ---- The body
+
+    /// Sends `value` as JSON.
+    public fn json<T: ToJson>(this, value: borrow T) -> PendingRequest {
+        var request = this;
+        match (Json.encode(value)) {
+            Ok(bytes) => {
+                request.payload = ClientPayload.Bytes(bytes);
+                request.setField("Content-Type", "application/json");
+            }
+            Err(_) => { request.keepMistake(String.from("the JSON body can't be encoded")); }
+        }
+        return request;
+    }
+
+    /// Adds `name=value` to the request's form, which is sent as `application/x-www-form-urlencoded`, or as
+    /// `multipart/form-data` once a file is attached. It replaces a JSON or raw body.
+    public fn form(this, name: StringView, value: StringView) -> PendingRequest {
+        var request = this;
+        match (ClientPair.of(name, value)) {
+            Ok(p) => { request.addFormField(p); }
+            Err(_) => { request.outOfMemory = true; }
+        }
+        return request;
+    }
+
+    /// Adds a number to the request's form.
+    public fn formNumber(this, name: StringView, value: i64) -> PendingRequest {
+        let text = String.format($"{value}").ok() ?? { return this.memoryFailed(); };
+        return this.form(name, text.view());
+    }
+
+    /// Adds the fields of `values`, as `queryFrom` takes them, to the request's form.
+    public fn formFrom<T: ToJson>(this, values: borrow T) -> PendingRequest {
+        var request = this;
+        request.beginForm();
+        match (pairsFrom(values, "form body")) {
+            Ok(pairs) => {
+                for (i in 0..pairs.length) {
+                    match (ClientPair.of(pairs[i].name.view(), pairs[i].value.view())) {
+                        Ok(p) => { request.addFormField(p); }
+                        Err(_) => { request.outOfMemory = true; }
+                    }
+                }
+            }
+            Err(text) => { request.keepMistake(Ok(text)); }
+        }
+        return request;
+    }
+
+    fn beginForm(borrow mut this) {
+        let isForm = match (borrow this.payload) {
+            ClientPayload.Form(_) => true,
+            _ => false,
+        };
+        if (!isForm) {
+            this.payload = ClientPayload.Form(Vector<ClientPair>.create());
+            this.setField("Content-Type", "application/x-www-form-urlencoded");
+        }
+    }
+
+    fn addFormField(borrow mut this, field: ClientPair) {
+        this.beginForm();
+        var full = false;
+        match (borrow mut this.payload) {
+            ClientPayload.Form(fields) => { full = fields.push(field).isErr(); }
+            _ => {}
+        }
+        if (full) {
+            this.outOfMemory = true;
+        }
+    }
+
+    /// Sends `contents` as they are, as `contentType`.
+    public fn body(this, contents: Slice<u8>, contentType: StringView) -> PendingRequest {
+        var request = this;
+        match (copyBytes(contents)) {
+            Ok(bytes) => {
+                request.payload = ClientPayload.Bytes(bytes);
+                request.setField("Content-Type", contentType);
+            }
+            Err(_) => { request.outOfMemory = true; }
+        }
+        return request;
+    }
+
+    /// Sends the file at `path`, relative to the application's directory unless absolute, as `contentType`. It is read
+    /// as it is sent, never held in memory whole.
+    public fn bodyFile(this, path: StringView, contentType: StringView) -> PendingRequest {
+        var request = this;
+        match (String.from(path)) {
+            Ok(p) => {
+                request.payload = ClientPayload.File(p);
+                request.setField("Content-Type", contentType);
+            }
+            Err(_) => { request.outOfMemory = true; }
+        }
+        return request;
+    }
+
+    /// Attaches a file as the form field `name`, which makes the request `multipart/form-data`:
+    /// `.attach("report", Attachment.fromPath("storage/app/q3.pdf"))`. The file is read as it is sent. An attachment
+    /// of a URL can't be sent, nor a file beside a JSON or raw body: the other fields go in `form`.
+    public fn attach(this, name: StringView, file: Result<Attachment, AllocError>) -> PendingRequest => match (file) {
+        Ok(f) => this.withFile(name, ClientFileSource.Attached(f)),
+        Err(_) => this.memoryFailed(),
+    };
+
+    /// Attaches a file that a form uploaded to the application, with the name the browser sent and the content type its
+    /// bytes show.
+    public fn attachUpload(this, name: StringView, upload: borrow UploadedFile) -> PendingRequest =>
+        match (upload.clone()) {
+            Ok(u) => this.withFile(name, ClientFileSource.Uploaded(u)),
+            Err(_) => this.memoryFailed(),
+        };
+
+    fn withFile(this, name: StringView, contents: ClientFileSource) -> PendingRequest {
+        var request = this;
+        match (String.from(name)) {
+            Ok(n) => {
+                let done = request.files.push(ClientFile { field: n, contents: contents });
+                request.noted(done);
+            }
+            Err(_) => { request.outOfMemory = true; }
+        }
+        return request;
+    }
+
+    // ---- Limits and failures
+
+    /// How long an attempt may take, its response's body included, in place of the client's limit; for `stream`, the
+    /// wait for the response and then for each piece of its body. Zero for no limit.
+    public fn timeout(this, limit: Span) -> PendingRequest {
+        var request = this;
+        request.timeoutMs = Some(clientMillis(limit));
+        return request;
+    }
+
+    /// How long all the attempts may take together, with the waits between them. Zero for no limit.
+    public fn totalTimeout(this, limit: Span) -> PendingRequest {
+        var request = this;
+        request.totalMs = clientMillis(limit);
+        return request;
+    }
+
+    /// Sends the request up to `times` times, `wait` apart, until a response is successful. After the last attempt, a
+    /// response that isn't is an error, as with `ensureSuccessful`. A `429` or `503` response's `Retry-After` lengthens
+    /// the wait, if it fits the `totalTimeout`, or without one the `timeout`; else the response is the error at once.
+    public fn retry(this, times: u32, wait: Span) -> PendingRequest => this.retryWith(times, RetryBackoff.fixed(wait));
+
+    /// `retry` with waits that grow: `.retryWith(4, RetryBackoff.exponential(Span.milliseconds(200)))`.
+    public fn retryWith(this, times: u32, backoff: RetryBackoff) -> PendingRequest {
+        var request = this;
+        request.tries = Some(times);
+        request.backoff = backoff;
+        request.strict = true;
+        return request;
+    }
+
+    /// Retries only after a failure for which `rule` holds, given the error and the number of the attempt that failed:
+    /// `.retryWhen((error, attempt) => error.isTimeout())`. `rule` captures nothing; see `retryWhenOwning`.
+    public fn retryWhen(this, rule: @effects(alloc) fn(borrow HttpClientError, u32) -> bool) -> PendingRequest =>
+        this.ruled(sharedRule(PlainRetryRule { rule: rule }));
+
+    /// `retryWhen` with a closure that owns what it captures, as `Box.create` makes it.
+    public fn retryWhenOwning(
+        this,
+        rule: Result<Box<dyn @effects(alloc) fn(borrow HttpClientError, u32) -> bool + Send + Share>, AllocError>,
+    ) -> PendingRequest => match (rule) {
+        Ok(r) => this.ruled(sharedRule(OwningRetryRule { rule: r })),
+        Err(_) => this.memoryFailed(),
+    };
+
+    fn ruled(this, rule: Result<Arc<Box<dyn RetryRule + Send + Share>>, AllocError>) -> PendingRequest {
+        var request = this;
+        match (rule) {
+            Ok(r) => { request.rule = Some(r); }
+            Err(_) => { request.outOfMemory = true; }
+        }
+        return request;
+    }
+
+    /// Makes a response outside 2xx an error, `HttpClientError.Status`.
+    public fn ensureSuccessful(this) -> PendingRequest {
+        var request = this;
+        request.strict = true;
+        return request;
+    }
+
+    /// Keeps the URL's path and query out of errors, logs and traces, for a URL that is itself a secret, as a webhook's.
+    public fn redactUrl(this) -> PendingRequest {
+        var request = this;
+        request.hidden = true;
+        return request;
+    }
+
+    // ---- What the request holds, for hooks
+
+    /// The method, once a verb has been given.
+    public fn method(borrow this) -> Method? => this.verb;
+
+    /// The URL the request goes to, with its parameters and query.
+    public fn url(borrow this) -> Result<String, HttpClientError> {
+        let resolved = this.resolvedUrl()?;
+        return Ok(resolved.address);
+    }
+
+    /// The value of the header `name`, if it was set.
+    public fn headerValue(borrow this, name: StringView) -> StringView? => fieldValue(borrow this.fields, name);
+
+    /// The body that is sent, to sign it, say: empty without a body, and null for files, which are read when sent.
+    public fn bodyBytes(borrow this) -> Vector<u8>? {
+        if (this.files.length > 0) {
+            return null;
+        }
+        return match (borrow this.payload) {
+            ClientPayload.Empty => Some(Vector<u8>.create()),
+            ClientPayload.Bytes(b) => b.clone().ok(),
+            ClientPayload.Form(f) => encodedForm(f).ok(),
+            ClientPayload.File(_) => null,
+        };
+    }
+
+    fn resolvedUrl(borrow this) -> Result<ResolvedUrl, HttpClientError> {
+        let target = labelOf(borrow this.target) ?? {
+            return Err(invalidRequest(
+                String.from("the HTTP request has no URL: start it with a verb, such as `get(url)`"),
+            ));
+        };
+        var joined = String.create();
+        let base = labelOf(borrow this.base);
+        match (base) {
+            Some(b) => {
+                if (target.startsWith("http://") || target.startsWith("https://")) {
+                    joined.append(target).mapErr(clientMemory)?;
+                } else {
+                    joined.append(withoutTrailingSlashes(b)).mapErr(clientMemory)?;
+                    joined.append("/").mapErr(clientMemory)?;
+                    joined.append(withoutLeadingSlashes(target)).mapErr(clientMemory)?;
+                }
+            }
+            null => { joined.append(target).mapErr(clientMemory)?; }
+        }
+        if (this.expands) {
+            joined = expandedUrl(joined.view(), borrow this.parameters)?;
+        }
+        let text = joined.view();
+        var parsed = match (url.Url.parse(text)) {
+            Ok(u) => u,
+            Err(url.UrlError.MissingScheme) => {
+                let shown = shownUrl(text, this.hidden).mapErr(clientMemory)?;
+                return Err(invalidRequest(
+                    if (base.isNull()) String.format(
+                        $"the HTTP request's URL `{shown}` isn't absolute, and the request has no base URL",
+                    ) else String.format($"the HTTP request's URL `{shown}` must start with `http://` or `https://`"),
+                ));
+            },
+            Err(url.UrlError.OutOfMemory) => { return Err(clientMemory(AllocError.OutOfMemory)); },
+            Err(_) => {
+                let shown = shownUrl(text, this.hidden).mapErr(clientMemory)?;
+                return Err(invalidRequest(String.format($"the HTTP request's URL `{shown}` isn't valid")));
+            },
+        };
+        if (parsed.protocol() != "https" && parsed.protocol() != "http") {
+            let shown = shownUrl(text, this.hidden).mapErr(clientMemory)?;
+            return Err(invalidRequest(
+                String.format($"the HTTP request's URL `{shown}` must start with `http://` or `https://`"),
+            ));
+        }
+        if (this.queryText.length > 0) {
+            var query = String.from(parsed.query() ?? "").mapErr(clientMemory)?;
+            if (query.length > 0) {
+                query.append("&").mapErr(clientMemory)?;
+            }
+            query.append(this.queryText.view()).mapErr(clientMemory)?;
+            parsed.setQuery(query.view()).mapErr(clientMemory)?;
+        }
+        // Credentials in the URL go in the Authorization header, and a fragment is never sent.
+        var credentials: String? = null;
+        if (parsed.userName().length > 0 || parsed.passwordText().length > 0) {
+            let username = percentDecoded(parsed.userName()).mapErr(clientMemory)?;
+            let password = percentDecoded(parsed.passwordText()).mapErr(clientMemory)?;
+            credentials = Some(basicCredentials(username.view(), password.view()).mapErr(clientMemory)?);
+            parsed.setUsername("").mapErr(clientMemory)?;
+            parsed.setPassword("").mapErr(clientMemory)?;
+        }
+        var href = parsed.href();
+        match (href.indexOf("#")) {
+            Some(at) => { href = href[..at]; }
+            null => {}
+        }
+        return Ok(ResolvedUrl { address: String.from(href).mapErr(clientMemory)?, credentials: credentials });
+    }
+
+    /// The request as it is sent, with the client's hooks applied.
+    fn hooked(borrow this) -> PendingRequest {
+        var request = this.clone();
+        let settings = this.client.settings.get();
+        for (i in 0..settings.before.length) {
+            request = settings.before[i].get().apply(request);
+        }
+        return request;
+    }
+}
+
+/// A request's URL as it is sent, and the `Authorization` its own credentials make.
+struct ResolvedUrl {
+    address: String;
+    credentials: String?;
+}
+
+/// Whether `value` can be a header's value: no line break or other control character.
+fn isFieldValue(value: StringView) -> bool {
+    for (b in value.bytes()) {
+        if (!Ascii.isFieldValueChar(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// `Basic dXNlcjpwYXNz`.
+fn basicCredentials(username: StringView, password: StringView) -> Result<String, AllocError> {
+    let plain = String.format($"{username}:{password}")?;
+    var encoded = Vector<u8>.create();
+    Base64.encode(plain.view().bytes(), mut encoded)?;
+    let text = StringView.fromUtf8(encoded.view()) ?? "";
+    return String.format($"Basic {text}");
+}
+
+fn withoutLeadingSlashes(text: StringView) -> StringView {
+    var start: usize = 0;
+    let bytes = text.bytes();
+    while (start < bytes.length && bytes[start] == '/') {
+        start += 1;
+    }
+    return text[start..];
+}
+
+/// Adds `name=value` to `out`, form-encoded, after `&` unless it is the first.
+fn formPairAdded(out: borrow mut String, name: StringView, value: StringView) -> Result<void, AllocError> {
+    if (out.length > 0) {
+        out.append("&")?;
+    }
+    appendFormComponent(out, name)?;
+    out.append("=")?;
+    return appendFormComponent(out, value);
+}
+
+/// `fields` as `application/x-www-form-urlencoded`.
+fn encodedForm(fields: borrow Vector<ClientPair>) -> Result<Vector<u8>, AllocError> {
+    var text = String.create();
+    for (i in 0..fields.length) {
+        formPairAdded(mut text, fields[i].name.view(), fields[i].value.view())?;
+    }
+    return copyBytes(text.view().bytes());
+}
+
+/// The fields of `values`, or why the `what` can't be encoded.
+fn pairsFrom<T: ToJson>(values: borrow T, what: StringView) -> Result<Vector<ClientPair>, String> {
+    let value = schemaJson(values).mapErr((e) => pairsProblem(what, "out of memory"))?;
+    var pairs = Vector<ClientPair>.create();
+    match (borrow value) {
+        JsonValue.Null => {}
+        JsonValue.Object(object) => {
+            for (i in 0..object.length()) {
+                pairAdded(mut pairs, object.keyAt(i), object.valueAt(i), what)?;
+            }
+        }
+        JsonValue.Array(items) => {
+            for (i in 0..items.length) {
+                let pair = items[i].asArray() ?? {
+                    return Err(pairsProblem(what, "expected pairs, a struct or a map"));
+                };
+                if (pair.length != 2) {
+                    return Err(pairsProblem(what, "expected pairs, a struct or a map"));
+                }
+                let name = scalarText(borrow pair[0]).mapErr((e) => pairsProblem(what, "out of memory"))? ?? {
+                    return Err(pairsProblem(what, "every key must be text or a number"));
+                };
+                pairAdded(mut pairs, name.view(), borrow pair[1], what)?;
+            }
+        }
+        _ => { return Err(pairsProblem(what, "expected pairs, a struct or a map")); }
+    }
+    return Ok(pairs);
+}
+
+fn pairAdded(
+    pairs: borrow mut Vector<ClientPair>,
+    name: StringView,
+    value: borrow JsonValue,
+    what: StringView,
+) -> Result<void, String> {
+    if (value.isNull()) {
+        return Ok();
+    }
+    let text = scalarText(value).mapErr((e) => pairsProblem(what, "out of memory"))? ?? {
+        let why = String.format($"`{name}` holds a list or an object, which can't be encoded").ok() ?? String.create();
+        return Err(pairsProblem(what, why.view()));
+    };
+    let pair = ClientPair.of(name, text.view()).mapErr((e) => pairsProblem(what, "out of memory"))?;
+    return pairs.push(pair).mapErr((e) => pairsProblem(what, "out of memory"));
+}
+
+fn pairsProblem(what: StringView, why: StringView) -> String =>
+    String.format($"the {what} can't be encoded: {why}").ok() ?? String.create();
+
+/// A text, number or boolean as text; null for a list, an object or null.
+fn scalarText(value: borrow JsonValue) -> Result<String?, AllocError> {
+    match (value) {
+        JsonValue.String(s) => { return Ok(Some(s.clone()?)); }
+        JsonValue.Bool(b) => { return Ok(Some(String.from(if (*b) "true" else "false")?)); }
+        JsonValue.Number(_) => {
+            var bytes = Vector<u8>.create();
+            if (value.write(mut bytes).isErr()) {
+                return Err(AllocError.OutOfMemory);
+            }
+            return Ok(Some(String.from(StringView.fromUtf8(bytes.view()) ?? "")?));
+        }
+        _ => { return Ok(null); }
+    }
+}
+
+/// `text` with its `{name}` and `{+name}` placeholders filled from `parameters`, of which the last of a name counts.
+fn expandedUrl(text: StringView, parameters: borrow Vector<ClientPair>) -> Result<String, HttpClientError> {
+    var out = String.create();
+    var rest = text;
+    loop {
+        let open = rest.indexOf("{") ?? { break; };
+        let length = rest[open..].indexOf("}") ?? { break; };
+        out.append(rest[..open]).mapErr(clientMemory)?;
+        var name = rest[open + 1..open + length];
+        let reserved = name.startsWith("+");
+        if (reserved) {
+            name = name[1..];
+        }
+        var value: StringView? = null;
+        for (i in 0..parameters.length) {
+            if (parameters[i].name.view() == name) {
+                value = Some(parameters[i].value.view());
+            }
+        }
+        let filled = value ?? {
+            return Err(invalidRequest(String.format(
+                $"the HTTP request's URL has a `\{{name}\}` placeholder without a value: give it one with `urlParameter`",
+            )));
+        };
+        if (!reserved && (filled.length == 0 || filled == "." || filled == "..")) {
+            return Err(invalidRequest(String.format($"the URL parameter `{name}` can't be `{filled}`")));
+        }
+        for (b in filled.bytes()) {
+            let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' ||
+                b == '.' || b == '_' || b == '~';
+            if (plain || (reserved && !escapedInUrl(b))) {
+                out.appendChar(b as u32).mapErr(clientMemory)?;
+            } else {
+                let hex = String.format($"%{b:02X}").mapErr(clientMemory)?;
+                out.append(hex.view()).mapErr(clientMemory)?;
+            }
+        }
+        rest = rest[open + length + 1..];
+    }
+    out.append(rest).mapErr(clientMemory)?;
+    return Ok(out);
+}
+
+/// Whether a reserved expansion encodes `b`: a control character, a space, a byte beyond ASCII, or one of
+/// `"<>\^` and `{|}` and the backtick, which no URL holds.
+fn escapedInUrl(b: u8) -> bool => b <= 32 || b >= 127 || b == '"' || b == '<' || b == '>' || b == 92 || b == '^' ||
+    b == 96 || b == '{' || b == '|' || b == '}';
+
+/// `text`, a URL, as errors and logs show it: without credentials, query and fragment, and when `hidden` without its
+/// path, or `[redacted]` if it has no host.
+fn shownUrl(text: StringView, hidden: bool) -> Result<String, AllocError> {
+    if (hidden) {
+        return match (url.Url.parse(text)) {
+            Ok(parsed) => if (parsed.hasHost() && parsed.host().length > 0) originOf(parsed.href()) else String.from(
+                "[redacted]",
+            ),
+            Err(_) => String.from("[redacted]"),
+        };
+    }
+    var rest = text;
+    for (stop in ["?", "#"]) {
+        match (rest.indexOf(stop)) {
+            Some(at) => { rest = rest[..at]; }
+            null => {}
+        }
+    }
+    let start = (rest.indexOf("://") ?? { return String.from(rest); }) + 3;
+    let end = rest[start..].indexOf("/") ?? rest.length - start;
+    let authority = rest[start..start + end];
+    let at = authority.lastIndexOf("@") ?? { return String.from(rest); };
+    let scheme = rest[..start];
+    let host = authority[at + 1..];
+    let path = rest[start + end..];
+    return String.format($"{scheme}{host}{path}");
+}
+
+/// `https://example.com:8443` of a whole URL, without its credentials.
+fn originOf(href: StringView) -> Result<String, AllocError> {
+    let shown = shownUrl(href, false)?;
+    let text = shown.view();
+    let scheme = text.indexOf("://") ?? { return String.from("[redacted]"); };
+    let end = text[scheme + 3..].indexOf("/") ?? text.length - scheme - 3;
+    return String.from(text[..scheme + 3 + end]);
+}

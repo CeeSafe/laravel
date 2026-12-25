@@ -118,6 +118,12 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   like, so anything else that answers with a page must call `beginHead`. Whatever declares a route takes
   `Router.takeHead()`, as `fallback` does, or the next route gets its metadata. The keys are Laravel for Rust's own, hashes
   included, and the tests hold its values.
+- The HTTP client came on 2026-12-25 (`src/http_client*.cee`, tests/http_client.cee, tests/http_client_fakes.cee, with the
+  server of tests/http_site.cee), over CeeSafe.Web's `web_client` rather than CeeSafe/httpclient, which the providers use.
+  `ClientTransport` opens two of its clients: `single`, for requests that can't be sent twice, keeps idle connections a
+  second. The state holds the client behind an interface, and hooks, retry rules and fakes' callbacks are kept behind
+  interfaces too: named directly, their types bring N0266 in every route (CEESAFE_GAPS.md). Processes and event-stream
+  responses are the parts of Laravel for Rust's HTTP and system APIs that are still missing.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).

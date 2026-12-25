@@ -517,3 +517,46 @@ fn aWorkersUpkeepIsNotTraced() -> Result<void, TestFailure> {
     temp.remove();
     return Check.equalText("", names.view());
 }
+
+async fn plantedCall(app: borrow Application) -> Result<HttpResponse, HttpClientError> =>
+    await app.httpClient().get("https://example.com/feed?token=secret").header("traceparent", "stale").retry(2, Span.zero()).send();
+
+/// Each attempt of the HTTP client's request has a span inside the one that sent it, and carries its own trace, not one
+/// that the caller put there.
+@test
+fn httpClientAttemptsAreClientSpansWithTheirTrace() -> Result<void, TestFailure> {
+    let exporter = MemorySpanExporter.create()!;
+    let app = exportingApp(["APP_ENV", "local"][..], borrow exporter, (config) => {})?;
+    let answers = FakeSequence.create().push(FakeResponse.status(503)).push(FakeResponse.text("done"));
+    let http = app.fakeHttp().mapErr(clientTestMemory)?.onSequence("example.com/*", answers);
+    let guard = app.initLogging().mapErr((e) => TestFailure.create("the logger installs"))?;
+    let span = Log.span("planted").start()!;
+    let _ = Async.run(LOG_SPAN.scope(span.clone(), async () => await plantedCall(borrow app))).mapErr(
+        clientFailed,
+    )?;
+    Async.run(inPlantedSpan(borrow guard, span, null));
+    let spans = exporter.spans()!;
+    let planted = exportedSpan(spans.view(), "planted")?;
+    let sent = http.sent().mapErr(clientTestMemory)?;
+    var attempts: usize = 0;
+    for (i in 0..spans.length) {
+        let one = borrow spans[i];
+        if (one.name.view() != "GET") {
+            continue;
+        }
+        Check.isTrue(one.kind == SpanKind.Client, "a client span")?;
+        isInside(one, planted)?;
+        Check.equalText("https://example.com/feed?token=REDACTED", attributeText(one, "url.full").view())?;
+        let id = one.context.spanIdHex()!;
+        let header = sent[attempts].header("traceparent") ?? "";
+        Check.isTrue(header.contains(id.view()), header)?;
+        if (attempts == 0) {
+            failedAs(one, "503", "HTTP 503")?;
+        } else {
+            Check.equalText("200", attributeText(one, "http.response.status_code").view())?;
+            Check.equalText("1", attributeText(one, "http.request.resend_count").view())?;
+        }
+        attempts += 1;
+    }
+    return Check.equalU64(2, attempts as u64);
+}
