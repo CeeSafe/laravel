@@ -987,6 +987,20 @@ differences.
   network until it is dropped, with `onSequence`, `onCall`, `FakeResponse.failedConnection()`, `preventStrayRequests` and
   `allowStrayRequests`; `assertSent`, `assertNotSent`, `assertSentCount`, `assertNothingSent`, `sent` and `recorded` check
   what was sent. Faked retries don't wait.
+- **Event streams**: `return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+  await events.text("Starting")?; return Ok(); }));` answers a route with server-sent events (Laravel for Rust's
+  `laravel::http::sse::EventStream`). The closure owns what it captures, and may change it. `events.text(..)` and
+  `events.json(borrow value)` send an `update` event, which the `@laravel/stream` hooks listen for, and `events.send(..)`
+  any `ServerSentEvent`: `named(name, data)`, `message(data)`, without a name, or `ofJson(name, borrow value)`, each with
+  `withId(id)`. The type is the HTTP client's too, so an event it received can be sent on. A producer that borrows, or keeps
+  more state, is a struct with `impl EventSource`, given to `sendFrom(ctx, request, exchange, mut source)`. When the producer
+  returns, an `update` event with `</stream>` ends the stream; `endWith(event)` and `withoutEndEvent()` change that. A quiet
+  stream sends a comment every 15 seconds, or as `keepAlive(span)` says. When the client leaves, the producer is cancelled
+  where it waits, and nothing is reported. Any other error it returns is reported, and the stream then ends without its end
+  event, as it does when the server begins to stop. An event whose name or ID has a line break is reported and skipped. The
+  headers go out, and the session is saved, before the producer starts: add headers and cookies, and change the session,
+  before `send`. A `HEAD` request gets the headers, and no producer runs. In tests, a response is there once its stream ends,
+  so a stream that never ends keeps the test waiting.
 
 ## Not yet, or different
 
@@ -1290,8 +1304,12 @@ differences.
 - There is no `laravel::process`: nothing runs, pools, pipes or fakes a program for the application. Only the scheduler's
   `exec` and `shell` run one. CeeSafe's `Process.spawn` and `Process.captureWith` do it without the framework, but can't
   set the program's working directory or stop the processes it started.
-- A handler can't answer with an event stream (`laravel::http::EventStream`), so the HTTP client's `events()` can be read
-  but not relayed to a browser. Live props and Reverb send events of their own.
+- An `EventStream` is sent by the handler, not returned from it, and is made from a producer, not from a stream of events.
+  An event's data is text or JSON: a view is rendered first (`View.renderView`) and its text sent, so one that fails is the
+  producer's error, where Laravel for Rust skips the event. There is no `sender.closed()`: a task that outlives the stream
+  finds that out when `send` fails.
+- There are no `Streamed` and `JsonStream` responses. A handler writes such a body itself, with `exchange.write` and
+  `exchange.flush`.
 - The HTTP client is reached from the application's state or the `Application`, not by free functions, and a request is sent
   by `send()` or `stream()`, not by awaiting it. Pairs are given one at a time (`query(name, value)`), or as an object with
   `queryFrom`, `formFrom` and `urlParametersFrom`. In place of `configure_transport`, `connectTimeout`, `redirects` and

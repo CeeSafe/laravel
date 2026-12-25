@@ -1,0 +1,431 @@
+// Server-sent events as a response: Laravel for Rust's `laravel::http::sse`. A handler sends events over one long-lived
+// answer, which a page reads with `EventSource` or the `@laravel/stream` hooks. `ServerSentEvent` is the HTTP client's too
+// (src/http_client_stream.cee), so an event that the client received can be sent on.
+//
+// CeeSafe.Web's `web_sse` gives the queue between producer and response. Its events and its response differ from
+// Laravel for Rust's (headers, the order of fields, no end when the server drains), so those are written here, and the
+// queue holds events as the bytes that are sent.
+import httpserver.Context;
+import json;
+import web_core;
+import web_http.Exchange;
+import web_http.HandlerError;
+import web_http.Method;
+import web_http.Methods;
+import web_http.Request;
+import web_sse;
+
+/// How many events wait for a slow client before a producer waits too.
+const EVENTS_WAITING: usize = 16;
+
+/// Why an event that was made can't be sent.
+enum EventProblem {
+    OutOfMemory,
+    Unwritable,
+}
+
+/// Sends an `EventStream`'s events, from its producer.
+@noncopy
+public struct EventSender {
+    queue: web_sse.EventQueue;
+
+    /// Another sender of the same stream, for a task that the producer starts. The stream ends with its producer, and
+    /// what such a task sends afterwards fails.
+    public fn clone(borrow this) -> EventSender => EventSender { queue: this.queue.share() };
+
+    /// Sends `event`. When 16 earlier events still wait for the client, this waits until one of them is sent. Once the
+    /// client has left, or the server stops, it fails; return that error, as `?` does, which isn't reported.
+    ///
+    /// An event whose name or ID has a line break, or whose JSON couldn't be written, is reported and skipped, as in
+    /// Laravel for Rust.
+    public async fn send(borrow this, event: ServerSentEvent) -> Result<void, HandlerError> {
+        match (event.refusal()) {
+            Some(why) => {
+                await deliverError(borrow AppError.at("", why.view(), 500, null));
+                return Ok();
+            }
+            null => {}
+        }
+        let text = event.written().mapErr((e) => HandlerError.Internal)?;
+        return await this.queued(text.view().bytes());
+    }
+
+    async fn queued(borrow this, bytes: Slice<u8>) -> Result<void, HandlerError> {
+        let piece = web_sse.Event.create(bytes).mapErr((e) => HandlerError.Internal)?;
+        return (await this.queue.publish(piece)).mapErr((e) => HandlerError.Io(NetError.Cancelled));
+    }
+
+    /// Sends `data` as an `update` event, which the `@laravel/stream` hooks listen for.
+    public async fn text(borrow this, data: StringView) -> Result<void, HandlerError> =>
+        await this.send(ServerSentEvent.named("update", data));
+
+    /// Sends `value` as the JSON of an `update` event.
+    public async fn json<T: ToJson>(borrow this, value: borrow T) -> Result<void, HandlerError> =>
+        await this.send(ServerSentEvent.ofJson("update", value));
+}
+
+/// Produces a stream's events, for `EventStream.sendFrom`: a struct that borrows what it reads, where the closure of
+/// `EventStream.send` owns it.
+public interface EventSource {
+    /// Sends events until there are no more, or `events.send` fails. Any other error is reported, and ends the stream
+    /// without its end event.
+    async fn produce(borrow mut this, app: borrow AppState, events: borrow EventSender) -> Result<void, HandlerError>;
+}
+
+/// A producer that owns what it uses.
+struct OwningEvents {
+    run: Box<dyn async mut fn(borrow AppState, borrow EventSender) -> Result<void, HandlerError>>;
+}
+
+impl EventSource for OwningEvents {
+    async fn produce(borrow mut this, app: borrow AppState, events: borrow EventSender) -> Result<void, HandlerError> =>
+        await this.run(app, events);
+}
+
+/// What woke the response.
+enum StreamWake {
+    /// The client left, or the server began to stop.
+    Over,
+    /// Bytes to send; none when the producer failed: nothing follows then, not even the end event.
+    Piece(web_sse.Event),
+    Ended,
+    Quiet,
+}
+
+/// An answer of server-sent events: Laravel for Rust's `EventStream`.
+///
+/// ```
+/// return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
+///     await events.text("Starting")?;
+///     await events.send(ServerSentEvent.named("done", "Finished"))?;
+///     return Ok();
+/// }));
+/// ```
+///
+/// The producer runs while the events are sent, in the request's context. When it returns, the stream ends with an
+/// `update` event whose data is `</stream>`, which the `@laravel/stream` hooks listen for. A quiet stream sends a comment
+/// every 15 seconds, so that proxies keep the connection. When the client leaves, the producer is cancelled where it
+/// waits. When the server begins to stop, so is it, and the stream ends without its end event, so that a browser
+/// connects again.
+///
+/// The status and headers go out before the first event, and the session is saved then: change it, and add headers and
+/// cookies, before `send`.
+public struct EventStream {
+    end: ServerSentEvent?;
+    quietMs: u64;
+
+    public fn create() -> EventStream =>
+        EventStream { end: Some(ServerSentEvent.named("update", "</stream>")), quietMs: 15000 };
+
+    /// Ends the stream with `event` in place of `</stream>`.
+    public fn endWith(this, event: ServerSentEvent) -> EventStream {
+        var stream = this;
+        stream.end = Some(event);
+        return stream;
+    }
+
+    /// Ends the stream without an end event.
+    public fn withoutEndEvent(this) -> EventStream {
+        var stream = this;
+        stream.end = null;
+        return stream;
+    }
+
+    /// How long the stream may be quiet before it sends a comment.
+    public fn keepAlive(this, every: Span) -> EventStream {
+        var stream = this;
+        stream.quietMs = millisOf(every);
+        return stream;
+    }
+
+    /// Answers with the events that `produce` sends, an async closure that owns what it captures, as `Box.create`
+    /// makes it, and may change it.
+    public async fn send(
+        this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        produce: Result<Box<dyn async mut fn(borrow AppState, borrow EventSender) -> Result<void, HandlerError>>, AllocError>,
+    ) -> Result<void, HandlerError> {
+        var source = OwningEvents { run: produce.mapErr((e) => HandlerError.Internal)? };
+        return await this.sendFrom(ctx, request, exchange, mut source);
+    }
+
+    /// Answers with the events that `source` sends.
+    public async fn sendFrom(
+        this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        source: borrow mut dyn EventSource,
+    ) -> Result<void, HandlerError> {
+        exchange.header("content-type", "text/event-stream".bytes())?;
+        exchange.header("cache-control", "no-cache".bytes())?;
+        exchange.header("x-accel-buffering", "no".bytes())?;
+        await exchange.flush()?;
+        if (Methods.same(request.method(), Method.Head)) {
+            return Ok();
+        }
+        let queue = web_sse.EventQueue.create(EVENTS_WAITING, web_sse.Overflow.Block).mapErr(
+            (e) => HandlerError.Internal,
+        )?;
+        let sender = EventSender { queue: queue.share() };
+        let app = ctx.state();
+        let drain = ctx.connection().drain();
+        let raced: Result<Raced<bool>, HandlerError> = await Async.race(
+            async () => await this.written(exchange, drain, borrow queue),
+            async () => await produced(app, source, borrow sender),
+        );
+        // Senders that outlive the stream fail from here on.
+        queue.close();
+        let _ = raced?;
+        return Ok();
+    }
+
+    /// Writes the events that wait in `queue` until it is closed, the client leaves or the server stops.
+    async fn written(
+        borrow this,
+        exchange: borrow mut Exchange,
+        drain: borrow Drain,
+        queue: borrow web_sse.EventQueue,
+    ) -> Result<bool, HandlerError> {
+        loop {
+            match (await streamWake(exchange, drain, queue, this.quietMs)?) {
+                StreamWake.Over => { return Ok(false); }
+                StreamWake.Piece(piece) => {
+                    if (piece.data().length == 0) {
+                        return Ok(false);
+                    }
+                    await exchange.write(piece.data())?;
+                }
+                StreamWake.Quiet => { await exchange.write(":\n\n".bytes())?; }
+                StreamWake.Ended => {
+                    match (borrow this.end) {
+                        Some(event) => {
+                            match (event.refusal()) {
+                                Some(why) => { await deliverError(borrow AppError.at("", why.view(), 500, null)); }
+                                null => {
+                                    let text = event.written().mapErr((e) => HandlerError.Internal)?;
+                                    await exchange.write(text.view().bytes())?;
+                                }
+                            }
+                        }
+                        null => {}
+                    }
+                    await exchange.flush()?;
+                    return Ok(true);
+                }
+            }
+            await exchange.flush()?;
+        }
+    }
+}
+
+/// Runs the producer, then lets the response finish what waits, and end; it never returns before that.
+async fn produced(
+    app: borrow AppState,
+    source: borrow mut dyn EventSource,
+    sender: borrow EventSender,
+) -> Result<bool, HandlerError> {
+    match (await source.produce(app, sender)) {
+        Ok() => { sender.queue.close(); }
+        Err(e) => {
+            // The client left, or the server stops: that isn't a failure of the producer's.
+            if (!Async.isCancelled()) {
+                await reportProducer(borrow e);
+                let _ = await sender.queued("".bytes());
+            }
+        }
+    }
+    loop {
+        if ((await Timer.sleep(3600000)).isErr()) {
+            return Err(HandlerError.Io(NetError.Cancelled));
+        }
+    }
+}
+
+/// Reports what a producer failed with, the error that `httpError()` or `AppError.raise()` kept, unless its status is
+/// under 500.
+async fn reportProducer(error: borrow HandlerError) {
+    let code = codeOf(error);
+    if (code >= 500) {
+        let kept = takeRaised(code) ?? AppError.at("HandlerError", "an event stream's producer failed", code, null);
+        await deliverError(borrow kept);
+    }
+}
+
+/// Waits for the next event, `quietMs` without one, the client's leaving, or the server's stop, whichever is first. Only
+/// waits are raced, never a write, which can't be cancelled.
+async fn streamWake(
+    exchange: borrow mut Exchange,
+    drain: borrow Drain,
+    queue: borrow web_sse.EventQueue,
+    quietMs: u64,
+) -> Result<StreamWake, HandlerError> {
+    let raced: Result<Raced<StreamWake>, HandlerError> = await Async.race(
+        async () => await streamOver(exchange, drain),
+        async () => await nextPiece(queue, quietMs),
+    );
+    let won = raced?;
+    return Ok(won.value);
+}
+
+async fn streamOver(exchange: borrow mut Exchange, drain: borrow Drain) -> Result<StreamWake, HandlerError> {
+    let raced: Result<Raced<StreamWake>, HandlerError> = await Async.race(
+        async () => {
+            match (await exchange.peerClosed()) {
+                Ok() => { return Ok(StreamWake.Over); }
+                Err(HandlerError.Io(e)) => { return Err(HandlerError.Io(e)); }
+                // The request has a body that the handler didn't read: a write finds that the client left.
+                Err(_) => { return await forever(); }
+            }
+        },
+        async () => {
+            (await drain.wait()).mapErr((e) => HandlerError.Io(e))?;
+            return Ok(StreamWake.Over);
+        },
+    );
+    let won = raced?;
+    return Ok(won.value);
+}
+
+async fn forever() -> Result<StreamWake, HandlerError> {
+    loop {
+        if ((await Timer.sleep(3600000)).isErr()) {
+            return Err(HandlerError.Io(NetError.Cancelled));
+        }
+    }
+}
+
+async fn nextPiece(queue: borrow web_sse.EventQueue, quietMs: u64) -> Result<StreamWake, HandlerError> {
+    let raced: Result<Raced<StreamWake>, HandlerError> = await Async.race(
+        async () => {
+            match (await queue.next()) {
+                Ok(Some(piece)) => { return Ok(StreamWake.Piece(piece)); }
+                Ok(null) => { return Ok(StreamWake.Ended); }
+                Err(_) => { return Err(HandlerError.Io(NetError.Cancelled)); }
+            }
+        },
+        async () => {
+            if ((await Timer.sleep(quietMs)).isErr()) {
+                return Err(HandlerError.Io(NetError.Cancelled));
+            }
+            return Ok(StreamWake.Quiet);
+        },
+    );
+    let won = raced?;
+    // An event taken as the time ran out is kept: a cancelled `next` returns what it took.
+    if (won.winner == 0) {
+        return Ok(won.value);
+    }
+    return Ok(won.other ?? won.value);
+}
+
+impl ServerSentEvent {
+    /// An event with a name, which a page listens for with `addEventListener`.
+    public fn named(name: StringView, data: StringView) -> ServerSentEvent {
+        var event = ServerSentEvent.message(data);
+        match (String.from(name)) {
+            Ok(n) => { event.eventName = Some(n); }
+            Err(_) => { event.problem = Some(EventProblem.OutOfMemory); }
+        }
+        return event;
+    }
+
+    /// An event without a name, which browsers call `message`.
+    public fn message(data: StringView) -> ServerSentEvent => match (String.from(data)) {
+        Ok(text) => ServerSentEvent { eventName: null, text: text, eventId: null, problem: null },
+        Err(_) => ServerSentEvent {
+            eventName: null,
+            text: String.create(),
+            eventId: null,
+            problem: Some(EventProblem.OutOfMemory),
+        },
+    };
+
+    /// An event whose data is the JSON of `value`.
+    public fn ofJson<T: ToJson>(name: StringView, value: borrow T) -> ServerSentEvent {
+        let encoded = Json.encode<T>(value).ok();
+        let bytes = borrow encoded ?? { return ServerSentEvent.unwritable(); };
+        let text = StringView.fromUtf8(bytes.view()) ?? { return ServerSentEvent.unwritable(); };
+        return ServerSentEvent.named(name, text);
+    }
+
+    fn unwritable() -> ServerSentEvent {
+        var event = ServerSentEvent.message("");
+        event.problem = Some(EventProblem.Unwritable);
+        return event;
+    }
+
+    /// The same event with an ID. A browser that connects again sends the last one it got in `Last-Event-ID`, so that a
+    /// stream can go on after it.
+    public fn withId(this, id: StringView) -> ServerSentEvent {
+        var event = this;
+        match (String.from(id)) {
+            Ok(text) => { event.eventId = Some(text); }
+            Err(_) => { event.problem = Some(EventProblem.OutOfMemory); }
+        }
+        return event;
+    }
+
+    /// Why the event can't be sent, if it can't.
+    fn refusal(borrow this) -> String? {
+        match (this.problem) {
+            Some(EventProblem.OutOfMemory) => { return String.from("an event couldn't be made: out of memory").ok(); }
+            Some(EventProblem.Unwritable) => { return String.from("an event's JSON can't be written").ok(); }
+            null => {}
+        }
+        let name = this.name() ?? "";
+        if (breaksLine(name)) {
+            return String.format($"an event's name can't contain line breaks: `{name}`").ok();
+        }
+        let id = this.id() ?? "";
+        return if (breaksLine(id)) String.format($"an event's ID can't contain line breaks: `{id}`").ok() else null;
+    }
+
+    /// The event as it is sent: its name, a `data` field for each line, and its ID.
+    fn written(borrow this) -> Result<String, AllocError> {
+        var out = String.create();
+        match (this.name()) {
+            Some(name) => { addEventField(mut out, "event: ", name)?; }
+            null => {}
+        }
+        // Browsers drop an event without data, but one with an empty line reaches its listeners.
+        var rest = this.data();
+        if (rest.length == 0) {
+            rest = "\n";
+        }
+        loop {
+            let end = lineEnd(rest) ?? { break; };
+            addEventField(mut out, "data: ", rest[..end])?;
+            let pair = rest.bytes()[end] == '\r' && end + 1 < rest.length && rest.bytes()[end + 1] == '\n';
+            rest = rest[end + (if (pair) 2 else 1)..];
+        }
+        addEventField(mut out, "data: ", rest)?;
+        match (this.id()) {
+            Some(id) => { addEventField(mut out, "id: ", id)?; }
+            null => {}
+        }
+        out.append("\n")?;
+        return Ok(out);
+    }
+}
+
+fn addEventField(out: borrow mut String, field: StringView, value: StringView) -> Result<void, AllocError> {
+    out.append(field)?;
+    out.append(value)?;
+    return out.append("\n");
+}
+
+/// Where the first line of `text` ends, if a line break follows it.
+fn lineEnd(text: StringView) -> usize? {
+    let bytes = text.bytes();
+    for (i in 0..bytes.length) {
+        if (bytes[i] == '\n' || bytes[i] == '\r') {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn breaksLine(text: StringView) -> bool => lineEnd(text).isSome() || hasNul(text);

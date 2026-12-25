@@ -122,8 +122,13 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   server of tests/http_site.cee), over CeeSafe.Web's `web_client` rather than CeeSafe/httpclient, which the providers use.
   `ClientTransport` opens two of its clients: `single`, for requests that can't be sent twice, keeps idle connections a
   second. The state holds the client behind an interface, and hooks, retry rules and fakes' callbacks are kept behind
-  interfaces too: named directly, their types bring N0266 in every route (CEESAFE_GAPS.md). Processes and event-stream
-  responses are the parts of Laravel for Rust's HTTP and system APIs that are still missing.
+  interfaces too: named directly, their types bring N0266 in every route (CEESAFE_GAPS.md). Processes, and the `Streamed` and
+  `JsonStream` responses, are the parts of Laravel for Rust's HTTP and system APIs that are still missing.
+- Event streams came the same day (`src/event_stream.cee`, tests/event_streams.cee). The response races only waits: the
+  queue, the quiet time, the client's leaving and the server's drain. A write is never in a race, as cancelling one breaks the
+  connection. The producer runs beside it, and is cancelled once the response ends. A test's client now waits for the whole
+  answer (`MockTransport.withHang`), where its input used to end at once, which a stream takes for a client that left; and
+  `TestResponse` joins the chunks of a chunked body.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).
