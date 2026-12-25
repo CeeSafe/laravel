@@ -1,0 +1,1709 @@
+// The metadata of a page's `<head>`, rendered on the server so that search crawlers and link previews read it: Laravel
+// for Rust's `laravel::head`. The application sets defaults, routes add static metadata, and handlers merge a page's own.
+import web_http;
+import json;
+import jinja.Function;
+import jinja.State;
+import jinja.Arguments;
+import jinja.TemplateError;
+
+/// The order the tags are written in, by what they are about.
+const FAMILY_DESCRIPTION: u32 = 0;
+const FAMILY_CANONICAL: u32 = 1;
+const FAMILY_ROBOTS: u32 = 2;
+const FAMILY_OPEN_GRAPH: u32 = 3;
+const FAMILY_OG_IMAGES: u32 = 4;
+const FAMILY_OG_VIDEOS: u32 = 5;
+const FAMILY_OG_AUDIOS: u32 = 6;
+const FAMILY_TWITTER: u32 = 7;
+const FAMILY_PAGINATION: u32 = 8;
+const FAMILY_ALTERNATES: u32 = 9;
+const FAMILY_FEEDS: u32 = 10;
+const FAMILY_HINTS: u32 = 11;
+const FAMILY_META: u32 = 12;
+const FAMILY_LINKS: u32 = 13;
+const FAMILY_SCHEMAS: u32 = 14;
+
+/// Why the head couldn't be changed or rendered.
+public enum HeadError {
+    /// `Head.merge` outside a request.
+    NoRequest,
+    /// A mistake in how a head was built, such as a title template without `%s`, or an invalid schema in debug mode.
+    Invalid(String),
+    OutOfMemory,
+}
+
+impl HeadError {
+    public fn message(borrow this) -> StringView => match (this) {
+        HeadError.NoRequest => "`Head.merge` can only be used while the application handles a request",
+        HeadError.Invalid(why) => why.view(),
+        HeadError.OutOfMemory => "out of memory",
+    };
+
+    /// The error a handler returns for it, a 500: `Head.merge(head).mapErr((e) => e.httpError())?`.
+    @tracksCaller
+    public fn httpError(borrow this) -> HandlerError => raised("HeadError", this.message(), statusError(500));
+}
+
+fn headMemory(e: AllocError) -> HeadError => HeadError.OutOfMemory;
+
+/// `text` as a string of its own; without memory it is empty and `lost` is set.
+fn headText(text: StringView, lost: borrow mut bool) -> String {
+    match (String.from(text)) {
+        Ok(copy) => { return copy; }
+        Err(_) => {
+            lost = true;
+            return String.create();
+        }
+    }
+}
+
+// ---- Values
+
+/// The media queries that a theme color or an icon is often for. Any other is given as its text, such as
+/// `"(min-width: 800px)"`. Laravel for Rust's `Media`.
+public struct HeadMedia {
+    public fn light() -> StringView<static> => "(prefers-color-scheme: light)";
+
+    public fn dark() -> StringView<static> => "(prefers-color-scheme: dark)";
+
+    public fn portrait() -> StringView<static> => "(orientation: portrait)";
+
+    public fn landscape() -> StringView<static> => "(orientation: landscape)";
+}
+
+/// The kind of an image file.
+public enum ImageType {
+    Avif,
+    Gif,
+    Ico,
+    Jpeg,
+    Png,
+    Svg,
+    Webp,
+}
+
+impl ImageType {
+    fn mime(this) -> StringView<static> => match (this) {
+        ImageType.Avif => "image/avif",
+        ImageType.Gif => "image/gif",
+        ImageType.Ico => "image/x-icon",
+        ImageType.Jpeg => "image/jpeg",
+        ImageType.Png => "image/png",
+        ImageType.Svg => "image/svg+xml",
+        ImageType.Webp => "image/webp",
+    };
+}
+
+/// What a preloaded file is used as. A font's link has `crossorigin`, without which browsers fetch it twice.
+public enum Preload {
+    Audio,
+    Document,
+    Fetch,
+    Font,
+    Image,
+    Script,
+    Style,
+    Track,
+    Video,
+    Worker,
+}
+
+impl Preload {
+    fn destination(this) -> StringView<static> => match (this) {
+        Preload.Audio => "audio",
+        Preload.Document => "document",
+        Preload.Fetch => "fetch",
+        Preload.Font => "font",
+        Preload.Image => "image",
+        Preload.Script => "script",
+        Preload.Style => "style",
+        Preload.Track => "track",
+        Preload.Video => "video",
+        Preload.Worker => "worker",
+    };
+}
+
+/// How large a page's card is on Twitter.
+public enum TwitterCard {
+    Summary,
+    SummaryLargeImage,
+    App,
+    Player,
+}
+
+impl TwitterCard {
+    fn text(this) -> StringView<static> => match (this) {
+        TwitterCard.Summary => "summary",
+        TwitterCard.SummaryLargeImage => "summary_large_image",
+        TwitterCard.App => "app",
+        TwitterCard.Player => "player",
+    };
+}
+
+/// How large an image preview search results may show.
+public enum ImagePreview {
+    None,
+    Standard,
+    Large,
+}
+
+/// What search engines may do with a page.
+public enum Robots {
+    All,
+    None,
+    Index,
+    NoIndex,
+    Follow,
+    NoFollow,
+    NoArchive,
+    NoSnippet,
+    NoImageIndex,
+    NoTranslate,
+    /// How many characters a snippet may have; -1 for no limit.
+    MaxSnippet(i32),
+    MaxImagePreview(ImagePreview),
+    /// How many seconds a video's preview may last; -1 for no limit.
+    MaxVideoPreview(i32),
+}
+
+impl Robots {
+    fn addTo(borrow this, out: borrow mut String) -> Result<void, AllocError> => match (this) {
+        Robots.All => out.append("all"),
+        Robots.None => out.append("none"),
+        Robots.Index => out.append("index"),
+        Robots.NoIndex => out.append("noindex"),
+        Robots.Follow => out.append("follow"),
+        Robots.NoFollow => out.append("nofollow"),
+        Robots.NoArchive => out.append("noarchive"),
+        Robots.NoSnippet => out.append("nosnippet"),
+        Robots.NoImageIndex => out.append("noimageindex"),
+        Robots.NoTranslate => out.append("notranslate"),
+        Robots.MaxSnippet(length) => out.append(String.format($"max-snippet:{length}")?.view()),
+        Robots.MaxVideoPreview(seconds) => out.append(String.format($"max-video-preview:{seconds}")?.view()),
+        Robots.MaxImagePreview(size) => out.append(match (size) {
+            ImagePreview.None => "max-image-preview:none",
+            ImagePreview.Standard => "max-image-preview:standard",
+            ImagePreview.Large => "max-image-preview:large",
+        }),
+    };
+}
+
+/// A `<meta>` tag: `HeadMeta.name("theme-color", "#111827").media(HeadMedia.dark())`. Laravel for Rust's `Meta`.
+public struct HeadMeta {
+    /// Whether its name is a `property`, as Open Graph's are, rather than a `name`.
+    isProperty: bool;
+    label: String;
+    content: String;
+    query: String?;
+    lost: bool;
+
+    /// A tag with a `name`.
+    public fn name(name: StringView, content: StringView) -> HeadMeta => HeadMeta.of(false, name, content);
+
+    /// A tag with a `property`.
+    public fn property(name: StringView, content: StringView) -> HeadMeta => HeadMeta.of(true, name, content);
+
+    /// The media query the tag is for.
+    public fn media(this, query: StringView) -> HeadMeta {
+        var m = this;
+        m.query = Some(headText(query, mut m.lost));
+        return m;
+    }
+
+    /// A tag whose name decides whether it is a `property`.
+    fn auto(name: StringView, content: StringView) -> HeadMeta => HeadMeta.of(isOpenGraphName(name), name, content);
+
+    fn of(property: bool, name: StringView, content: StringView) -> HeadMeta {
+        var lost = false;
+        let label = headText(name, mut lost);
+        let text = headText(content, mut lost);
+        return HeadMeta { isProperty: property, label: label, content: text, query: null, lost: lost };
+    }
+
+    fn key(borrow this) -> Result<String, AllocError> {
+        let name = this.label.view();
+        let own = if (isReadableKey(name) && !isReservedKey(name)) String.from(name)? else hashedKey("meta", name)?;
+        return match (borrow this.query) {
+            Some(q) => hashedKey(own.view(), q.view()),
+            null => Ok(own),
+        };
+    }
+
+    fn family(borrow this) -> u32 {
+        let name = this.label.view();
+        if (name == "description") {
+            return FAMILY_DESCRIPTION;
+        }
+        if (name == "robots") {
+            return FAMILY_ROBOTS;
+        }
+        if (isOpenGraphName(name)) {
+            return FAMILY_OPEN_GRAPH;
+        }
+        return if (name.startsWith("twitter:")) FAMILY_TWITTER else FAMILY_META;
+    }
+}
+
+fn isOpenGraphName(name: StringView) -> bool {
+    for (prefix in ["og:", "article:", "book:", "profile:", "music:", "video:", "fb:", "product:"]) {
+        if (name.startsWith(prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `name` can be a key as it is.
+fn isReadableKey(name: StringView) -> bool {
+    for (b in name.bytes()) {
+        if (!((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == ':' || b == '_' || b == '-')) {
+            return false;
+        }
+    }
+    return name.length > 0;
+}
+
+/// Whether `name` starts like a key that a tag of another kind has.
+fn isReservedKey(name: StringView) -> bool {
+    let first = name[..name.indexOf(":") ?? name.length];
+    for (taken in [
+        "title", "canonical", "prev", "next", "manifest", "alternate", "feed", "link", "meta", "schema",
+    ]) {
+        if (first == taken) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `prefix:` and 16 hexadecimal digits of `value`'s SHA-256.
+fn hashedKey(prefix: StringView, value: StringView) -> Result<String, AllocError> {
+    var digest = Sha256.create();
+    digest.update(value.bytes());
+    let sum = digest.finish();
+    var key = String.from(prefix)?;
+    key.append(":")?;
+    appendHex(mut key, sum[0..8])?;
+    return Ok(key);
+}
+
+/// An attribute of a `<link>`; one without a value is a flag, such as `crossorigin`.
+struct HeadAttribute {
+    name: String;
+    value: String?;
+}
+
+/// A `<link>` tag: `HeadLink.of("search", "/opensearch.xml").attr("type", "application/opensearchdescription+xml")`.
+/// Laravel for Rust's `Link`.
+public struct HeadLink {
+    rel: String;
+    href: String;
+    /// Whether it links to the page itself, with the `kept` parameters of its query.
+    toPage: bool;
+    kept: Vector<String>;
+    attributes: Vector<HeadAttribute>;
+    problem: String?;
+    lost: bool;
+
+    public fn of(rel: StringView, href: StringView) -> HeadLink {
+        var lost = false;
+        let relation = headText(rel, mut lost);
+        let address = headText(href, mut lost);
+        return HeadLink {
+            rel: relation,
+            href: address,
+            toPage: false,
+            kept: Vector<String>.create(),
+            attributes: Vector<HeadAttribute>.create(),
+            problem: null,
+            lost: lost,
+        };
+    }
+
+    /// Adds an attribute.
+    public fn attr(this, name: StringView, value: StringView) -> HeadLink {
+        var link = this;
+        let text = headText(value, mut link.lost);
+        link.add(name, Some(text));
+        return link;
+    }
+
+    /// Adds an attribute without a value, such as `crossorigin`.
+    public fn flag(this, name: StringView) -> HeadLink {
+        var link = this;
+        link.add(name, null);
+        return link;
+    }
+
+    fn add(borrow mut this, name: StringView, value: String?) {
+        if (!isAttributeName(name)) {
+            this.problem = String.format($"`{name}` can't be an HTML attribute name").ok();
+            this.lost = this.lost || this.problem.isNull();
+            return;
+        }
+        let label = headText(name, mut this.lost);
+        if (this.attributes.push(HeadAttribute { name: label, value: value }).isErr()) {
+            this.lost = true;
+        }
+    }
+
+    fn attribute(borrow this, name: StringView) -> StringView? {
+        for (a in this.attributes.view()) {
+            if (a.name.view() == name) {
+                return labelOf(borrow a.value);
+            }
+        }
+        return null;
+    }
+
+    fn key(borrow this) -> Result<String, AllocError> {
+        let rel = this.rel.view();
+        if (rel == "canonical" || rel == "manifest" || rel == "prev" || rel == "next") {
+            return String.from(rel);
+        }
+        if (rel == "alternate") {
+            let given = this.attribute("hreflang") ?? { return hashedKey("feed", this.href.view()); };
+            let locale = lowered(given)?;
+            if (!isReadableKey(locale.view())) {
+                return hashedKey("alternate", locale.view());
+            }
+            let shown = locale.view();
+            return String.format($"alternate:{shown}");
+        }
+        if (isReadableKey(rel) && !isReservedKey(rel)) {
+            return hashedKey(rel, this.href.view());
+        }
+        let href = this.href.view();
+        return hashedKey("link", String.format($"{rel} {href}")?.view());
+    }
+
+    fn family(borrow this) -> u32 => match (this.rel.view()) {
+        "canonical" => FAMILY_CANONICAL,
+        "prev" => FAMILY_PAGINATION,
+        "next" => FAMILY_PAGINATION,
+        "alternate" => if (this.attribute("hreflang").isSome()) FAMILY_ALTERNATES else FAMILY_FEEDS,
+        "preload" => FAMILY_HINTS,
+        "modulepreload" => FAMILY_HINTS,
+        "prefetch" => FAMILY_HINTS,
+        "preconnect" => FAMILY_HINTS,
+        "dns-prefetch" => FAMILY_HINTS,
+        _ => FAMILY_LINKS,
+    };
+}
+
+/// Whether `name` can be an attribute's name in HTML.
+fn isAttributeName(name: StringView) -> bool {
+    for (b in name.bytes()) {
+        if (b <= 32 || b == 127 || b == '"' || b == '\'' || b == '>' || b == '<' || b == '/' || b == '=') {
+            return false;
+        }
+    }
+    return name.length > 0;
+}
+
+/// An icon: `HeadIcon.of("/favicon.svg").mime(ImageType.Svg)`. Laravel for Rust's `Icon`.
+public struct HeadIcon {
+    link: HeadLink;
+
+    public fn of(href: StringView) -> HeadIcon => HeadIcon { link: HeadLink.of("icon", href) };
+
+    public fn mime(this, kind: ImageType) -> HeadIcon => HeadIcon { link: this.link.attr("type", kind.mime()) };
+
+    /// Its sizes, such as `180x180`.
+    public fn sizes(this, sizes: StringView) -> HeadIcon => HeadIcon { link: this.link.attr("sizes", sizes) };
+
+    /// The media query it is for, such as `HeadMedia.dark()`.
+    public fn media(this, query: StringView) -> HeadIcon => HeadIcon { link: this.link.attr("media", query) };
+}
+
+/// A feed of the site: `HeadFeed.atom("/feed.atom").title("News")`. Laravel for Rust's `Feed`.
+public struct HeadFeed {
+    link: HeadLink;
+
+    public fn rss(href: StringView) -> HeadFeed =>
+        HeadFeed { link: HeadLink.of("alternate", href).attr("type", "application/rss+xml") };
+
+    public fn atom(href: StringView) -> HeadFeed =>
+        HeadFeed { link: HeadLink.of("alternate", href).attr("type", "application/atom+xml") };
+
+    public fn title(this, title: StringView) -> HeadFeed => HeadFeed { link: this.link.attr("title", title) };
+}
+
+/// An Open Graph image, video or audio file.
+struct OgMedia {
+    /// `FAMILY_OG_IMAGES`, `FAMILY_OG_VIDEOS` or `FAMILY_OG_AUDIOS`.
+    family: u32;
+    url: String;
+    secure: String?;
+    mime: String?;
+    width: u32;
+    height: u32;
+    alt: String?;
+    lost: bool;
+
+    fn of(family: u32, url: StringView) -> OgMedia {
+        var lost = false;
+        let address = headText(url, mut lost);
+        return OgMedia {
+            family: family,
+            url: address,
+            secure: null,
+            mime: null,
+            width: 0,
+            height: 0,
+            alt: null,
+            lost: lost,
+        };
+    }
+
+    fn property(borrow this) -> StringView<static> {
+        if (this.family == FAMILY_OG_IMAGES) {
+            return "og:image";
+        }
+        return if (this.family == FAMILY_OG_VIDEOS) "og:video" else "og:audio";
+    }
+}
+
+/// An image that a shared link shows: `OgImage.of("/images/shoes.jpg").alt("Shoes").size(1200, 630)`. A path becomes an
+/// absolute URL, which social crawlers need.
+public struct OgImage {
+    media: OgMedia;
+
+    public fn of(url: StringView) -> OgImage => OgImage { media: OgMedia.of(FAMILY_OG_IMAGES, url) };
+
+    /// Its URL over HTTPS.
+    public fn secureUrl(this, url: StringView) -> OgImage {
+        var image = this;
+        image.media.secure = Some(headText(url, mut image.media.lost));
+        return image;
+    }
+
+    public fn mime(this, kind: ImageType) -> OgImage {
+        var image = this;
+        image.media.mime = Some(headText(kind.mime(), mut image.media.lost));
+        return image;
+    }
+
+    /// Its size in pixels.
+    public fn size(this, width: u32, height: u32) -> OgImage {
+        var image = this;
+        image.media.width = width;
+        image.media.height = height;
+        return image;
+    }
+
+    /// What it shows, for those who can't see it.
+    public fn alt(this, text: StringView) -> OgImage {
+        var image = this;
+        image.media.alt = Some(headText(text, mut image.media.lost));
+        return image;
+    }
+}
+
+/// A video that a shared link shows.
+public struct OgVideo {
+    media: OgMedia;
+
+    public fn of(url: StringView) -> OgVideo => OgVideo { media: OgMedia.of(FAMILY_OG_VIDEOS, url) };
+
+    /// Its URL over HTTPS.
+    public fn secureUrl(this, url: StringView) -> OgVideo {
+        var video = this;
+        video.media.secure = Some(headText(url, mut video.media.lost));
+        return video;
+    }
+
+    /// Its type, such as `video/mp4`.
+    public fn mime(this, mime: StringView) -> OgVideo {
+        var video = this;
+        video.media.mime = Some(headText(mime, mut video.media.lost));
+        return video;
+    }
+
+    /// Its size in pixels.
+    public fn size(this, width: u32, height: u32) -> OgVideo {
+        var video = this;
+        video.media.width = width;
+        video.media.height = height;
+        return video;
+    }
+}
+
+/// An audio file that a shared link plays.
+public struct OgAudio {
+    media: OgMedia;
+
+    public fn of(url: StringView) -> OgAudio => OgAudio { media: OgMedia.of(FAMILY_OG_AUDIOS, url) };
+
+    /// Its URL over HTTPS.
+    public fn secureUrl(this, url: StringView) -> OgAudio {
+        var audio = this;
+        audio.media.secure = Some(headText(url, mut audio.media.lost));
+        return audio;
+    }
+
+    /// Its type, such as `audio/mpeg`.
+    public fn mime(this, mime: StringView) -> OgAudio {
+        var audio = this;
+        audio.media.mime = Some(headText(mime, mut audio.media.lost));
+        return audio;
+    }
+}
+
+/// The image of a page's Twitter card, when it isn't the Open Graph one.
+public struct TwitterImage {
+    url: String;
+    text: String?;
+    lost: bool;
+
+    public fn of(url: StringView) -> TwitterImage {
+        var lost = false;
+        let address = headText(url, mut lost);
+        return TwitterImage { url: address, text: null, lost: lost };
+    }
+
+    /// What it shows, for those who can't see it.
+    public fn alt(this, text: StringView) -> TwitterImage {
+        var image = this;
+        image.text = Some(headText(text, mut image.lost));
+        return image;
+    }
+}
+
+// ---- Elements
+
+enum HeadPart {
+    Meta(HeadMeta),
+    Link(HeadLink),
+    Media(OgMedia),
+    Twitter(TwitterImage),
+    /// A schema's JSON.
+    Schema(String),
+    /// What is wrong with a schema.
+    BadSchema(String),
+}
+
+/// One entry of a head. A higher layer's entry replaces a lower one's of the same key.
+struct HeadElement {
+    key: String;
+    family: u32;
+    part: HeadPart;
+}
+
+impl HeadElement {
+    /// The element of a `<meta>` tag; one named like a tag with a method of its own is that tag.
+    fn ofMeta(meta: HeadMeta) -> Result<HeadElement, AllocError> {
+        if (meta.query.isNull()) {
+            let content = meta.content.view();
+            match (meta.label.view()) {
+                "og:image" => { return HeadElement.ofMedia(OgMedia.of(FAMILY_OG_IMAGES, content)); }
+                "og:video" => { return HeadElement.ofMedia(OgMedia.of(FAMILY_OG_VIDEOS, content)); }
+                "og:audio" => { return HeadElement.ofMedia(OgMedia.of(FAMILY_OG_AUDIOS, content)); }
+                "twitter:image" => { return HeadElement.ofTwitter(TwitterImage.of(content)); }
+                _ => {}
+            }
+        }
+        if (meta.lost) {
+            return Err(AllocError.OutOfMemory);
+        }
+        let key = meta.key()?;
+        return Ok(HeadElement { key: key, family: meta.family(), part: HeadPart.Meta(meta) });
+    }
+
+    fn ofLink(link: HeadLink) -> Result<HeadElement, AllocError> {
+        if (link.lost) {
+            return Err(AllocError.OutOfMemory);
+        }
+        let key = link.key()?;
+        return Ok(HeadElement { key: key, family: link.family(), part: HeadPart.Link(link) });
+    }
+
+    /// Its key is of the URL as written, so that it is the same in every layer and under every host.
+    fn ofMedia(media: OgMedia) -> Result<HeadElement, AllocError> {
+        if (media.lost) {
+            return Err(AllocError.OutOfMemory);
+        }
+        let key = hashedKey(media.property(), media.url.view())?;
+        let family = media.family;
+        return Ok(HeadElement { key: key, family: family, part: HeadPart.Media(media) });
+    }
+
+    fn ofTwitter(image: TwitterImage) -> Result<HeadElement, AllocError> {
+        if (image.lost) {
+            return Err(AllocError.OutOfMemory);
+        }
+        return Ok(HeadElement {
+            key: String.from("twitter:image")?,
+            family: FAMILY_TWITTER,
+            part: HeadPart.Twitter(image),
+        });
+    }
+
+    /// The content of a `<meta>` named `name`, for the tags that fall back to it.
+    fn metaContent(borrow this, name: StringView) -> StringView? => match (borrow this.part) {
+        HeadPart.Meta(m) => if (m.label.view() == name && m.query.isNull()) Some(m.content.view()) else null,
+        _ => null,
+    };
+
+    fn isOpenGraph(borrow this) -> bool => this.family >= FAMILY_OPEN_GRAPH && this.family <= FAMILY_OG_AUDIOS;
+}
+
+// ---- Head
+
+/// What a page has several of, with links to the pages before and after: what `Head.paginated` takes. The paginators of
+/// `paginate`, `simplePaginate` and `cursorPaginate` are.
+public interface Paginated {
+    /// The query parameter that names the page.
+    fn pageParameter(borrow this) -> StringView;
+    fn pageBefore(borrow this) -> Result<String?, DbError>;
+    fn pageAfter(borrow this) -> Result<String?, DbError>;
+}
+
+impl<T> Paginated for Paginator<T> {
+    fn pageParameter(borrow this) -> StringView => this.pageName();
+
+    fn pageBefore(borrow this) -> Result<String?, DbError> => this.previousPageUrl();
+
+    fn pageAfter(borrow this) -> Result<String?, DbError> => this.nextPageUrl();
+}
+
+impl<T> Paginated for SimplePaginator<T> {
+    fn pageParameter(borrow this) -> StringView => this.pageName();
+
+    fn pageBefore(borrow this) -> Result<String?, DbError> => this.previousPageUrl();
+
+    fn pageAfter(borrow this) -> Result<String?, DbError> => this.nextPageUrl();
+}
+
+impl<T> Paginated for CursorPaginator<T> {
+    fn pageParameter(borrow this) -> StringView => this.cursorName();
+
+    fn pageBefore(borrow this) -> Result<String?, DbError> => this.previousPageUrl();
+
+    fn pageAfter(borrow this) -> Result<String?, DbError> => this.nextPageUrl();
+}
+
+/// A value that describes its page, such as a model: `Head.mergeFrom(borrow product)`. Laravel for Rust's `From<&Product>
+/// for Head`.
+public interface HeadSource {
+    fn head(borrow this) -> Head;
+}
+
+/// The metadata of a page: `Head.create().title("About").description("Who we are.")`. A layout shows it with
+/// `{{ head() }}`, and Inertia's root view with `{{ inertia_head }}`. Laravel for Rust's `Head`.
+///
+/// Layers combine, a higher one replacing the tags of the lower ones that it sets too: the application's name as the
+/// title, the defaults of `withHead`, the route's groups' and its own, each `Head.merge` of the request, and on an error
+/// page the status's reason and the error metadata of `withHead`.
+public struct Head {
+    pageTitle: String?;
+    /// Whether the title is shown without the template.
+    exact: bool;
+    /// The title's template, with one `%s`.
+    template: String?;
+    elements: Vector<Arc<HeadElement>>;
+    /// The first mistake in how it was built.
+    problem: String?;
+    lost: bool;
+
+    /// An empty head.
+    public fn create() -> Head => Head {
+        pageTitle: null,
+        exact: false,
+        template: null,
+        elements: Vector<Arc<HeadElement>>.create(),
+        problem: null,
+        lost: false,
+    };
+
+    /// Adds `head` to the metadata of the running request, over what the defaults, its route and earlier calls set. Call
+    /// it before the response renders. An error outside a request, and for a head built wrongly.
+    public fn merge(head: Head) -> Result<void, HeadError> {
+        if (head.lost) {
+            return Err(HeadError.OutOfMemory);
+        }
+        match (borrow head.problem) {
+            Some(why) => { return Err(HeadError.Invalid(why.clone().mapErr(headMemory)?)); }
+            null => {}
+        }
+        let merged = CONTEXT.with((slot) => {
+            var guard = locked(borrow slot.get().head);
+            return guard.data().merge(borrow head);
+        }) ?? Ok(false);
+        return if (merged.mapErr(headMemory)?) Ok() else Err(HeadError.NoRequest);
+    }
+
+    /// `merge` with the head of `value`.
+    public fn mergeFrom<T: HeadSource>(value: borrow T) -> Result<void, HeadError> => Head.merge(value.head());
+
+    /// The tags as HTML, for a page that isn't a view. Outside a request it has the defaults, without a canonical link.
+    /// A view has it as `head()`.
+    public fn render(app: borrow AppState) -> Result<String, HeadError> {
+        let document = currentHead(app, 0, false).mapErr(headMemory)?;
+        document.checked(app.headConfig.get().debug)?;
+        return document.html().mapErr(headMemory);
+    }
+
+    /// The page's title, which the template completes: `About · Laravel`. Among the defaults it is shown as it is.
+    public fn title(this, title: StringView) -> Head {
+        var head = this;
+        head.pageTitle = Some(headText(title, mut head.lost));
+        head.exact = false;
+        return head;
+    }
+
+    /// The page's title as it is, without the template.
+    public fn exactTitle(this, title: StringView) -> Head {
+        var head = this.title(title);
+        head.exact = true;
+        return head;
+    }
+
+    /// The template of the pages' titles, with `%s` once for the title: `%s | Laravel News`. Without one it is `%s · ` and
+    /// the application's name.
+    public fn titleTemplate(this, template: StringView) -> Head {
+        var head = this;
+        let at = template.indexOf("%s");
+        let once = match (at) {
+            Some(i) => template[i + 2..].indexOf("%s").isNull(),
+            null => false,
+        };
+        if (!once) {
+            head.wrong(String.format($"the title template `{template}` must contain `%s` exactly once"));
+            return head;
+        }
+        head.template = Some(headText(template, mut head.lost));
+        return head;
+    }
+
+    public fn description(this, description: StringView) -> Head => this.meta("description", description);
+
+    /// Links to the page's own URL without its query, so that the page's variants count as one.
+    public fn canonical(this) -> Head => this.canonicalWithQuery([][..]);
+
+    /// `canonical` with the query parameters `kept`, such as `page`, in their order.
+    public fn canonicalWithQuery(this, kept: Slice<StringView>) -> Head {
+        var link = HeadLink.of("canonical", "");
+        link.toPage = true;
+        for (name in kept) {
+            let text = headText(name, mut link.lost);
+            if (link.kept.push(text).isErr()) {
+                link.lost = true;
+            }
+        }
+        return this.link(link);
+    }
+
+    /// Links to another page as the canonical one; a path becomes an absolute URL.
+    public fn canonicalUrl(this, url: StringView) -> Head => this.link(HeadLink.of("canonical", url));
+
+    /// What search engines may do: `robots([Robots.NoIndex, Robots.Follow][..])`.
+    public fn robots(this, directives: Slice<Robots>) -> Head {
+        var head = this;
+        var text = String.create();
+        for (directive in directives) {
+            let joined = if (text.length > 0) text.append(", ") else Ok();
+            if (joined.isErr() || directive.addTo(mut text).isErr()) {
+                head.lost = true;
+            }
+        }
+        return head.meta("robots", text.view());
+    }
+
+    /// Keeps the page out of search results: `noindex, nofollow`.
+    public fn hiddenFromRobots(this) -> Head => this.robots([Robots.NoIndex, Robots.NoFollow][..]);
+
+    /// What the page is: `website`, `article`, `profile`, `book` or another of Open Graph's types.
+    public fn ogType(this, kind: StringView) -> Head => this.meta("og:type", kind);
+
+    /// The title a shared link shows, when it isn't the page's.
+    public fn ogTitle(this, title: StringView) -> Head => this.meta("og:title", title);
+
+    /// The description a shared link shows, when it isn't the page's.
+    public fn ogDescription(this, description: StringView) -> Head => this.meta("og:description", description);
+
+    public fn ogSiteName(this, name: StringView) -> Head => this.meta("og:site_name", name);
+
+    /// The page's language, such as `en_US`.
+    public fn ogLocale(this, locale: StringView) -> Head => this.meta("og:locale", locale);
+
+    /// Adds an image. A page's images replace those of the defaults.
+    public fn ogImage(this, image: OgImage) -> Head => this.put(HeadElement.ofMedia(image.media));
+
+    /// Adds a video. A page's videos replace those of the defaults.
+    public fn ogVideo(this, video: OgVideo) -> Head => this.put(HeadElement.ofMedia(video.media));
+
+    /// Adds an audio file. A page's replace those of the defaults.
+    public fn ogAudio(this, audio: OgAudio) -> Head => this.put(HeadElement.ofMedia(audio.media));
+
+    public fn twitterCard(this, card: TwitterCard) -> Head => this.meta("twitter:card", card.text());
+
+    /// The site's account, such as `@laravelphp`.
+    public fn twitterSite(this, handle: StringView) -> Head => this.meta("twitter:site", handle);
+
+    /// The author's account.
+    public fn twitterCreator(this, handle: StringView) -> Head => this.meta("twitter:creator", handle);
+
+    public fn twitterTitle(this, title: StringView) -> Head => this.meta("twitter:title", title);
+
+    public fn twitterDescription(this, description: StringView) -> Head =>
+        this.meta("twitter:description", description);
+
+    public fn twitterImage(this, image: TwitterImage) -> Head => this.put(HeadElement.ofTwitter(image));
+
+    /// The color browsers give their own controls around the page.
+    public fn themeColor(this, color: StringView) -> Head => this.meta("theme-color", color);
+
+    /// `themeColor` for a media query: `themeColorFor(HeadMedia.dark(), "#111827")`.
+    public fn themeColorFor(this, media: StringView, color: StringView) -> Head =>
+        this.metaTag(HeadMeta.name("theme-color", color).media(media));
+
+    public fn applicationName(this, name: StringView) -> Head => this.meta("application-name", name);
+
+    /// The color schemes the page has, such as `light dark`.
+    public fn colorScheme(this, scheme: StringView) -> Head => this.meta("color-scheme", scheme);
+
+    /// Lets a phone open the site like an application.
+    public fn webAppCapable(this) -> Head => this.meta("mobile-web-app-capable", "yes");
+
+    public fn icon(this, icon: HeadIcon) -> Head => this.link(icon.link);
+
+    /// The icon of the site on a phone's home screen.
+    public fn appleTouchIcon(this, icon: HeadIcon) -> Head {
+        var link = icon.link;
+        link.rel = headText("apple-touch-icon", mut link.lost);
+        return this.link(link);
+    }
+
+    public fn manifest(this, href: StringView) -> Head => this.link(HeadLink.of("manifest", href));
+
+    /// Has the browser fetch a file the page needs soon: `preload("/fonts/inter.woff2", Preload.Font)`.
+    public fn preload(this, href: StringView, used: Preload) -> Head {
+        let destination = used.destination();
+        let link = HeadLink.of("preload", href).attr("as", destination);
+        return this.link(if (destination == "font") link.flag("crossorigin") else link);
+    }
+
+    /// Has the browser fetch a page or file that the next page needs.
+    public fn prefetch(this, href: StringView) -> Head => this.link(HeadLink.of("prefetch", href));
+
+    /// Has the browser connect to a host early.
+    public fn preconnect(this, href: StringView) -> Head => this.link(HeadLink.of("preconnect", href));
+
+    /// Has the browser look a host up early.
+    public fn dnsPrefetch(this, href: StringView) -> Head => this.link(HeadLink.of("dns-prefetch", href));
+
+    public fn prevPage(this, href: StringView) -> Head => this.link(HeadLink.of("prev", href));
+
+    public fn nextPage(this, href: StringView) -> Head => this.link(HeadLink.of("next", href));
+
+    /// Links to the pages before and after `pages`, and keeps its parameter in the canonical link:
+    /// `Head.create().paginated(borrow products)?`.
+    public fn paginated<P: Paginated>(this, pages: borrow P) -> Result<Head, DbError> {
+        var head = this.canonicalWithQuery([pages.pageParameter()][..]);
+        match (pages.pageBefore()?) {
+            Some(url) => { head = head.prevPage(url.view()); }
+            null => {}
+        }
+        match (pages.pageAfter()?) {
+            Some(url) => { head = head.nextPage(url.view()); }
+            null => {}
+        }
+        return Ok(head);
+    }
+
+    /// Links to the page in another language: `alternate("fr", "https://example.com/fr/about")`.
+    public fn alternate(this, locale: StringView, href: StringView) -> Head =>
+        this.link(HeadLink.of("alternate", href).attr("hreflang", locale));
+
+    public fn feed(this, feed: HeadFeed) -> Head => this.link(feed.link);
+
+    /// Any other `<meta>`, by its name; one of Open Graph's is a `property`.
+    public fn meta(this, name: StringView, content: StringView) -> Head => this.metaTag(HeadMeta.auto(name, content));
+
+    public fn metaTag(this, meta: HeadMeta) -> Head => this.put(HeadElement.ofMeta(meta));
+
+    /// Any other `<link>`.
+    public fn link(this, link: HeadLink) -> Head {
+        var head = this;
+        var given = link;
+        match (given.problem.take()) {
+            Some(why) => { head.wrong(Ok(why)); }
+            null => {}
+        }
+        return head.put(HeadElement.ofLink(given));
+    }
+
+    /// Adds structured data, which search engines read for rich results: `schema(borrow ProductSchema.create().name("Shoes"))`.
+    /// One with an empty value fails the page in debug mode, and is left out with a warning otherwise.
+    public fn schema<S: HeadSchema + ToJson>(this, schema: borrow S) -> Head => this.put(schemaElement(schema));
+
+    fn wrong(borrow mut this, why: Result<String, AllocError>) {
+        match (why) {
+            Ok(text) => {
+                if (this.problem.isNull()) {
+                    this.problem = Some(text);
+                }
+            }
+            Err(_) => { this.lost = true; }
+        }
+    }
+
+    fn put(this, element: Result<HeadElement, AllocError>) -> Head {
+        var head = this;
+        let made = element.ok() ?? {
+            head.lost = true;
+            return head;
+        };
+        match (Arc<HeadElement>.create(made)) {
+            Ok(shared) => {
+                if (head.place(shared).isErr()) {
+                    head.lost = true;
+                }
+            }
+            Err(_) => { head.lost = true; }
+        }
+        return head;
+    }
+
+    /// Puts `element` where its key is, or last.
+    fn place(borrow mut this, element: Arc<HeadElement>) -> Result<void, AllocError> {
+        for (i in 0..this.elements.length) {
+            if (this.elements[i].get().key.view() == element.get().key.view()) {
+                this.elements[i] = element;
+                return Ok();
+            }
+        }
+        this.elements.push(element)?;
+        return Ok();
+    }
+
+    /// Adds what `higher` sets, over what this head does.
+    fn overlay(borrow mut this, higher: borrow Head) -> Result<void, AllocError> {
+        match (borrow higher.pageTitle) {
+            Some(title) => {
+                this.pageTitle = Some(title.clone()?);
+                this.exact = higher.exact;
+            }
+            null => {}
+        }
+        match (borrow higher.template) {
+            Some(template) => { this.template = Some(template.clone()?); }
+            null => {}
+        }
+        for (i in 0..higher.elements.length) {
+            this.place(higher.elements[i].clone())?;
+        }
+        if (this.problem.isNull()) {
+            this.problem = copiedText(borrow higher.problem)?;
+        }
+        this.lost = this.lost || higher.lost;
+        return Ok();
+    }
+
+    fn has(borrow this, family: u32) -> bool {
+        for (i in 0..this.elements.length) {
+            if (this.elements[i].get().family == family) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+// ---- Configuration
+
+struct StatusHead {
+    code: u16;
+    head: Head;
+}
+
+/// The metadata the application gives every page: `.withHead((head, config) => { head.defaults(..); })`. Laravel for
+/// Rust's `HeadConfig`.
+public struct HeadConfig {
+    base: Head;
+    failures: Head;
+    statuses: Vector<StatusHead>;
+    prop: String;
+    appName: String;
+    debug: bool;
+    lost: bool;
+
+    fn create(appName: StringView, debug: bool) -> Result<HeadConfig, AllocError> => Ok(HeadConfig {
+        base: Head.create(),
+        failures: Head.create(),
+        statuses: Vector<StatusHead>.create(),
+        prop: String.from("head")?,
+        appName: String.from(appName)?,
+        debug: debug,
+        lost: false,
+    });
+
+    /// What every page has unless it sets its own. A later call adds to an earlier one.
+    public fn defaults(borrow mut this, head: Head) {
+        this.lost = this.lost || this.base.overlay(borrow head).isErr();
+    }
+
+    /// What every error page has, over the route's and the request's metadata: an error page's title is its status's
+    /// reason, and it has a canonical link only when this gives one.
+    public fn errors(borrow mut this, head: Head) {
+        this.lost = this.lost || this.failures.overlay(borrow head).isErr();
+    }
+
+    /// What the error page of `status` has, over `errors`.
+    public fn error(borrow mut this, status: u16, head: Head) {
+        for (i in 0..this.statuses.length) {
+            if (this.statuses[i].code == status) {
+                this.lost = this.lost || this.statuses[i].head.overlay(borrow head).isErr();
+                return;
+            }
+        }
+        if (this.statuses.push(StatusHead { code: status, head: head }).isErr()) {
+            this.lost = true;
+        }
+    }
+
+    /// The Inertia prop that carries the head to the client, `head` unless this names another. Inertia's client then
+    /// needs its name too.
+    public fn inertiaProp(borrow mut this, name: StringView) { this.prop = headText(name, mut this.lost); }
+
+    /// The error metadata of `status`.
+    fn errorLayer(borrow this, status: u16) -> Result<Head, AllocError> {
+        let reason = match (StatusCode.of(status)) {
+            Some(code) => reasonOf(code),
+            null => "Error",
+        };
+        var layer = Head.create().title(reason);
+        layer.overlay(borrow this.failures)?;
+        for (i in 0..this.statuses.length) {
+            if (this.statuses[i].code == status) {
+                layer.overlay(borrow this.statuses[i].head)?;
+            }
+        }
+        return Ok(layer);
+    }
+
+    /// The first mistake in a head of `withHead`, as `the application's head is invalid: …`.
+    fn problem(borrow this) -> Result<String?, AllocError> {
+        if (this.lost || this.base.lost || this.failures.lost) {
+            return Err(AllocError.OutOfMemory);
+        }
+        var why = labelOf(borrow this.base.problem) ?? labelOf(borrow this.failures.problem);
+        for (i in 0..this.statuses.length) {
+            if (this.statuses[i].head.lost) {
+                return Err(AllocError.OutOfMemory);
+            }
+            why = why ?? labelOf(borrow this.statuses[i].head.problem);
+        }
+        return invalidHeadText(why);
+    }
+}
+
+fn invalidHeadText(why: StringView?) -> Result<String?, AllocError> {
+    let text = why ?? { return Ok(null); };
+    return Ok(Some(String.format($"the application's head is invalid: {text}")?));
+}
+
+// ---- A request's head
+
+/// The page a request is for.
+struct HeadPage {
+    config: Arc<HeadConfig>;
+    /// Its scheme and host.
+    origin: String;
+    path: String;
+    query: String;
+}
+
+/// The head of the running request, in its context.
+struct RequestHead {
+    /// Null outside a request.
+    page: HeadPage?;
+    route: Arc<Head>?;
+    runtime: Head;
+    /// The error page's status; 0 for a page that isn't one.
+    status: u16;
+
+    fn create() -> RequestHead => RequestHead { page: null, route: null, runtime: Head.create(), status: 0 };
+
+    /// Adds `head` to the request's: false outside a request.
+    fn merge(borrow mut this, head: borrow Head) -> Result<bool, AllocError> {
+        if (this.page.isNull()) {
+            return Ok(false);
+        }
+        this.runtime.overlay(head)?;
+        return Ok(true);
+    }
+}
+
+/// Starts the head of `request` in `context`, with its route's metadata.
+fn beginHead(
+    context: borrow Arc<RunningContext>,
+    app: borrow AppState,
+    request: borrow Request,
+    route: borrow Arc<Head>?,
+) -> Result<void, AllocError> {
+    let page = HeadPage {
+        config: app.headConfig.clone(),
+        origin: requestOrigin(request)?,
+        path: String.from(request.path())?,
+        query: String.from(request.query() ?? "")?,
+    };
+    var guard = locked(borrow context.get().head);
+    guard.data().page = Some(page);
+    guard.data().route = match (route) {
+        Some(head) => Some(head.clone()),
+        null => null,
+    };
+    return Ok();
+}
+
+/// Notes that the running request is answered with the error page of `status`.
+fn headFails(status: u16) {
+    let _ = CONTEXT.with((slot) => {
+        var guard = locked(borrow slot.get().head);
+        guard.data().status = status;
+        return true;
+    });
+}
+
+/// The head of the running request, or of the application outside one. `status` is that of a page which isn't an error
+/// page and says no title of its own.
+fn currentHead(app: borrow AppState, status: u16, keepsTitle: bool) -> Result<HeadDocument, AllocError> {
+    let found = CONTEXT.with((slot) => {
+        var guard = locked(borrow slot.get().head);
+        return requestDocument(guard.data(), status, keepsTitle);
+    }) ?? Ok(null);
+    match (found?) {
+        Some(document) => { return Ok(document); }
+        null => {}
+    }
+    let origin = currentOrigin(app)?;
+    let request = RequestHead.create();
+    return headDocument(app.headConfig.get(), origin.view(), borrow request, status);
+}
+
+/// `request`'s head, or null outside a request.
+fn requestDocument(
+    request: borrow RequestHead,
+    status: u16,
+    keepsTitle: bool,
+) -> Result<HeadDocument?, AllocError> {
+    let page = match (borrow request.page) {
+        Some(p) => p,
+        null => { return Ok(null); },
+    };
+    let titled = request.runtime.pageTitle.isSome() || (match (borrow request.route) {
+        Some(head) => labelOf(borrow head.get().pageTitle).isSome(),
+        null => false,
+    });
+    let shown = if (request.status != 0) request.status else (if (keepsTitle && titled) 0 else status);
+    return Ok(Some(headDocument(page.config.get(), page.origin.view(), request, shown)?));
+}
+
+/// A head's tags, in order, and what is wrong with the schemas left out.
+struct HeadDocument {
+    tags: Vector<HeadTag>;
+    problems: Vector<String>;
+}
+
+struct HeadTag {
+    key: String;
+    /// `title`, `meta`, `link` or `script`.
+    element: String;
+    /// What follows the element's name.
+    rest: String;
+}
+
+impl HeadDocument {
+    /// The tags as HTML, one on each line.
+    fn html(borrow this) -> Result<String, AllocError> {
+        var out = String.create();
+        for (tag in this.tags.view()) {
+            if (out.length > 0) {
+                out.append("\n")?;
+            }
+            out.append("<")?;
+            out.append(tag.element.view())?;
+            out.append(tag.rest.view())?;
+        }
+        return Ok(out);
+    }
+
+    /// Each tag with its key as `data-inertia`, by which Inertia's client replaces it.
+    fn keyed(borrow this) -> Result<Vector<String>, AllocError> {
+        var all = Vector<String>.create();
+        for (tag in this.tags.view()) {
+            var out = String.from("<")?;
+            out.append(tag.element.view())?;
+            headAttribute(mut out, "data-inertia", tag.key.view())?;
+            out.append(tag.rest.view())?;
+            all.push(out)?;
+        }
+        return Ok(all);
+    }
+
+    /// An error for the first invalid schema in debug mode.
+    fn checked(borrow this, debug: bool) -> Result<void, HeadError> {
+        if (!debug || this.problems.length == 0) {
+            return Ok();
+        }
+        return Err(HeadError.Invalid(this.problems[0].clone().mapErr(headMemory)?));
+    }
+
+    fn add(
+        borrow mut this,
+        key: StringView,
+        child: StringView,
+        element: StringView,
+        rest: String,
+    ) -> Result<void, AllocError> {
+        var full = String.from(key)?;
+        if (child.length > 0) {
+            full.append(":")?;
+            full.append(child)?;
+        }
+        this.tags.push(HeadTag { key: full, element: String.from(element)?, rest: rest })?;
+        return Ok();
+    }
+
+    fn addMeta(
+        borrow mut this,
+        key: StringView,
+        child: StringView,
+        property: bool,
+        name: StringView,
+        content: StringView,
+        media: StringView?,
+    ) -> Result<void, AllocError> {
+        var rest = String.create();
+        headAttribute(mut rest, if (property) "property" else "name", name)?;
+        headAttribute(mut rest, "content", content)?;
+        match (media) {
+            Some(query) => { headAttribute(mut rest, "media", query)?; }
+            null => {}
+        }
+        rest.append(">")?;
+        return this.add(key, child, "meta", rest);
+    }
+
+    fn addElement(
+        borrow mut this,
+        element: borrow HeadElement,
+        origin: StringView,
+        page: borrow HeadPage?,
+    ) -> Result<void, AllocError> {
+        let key = element.key.view();
+        match (borrow element.part) {
+            HeadPart.Meta(m) => {
+                return this.addMeta(key, "", m.isProperty, m.label.view(), m.content.view(), labelOf(borrow m.query));
+            }
+            HeadPart.Link(link) => {
+                var href = String.from(link.href.view())?;
+                if (link.toPage) {
+                    match (page) {
+                        Some(p) => { href = p.urlKeeping(link.kept.view())?; }
+                        null => { return Ok(); }
+                    }
+                } else if (link.rel.view() == "canonical") {
+                    href = headUrl(origin, link.href.view())?;
+                }
+                var rest = String.create();
+                headAttribute(mut rest, "rel", link.rel.view())?;
+                headAttribute(mut rest, "href", href.view())?;
+                for (a in link.attributes.view()) {
+                    match (borrow a.value) {
+                        Some(value) => { headAttribute(mut rest, a.name.view(), value.view())?; }
+                        null => {
+                            rest.append(" ")?;
+                            rest.append(a.name.view())?;
+                        }
+                    }
+                }
+                rest.append(">")?;
+                return this.add(key, "", "link", rest);
+            }
+            HeadPart.Media(media) => { return this.addMedia(key, media, origin); }
+            HeadPart.Twitter(image) => {
+                let url = headUrl(origin, image.url.view())?;
+                this.addMeta(key, "", false, "twitter:image", url.view(), null)?;
+                match (borrow image.text) {
+                    Some(alt) => { this.addMeta(key, "alt", false, "twitter:image:alt", alt.view(), null)?; }
+                    null => {}
+                }
+                return Ok();
+            }
+            HeadPart.Schema(text) => {
+                var rest = String.create();
+                headAttribute(mut rest, "type", "application/ld+json")?;
+                rest.append(">")?;
+                scriptJson(mut rest, text.view())?;
+                rest.append("</script>")?;
+                return this.add(key, "", "script", rest);
+            }
+            HeadPart.BadSchema(why) => {
+                this.problems.push(why.clone()?)?;
+                return Ok();
+            }
+        }
+    }
+
+    fn addMedia(
+        borrow mut this,
+        key: StringView,
+        media: borrow OgMedia,
+        origin: StringView,
+    ) -> Result<void, AllocError> {
+        let property = media.property();
+        let url = headUrl(origin, media.url.view())?;
+        this.addMeta(key, "", true, property, url.view(), null)?;
+        match (borrow media.secure) {
+            Some(secure) => {
+                let full = headUrl(origin, secure.view())?;
+                this.addMediaChild(key, property, "secure_url", full.view())?;
+            }
+            null => {}
+        }
+        match (borrow media.mime) {
+            Some(mime) => { this.addMediaChild(key, property, "type", mime.view())?; }
+            null => {}
+        }
+        if (media.width > 0 || media.height > 0) {
+            this.addMediaChild(key, property, "width", media.width.toString()?.view())?;
+            this.addMediaChild(key, property, "height", media.height.toString()?.view())?;
+        }
+        match (borrow media.alt) {
+            Some(alt) => { this.addMediaChild(key, property, "alt", alt.view())?; }
+            null => {}
+        }
+        return Ok();
+    }
+
+    fn addMediaChild(
+        borrow mut this,
+        key: StringView,
+        property: StringView,
+        child: StringView,
+        content: StringView,
+    ) -> Result<void, AllocError> {
+        let name = String.format($"{property}:{child}")?;
+        return this.addMeta(key, child, true, name.view(), content, null);
+    }
+}
+
+impl HeadPage {
+    /// The page's URL with the `kept` parameters of its query, in their order.
+    fn urlKeeping(borrow this, kept: Slice<String>) -> Result<String, AllocError> {
+        var url = headUrl(this.origin.view(), this.path.view())?;
+        let pairs = storageParameters(this.query.view())?;
+        var first = true;
+        for (name in kept) {
+            for (p in pairs.view()) {
+                if (p.raw.view().length == 0 || p.name.view() != name.view()) {
+                    continue;
+                }
+                url.append(if (first) "?" else "&")?;
+                first = false;
+                appendFormComponent(mut url, name.view())?;
+                url.append("=")?;
+                appendFormComponent(mut url, p.value.view())?;
+            }
+        }
+        return Ok(url);
+    }
+}
+
+/// Appends `text` as a form encodes it: letters, digits and `*-._` stay, a space is `+`.
+fn appendFormComponent(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    for (b in text.bytes()) {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '*' ||
+            b == '-' || b == '.' || b == '_';
+        if (plain) {
+            out.appendChar(b as u32)?;
+        } else if (b == ' ') {
+            out.append("+")?;
+        } else {
+            out.append(String.format($"%{b:02X}")?.view())?;
+        }
+    }
+    return Ok();
+}
+
+/// The absolute URL of `path` under `origin`, without slashes at its ends; one that is a URL already stays. Laravel for
+/// Rust's `url::join`.
+fn headUrl(origin: StringView, path: StringView) -> Result<String, AllocError> {
+    if (isWholeUrl(path)) {
+        return String.from(path);
+    }
+    let mark = path.indexOf("?") ?? path.length;
+    var part = path[..mark];
+    while (part.startsWith("/")) {
+        part = part[1..];
+    }
+    while (part.endsWith("/")) {
+        part = part[..part.length - 1];
+    }
+    var url = String.from(origin)?;
+    if (part.length > 0) {
+        url.append("/")?;
+        url.append(part)?;
+    }
+    url.append(path[mark..])?;
+    return Ok(url);
+}
+
+fn isWholeUrl(path: StringView) -> bool {
+    for (prefix in ["#", "//", "http://", "https://", "mailto:", "tel:", "sms:"]) {
+        if (path.startsWith(prefix)) {
+            return true;
+        }
+    }
+    let scheme = path[..path.indexOf("://") ?? 0];
+    for (b in scheme.bytes()) {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '-' ||
+            b == '.';
+        if (!ok) {
+            return false;
+        }
+    }
+    return scheme.length > 0;
+}
+
+fn headAttribute(out: borrow mut String, name: StringView, value: StringView) -> Result<void, AllocError> {
+    out.append(" ")?;
+    out.append(name)?;
+    out.append("=\"")?;
+    headEscaped(mut out, value)?;
+    return out.append("\"");
+}
+
+/// Appends `text` with `&`, `<`, `>`, `"` and `'` escaped, as Laravel for Rust's `escape_into`.
+fn headEscaped(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    var from: usize = 0;
+    let bytes = text.bytes();
+    for (i in 0..bytes.length) {
+        let escaped = match (bytes[i]) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#039;",
+            _ => { continue; },
+        };
+        out.append(text[from..i])?;
+        out.append(escaped)?;
+        from = i + 1;
+    }
+    return out.append(text[from..]);
+}
+
+/// Appends JSON that can't end its `<script>`.
+fn scriptJson(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    var from: usize = 0;
+    let bytes = text.bytes();
+    for (i in 0..bytes.length) {
+        let escaped = match (bytes[i]) {
+            '<' => "\\u003c",
+            '>' => "\\u003e",
+            '&' => "\\u0026",
+            _ => { continue; },
+        };
+        out.append(text[from..i])?;
+        out.append(escaped)?;
+        from = i + 1;
+    }
+    return out.append(text[from..]);
+}
+
+// ---- Combining the layers
+
+/// The tags of `request`'s head over the defaults of `config`. Laravel for Rust's `resolve` and `render`.
+fn headDocument(
+    config: borrow HeadConfig,
+    origin: StringView,
+    request: borrow RequestHead,
+    status: u16,
+) -> Result<HeadDocument, AllocError> {
+    var page = Head.create();
+    match (borrow request.route) {
+        Some(route) => { page.overlay(route.get())?; }
+        null => {}
+    }
+    page.overlay(borrow request.runtime)?;
+    var dropsCanonical = false;
+    if (status != 0) {
+        let layer = config.errorLayer(status)?;
+        dropsCanonical = !layer.has(FAMILY_CANONICAL);
+        page.overlay(borrow layer)?;
+    }
+    let title = headTitle(config, borrow page)?;
+
+    var all = Head.create();
+    for (i in 0..config.base.elements.length) {
+        let family = config.base.elements[i].get().family;
+        // A page's images, videos or audio files replace the defaults'.
+        let replaced = family >= FAMILY_OG_IMAGES && family <= FAMILY_OG_AUDIOS && page.has(family);
+        if (!replaced) {
+            all.place(config.base.elements[i].clone())?;
+        }
+    }
+    for (i in 0..page.elements.length) {
+        all.place(page.elements[i].clone())?;
+    }
+    if (dropsCanonical) {
+        var kept = Vector<Arc<HeadElement>>.create();
+        for (e in all.elements.drain()) {
+            if (e.get().family != FAMILY_CANONICAL) {
+                kept.push(e)?;
+            }
+        }
+        all.elements = kept;
+    }
+    all = withFallbacks(all, title.view())?;
+
+    var document = HeadDocument { tags: Vector<HeadTag>.create(), problems: Vector<String>.create() };
+    if (title.length > 0) {
+        var rest = String.from(">")?;
+        headEscaped(mut rest, title.view())?;
+        rest.append("</title>")?;
+        document.add("title", "", "title", rest)?;
+    }
+    for (family in FAMILY_DESCRIPTION..FAMILY_SCHEMAS + 1) {
+        for (i in 0..all.elements.length) {
+            if (all.elements[i].get().family == family) {
+                document.addElement(all.elements[i].get(), origin, borrow request.page)?;
+            }
+        }
+    }
+    return Ok(document);
+}
+
+fn headTitle(config: borrow HeadConfig, page: borrow Head) -> Result<String, AllocError> {
+    let title = labelOf(borrow page.pageTitle) ?? {
+        return String.from(labelOf(borrow config.base.pageTitle) ?? config.appName.view());
+    };
+    if (page.exact) {
+        return String.from(title);
+    }
+    let template = labelOf(borrow page.template) ?? labelOf(borrow config.base.template) ?? {
+        let name = config.appName.view();
+        return String.format($"{title} · {name}");
+    };
+    let at = template.indexOf("%s") ?? template.length;
+    var full = String.from(template[..at])?;
+    full.append(title)?;
+    full.append(template[(at + 2).min(template.length)..])?;
+    return Ok(full);
+}
+
+/// `all` with the Open Graph and Twitter tags it leaves to others: once it has any Open Graph tag, the title and
+/// description are Open Graph's too, and once it has a Twitter tag, Open Graph's are Twitter's.
+fn withFallbacks(all: Head, title: StringView) -> Result<Head, AllocError> {
+    var head = all;
+    var openGraph = false;
+    for (i in 0..head.elements.length) {
+        openGraph = openGraph || head.elements[i].get().isOpenGraph();
+    }
+    if (openGraph) {
+        head = filled(head, "og:title", [][..], Some(title))?;
+        head = filled(head, "og:description", ["description"][..], null)?;
+    }
+    if (!head.has(FAMILY_TWITTER)) {
+        return Ok(head);
+    }
+    head = filled(head, "twitter:title", ["og:title"][..], Some(title))?;
+    head = filled(head, "twitter:description", ["og:description", "description"][..], null)?;
+    for (i in 0..head.elements.length) {
+        if (head.elements[i].get().key.view() == "twitter:image") {
+            return Ok(head);
+        }
+    }
+    var image: TwitterImage? = null;
+    for (i in 0..head.elements.length) {
+        match (borrow head.elements[i].get().part) {
+            HeadPart.Media(media) => {
+                if (image.isNull() && media.family == FAMILY_OG_IMAGES) {
+                    image = Some(TwitterImage {
+                        url: media.url.clone()?,
+                        text: copiedText(borrow media.alt)?,
+                        lost: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    return match (image) {
+        Some(found) => Ok(head.put(HeadElement.ofTwitter(found))),
+        null => Ok(head),
+    };
+}
+
+/// `all` with the tag `target`, unless it has one: the content of the first of `sources` it has, else `last`.
+fn filled(all: Head, target: StringView, sources: Slice<StringView>, last: StringView?) -> Result<Head, AllocError> {
+    var found: String? = null;
+    for (i in 0..all.elements.length) {
+        if (all.elements[i].get().key.view() == target) {
+            return Ok(all);
+        }
+    }
+    for (source in sources) {
+        for (i in 0..all.elements.length) {
+            match (all.elements[i].get().metaContent(source)) {
+                Some(content) => {
+                    if (found.isNull()) {
+                        found = Some(String.from(content)?);
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+    if (found.isNull()) {
+        match (last) {
+            Some(text) => { found = Some(String.from(text)?); }
+            null => { return Ok(all); }
+        }
+    }
+    let content = labelOf(borrow found) ?? "";
+    return Ok(all.meta(target, content));
+}
+
+// ---- Views
+
+/// `head()` in a view: the running request's tags. In Inertia's root view, where `inertia_head` has them, it is an error.
+struct HeadHelper {
+    root: bool;
+}
+
+impl Function for HeadHelper {
+    fn call(borrow this, state: borrow State, args: borrow Arguments) -> Result<jinja.Value, TemplateError> {
+        if (this.root) {
+            return Err(helperFailed(
+                "`head()` can't be used in an Inertia root view, because `{{ inertia_head }}` already renders the head",
+            ));
+        }
+        var debug = false;
+        let found = CONTEXT.with((slot) => {
+            var guard = locked(borrow slot.get().head);
+            match (borrow guard.data().page) {
+                Some(page) => { debug = page.config.get().debug; }
+                null => {}
+            }
+            return requestDocument(guard.data(), 0, false);
+        }) ?? Ok(null);
+        let document = found.mapErr(helperMemory)? ?? {
+            return Err(helperFailed("`head()` needs a request: `Head.render(app)` gives the head outside one"));
+        };
+        document.checked(debug).mapErr((e) => helperFailed(e.message()))?;
+        // The view renders on a worker thread.
+        for (problem in document.problems.view()) {
+            skippedSchema(problem.view()).writeNow();
+        }
+        return jinja.Value.safeString(document.html().mapErr(helperMemory)?.view()).mapErr(helperMemory);
+    }
+}
+
+fn skippedSchema(problem: StringView) -> LogLine =>
+    Log.warn("a JSON-LD schema was left out of the head").target("laravel::head").text("problem", problem);

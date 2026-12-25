@@ -113,6 +113,11 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   `serve` has them on its own thread, and a worker or a command on its `BackgroundThread`. They wait until
   `TickManager.start` gives the process's `Host`; a captured run, as in tests, never does. Each run is an isolated task, so
   a panic ends it alone.
+- The head's metadata came on 2026-12-24 (`src/head.cee`, `src/head_schema.cee`, `src/head_testing.cee`, tests/head.cee).
+  `RunningContext.head` holds the request's: `TracedRoute` starts it, and `AppErrorPages.render` for a `405` and the
+  like, so anything else that answers with a page must call `beginHead`. Whatever declares a route takes
+  `Router.takeHead()`, as `fallback` does, or the next route gets its metadata. The keys are Laravel for Rust's own, hashes
+  included, and the tests hold its values.
 - A background thread has a 512 KB stack on macOS, and an `-O0` build's frames are large. Setting up TLS on one
   overflowed it until ceetls boxed `ClientConfig`'s certificate; `schema:dump` then ran at `-O0` with `sslmode=prefer`
   (PostgreSQL 17, without TLS on the server) and with `sslmode=require` (on a server that takes only TLS).

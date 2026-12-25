@@ -129,12 +129,30 @@ async fn renderPage(
     rescuesShared: bool,
 ) -> Result<void, HandlerError> {
     let state = ctx.state();
-    let reason = reasonOf(status);
-    let name = state.name();
-    let title = if (status.code() >= 400) String.format($"{reason} · {name}").mapErr((e) => HandlerError.Internal)?
-        else String.from(name).mapErr((e) => HandlerError.Internal)?;
-    let shownTitle = title.view();
-    let shared = sharedProps(state, request, shownTitle, rescuesShared).mapErr((e) => HandlerError.Internal)?;
+    var shared = sharedProps(state, request, rescuesShared).mapErr((e) => HandlerError.Internal)?;
+    var pageProps = props;
+    // An error page has its status's title, and renders whatever its schemas are; another page with that status only when it has no title of its own.
+    let document = currentHead(state, if (status.code() >= 400) status.code() else 0, !rescuesShared).mapErr(
+        (e) => HandlerError.Internal,
+    )?;
+    match (document.checked(state.headConfig.get().debug && !rescuesShared)) {
+        Ok() => {}
+        Err(e) => { return Err(await notRendered(e.message())); }
+    }
+    for (problem in document.problems.view()) {
+        await skippedSchema(problem.view()).write();
+    }
+    let keyed = document.keyed().mapErr((e) => HandlerError.Internal)?;
+    match (shareHead(
+        state,
+        mut shared,
+        mut pageProps,
+        keyed.view(),
+        rescuesShared,
+    ).mapErr((e) => HandlerError.Internal)?) {
+        Some(why) => { return Err(await notRendered(why.view())); }
+        null => {}
+    }
     let visit = Visit {
         fromClient: request.headers().getNamed("x-inertia").isSome(),
         get: request.method() == Method.Get,
@@ -165,7 +183,7 @@ async fn renderPage(
     }
 
     let propRequest = PropRequest.read(request, component, state.now().seconds).mapErr((e) => HandlerError.Internal)?;
-    let (resolved, metadata) = match (await resolveProps(state, borrow propRequest, shared, props)) {
+    let (resolved, metadata) = match (await resolveProps(state, borrow propRequest, shared, pageProps)) {
         Ok(r) => r,
         Err(PropFailure.OutOfMemory) => { return Err(HandlerError.Internal); }
         Err(PropFailure.Failed(why)) => {
@@ -182,7 +200,7 @@ async fn renderPage(
     let rendered = (await renderOnServer(state, pageJson.view())).mapErr((e) => HandlerError.Internal)?;
     // The root view is a file: render it on a worker thread.
     let prepared = await Async.blocking(
-        () => prepare(state, shownTitle, borrow page, pageJson.view(), borrow rendered),
+        () => prepare(state, keyed.view(), borrow page, pageJson.view(), borrow rendered),
     );
     let body = match (prepared) {
         Ok(b) => b,
@@ -196,11 +214,10 @@ async fn renderPage(
 async fn notRendered(why: StringView) -> HandlerError => await failing("an Inertia page didn't render", why);
 
 /// The props every page shares, before its own: `errors`, the messages validation flashed (sent with every partial
-/// reload), what the application's `InertiaMiddleware` shares, then `head`, the page's `<title>`.
+/// reload), then what the application's `InertiaMiddleware` shares.
 fn sharedProps(
     state: borrow AppState,
     request: borrow Request,
-    title: StringView,
     rescues: bool,
 ) -> Result<PageProps, AllocError> {
     var shared = PageProps.create();
@@ -213,11 +230,6 @@ fn sharedProps(
         shared.putOwned(entry.key, entry.prop)?;
     }
     state.shareProps(request, mut shared)?;
-    var head = JsonValue.array();
-    var tag = Vector<u8>.create();
-    titleTag(mut tag, title)?;
-    head.push(JsonValue.string(StringView.fromUtf8(tag.view()) ?? "")?)?;
-    shared.put("head", Prop.value(head))?;
     if (rescues) {
         for (i in 0..shared.entries.length) {
             shared.entries[i].prop.options.isRescued = true;
@@ -225,6 +237,57 @@ fn sharedProps(
     }
     return Ok(shared);
 }
+
+/// Shares the head's tags as the prop `head`, which Inertia's client replaces the document's with. A partial reload has it
+/// only when it asks for it. A shared or page prop of that name fails the page, as the client would add its texts to the
+/// document as markup: the message then; on an error page, which must render, the head takes its place.
+fn shareHead(
+    state: borrow AppState,
+    shared: borrow mut PageProps,
+    props: borrow mut PageProps,
+    keyed: Slice<String>,
+    rescues: bool,
+) -> Result<String?, AllocError> {
+    let name = state.headConfig.get().prop.view();
+    let inShared = takenByHead(mut shared, name, rescues)?;
+    match (inShared) {
+        Some(key) => { return Ok(Some(headTaken("shared", key.view(), name)?)); }
+        null => {}
+    }
+    match (takenByHead(mut props, name, rescues)?) {
+        Some(key) => { return Ok(Some(headTaken("page", key.view(), name)?)); }
+        null => {}
+    }
+    var tags = JsonValue.array();
+    for (tag in keyed) {
+        tags.push(JsonValue.string(tag.view())?)?;
+    }
+    shared.put(name, Prop.value(tags))?;
+    return Ok(null);
+}
+
+/// The first of `props` that is or is inside `name`; with `removes`, they are taken out and it is null.
+fn takenByHead(props: borrow mut PageProps, name: StringView, removes: bool) -> Result<String?, AllocError> {
+    var i: usize = 0;
+    while (i < props.entries.length) {
+        let key = props.entries[i].key.view();
+        let taken = key.startsWith(name) && (key.length == name.length || key[name.length..].startsWith("."));
+        if (taken && !removes) {
+            return Ok(Some(String.from(key)?));
+        }
+        if (taken) {
+            let _ = props.entries.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    return Ok(null);
+}
+
+fn headTaken(kind: StringView, key: StringView, name: StringView) -> Result<String, AllocError> =>
+    String.format(
+        $"the {kind} prop `{key}` would replace the head that Laravel shares as the Inertia prop `{name}`: rename it, or give the head another prop name with `HeadConfig.inertiaProp`",
+    );
 
 /// The built assets: the asset version, a hash of the manifest.
 struct Assets {
@@ -263,18 +326,23 @@ fn pageBytes(page: borrow JsonValue) -> Result<Vector<u8>, AllocError> {
 /// The root view's document with the page in it: as the server `rendered` it, else for the browser to render.
 fn prepare(
     state: borrow AppState,
-    title: StringView,
+    keyed: Slice<String>,
     page: borrow JsonValue,
     pageJson: Slice<u8>,
     rendered: borrow (RenderedPage?),
 ) -> Result<Vector<u8>, ViewError> {
     var body = Vector<u8>.create();
     var head = Vector<u8>.create();
-    memory(titleTag(mut head, title))?;
+    for (tag in keyed) {
+        if (head.length > 0) {
+            memory(head.extend("\n".bytes()))?;
+        }
+        memory(head.extend(tag.view().bytes()))?;
+    }
     match (rendered) {
         Some(r) => {
             memory(body.extend(r.body.view().bytes()))?;
-            memory(addForeignHead(mut head, r.head.view()))?;
+            memory(addForeignHead(mut head, keyed, r.head.view()))?;
         }
         null => {
             memory(body.extend("<script data-page=\"app\" type=\"application/json\">".bytes()))?;
@@ -287,7 +355,8 @@ fn prepare(
     memory(data.insert("page", memoryOr(page.clone())?))?;
     memory(data.insertHtml("inertia", body.view()))?;
     memory(data.insertHtml("inertia_head", head.view()))?;
-    let functions = memoryOr(AppViewFunctions.create(state))?;
+    var functions = memoryOr(AppViewFunctions.create(state))?;
+    functions.root = true;
     var html = Vector<u8>.create();
     View.renderView(state.basePath(), "app", borrow data, borrow functions, mut html, true)?;
     return Ok(html);
@@ -314,14 +383,6 @@ fn pageObject(
     page.insert("version", JsonValue.string(version)?)?;
     metadata.addTo(mut page)?;
     return Ok(page);
-}
-
-/// The head's one keyed tag for now: the title, which is the application's name on a page that sets none.
-fn titleTag(out: borrow mut Vector<u8>, name: StringView) -> Result<void, AllocError> {
-    out.extend("<title data-inertia=\"title\">".bytes())?;
-    attribute(out, name.bytes())?;
-    out.extend("</title>".bytes())?;
-    return Ok();
 }
 
 /// `scheme://host/target`, as Inertia's `Request::full_url`: the scheme from `X-Forwarded-Proto`, else `http`.
@@ -357,7 +418,7 @@ fn htmlSafeJson(out: borrow mut Vector<u8>, json: Slice<u8>) -> Result<void, All
 }
 
 /// The functions and globals an application's views have, Laravel for Rust's view helpers: `vite(..)`,
-/// `vite_react_refresh()`, `url(path)`, `route(name, ..)`, the URL of a named route with its parameters in order, and
+/// `vite_react_refresh()`, `head()`, the page's metadata, `url(path)`, `route(name, ..)`, the URL of a named route with its parameters in order, and
 /// in a `web` route's page `csrf_token()`, `csrf_field()`, the hidden `_token` field of a form, `session(key)`,
 /// `error(field)` or `error(field, form="login")` (or `error(field, "login")`), a field's first message when the
 /// form didn't validate, and
@@ -370,6 +431,8 @@ struct AppViewFunctions {
     appName: String;
     appUrl: String;
     session: Session?;
+    /// Whether they are for Inertia's root view, which has the head as `inertia_head`.
+    root: bool;
 
     fn create(state: borrow AppState) -> Result<AppViewFunctions, AllocError> => Ok(AppViewFunctions {
         publicDir: state.publicPath()?,
@@ -378,6 +441,7 @@ struct AppViewFunctions {
         appName: String.from(state.name())?,
         appUrl: String.from(state.settings.get().app.url.view())?,
         session: Session.current(),
+        root: false,
     });
 }
 
@@ -385,6 +449,7 @@ impl ViewFunctions for AppViewFunctions {
     fn addTo(borrow this, env: borrow mut Environment) -> Result<void, AllocError> {
         env.addGlobal("app_name", jinja.Value.string(this.appName.view())?)?;
         env.addGlobal("app_url", jinja.Value.string(this.appUrl.view())?)?;
+        env.addFunction("head", Box.create(HeadHelper { root: this.root })?)?;
         env.addFunction(
             "vite",
             Box.create(ViteHelper { publicDir: String.from(this.publicDir.view())?, refresh: false })?,
