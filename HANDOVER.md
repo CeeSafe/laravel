@@ -127,7 +127,11 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   gives a child neither a process group nor a directory (CEESAFE_GAPS.md). The tests of tests/processes.cee
   also passed on Ubuntu 24.04 (arm64), from a test binary that `ceesafec test --target linux --cc <script>` built on
   macOS, where the script runs `zig cc -target aarch64-linux-gnu.2.38`. Do that after a change to an `extern "C"` block:
-  ceesafec compiles as C11, under which glibc's headers hide names that macOS's show. A task waits for the pipes with
+  ceesafec compiles as C11, under which glibc's headers hide names that macOS's show. The whole suite passed on
+  Ubuntu 26.04 (x86-64, in WSL with 4 GB), without the tests that need live services or `sqlite3`. There ceesafec and
+  clang don't fit in memory together: `--cc` a script that keeps the generated C, and compile that once ceesafec has
+  ended. `Timer.sleep(0)` returns at once and gives other tasks no turn, so a loop that always has work must sleep for
+  at least 1 ms now and then (`ProcessDriver.giveWay`). A task waits for the pipes with
   `AsyncFd`, and looks every 50 ms at most whether the program has ended. A started process is driven by a thread of its
   own (`Thread.service`), as a task that outlives its caller has nowhere else to run.
 - Event streams came the same day (`src/event_stream.cee`, tests/event_streams.cee), and so did `Streamed` and
