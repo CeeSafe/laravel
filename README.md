@@ -174,6 +174,7 @@ The [skeleton](skeleton) also has a job, an event with a listener, a scheduled t
 | **Responses** | Inertia (partial, deferred, merged and live props, server-side rendering), Vite, views in Jinja's syntax, redirects, error pages, a debug page and error reporters |
 | **Head** | Titles, descriptions, Open Graph and Twitter tags, icons and structured data, by default, per route and per page |
 | **HTTP client** | JSON, forms, files, retries, timeouts, streams and server-sent events, hooks, and fakes with assertions |
+| **Streamed responses** | Text or JSON lists sent as they are made, for the `@laravel/stream` hooks, without holding a large query in memory |
 | **Event streams** | Server-sent events as a response, from a closure or a struct, for `EventSource` and the `@laravel/stream` hooks |
 | **Context** | Values, such as the tenant, that log lines, error reports, queued jobs and workflow runs carry; results computed once in a request or job |
 | **Security** | Encrypted cookies, sessions, CSRF protection, login, request guards, policies, email verification, password resets |
@@ -209,7 +210,7 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 
 ## Status
 
-**Checked:** the package's 1092 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.121.
+**Checked:** the package's 1103 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.121.
 [`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
 their answers: 44 of 45 match, and one differs on purpose.
 

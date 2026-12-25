@@ -1,0 +1,496 @@
+// Responses that are sent while they are made: Laravel for Rust's `laravel::http::Streamed` and `JsonStream`, and what
+// they share with `EventStream` (src/event_stream.cee). A producer puts pieces in a queue, and the response writes them
+// as they come.
+import httpserver.Context;
+import json;
+import web_core;
+import web_http.Exchange;
+import web_http.HandlerError;
+import web_http.Method;
+import web_http.Methods;
+import web_http.Request;
+import web_sse;
+
+/// How many pieces wait for a slow client before a producer waits too.
+const PIECES_WAITING: usize = 16;
+
+/// Sends a `Streamed` response's chunks, from its producer.
+@noncopy
+public struct ChunkSender {
+    queue: web_sse.EventQueue;
+
+    /// Another sender of the same response, for a task that the producer starts. The response ends with its producer,
+    /// and what such a task sends afterwards fails.
+    public fn clone(borrow this) -> ChunkSender => ChunkSender { queue: this.queue.share() };
+
+    /// Sends `chunk`. When 16 earlier chunks still wait for the client, this waits until one of them is sent. Once the
+    /// client has left it fails; return that error, as `?` does, which isn't reported.
+    public async fn send(borrow this, chunk: Slice<u8>) -> Result<void, HandlerError> {
+        // An empty piece says that the producer failed.
+        return if (chunk.length == 0) Ok() else await sendPiece(borrow this.queue, chunk);
+    }
+
+    /// Sends `chunk`, as `send` does.
+    public async fn text(borrow this, chunk: StringView) -> Result<void, HandlerError> =>
+        await this.send(chunk.bytes());
+}
+
+/// Sends a `JsonStream`'s items, from its producer.
+@noncopy
+public struct JsonItems {
+    queue: web_sse.EventQueue;
+
+    /// Another sender of the same list, as `ChunkSender.clone` gives.
+    public fn clone(borrow this) -> JsonItems => JsonItems { queue: this.queue.share() };
+
+    /// Sends `item` as the list's next. It waits and fails as `ChunkSender.send` does. An item that can't be written as
+    /// JSON is reported, and cuts the response short.
+    public async fn send<T: ToJson>(borrow this, item: borrow T) -> Result<void, HandlerError> {
+        match (Json.encode<T>(item)) {
+            Ok(bytes) => { return await sendPiece(borrow this.queue, bytes.view()); }
+            Err(e) => {
+                let why = e.message();
+                let text = String.format($"a streamed JSON item can't be written: {why}").ok() ?? String.create();
+                await deliverError(borrow AppError.at("JsonWriteError", text.view(), 500, null));
+                let _ = await sendPiece(borrow this.queue, "".bytes());
+                return Err(HandlerError.Io(NetError.Cancelled));
+            }
+        }
+    }
+}
+
+/// Produces a `Streamed` response's chunks, for `Streamed.sendFrom`: a struct, which may borrow what it reads, where the
+/// closure of `Streamed.send` owns it.
+public interface ChunkSource {
+    /// Sends chunks until there are no more, or `chunks.send` fails. Any other error is reported, and cuts the response
+    /// short.
+    async fn produce(borrow mut this, app: borrow AppState, chunks: borrow ChunkSender) -> Result<void, HandlerError>;
+}
+
+/// Produces a `JsonStream`'s items, for `JsonStream.sendFrom`, as a `ChunkSource` produces chunks.
+public interface JsonSource {
+    /// Sends items until there are no more, or `items.send` fails. Any other error is reported, and cuts the response
+    /// short.
+    async fn produce(borrow mut this, app: borrow AppState, items: borrow JsonItems) -> Result<void, HandlerError>;
+}
+
+/// A producer that owns what it uses.
+struct OwningChunks {
+    run: Box<dyn async mut fn(borrow AppState, borrow ChunkSender) -> Result<void, HandlerError>>;
+}
+
+impl ChunkSource for OwningChunks {
+    async fn produce(borrow mut this, app: borrow AppState, chunks: borrow ChunkSender) -> Result<void, HandlerError> =>
+        await this.run(app, chunks);
+}
+
+/// A producer that owns what it uses.
+struct OwningItems {
+    run: Box<dyn async mut fn(borrow AppState, borrow JsonItems) -> Result<void, HandlerError>>;
+}
+
+impl JsonSource for OwningItems {
+    async fn produce(borrow mut this, app: borrow AppState, items: borrow JsonItems) -> Result<void, HandlerError> =>
+        await this.run(app, items);
+}
+
+/// An answer that is sent as it is made, such as a language model's: Laravel for Rust's `Streamed`. It works with the
+/// `useStream` hooks of `@laravel/stream-react` and `@laravel/stream-vue`.
+///
+/// ```
+/// return await Streamed.create().send(ctx, request, exchange, Box.create(async move (app, chunks) => {
+///     await chunks.text("Deploying\n")?;
+///     await chunks.text("Done\n")?;
+///     return Ok();
+/// }));
+/// ```
+///
+/// It is `text/plain` unless `contentType` says otherwise, and tells proxies not to buffer it. The producer runs while
+/// its chunks are sent, in the request's context. When the client leaves, it is cancelled where it waits. An error that
+/// it returns is reported, and the response is cut short, so that the client can tell.
+///
+/// The status and headers go out before the first chunk, and the session is saved then: change it, and add headers and
+/// cookies, before `send`.
+public struct Streamed {
+    kind: String?;
+
+    public fn create() -> Streamed => Streamed { kind: String.from("text/plain; charset=utf-8").ok() };
+
+    /// Sends the content type `kind`, such as `text/markdown`. One that isn't a valid header value fails the request.
+    public fn contentType(this, kind: StringView) -> Streamed => Streamed { kind: String.from(kind).ok() };
+
+    /// Answers with the chunks that `produce` sends, an async closure that owns what it captures, as `Box.create` makes
+    /// it, and may change it.
+    public async fn send(
+        this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        produce: Result<Box<dyn async mut fn(borrow AppState, borrow ChunkSender) -> Result<void, HandlerError>>, AllocError>,
+    ) -> Result<void, HandlerError> {
+        var source = OwningChunks { run: produce.mapErr((e) => HandlerError.Internal)? };
+        return await this.sendFrom(ctx, request, exchange, mut source);
+    }
+
+    /// Answers with the chunks that `source` sends.
+    public async fn sendFrom(
+        this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        source: borrow mut dyn ChunkSource,
+    ) -> Result<void, HandlerError> {
+        let kind = labelOf(borrow this.kind) ?? { return Err(HandlerError.Internal); };
+        if (exchange.header("content-type", kind.bytes()).isErr()) {
+            let text = String.format(
+                $"a streamed response's content type isn't valid: `{kind}`",
+            ).ok() ?? String.create();
+            return Err(AppError.create(text.view()).raise());
+        }
+        exchange.header("x-accel-buffering", "no".bytes())?;
+        var pieces = ChunkPieces { source: source };
+        return whole(await sendPieces(ctx, request, exchange, StreamRules.plain(), mut pieces)?);
+    }
+}
+
+/// A JSON list that is sent as its items are made, such as the rows of a large query, so that they are never in memory
+/// all at once: Laravel for Rust's `JsonStream`.
+///
+/// ```
+/// // {"users":[{"id":1,..},..]}
+/// return await JsonStream.create().key("users").send(ctx, request, exchange, Box.create(async move (app, items) => {
+///     let manager = app.database().mapErr((e) => HandlerError.Internal)?;
+///     var db = (await manager.defaultConnection()).mapErr((e) => e.httpError())?;
+///     var users = ModelQuery<User>.create().lazyById(500);
+///     loop {
+///         let user = (await users.next(mut db)).mapErr((e) => e.httpError())? ?? { break; };
+///         await items.send(borrow user)?;
+///     }
+///     return Ok();
+/// }));
+/// ```
+///
+/// The producer runs, stops and fails as a `Streamed` response's does. When it fails, the client gets broken JSON rather
+/// than a list that looks complete.
+public struct JsonStream {
+    /// What comes before the items; null when there was no memory for it.
+    opening: Vector<u8>?;
+    keyed: bool;
+
+    /// A list, `[..]`.
+    public fn create() -> JsonStream {
+        var opening = Vector<u8>.create();
+        let made = opening.push('[');
+        return JsonStream { opening: if (made.isOk()) Some(opening) else null, keyed: false };
+    }
+
+    /// Sends the list as the value of `key` in an object, `{"users":[..]}`.
+    public fn key(this, key: StringView) -> JsonStream => JsonStream { opening: keyedOpening(key).ok(), keyed: true };
+
+    /// Answers with the items that `produce` sends, an async closure that owns what it captures, as `Box.create` makes
+    /// it, and may change it.
+    public async fn send(
+        this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        produce: Result<Box<dyn async mut fn(borrow AppState, borrow JsonItems) -> Result<void, HandlerError>>, AllocError>,
+    ) -> Result<void, HandlerError> {
+        var source = OwningItems { run: produce.mapErr((e) => HandlerError.Internal)? };
+        return await this.sendFrom(ctx, request, exchange, mut source);
+    }
+
+    /// Answers with the items that `source` sends.
+    public async fn sendFrom(
+        this,
+        ctx: borrow mut Context<AppState>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+        source: borrow mut dyn JsonSource,
+    ) -> Result<void, HandlerError> {
+        exchange.header("content-type", "application/json".bytes())?;
+        match (borrow this.opening) {
+            Some(opening) => { await exchange.write(opening.view())?; }
+            null => { return Err(HandlerError.Internal); }
+        }
+        var pieces = ItemPieces { source: source };
+        let end = await sendPieces(ctx, request, exchange, StreamRules.list(), mut pieces)?;
+        if (end == StreamEnd.Done) {
+            await exchange.write((if (this.keyed) "]}" else "]").bytes())?;
+        }
+        return whole(end);
+    }
+}
+
+fn keyedOpening(key: StringView) -> Result<Vector<u8>, JsonWriteError> {
+    let name = String.from(key).mapErr((e) => JsonWriteError.OutOfMemory)?;
+    let encoded = Json.encode<String>(borrow name)?;
+    var opening = Vector<u8>.create();
+    opening.push('{').mapErr((e) => JsonWriteError.OutOfMemory)?;
+    opening.extend(encoded.view()).mapErr((e) => JsonWriteError.OutOfMemory)?;
+    opening.extend(":[".bytes()).mapErr((e) => JsonWriteError.OutOfMemory)?;
+    return Ok(opening);
+}
+
+// ---- What every streamed response does
+
+/// How a response's pieces are sent.
+struct StreamRules {
+    /// Whether a comma goes between two pieces.
+    commas: bool;
+    /// How long the stream may be quiet before it sends an event stream's comment.
+    quietMs: u64?;
+    /// Whether the stream ends when the server begins to stop, rather than being waited for.
+    endsWithServer: bool;
+
+    fn plain() -> StreamRules => StreamRules { commas: false, quietMs: null, endsWithServer: false };
+
+    fn list() -> StreamRules => StreamRules { commas: true, quietMs: null, endsWithServer: false };
+}
+
+/// How a response's pieces ended.
+@derive(Equal)
+enum StreamEnd {
+    /// The producer returned, and every piece is written.
+    Done,
+    /// The client left, or wants no body, or the server began to stop.
+    Over,
+    /// The producer failed, which is reported.
+    Failed,
+}
+
+/// Puts a response's pieces in its queue.
+interface PieceSource {
+    async fn run(borrow mut this, app: borrow AppState, queue: borrow web_sse.EventQueue) -> Result<void, HandlerError>;
+}
+
+struct ChunkPieces<region r> {
+    source: borrow mut(r) dyn ChunkSource;
+}
+
+impl<region r> PieceSource for ChunkPieces<r> {
+    async fn run(
+        borrow mut this,
+        app: borrow AppState,
+        queue: borrow web_sse.EventQueue,
+    ) -> Result<void, HandlerError> {
+        let chunks = ChunkSender { queue: queue.share() };
+        return await this.source.produce(app, borrow chunks);
+    }
+}
+
+struct ItemPieces<region r> {
+    source: borrow mut(r) dyn JsonSource;
+}
+
+impl<region r> PieceSource for ItemPieces<r> {
+    async fn run(
+        borrow mut this,
+        app: borrow AppState,
+        queue: borrow web_sse.EventQueue,
+    ) -> Result<void, HandlerError> {
+        let items = JsonItems { queue: queue.share() };
+        return await this.source.produce(app, borrow items);
+    }
+}
+
+/// The handler's result for a response that a client must see whole: an error once the head has gone makes the server
+/// cut the connection, so that one cut short doesn't look complete.
+fn whole(end: StreamEnd) -> Result<void, HandlerError> =>
+    if (end == StreamEnd.Failed) Err(HandlerError.Io(NetError.Cancelled)) else Ok();
+
+/// Queues `bytes` to be sent; none say that the producer failed.
+async fn sendPiece(queue: borrow web_sse.EventQueue, bytes: Slice<u8>) -> Result<void, HandlerError> {
+    let piece = web_sse.Event.create(bytes).mapErr((e) => HandlerError.Internal)?;
+    return (await queue.publish(piece)).mapErr((e) => HandlerError.Io(NetError.Cancelled));
+}
+
+/// Sends the head, then the pieces of `source` as they come, and says how they ended. What ends the body is left to
+/// write. A `HEAD` request gets the head alone, and nothing is produced.
+async fn sendPieces(
+    ctx: borrow mut Context<AppState>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+    rules: StreamRules,
+    source: borrow mut dyn PieceSource,
+) -> Result<StreamEnd, HandlerError> {
+    await exchange.flush()?;
+    if (Methods.same(request.method(), Method.Head)) {
+        return Ok(StreamEnd.Over);
+    }
+    let queue = web_sse.EventQueue.create(PIECES_WAITING, web_sse.Overflow.Block).mapErr((e) => HandlerError.Internal)?;
+    let app = ctx.state();
+    let drain = ctx.connection().drain();
+    let raced: Result<Raced<StreamEnd>, HandlerError> = await Async.race(
+        async () => await writePieces(exchange, drain, borrow queue, borrow rules),
+        async () => await producePieces(app, source, borrow queue),
+    );
+    // Senders that outlive the response fail from here on.
+    queue.close();
+    let won = raced?;
+    return Ok(won.value);
+}
+
+/// Writes the pieces that wait in `queue` until it is closed, the producer fails, the client leaves or the server stops.
+async fn writePieces(
+    exchange: borrow mut Exchange,
+    drain: borrow Drain,
+    queue: borrow web_sse.EventQueue,
+    rules: borrow StreamRules,
+) -> Result<StreamEnd, HandlerError> {
+    var first = true;
+    loop {
+        match (await streamWake(exchange, drain, queue, rules)?) {
+            StreamWake.Over => { return Ok(StreamEnd.Over); }
+            StreamWake.Ended => { return Ok(StreamEnd.Done); }
+            StreamWake.Quiet => { await exchange.write(":\n\n".bytes())?; }
+            StreamWake.Piece(woken) => {
+                if (!(await writePiece(exchange, borrow woken, rules.commas && !first)?)) {
+                    return Ok(StreamEnd.Failed);
+                }
+                first = false;
+                // With those that wait already, in one send.
+                for (_ in 0..PIECES_WAITING) {
+                    let piece = queue.tryNext() ?? { break; };
+                    if (!(await writePiece(exchange, borrow piece, rules.commas)?)) {
+                        return Ok(StreamEnd.Failed);
+                    }
+                }
+            }
+        }
+        await exchange.flush()?;
+    }
+}
+
+/// Writes `piece`, after a comma if `comma`; false when it says that the producer failed, once what came before is sent.
+async fn writePiece(
+    exchange: borrow mut Exchange,
+    piece: borrow web_sse.Event,
+    comma: bool,
+) -> Result<bool, HandlerError> {
+    if (piece.data().length == 0) {
+        await exchange.flush()?;
+        return Ok(false);
+    }
+    if (comma) {
+        await exchange.write(",".bytes())?;
+    }
+    await exchange.write(piece.data())?;
+    return Ok(true);
+}
+
+/// Runs the producer, then lets the response write what waits, and end; it never returns before that.
+async fn producePieces(
+    app: borrow AppState,
+    source: borrow mut dyn PieceSource,
+    queue: borrow web_sse.EventQueue,
+) -> Result<StreamEnd, HandlerError> {
+    match (await source.run(app, queue)) {
+        Ok() => { queue.close(); }
+        Err(e) => {
+            // The client left, or the server stops: that isn't a failure of the producer's.
+            if (!Async.isCancelled()) {
+                await reportProducer(borrow e);
+                let _ = await sendPiece(queue, "".bytes());
+            }
+        }
+    }
+    return await untilCancelled<StreamEnd>();
+}
+
+/// Reports what a producer failed with, the error that `httpError()` or `AppError.raise()` kept, unless its status is
+/// under 500.
+async fn reportProducer(error: borrow HandlerError) {
+    let code = codeOf(error);
+    if (code >= 500) {
+        let kept = takeRaised(code) ?? AppError.at("HandlerError", "a streamed response's producer failed", code, null);
+        await deliverError(borrow kept);
+    }
+}
+
+/// What woke the response.
+enum StreamWake {
+    /// The client left, or the server began to stop.
+    Over,
+    /// Bytes to send; none when the producer failed.
+    Piece(web_sse.Event),
+    Ended,
+    Quiet,
+}
+
+/// Waits for the next piece, the quiet time without one, the client's leaving, or the server's stop, whichever is first.
+/// Only waits are raced, never a write, which can't be cancelled.
+async fn streamWake(
+    exchange: borrow mut Exchange,
+    drain: borrow Drain,
+    queue: borrow web_sse.EventQueue,
+    rules: borrow StreamRules,
+) -> Result<StreamWake, HandlerError> {
+    let raced: Result<Raced<StreamWake>, HandlerError> = await Async.race(
+        async () => await streamOver(exchange, drain, rules.endsWithServer),
+        async () => await nextPiece(queue, rules.quietMs),
+    );
+    let won = raced?;
+    return Ok(won.value);
+}
+
+async fn streamOver(
+    exchange: borrow mut Exchange,
+    drain: borrow Drain,
+    endsWithServer: bool,
+) -> Result<StreamWake, HandlerError> {
+    let raced: Result<Raced<StreamWake>, HandlerError> = await Async.race(
+        async () => {
+            match (await exchange.peerClosed()) {
+                Ok() => { return Ok(StreamWake.Over); }
+                Err(HandlerError.Io(e)) => { return Err(HandlerError.Io(e)); }
+                // The request has a body that the handler didn't read: a write finds that the client left.
+                Err(_) => { return await untilCancelled<StreamWake>(); }
+            }
+        },
+        async () => {
+            if (!endsWithServer) {
+                return await untilCancelled<StreamWake>();
+            }
+            (await drain.wait()).mapErr((e) => HandlerError.Io(e))?;
+            return Ok(StreamWake.Over);
+        },
+    );
+    let won = raced?;
+    return Ok(won.value);
+}
+
+async fn untilCancelled<T>() -> Result<T, HandlerError> {
+    loop {
+        if ((await Timer.sleep(3600000)).isErr()) {
+            return Err(HandlerError.Io(NetError.Cancelled));
+        }
+    }
+}
+
+async fn nextPiece(queue: borrow web_sse.EventQueue, quietMs: u64?) -> Result<StreamWake, HandlerError> {
+    let quiet = quietMs ?? { return await takePiece(queue); };
+    let raced: Result<Raced<StreamWake>, HandlerError> = await Async.race(
+        async () => await takePiece(queue),
+        async () => {
+            if ((await Timer.sleep(quiet)).isErr()) {
+                return Err(HandlerError.Io(NetError.Cancelled));
+            }
+            return Ok(StreamWake.Quiet);
+        },
+    );
+    let won = raced?;
+    // A piece taken as the time ran out is kept: a cancelled `next` returns what it took.
+    if (won.winner == 0) {
+        return Ok(won.value);
+    }
+    return Ok(won.other ?? won.value);
+}
+
+async fn takePiece(queue: borrow web_sse.EventQueue) -> Result<StreamWake, HandlerError> {
+    match (await queue.next()) {
+        Ok(Some(piece)) => { return Ok(StreamWake.Piece(piece)); }
+        Ok(null) => { return Ok(StreamWake.Ended); }
+        Err(_) => { return Err(HandlerError.Io(NetError.Cancelled)); }
+    }
+}

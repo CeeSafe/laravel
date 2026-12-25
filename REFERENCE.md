@@ -987,6 +987,18 @@ differences.
   network until it is dropped, with `onSequence`, `onCall`, `FakeResponse.failedConnection()`, `preventStrayRequests` and
   `allowStrayRequests`; `assertSent`, `assertNotSent`, `assertSentCount`, `assertNothingSent`, `sent` and `recorded` check
   what was sent. Faked retries don't wait.
+- **Streamed responses**: `return await Streamed.create().send(ctx, request, exchange, Box.create(async move (app, chunks) => {
+  await chunks.text("Deploying\n")?; return Ok(); }));` sends an answer as it is made (Laravel for Rust's
+  `laravel::http::Streamed`), for the `useStream` hooks among others. It is `text/plain` unless `contentType(..)` says
+  otherwise. `JsonStream.create().key("users").send(.., Box.create(async move (app, items) => ..))` sends a list as
+  `{"users":[..]}`, or as `[..]` without a key, an item at a time with `items.send(borrow user)`, so that a large query's
+  rows are never in memory together: read them with `lazyById(500)`, as `cursor()` reads them all at once. The closure owns
+  what it captures, and may change it; a struct with `impl ChunkSource` or `impl JsonSource`, given to `sendFrom(ctx,
+  request, exchange, mut source)`, may borrow. When the client leaves, the producer is cancelled where it waits, and
+  nothing is reported. Any other error it returns is reported, as is an item that can't be written as JSON, and the
+  connection is then closed before the response is complete, so that the client can tell; `response.assertCutShort()`
+  checks that in a test. A server that is stopping waits for the response, as for any other. The headers go out, and the
+  session is saved, before the producer starts.
 - **Event streams**: `return await EventStream.create().send(ctx, request, exchange, Box.create(async move (app, events) => {
   await events.text("Starting")?; return Ok(); }));` answers a route with server-sent events (Laravel for Rust's
   `laravel::http::sse::EventStream`). The closure owns what it captures, and may change it. `events.text(..)` and
@@ -1304,12 +1316,12 @@ differences.
 - There is no `laravel::process`: nothing runs, pools, pipes or fakes a program for the application. Only the scheduler's
   `exec` and `shell` run one. CeeSafe's `Process.spawn` and `Process.captureWith` do it without the framework, but can't
   set the program's working directory or stop the processes it started.
-- An `EventStream` is sent by the handler, not returned from it, and is made from a producer, not from a stream of events.
-  An event's data is text or JSON: a view is rendered first (`View.renderView`) and its text sent, so one that fails is the
-  producer's error, where Laravel for Rust skips the event. There is no `sender.closed()`: a task that outlives the stream
-  finds that out when `send` fails.
-- There are no `Streamed` and `JsonStream` responses. A handler writes such a body itself, with `exchange.write` and
-  `exchange.flush`.
+- `Streamed`, `JsonStream` and `EventStream` are sent by the handler, not returned from it, and are made from a producer, not
+  from a stream of chunks, items or events. An event's data is text or JSON: a view is rendered first
+  (`View.renderView`) and its text sent, so one that fails is the producer's error, where Laravel for Rust skips the event.
+  There is no `sender.closed()`: a task that outlives the stream finds that out when `send` fails.
+- There is no `Download::stream`: for a download that is made as it is sent, give the response its `content-disposition`
+  header and send it with `Streamed`.
 - The HTTP client is reached from the application's state or the `Application`, not by free functions, and a request is sent
   by `send()` or `stream()`, not by awaiting it. Pairs are given one at a time (`query(name, value)`), or as an object with
   `queryFrom`, `formFrom` and `urlParametersFrom`. In place of `configure_transport`, `connectTimeout`, `redirects` and

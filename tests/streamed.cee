@@ -1,0 +1,314 @@
+// Responses sent while they are made, against Laravel for Rust's tests/streamed.rs and the streams of tests/headers.rs.
+import httpserver.RouteError;
+import json;
+import web_core;
+import web_http.HandlerError;
+import web_transport;
+
+static CHUNKS_STOPPED: AtomicU64 = AtomicU64.constant(0);
+static LIST_PRODUCED: AtomicU64 = AtomicU64.constant(0);
+
+/// Counts the waiting producers that were dropped.
+struct ChunksGuard {
+    counts: bool;
+
+    drop {
+        if (this.counts) {
+            let _ = CHUNKS_STOPPED.fetchAdd(1);
+        }
+    }
+}
+
+/// Sends the words that it borrows.
+struct SaysWords<region r> {
+    words: Slice<r, StringView>;
+}
+
+impl<region r> ChunkSource for SaysWords<r> {
+    async fn produce(borrow mut this, app: borrow AppState, chunks: borrow ChunkSender) -> Result<void, HandlerError> {
+        for (word in this.words) {
+            await chunks.text(word)?;
+        }
+        return Ok();
+    }
+}
+
+/// Sends the numbers below `count`.
+struct ListsNumbers {
+    count: i64;
+}
+
+impl JsonSource for ListsNumbers {
+    async fn produce(borrow mut this, app: borrow AppState, items: borrow JsonItems) -> Result<void, HandlerError> {
+        for (i in 0..this.count) {
+            await items.send(borrow i)?;
+        }
+        return Ok();
+    }
+}
+
+fn streamedRoutes(route: borrow mut Router) -> Result<void, RouteError> {
+    route.get("/tokens", Route.of(async (ctx, request, exchange) => {
+        let words: [StringView; 4] = ["Hello", ", ", "", "world"];
+        var source = SaysWords { words: words[..] };
+        return await Streamed.create().sendFrom(ctx, request, exchange, mut source);
+    }))?;
+    route.get("/produced", Route.of(async (ctx, request, exchange) => {
+        let stream = Streamed.create().contentType("text/markdown");
+        return await stream.send(ctx, request, exchange, Box.create(async move (app, chunks) => {
+            await chunks.text("one\n")?;
+            await chunks.send("two\n".bytes())?;
+            return await chunks.text(app.name());
+        }));
+    }))?;
+    route.get("/bad-type", Route.of(async (ctx, request, exchange) => {
+        let stream = Streamed.create().contentType("text/\n");
+        return await stream.send(ctx, request, exchange, Box.create(async move (app, chunks) => await chunks.text("no")));
+    }))?;
+    route.get("/failing", Route.of(async (ctx, request, exchange) => {
+        return await Streamed.create().send(ctx, request, exchange, Box.create(async move (app, chunks) => {
+            await chunks.text("partial")?;
+            return Err(AppError.create("the model went away").raise());
+        }));
+    }))?;
+    route.get("/waiting", Route.of(async (ctx, request, exchange) => {
+        return await Streamed.create().send(ctx, request, exchange, Box.create(async move (app, chunks) => {
+            let guard = ChunksGuard { counts: true };
+            await chunks.text("listening")?;
+            if ((await Timer.sleep(60000)).isErr()) {
+                return Err(AppError.create("a client that leaves isn't a failure").raise());
+            }
+            return Ok();
+        }));
+    }))?;
+    route.get("/cookies", Route.of(async (ctx, request, exchange) => {
+        let jar = CookieJar.current() ?? { return Err(HandlerError.Internal); };
+        jar.set(Cookie.create("theme", "dark"));
+        exchange.header("x-stream", "json".bytes())?;
+        var source = ListsNumbers { count: 2 };
+        return await JsonStream.create().sendFrom(ctx, request, exchange, mut source);
+    }))?;
+    route.get("/users", Route.of(async (ctx, request, exchange) => {
+        let stream = JsonStream.create().key("the \"users\"");
+        return await stream.send(ctx, request, exchange, Box.create(async move (app, items) => {
+            let _ = LIST_PRODUCED.fetchAdd(1);
+            for (name in ["Taylor", "Abigail"]) {
+                var user = JsonValue.object();
+                let text = JsonValue.string(name).mapErr((e) => HandlerError.Internal)?;
+                user.insert("name", text).mapErr((e) => HandlerError.Internal)?;
+                await items.send(borrow user)?;
+            }
+            return Ok();
+        }));
+    }))?;
+    route.get("/nothing", Route.of(async (ctx, request, exchange) => {
+        var source = ListsNumbers { count: 0 };
+        return await JsonStream.create().sendFrom(ctx, request, exchange, mut source);
+    }))?;
+    route.get("/many", Route.of(async (ctx, request, exchange) => {
+        var source = ListsNumbers { count: 5000 };
+        return await JsonStream.create().sendFrom(ctx, request, exchange, mut source);
+    }))?;
+    route.get("/failing-rows", Route.of(async (ctx, request, exchange) => {
+        return await JsonStream.create().send(ctx, request, exchange, Box.create(async move (app, items) => {
+            let one: i64 = 1;
+            await items.send(borrow one)?;
+            return Err(AppError.create("the connection dropped").raise());
+        }));
+    }))?;
+    route.get("/broken-json", Route.of(async (ctx, request, exchange) => {
+        return await JsonStream.create().send(ctx, request, exchange, Box.create(async move (app, items) => {
+            let one: f64 = 1.5;
+            await items.send(borrow one)?;
+            let zero: f64 = 0.0;
+            let none = zero / zero;
+            // A producer that goes on doesn't make the list look complete.
+            let _ = await items.send(borrow none);
+            return Ok();
+        }));
+    }))?;
+    return route.get("/rows", Route.of(async (ctx, request, exchange) => {
+        return await JsonStream.create().key("rows").send(ctx, request, exchange, Box.create(async move (app, items) => {
+            let manager = app.database().mapErr((e) => HandlerError.Internal)?;
+            var db = (await manager.defaultConnection()).mapErr((e) => e.httpError())?;
+            var rows = DB.table("streamed_rows").lazyById(2, "id");
+            loop {
+                let row = (await rows.next(mut db)).mapErr((e) => e.httpError())? ?? { break; };
+                let name = String.from(row.text(0, "name") ?? "").mapErr((e) => HandlerError.Internal)?;
+                await items.send(borrow name)?;
+            }
+            let _ = await db.close();
+            return Ok();
+        }));
+    }));
+}
+
+fn chunkingApp(database: StringView) -> Result<Application, TestFailure> {
+    var env = Env.create();
+    env.set("SESSION_DRIVER", "memory").mapErr(checkRoom)?;
+    if (database.length > 0) {
+        env.set("DB_CONNECTION", "primary").mapErr(checkRoom)?;
+        env.set("DATABASE_URL", database).mapErr(checkRoom)?;
+    }
+    return Application.configure().withEnv(env).withConfig(keyed).withRouting((routing) => {
+        routing.web(streamedRoutes);
+    }).create().mapErr((e) => TestFailure.create("the application is created"));
+}
+
+@test
+async fn streamedResponsesAreSentUnbuffered() -> Result<void, TestFailure> {
+    let app = chunkingApp("")?;
+    let response = await app.get("/tokens")?;
+    response.assertOk()?;
+    response.assertHeader("content-type", "text/plain; charset=utf-8")?;
+    response.assertHeader("x-accel-buffering", "no")?;
+    return Check.equalTextOf("Hello, world", response.body());
+}
+
+@test
+async fn streamedProducersRunInTheRequestsContext() -> Result<void, TestFailure> {
+    let app = chunkingApp("")?;
+    let response = await app.get("/produced")?;
+    response.assertOk()?;
+    response.assertHeader("content-type", "text/markdown")?;
+    response.assertNothingReported()?;
+    return Check.equalTextOf("one\ntwo\nLaravel", response.body());
+}
+
+@test
+async fn streamedContentTypesThatArentValidFailTheRequest() -> Result<void, TestFailure> {
+    let app = chunkingApp("")?;
+    let response = await app.get("/bad-type")?;
+    response.assertStatus(500)?;
+    Check.equalU64(1, response.reports().length as u64)?;
+    let why = response.reports()[0].message();
+    return Check.isTrue(why.contains("content type isn't valid"), why);
+}
+
+@test
+async fn streamedResponsesThatFailAreReportedAndCutShort() -> Result<void, TestFailure> {
+    let app = chunkingApp("")?;
+    let failing = await app.get("/failing")?;
+    failing.assertOk()?;
+    failing.assertCutShort()?;
+    Check.equalTextOf("partial", failing.body())?;
+    Check.equalU64(1, failing.reports().length as u64)?;
+    Check.equalText("the model went away", failing.reports()[0].message())?;
+    let rows = await app.get("/failing-rows")?;
+    rows.assertCutShort()?;
+    Check.equalTextOf("[1", rows.body())?;
+    Check.equalU64(1, rows.reports().length as u64)?;
+    Check.equalText("the connection dropped", rows.reports()[0].message())?;
+    let whole = await app.get("/tokens")?;
+    return Check.isTrue(whole.assertCutShort().isErr(), "a response that ends isn't cut short");
+}
+
+@test
+async fn itemsThatCantBeWrittenBreakTheJsonStream() -> Result<void, TestFailure> {
+    let app = chunkingApp("")?;
+    let response = await app.get("/broken-json")?;
+    response.assertCutShort()?;
+    Check.equalTextOf("[1.5", response.body())?;
+    Check.equalU64(1, response.reports().length as u64)?;
+    return response.assertReported("JsonWriteError");
+}
+
+@test
+async fn jsonStreamsAreArraysOfTheirItems() -> Result<void, TestFailure> {
+    let app = chunkingApp("")?;
+    let users = await app.get("/users")?;
+    users.assertOk()?;
+    users.assertHeader("content-type", "application/json")?;
+    Check.equalTextOf("{\"the \\\"users\\\"\":[{\"name\":\"Taylor\"},{\"name\":\"Abigail\"}]}", users.body())?;
+    let nothing = await app.get("/nothing")?;
+    Check.equalTextOf("[]", nothing.body())?;
+    let many = await app.get("/many")?;
+    let list = many.json()?;
+    let items = list.asArray() ?? { return Err(TestFailure.create("a list")); };
+    return Check.equalU64(5000, items.length as u64);
+}
+
+@test
+async fn streamedResponsesKeepTheirHeadersAndCookies() -> Result<void, TestFailure> {
+    let app = chunkingApp("")?;
+    let response = await app.get("/cookies")?;
+    response.assertHeader("x-stream", "json")?;
+    Check.isTrue(response.cookie("theme").isSome(), "the cookie is sent")?;
+    return Check.equalTextOf("[0,1]", response.body());
+}
+
+@test
+async fn streamedResponsesAnswerHeadRequestsWithoutProducing() -> Result<void, TestFailure> {
+    let app = chunkingApp("")?;
+    let before = LIST_PRODUCED.load();
+    let response = await app.call("HEAD", "/users", "".bytes())?;
+    response.assertOk()?;
+    response.assertHeader("content-type", "application/json")?;
+    Check.equalU64(0, response.body().length as u64)?;
+    return Check.equalU64(before, LIST_PRODUCED.load());
+}
+
+@test
+fn jsonStreamsSendAQuerysRows() -> Result<void, TestFailure> {
+    let temp = TempDir.create()?;
+    let url = temp.sqliteUrl()?;
+    let result = Async.run(sendsRows(url.view()));
+    temp.remove();
+    return result;
+}
+
+async fn sendsRows(url: StringView) -> Result<void, TestFailure> {
+    let app = chunkingApp(url)?;
+    let missing = await app.get("/rows")?;
+    missing.assertCutShort()?;
+    missing.assertReported("DbError")?;
+    let manager = app.database().mapErr(checkRoom)?;
+    var db = (await manager.defaultConnection()).mapErr(dbFailed)?;
+    let made = await db.unprepared(
+        """
+        create table streamed_rows (name varchar(255) not null, id integer primary key);
+        insert into streamed_rows (id, name) values (1, 'Taylor'), (2, 'Abigail'), (3, 'Mohamed')
+        """,
+    );
+    let _ = await db.close();
+    let _ = made.mapErr(dbFailed)?;
+    let response = await app.get("/rows")?;
+    return Check.equalTextOf("{\"rows\":[\"Taylor\",\"Abigail\",\"Mohamed\"]}", response.body());
+}
+
+// ---- Clients that leave, and servers that stop
+
+/// What `/waiting` answers a client that leaves after 100 ms.
+@test
+async fn streamedProducersStopWhenTheClientLeaves() -> Result<void, TestFailure> {
+    let lines = Log.capture()!;
+    let app = chunkingApp("")?;
+    let started = Clock.monotonicNanos();
+    let before = CHUNKS_STOPPED.load();
+    let script = MockTransport.create("GET /waiting HTTP/1.1\r\nhost: localhost\r\n\r\n".bytes()).mapErr(
+        clientTestMemory,
+    )?;
+    var conn = script.withPause(100);
+    let drain = Drain.create().mapErr((e) => TestFailure.create("a drain"))?;
+    let served = await servedStream(borrow app, mut conn, borrow drain);
+    Check.isTrue(served.isOk(), "the response ends")?;
+    Check.isTrue(elapsedMs(started) < 5000, "the producer doesn't go on")?;
+    Check.equalU64(before + 1, CHUNKS_STOPPED.load())?;
+    return Check.isTrue(lines.find("isn't a failure")!.isNull(), "a client that leaves isn't reported");
+}
+
+/// A server that stops waits for a streamed response, where it ends an event stream.
+@test
+async fn streamedResponsesGoOnWhileTheServerStops() -> Result<void, TestFailure> {
+    let app = chunkingApp("")?;
+    let script = MockTransport.create("GET /many HTTP/1.1\r\nhost: localhost\r\n\r\n".bytes()).mapErr(clientTestMemory)?;
+    var conn = script.withHang();
+    let drain = Drain.create().mapErr((e) => TestFailure.create("a drain"))?;
+    drain.start();
+    let served = await servedStream(borrow app, mut conn, borrow drain);
+    Check.isTrue(served.isOk(), "the response ends")?;
+    let response = parseResponse(conn.written())?;
+    let list = response.json()?;
+    let items = list.asArray() ?? { return Err(TestFailure.create("a list")); };
+    return Check.equalU64(5000, items.length as u64);
+}
