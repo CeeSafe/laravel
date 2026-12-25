@@ -211,7 +211,14 @@ The names are Laravel's where CeeSafe allows it. What differs most:
 
 ## Status
 
-**Checked:** the package's 1130 tests, the skeleton's 24 and the generator's 35 pass on macOS with ceesafec 0.95.123. The package's also pass on Ubuntu 26.04 (x86-64, in WSL).
+**Checked** with ceesafec 0.95.123, on 2026-12-25. No test failed; those skipped lacked a server or a program:
+
+| | Tests | Passed on Ubuntu 26.04 (x86-64, in WSL) | Passed on macOS, without database servers |
+|---|---|---|---|
+| Package | 1130 | 1119 | 1091 |
+| Skeleton | 24 | 24 | 21 |
+| Generator | 35 | 35 | 31 |
+
 [`differential/posts`](differential/posts) runs the same application on Laravel for Rust and on this package and compares
 their answers: 44 of 45 match, and one differs on purpose.
 
