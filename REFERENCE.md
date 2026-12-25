@@ -375,6 +375,29 @@ differences.
   `resources/views/errors/404.html`, then `errors/4xx.html` or `5xx.html` (with `status` and `message`), else the
   built-in page. A page shows the status's reason, a `403` its message; a `5xx` says "Server Error". A handler
   answers with its own message through `ErrorPage.send(ctx, request, exchange, status, message, false)`.
+- The head's metadata, Laravel for Rust's `laravel::head`: titles, descriptions, canonical links, robots, Open Graph
+  and Twitter tags, icons, feeds, hints and JSON-LD. `.withHead((head, config) => {
+  head.defaults(Head.create().canonical().ogSiteName(config.app.name.view())); })` sets every page's,
+  `route.withHead(Head.create().title("Contact")).inertia("/contact", "Contact")?` and
+  `RouteGroup.prefix("/admin").withHead(..)` a route's, and in a handler
+  `Head.merge(Head.create().title("Hello").ogImage(OgImage.of("/images/hello.jpg").alt("Hello")))` the page's own,
+  before the page is rendered. `impl HeadSource for Post` makes `Head.mergeFrom(borrow post)` work. A higher layer
+  replaces the tags it sets too, and its images all of the defaults'. A title gets ` · ` and the application's name, or
+  follows `titleTemplate("%s | News")`; `exactTitle` doesn't. The Open Graph tags take what they lack from the title and
+  description, and the Twitter tags from those.
+  - A view shows it with `{{ head() }}`, Inertia's root view with `{{ inertia_head }}`. An Inertia visit gets it as the
+    prop `head`, which the client applies with `serverHead: true`; `head.inertiaProp("_head")` renames it, and a page or
+    shared prop of that name fails the page. `Head.render(app)` is for HTML that isn't a view.
+  - `canonical()` is the page's URL without its query, `canonicalWithQuery(["page"][..])` keeps some of it, and
+    `Head.create().paginated(borrow posts)?` adds the previous and next pages.
+  - `head.errors(..)` and `head.error(404, ..)` give the error pages theirs, over the route's and the request's.
+  - `schema(borrow ProductSchema.create().name("Shoes"))` adds structured data; there are `ArticleSchema`,
+    `BlogPostingSchema`, `ProductSchema`, `OfferSchema`, `BrandSchema`, `OrganizationSchema`, `PersonSchema`,
+    `WebPageSchema`, `WebSiteSchema`, `BreadcrumbsSchema` and `FaqSchema`, `Thing.of("Recipe")` for any other type, and
+    the interface `HeadSchema` for the application's own. An empty value in one fails the page in debug mode; otherwise
+    the schema is left out with a warning.
+  - In tests, `let head = page.assertHead()?;` then `head.title(..)`, `meta(name, content)`, `link(rel, href)`,
+    `schema("Product")`, `has(key)` and `missing(key)`.
 - What the Inertia middleware does to every `web` response, as Laravel for Rust's does: `Vary: X-Inertia`, and
   `303 See Other` in place of a `302` after Inertia's client sends a `PUT`, `PATCH` or `DELETE`. An Inertia error
   page's title is the status's reason before the name, "Not Found · Laravel". `Inertia.prop(borrow post)` and
@@ -1157,11 +1180,16 @@ differences.
   value), not any `Serialize` value. There is no `scroll_with` (a callback that returns a page with its scroll
   metadata), no `inertia::on(&event)` (a live prop names its channel and event), no `broadcast_props`, and the
   `ChannelType` has no `encrypted-private`, as broadcasting refuses those channels. `until` takes seconds, not a
-  calendar span. There is no `<head>` beyond the title, no flash data on the page (`flash`), no `clearHistory`,
+  calendar span. There is no flash data on the page (`flash`), no `clearHistory`,
   `encryptHistory`, `preserveFragment` or `preserveBigIntegers`, and no devtools recorder. The tests of server-side rendering
   use a fake renderer; the real one was run by hand, and its page hydrated in Chrome. The application doesn't
   start or stop the renderer. The version check runs in `render`, not as middleware, and the
   manifest is read on each request.
+- The head: a route's comes before its verb (`route.withHead(..).get(..)`), as its name does. A title template without
+  exactly one `%s`, or a name that can't be an HTML attribute's, stops the application from running
+  (`app.invalidHead()`) or is `Head.merge`'s error, where Laravel for Rust panics; `Head.merge` outside a request is an
+  error too. The schemas' names end in `Schema`, so that they don't take an application's `Product` or `Person`, and
+  `robots` takes a slice. The metadata is read before the props' callbacks run, so one can't add to it.
 - Views: CeeSafeLibs' `jinja` has no formatter of the host's own (MiniJinja's `set_formatter`), so `none` prints as
   `None` rather than nothing and a boolean as `True`, and every string escapes `/` as `&#x2f;`, where Laravel for
   Rust's formatter prints nothing for `none`, `true` and `false`, and leaves slashes as they are. There are no
