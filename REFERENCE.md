@@ -1057,6 +1057,8 @@ differences.
   `hasVerifiedEmail`, where Laravel for Rust's derive registers it. Reset tokens are 64
   letters and digits, where Laravel for Rust's are 32 random bytes in Base64. Signed URLs ignore no parameters
   (`signed_url_ignore`). There is no `laravel-gen` writing of `impl Authenticatable` (`#[derive(Authenticatable)]`).
+  There is no `laravel::auth::social`: ceeauth logs users in with Google, Microsoft and others, with accounts of its own and
+  without GitHub (docs/ceeauth.md).
   A route can't opt out of CSRF protection by itself (`without_middleware`); `except` takes its path. A form's
   fields are texts, the last of a name that repeats, or lists and objects for bracketed names. A JSON body's keys have
   no limit of their own.
