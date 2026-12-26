@@ -203,6 +203,8 @@ The names are Laravel's where CeeSafe allows it. What differs most:
   `RouteModel.find<Post>(ctx, "post")`.
 - **Connections are explicit.** A query takes the connection it runs on. The connection comes from a pool and goes back
   when you close it or it goes out of scope, not after each statement.
+- **Social login is [ceeauth](https://github.com/CeeSafe/ceeauth)'s.** Google, Microsoft and others with OpenID Connect, with
+  accounts of its own; it hasn't been reviewed yet. [How to use it here](docs/ceeauth.md).
 - **Conditions are methods**, as CeeSafe has no operator overloading: `col("votes").gt(100).and(..)`.
 - **Your application names the packages it uses.** CeeSafe has no re-exports, so `httpserver`, `web_http` and `json` go
   in its `ceesafe.toml` too, as in the skeleton's.

@@ -130,7 +130,7 @@ gen 20, gen/fixture 15, all passing, with the live tests that lack a server coun
   ceesafec compiles as C11, under which glibc's headers hide names that macOS's show. The whole suite passed on
   Ubuntu 26.04 (x86-64, in WSL with 4 GB), and so did the skeleton's and the generator's, with PostgreSQL 18, a replica
   of it and MySQL 8.4.13. Skipped there: the schema dumps (no `sqlite3`, `pg_dump` or `mysqldump`), AWS, and Redis
-  clusters and Sentinel. macOS last ran the suite before `ProcessDriver.giveWay` was added. In WSL ceesafec and
+  clusters and Sentinel. macOS ran the suite on 2026-12-25 with a34b935, without database servers. In WSL ceesafec and
   clang don't fit in memory together: `--cc` a script that keeps the generated C, and compile that once ceesafec has
   ended. `Timer.sleep(0)` returns at once and gives other tasks no turn, so a loop that always has work must sleep for
   at least 1 ms now and then (`ProcessDriver.giveWay`). A task waits for the pipes with
