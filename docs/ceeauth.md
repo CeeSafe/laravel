@@ -57,6 +57,7 @@ import ceeauth_password;
 import ceeauth_sqlite;
 import ceetls_web;
 import web_transport;
+import laravel.Env;
 
 /// Writes each link on the terminal, to try it out. A link logs its holder in, so a real `Mailer` hands it to a mail
 /// server and writes it nowhere else.
@@ -112,8 +113,10 @@ fn accounts(origin: StringView) -> Arc<AuthSite> {
     let passwords: Box<dyn PasswordHasher + Send + Share> = Box.create(Argon2Passwords.defaults()!)!;
     let mailer: Box<dyn Mailer + Send + Share> = Box.create(Shown { origin: String.from(origin)! })!;
     var auth = Auth.create(store, passwords, mailer, AuthSettings.defaults())!;
-    if (Environment.variable("GOOGLE_CLIENT_ID") is Some(id)) {
-        let secret = Environment.variable("GOOGLE_CLIENT_SECRET") ?? { fail("GOOGLE_CLIENT_SECRET is missing"); };
+    // `Environment.variable` wouldn't see what `.env` sets.
+    let env = Env.fromProcess();
+    if (env.text("GOOGLE_CLIENT_ID") is Some(id)) {
+        let secret = env.text("GOOGLE_CLIENT_SECRET") ?? { fail("GOOGLE_CLIENT_SECRET is missing"); };
         auth = auth.withProviders(providers(origin, id, secret));
     }
     return match (AuthSite.create(auth, origin)) {
